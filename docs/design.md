@@ -1,0 +1,255 @@
+# aprumo — desenho (v17)
+
+Framework público (MIT), todo em Rust, para sistemas de negócio (CRUD com permissões, auditoria e integrações). Não é para simuladores. Postgres 17+ (ltree, btree_gist), base dedicada; Cedar.
+
+Parte A é o que o dev usa. Parte B são as garantias da implementação da base.
+
+# Parte A — o que o dev usa
+
+## 0. Filosofia
+- **Um jeito só**, poucos conceitos (núcleo ~17 termos; total ~60, em camadas §15; a camada 3 é opcional).
+- **Nenhum limite invisível:** todo limite, prazo e cota (rate limits, TTLs, carências, tetos) é escrito pelo `base new` no arquivo ou no `base.toml` do app.
+- **Object conhece a si mesmo, seus Links de saída e o seu pai.** Toda interação com outros objetos mora no Link ou no tipo de interação. Atributo com id de outro Object é proibido: referência é Link.
+- **Escolha:** relação simples → Link; estado próprio ou mais de duas pontas → tipo de interação.
+- **Autorização num lugar só: Cedar.**
+- **Localidade:** uma ação num arquivo. A Operation declara `uses` e `triggers` (nomes dos handlers); conferidos; `base fix` mantém `triggers`; estrutural é inferido e mostrado no `explain`.
+- **Explícito > mágico;** nenhum limite ou prazo invisível (o `base new` escreve os valores).
+- **Simples onde dá;** garantias do Postgres antes de mecanismos próprios.
+- **Segurança por tipos, visível só quando importa:** o dev vê `Tainted<T>` e `.trust("motivo")`; o resto (proveniência, `WriteOnly`) é inferido pela base.
+
+## 1. Primitivas
+1. **Object** — tipo, id, raiz, atributos.
+2. **Blob** — conteúdo ligado a Object.
+3. **Link** — dois Objects da mesma raiz; atributos; estruturais guardam `granted_by`.
+4. **Event** — imutável; a cadeia de hash cobre **compromissos** dos valores, não os valores: `H(domínio ‖ tamanho ‖ sal ‖ valor)` com sal aleatório de 128 bits **por ocorrência** (por Event e campo). Valor e sal ficam juntos na tabela redigível e são apagados juntos. A verificação confere a estrutura sem decifrar; todo valor ausente precisa constar da lista de apagamento assinada (senão, alarme).
+5. **Run** — trabalho com estado.
+6. **Policy** — Cedar, padrão negar.
+
+## 2. Raiz
+- Raiz no path (`/r/<raiz>/...`). Tokens de agente com audience de uma raiz. Sem Link entre raízes; entre raízes só por parceria + saga.
+
+## 3. Tipos
+
+### 3.1 `define_type!`
+```
+define_type! { Account {
+  attrs: { number: Text unique(lookup), balance: Money },
+  invariants: [balance >= 0],
+  actions: { credit: balance += Money+, debit: balance -= Money+ },
+  ops: [open],
+}}
+```
+- Marcadores: `display`; `personal` (dono do dado = o próprio Object; `personal(of: actor)` ou `personal(of: link L)` com L estrutural); `retain(legal, 5y)`; `access` (usável em policy da raiz; escrever é estrutural); `unique(lookup)` (buscável por igualdade); `owned_by(integração)`; `payment_data`; `sequence(by: attr | parent | root)`.
+- `invariants`, `constraints` (`unique`, `no_overlap`), `inherited`, `custom_fields`, `interaction: { ponta: Link -> T }`.
+- **`actions`**: deltas permitidos sobre o tipo quando o ator não tem `read` (`Money+`, `Qty+`: estritamente > 0). Se uma action **pode violar alguma invariante** (em qualquer direção, inclusive overflow), o compilador exige `read` do ator **ou** `reveals: availability(max: N)` declarado na action: quantidade máxima por chamada escrita no arquivo, e reservas feitas por quem não tem `read` expiram (prazo escrito). Assim o oráculo fica limitado a "tem/não tem até N".
+- `Text` comum não é cifrado; dado pessoal precisa de `personal`. Campos personalizados de texto livre são `personal` por padrão (`personal: false` ao definir).
+
+### 3.2 `define_link!`
+```
+define_link! { BookedBy: Booking -> Person, ref, cedar_attr: owner("booked_by") }
+define_link! { Approver: Expense -> Person, ref, cedar_attr: role("approver") }
+```
+- Kinds: `parent`, `member_of`, `grant` (estruturais), `ref`.
+- `requires` (o `base new` escreve `edit(from)`) vale para criar e remover; remover estrutural segue "não escalar"; renunciar ao próprio grant é sempre permitido.
+- "Si mesmo" em `role(...)` é sempre o **humano** por trás do ator (o delegante, quando o ator é agente).
+- `cedar_attr: owner(nome)` (pode apontar para si; para outro, "não escalar") ou `role(nome)` (nunca para si; para outro, "não escalar"). Estrutural.
+- Sem limite padrão em `to`; abuso tratado por rate limit (§7).
+
+### 3.3 Campos personalizados
+- `custom_field.define` (sistema) por raiz; chave pela regex fixa; tipo; `filter`; `dimension`; `personal` (padrão em texto livre). No read model, coluna `dims: Map` (nunca `personal`).
+
+## 4. Operations (`define_operation!`)
+```
+define_type! { Transfer { attrs:{ amount: Money+ }, interaction:{ src: Debit -> Account, dst: Credit -> Account }, ops:[make] } }
+define_operation! { make on Transfer,
+  uses: { src: input.src => read + account.debit,
+          dst: root.Account[number == input.dst] => account.credit },
+  apply: |t, src, dst| { src.debit(t.amount); dst.credit(t.amount) },
+}
+```
+- `callers` padrão `Person`. Agentes só chamam Operations com `agents: allow` (qualquer transporte). `expose` padrão `http`.
+- **`uses { nome: caminho => modos }`**, modos combináveis com `+`: `read`, `reference`, `<tipo>.<op_ou_action>` (escrita), `create`.
+  - `read` sempre trava (`FOR KEY SHARE`/`FOR SHARE`, em ordem canônica): não há modo sem trava nem write skew.
+  - **Escrita em alvo que não é `self`:** sempre por nome. Com `read`, o modo pode ser uma `action` do tipo ou uma **Operation** daquele tipo (ex.: `read + order.close`), que executa a lógica dela (check, apply, invariantes) sobre o alvo, autorizada como se o ator a chamasse. Sem `read`, só `actions`. Nunca há escrita livre em outro Object.
+  - **A interação mora no Link:** o compilador só aceita escrita em outro alvo se a Operation for de um tipo de interação ou de Link, ou se o caminho seguir um Link existente ou criado na mesma Operation. Uma Operation de Object comum não escreve em outro Object.
+  - **Operation aninhada:** grafo acíclico e profundidade máxima escrita (padrão 2); `sensitive`, `agents: allow`, step-up, confirmação e `triggers` são transitivos (a de fora herda os da de dentro); travas de toda a árvore em ordem canônica; escritas aninhadas contam no limite de 500; o `explain` mostra o efeito em linha.
+- **`sensitive`** é declarado na Operation (`sensitive: true`) e é obrigatório (o compilador marca e exige a declaração) para: dar ou tirar `grant`/`member_of` com Operation sensível, `cedar_attr` ou `access` **apontando para outro principal quando isso libera Operation sensível** (atribuir aprovador ou responsável comum segue só "não escalar", rate limit e auditoria; quando uma policy muda e uma atribuição existente passa a liberar Operation sensível, o `base check` sinaliza e a atribuição fica suspensa até reconfirmação com step-up), `payment_data`, policies, cargos, exportação (Operation marcada `export` acima do teto escrito), exclusão definitiva, identidade. **Não é sensitive:** criar com pai e `cedar_attr: owner(...)` apontando para si mesmo (continuam estruturais para auditoria e epoch). Efeitos de `sensitive`: step-up humano, proibido para agentes e integrações, proibido em importação e em handler `system`.
+- **Caminhos:** origem `self | parent | link | from | to | input.x | actor`, mais:
+  - `root.T[attr == input.x]` (atributo `unique(lookup)`; se `personal`, exige `read` do atributo);
+  - `input.xs[] in root.T max N` (lista de ids) ou `input.items[].product in root.T max N` (lista de objetos com um campo id, ex.: itens com quantidade), cada id alcançável e com o modo pedido.
+  - Até 3 passos: `parent | children(T) | links(L) | .to | .from`. Estourar teto = erro.
+  - Contam no limite de 500: cada Object ou Link escrito.
+- Numeração: `n.allocate()`, `n.void(numero)`, `n.void(faixa)` no `apply`.
+- Criação: `self` é o novo Object; o pai vem de `uses` com `create`.
+
+### 4.1 Agentes
+- Agente nunca inicia importação.
+- Agentes **nunca** executam `sensitive`.
+- **Confirmação humana** quando o ator é agente e a Operation (ou sua cadeia de `triggers`, incluindo aninhadas) tem `deliver`/`call` externo ou é estrutural. Demais escritas ficam `by_agent` (visível na UI) e chegam `Tainted` a quem as ler.
+- **`define_agent!`** (agente executado pela base): declara `owner: <cargo>` (a autoridade usada é a do cargo; qualquer membro confirma), `ops: [...]` (teto exato de Operations), o modelo (`processor: llm`) e o rate limit. Começa cada execução **vazio**: todo dado entra por releitura com o token da execução (inclusive o payload do Event que o disparou); chamadas ao provedor de LLM são sem estado entre execuções.
+- **Duas etiquetas por execução de agente** (a base acompanha; o dev não escreve nada):
+  - **Leitores** (sigilo): o conjunto de quem pode ler **tudo** o que a execução leu. Todo efeito precisa ter audiência contida nesse conjunto: quem vai ler o comentário escrito, os destinatários do `deliver`, o provedor do `call`. Se não couber, o efeito vira rascunho.
+  - **Autores** (integridade): os autores de todo conteúdo lido (o que voltou ao contexto do modelo, inclusive o payload do gatilho). Todo efeito precisa ser permitido a agente ∩ dono ∩ cada autor. Conteúdo de integração tem como autor o `Contact` ligado ou o principal mínimo `External`.
+  - A **leitura** da execução é agente ∩ dono: o agente lê o que precisa (vários tickets, base de conhecimento).
+- **Duas regras que garantem utilidade:**
+  - **Rascunho** (`draft`): escrever num espaço que só o dono lê é sempre permitido; o rascunho carrega as etiquetas, e um humano o aplica (a aplicação mostra o conteúdo inteiro). É assim que o agente resume 50 tickets.
+  - **Responder ao próprio autor:** um autor `Contact` autoriza `deliver` **para ele mesmo**, desde que a etiqueta de leitores o inclua (o agente só usou o que esse cliente pode ler). É assim que o agente responde o cliente sem confirmação e sem vazar nada.
+- Toda confirmação humana mostra o **conteúdo inteiro** do efeito, os destinatários reais e as etiquetas.
+- **Precisões:**
+  - A etiqueta de leitores cobre **todo** valor que voltou ao contexto, de qualquer tipo (inclusive números, ids, retornos e erros de Operations chamadas); como vale para a execução inteira, cobre também fluxos implícitos.
+  - A etiqueta de leitores fica guardada por célula (como a de autores). Ao dar um grant que amplia a audiência de algo escrito por agente, a base mostra e exige confirmação.
+  - Efeito negado por qualquer etiqueta vira rascunho (nunca falha silenciosa). Antes de todo efeito, a base confere os epochs das fontes lidas.
+  - "Espaço só do dono" = só quem lê tudo o que o cargo leu (interseção dos membros). Aplicar um rascunho roda com a autoridade de quem aplica e mantém os autores.
+  - Provedor `processor: llm` registrado como subprocessador da raiz é **transparente** (não entra na audiência). Em handlers, a saída do LLM herda a etiqueta de leitores do que foi enviado (`sends`), e escrita/`deliver` conferem essa etiqueta.
+  - Atributo `audience: contacts` marca conteúdo legível por qualquer Contact da raiz (ex.: artigos da base de conhecimento), para que respostas que o usem caibam na etiqueta.
+  - **Triagem:** uma etapa isolada (`classify`) recebe o texto e só devolve um enum tipado declarado; o efeito seguinte (prioridade, fila) fica limitado aos valores desse enum e não herda os autores do texto. Residual de escolha entre valores do enum documentado.
+- **"Conteúdo" é texto livre e Blob.** Enums, números, datas e ids não carregam autoria (não reduzem a autoridade), mas ids escolhidos pelo modelo continuam sujeitos à autorização dos efeitos.
+- A autoridade reduzida **propaga**: tudo o que a execução disparar (Events, handlers `as: causer`, outro agente) usa o retrato reduzido, nunca o humano por trás.
+- Nas chamadas do `define_agent!`, a interseção substitui o `.trust`: o alvo escolhido pelo modelo ainda precisa ser autorizado por ela e estar no teto `ops`.
+- **`deliver` sem confirmação** (`agent_confirm: off("motivo")`) só existe para **agentes executados pela própria base** (`define_agent!`), nunca para agentes externos via MCP (para esses, `deliver` sempre pede confirmação). É o caso particular da regra de leitores acima: a base já emite o token de leitura como a interseção com cada destinatário, para que o efeito caiba. O destinatário vem de Link estrutural ou escrito por humano que não o agente, e não foi criado na cadeia. O token é preso ao conjunto exato de destinatários. Antes de entregar, a base confere os epochs dos objetos lidos e dos destinatários; se algum mudou, aborta. Rate limit escrito no arquivo.
+- `call` a provedor de LLM declarado `processor: llm` (subprocessador): conta conferida como nas integrações, `sends` tipado; não pede confirmação; o retorno é `Tainted`.
+- Escrita confirmada por humano continua com proveniência `by_agent` (a confirmação autoriza o efeito, não torna o conteúdo confiável).
+- **Confirmação:** pelo humano delegante (em handler system: o dono declarado do handler), na UI do app, TTL 24 h, presa ao hash da Operation e às versões dos alvos; mostra endereços reais e proveniência; ao confirmar, reexecuta e reautoriza; cancelada na revogação; sem aprovação em lote; rate limit.
+
+## 5. Handlers (`define_handler!`)
+```
+define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br), as: system(owner: gestor, ops: [approval.escalate]),
+  do: |a| { guard!(a.state == Pending)?; op!(approval.escalate, a) } }
+```
+- Nome obrigatório (é o que `triggers` cita). `on`: Event ou `Tick(cron)`. `after`: duração ou `business_days(calendário)`. O disparo relê e reautoriza.
+- `as: causer` (retrato ∩ estado atual; nunca step-up) ou `system(owner: <cargo>, ops: [<operations>])`: `owner` é o cargo humano responsável (qualquer membro do cargo confirma; a leitura usada nas interseções é a de quem confirma, ou a do cargo quando não há confirmação); `ops` é o teto, a lista exata de Operations que o handler pode chamar (nenhuma `sensitive`).
+- `do`: `op!(...)`, `deliver(caminho)`, `call(...)`.
+- **Proveniência (inferida pela base, por autor):** um valor é confiável se foi escrito pelo próprio causer, por system **a partir de fontes confiáveis**, ou é Link estrutural/atributo `access`/`cedar_attr`. **Toda escrita** (de system, de pessoa, de agente) carrega o **conjunto de autores** das fontes de onde o valor veio: copiar, citar ou encaminhar texto de um cliente pela UI mantém o cliente como autor. Só o texto que o humano digitou no próprio input é dele. Saída de LLM e escritas `by_agent` (confirmadas ou não) têm como autores a união dos autores lidos na execução mais o agente. Read models carregam autores por célula de texto. Linhas importadas ficam marcadas "importado de Blob" (não confiáveis); para usá-las como destinatário de `deliver`, a importação declara `contacts: confirmed_by_importer`, e o primeiro envio a cada destinatário importado exige opt-in dele (link de confirmação). Validação por tipo **não** torna um valor confiável.
+- Valor não confiável chega como `Tainted<T>`: pode ser comparado em `guard`/`check` e usado como input comum; usá-lo como **alvo, destinatário ou chave de busca** exige `.trust("motivo")` (listado pelo `base check`, sob CODEOWNERS).
+- `suppressible` marca handlers que a importação pode suprimir.
+
+### 5.1 `deliver`
+- Payload filtrado pela leitura de cada destinatário; refs por `reference`. Links: GET mostra página; ação é POST com token de uso único.
+- Respostas por e-mail: token preso ao destinatário e à thread, com TTL; `From` igual ao endereço verificado com **DKIM alinhado (pass)**.
+
+### 5.2 `call`
+- `sends` explícito; `idempotency_key` determinística; `on_response: op`, `on_reject: op`, `on_unknown: reconcile | manual`.
+- O schema da integração marca os campos **afirmados pelo provedor** (status, valor, ids): só esses são confiáveis; campos de terceiros (nome do pagador, mensagem) chegam `Tainted`.
+
+### 5.3 `payment_data` e `Contact`
+- Troca pendente com confirmação pelo endereço antigo ou carência de 48 h; POST com token; uma troca por vez.
+
+## 6. Importação
+- `define_import!` gera um Run em lotes (padrão 200), reautorizando por lote, idempotência por linha, retomada, relatório de linhas rejeitadas (erros seguindo §12). Cota própria de escrita; **`deliver`/`call` disparados contam na cota de interação da pessoa**.
+- Proibida para Operations sensitive, estruturais ou com `payment_data`; só Blob liberado pelo antivírus; `suppress` só alcança `suppressible`.
+
+## 7. Autorização (Cedar)
+- Uma regra por Operation via grupos de permissões; sem regra não roda. `read` implica `reference`.
+- Base como `forbid`: agentes fora de `agents: allow`; agentes/integrações sem sensitive; `Contact` só entrega e só lê o que foi ligado a ele (Links/grants para o Contact), que é também o filtro de `deliver`; actions secundárias não chamáveis; nada entre raízes.
+- Policies da raiz: só atributos `access`/`cedar_attr` e `context`; sem `action` irrestrita; editar é sensitive.
+- Delegação: `allow(agente) ∧ allow(pessoa) ∧ ação ∈ escopos do consentimento`.
+- Step-up só interativo do humano.
+- Não escalar: cargo, grant, template, grupo, conexão, `cedar_attr`, escrita em `access`.
+- Rate limit agregado por pessoa (agentes e tokens somados) e por raiz; violação de `unique` em `personal` também entra no rate limit e na auditoria.
+- Revogar um principal: Events estruturais e mudanças em `access` (causer de origem), conexões, handlers agendados, escritas dele consumidas por `trust`; desfazer; revoga os Agents.
+- Uma revogação concorrente com uma transação já em voo (≤ 5 s) é tratada como posterior a ela (documentado).
+
+## 8. Atores (`define_actor!`)
+- Padrões: `Person`, `Strict`, `Single`, `on_behalf_of: Never`.
+- Oidc multi-issuer (raízes por issuer; `Jit` com domínio/tenant verificado; identidade (raiz, iss, sub)); SCIM com `externalId = sub` e `hd`/`tid` conferidos; só grupos `scim_managed`.
+- Integrações: conexão com prova de controle, `unique(provedor, conta)`, reverificação com período escrito no arquivo (`reverify: 30d`); `route: evento -> op`, `target: external_id(campo)` (o campo precisa ser `owned_by` daquela integração); webhook como notificação + busca do estado. A base traz schemas curados dos provedores comuns marcando os campos afirmados pelo provedor.
+
+## 9. Dados pessoais
+- `Personal<T>` cifrado com a DEK do dono do dado (Link `of:` só estrutural; reapontar recifra e gera Event).
+- Blind index para `unique`/`filter(exact)`/`lookup` em `personal`; **nunca dentro de Events**.
+- Shredding: destrói **todas as gerações** de DEK do titular, apaga blind index, read models, Blobs, outbox, valores e sais redigíveis dos Events; feed emite `subject.shredded`; provedores avisados. `retain(legal)` adia até o fim do prazo. Cada redação consta da lista assinada **antes** de executar.
+- `rekey(subject)` (sistema): nova DEK para o estado atual **e recifra o histórico** (os valores ficam na tabela redigível, então a cadeia não muda).
+- Reapontar `personal(of: link)`: o histórico anterior continua do dono antigo (documentado).
+- `personal` com `filter(exact)` de baixa cardinalidade (gênero, faixa etária) exige `low_cardinality: accepted` explícito, porque o índice revela a distribuição.
+
+## 10. Leitura entre tipos, feed, tempo real
+- Read models com `Scoped<T>`: padrão, `owner(dimensão)` (gestor via `grant` de `<read_model>.view`, válido na subárvore onde foi concedido) e `aggregate` (k ≥ 5 titulares distintos, supressão; mudança de dimensão só vale no agregado depois de carência, padrão 30 dias, escrita no arquivo).
+- Feed por raiz/canal, filtrado na entrega.
+- Efêmeros: `POST /r/<raiz>/ephemeral/<tipo>`, autorizados pela action `<tipo>.emit` sobre o recurso; payload enum/booleano/número/ref (o emissor precisa de `reference` sobre cada ref); fora da cadeia; não são gatilho; rate limit.
+- `aggregate`: só combinações de dimensões declaradas no arquivo; consultas auditadas; residual de diferenciação entre consultas e no tempo documentado (ruído opcional).
+
+## 11. Offline e idempotência
+- `Idempotency-Key` única (no create offline, o UUIDv7); escopo (raiz, ator, Operation, hash do corpo); resposta guardada só com ids/status; lote offline: create que falhou derruba as escritas que o referenciam.
+
+## 12. Erros
+- Principal ilegível → 404. Falha originada em alvo sem `read` → conflito genérico (tamanho/headers idênticos), salvo `reveals` declarado; rate limit por pessoa; auditoria. Bits residuais documentados.
+
+## 13. API e protocolos
+- API gerada; OpenAPI; MCP; OIDC, SCIM, Shared Signals, AuthZEN.
+
+## 14. Receitas (esboços)
+```
+// Comentário com menções
+define_link!{ Mention: Comment -> Person, ref }
+define_operation!{ create on Comment,
+  uses:{ post: input.post => create, who: input.mentions[] in root.Person max 20 => reference },
+  triggers:[notify_mention],
+  apply:|c| c.new(Comment{body}).link_all(Mention, who) }
+define_handler!{ notify_mention, on: Mention.created, as: causer, do: deliver(to) }
+
+// Pedido com estoque
+define_type!{ Product { attrs:{ stock: Qty }, invariants:[stock >= 0],
+  actions:{ reserve: stock -= Qty+ reveals availability(max: 20), reservation_ttl: 30m } } }
+define_type!{ Order { interaction:{ items: OrderItem -> Product }, ops:[place] } }
+define_operation!{ place on Order,
+  uses:{ order: input.customer => create, ps: input.items[].product in root.Product max 50 => product.reserve },
+  apply:|o, ps| for (item, p) in o.input.items.zip(ps) { o.link(OrderItem{ qty: item.qty }, p); p.reserve(item.qty) } }
+
+// Aprovação com SLA
+define_operation!{ approve on Approval, uses:{ others: parent.children(Approval) => read },
+  check: guard!(self.state == Pending), apply:|a| a.state = Approved }
+
+// NF: rejeição mantém o número; abandono inutiliza
+define_handler!{ send_sefaz, on: Invoice.issued, as: system(owner: fiscal, ops: [invoice.authorize, invoice.reject]),
+  do: call(sefaz.send, on_response: invoice.authorize, on_reject: invoice.reject, on_unknown: reconcile(sefaz.status)) }
+define_operation!{ abandon on Invoice, triggers:[inutilizar_sefaz], apply:|i| n.void(i.number) }
+```
+Demais: transferência (acima), reserva com dono (`owner("booked_by")`), CPF único, compartilhar (`grant`), vendas (`owner(seller)` + `view` do gestor), campo personalizado (`dims`, `personal: false`), pagamento (`call` + `route`), chat (efêmero `typing.emit`), importação, agente que resume (escrita `by_agent`) e responde (`deliver` com confirmação, ou `off` dentro das condições de §4.1).
+
+## 15. Camadas
+- **Núcleo (~17):** raiz, `define_type` (attrs, parent, invariants, constraints, `actions`), `define_link` (kind, requires), `define_operation` (`uses` com `read`/`create`/escrita, `check`, `apply`, `guard!`), caminho, Cedar com cargos, API gerada.
+- **Comum (~20):** interação, `define_handler` (`after`, `as`, `do`, `op!`, `deliver`), `triggers`, read model, `inherited`, efêmero, importação, `reference`, `cedar_attr` (`owner`/`role`), `sensitive`, `display`.
+- **Quando precisar (~25):** personal (`retain`, `unique(lookup)`, `low_cardinality`), sequence (`allocate`/`void`), custom fields, `define_actor`, `define_agent`, saga/parceria, offline, Blob, `call` (`on_response`/`on_reject`/`on_unknown`), `Tainted`/`trust`, `payment_data`, `owned_by`, `route`, `reveals`, `access`, `Contact`.
+
+# Parte B — garantias da implementação da base
+
+## B1. Banco e isolamento
+- Tabelas com dono `owner` (NOLOGIN), `FORCE ROW LEVEL SECURITY`, policies com `nullif(current_setting('app.root', true), '')` e `WITH CHECK`; FKs compostas `(root, id)`; `unique` com a raiz; views `security_invoker`; sem matviews sobre dados de raiz; CDC filtrado.
+- Nenhum `BYPASSRLS`. Workers por lotes de uma raiz com `SET LOCAL app.root`; no início de cada transação o executor confere `current_setting` = raiz esperada; lint + CODEOWNERS proíbem `SET`/`RESET`/`set_config` de sessão em código e migrações. Workers particionados por grupo de raízes (limita o impacto de um processo comprometido). Fila global só com `(raiz, id)`, escalonamento justo, alarme de atraso por raiz.
+- `events` append-only (valores redigíveis em tabela à parte, só pelo papel de shredding). Índices de campos personalizados por migrador separado; filtros com a mesma expressão; jsonpath do servidor.
+- `member_of`: advisory lock de dois inteiros (namespace, id interno da raiz) como primeiro comando.
+- Leituras travadas em ordem canônica `(root, id)`.
+- Lint cobre também `CREATE FUNCTION ... SET app.root`, `ALTER ROLE/DATABASE SET` e `SECURITY DEFINER`; `current_setting` conferido no início e por constraint trigger diferida antes do commit.
+- xmin: também alarmes para leituras longas, `hot_standby_feedback`, slots lógicos (`catalog_xmin`) e `max_slot_wal_keep_size`.
+- Blind index em duas colunas: trigger exige a coluna nova em todo UPDATE durante a transição; backfill condicional à versão do cifrado; uma transição de época por vez; chave derivada por (raiz, campo).
+- Âncora com intervalo máximo escrito (padrão 5 min) e alarme de atraso.
+- **Nenhuma transação longa com xid atribuído:** jobs (Run, migração, rewrap) commitam em lotes ≤ 5 s; `max_prepared_transactions = 0`; base dedicada; alarme de idade do xmin. Cursores entregam `xid8 < xmin`.
+- `transaction_timeout` e `idle_in_transaction_session_timeout` por `ALTER ROLE`. LISTEN direto.
+- Logs: `log_error_verbosity = terse`, `log_parameter_max_length = 0`, `log_parameter_max_length_on_error = 0`, `auto_explain.log_parameter_max_length = 0`; `DbError` mapeado sem `detail()`.
+
+## B2. Caches e revogação
+- Escrita estrutural incrementa o epoch do principal e do recurso; policy da raiz incrementa o da raiz; chaves de cache incluem epochs e `policy_version`; TTL ≤ 5 s; reconexão do LISTEN limpa caches; checagens no primário.
+
+## B3. Criptografia e chaves
+- KEK (KMS) → chave por raiz (memória) → DEK por titular. Higiene de memória para chaves e DEKs (zeroize, DONTDUMP, sem core, sem swap); texto claro em buffers de rede/JSON é resíduo aceito e documentado, coberto por DONTDUMP + sem core + sem swap.
+- DEKs fora do Postgres, duráveis antes do commit; restore coordenado; alarme de cifrado sem DEK.
+- KEK e chave de blind index por época. **Transição de blind index:** grava as duas colunas (época antiga e nova), cada uma com `unique`; buscas consultam as duas; corte só após backfill verificado. Destruição de época só com contagem zero e quórum; escrow Shamir por época com cerimônia de destruição.
+- Rotação normal só do embrulho; `rekey(subject)` para vazamento.
+- Cache de DEK com teto; página limitada pelo custo cripto; cota por raiz; aquecimento da KMS com jitter; KMS fora → 503.
+- Lista de apagamento assinada, na âncora, reaplicada antes de qualquer restore.
+
+## B4. Auditoria e restore
+- Cadeia sobre compromissos com sal; âncora Merkle frequente (processo/papel separados, WORM), com ponto mais alto de `sequence` e outbox.
+- **Backups cifrados com chave que só a KMS libera, com política de vários aprovadores**; restore publicado na WORM; verificação Merkle na partida; pular faixas de `sequence` e reconciliar `call`. Times pequenos: modo documentado com custodiante externo ou time-lock.
+
+## B5. Rede, upload, integrações, supply chain
+- Egress por proxy com **lista de permissão** (só global unicast segundo o registro IANA), negando explicitamente NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), `::ffff:0:0/96`, 6to4, Teredo e os IPs públicos da própria infraestrutura; `CONNECT ip:porta`; TLS pelo hostname; sem redirects; teto de resposta.
+- Backup contínuo cifra com chave pública/envelope (sem aprovação); decifrar exige vários aprovadores; snapshots de disco do provedor bloqueados por IAM.
+- Links de ação em mensagens exigem interação explícita na página (não basta carregar a página ou executar JS), ou sessão autenticada.
+- Fetch-back por allowlist + id, conta conferida, rate limit, conciliação local.
+- Upload por POST policy; quarentena sem versionamento, ≤ 24 h, recifrado no servidor; antivírus em sandbox com assinaturas atualizadas por imagem assinada e alarme de idade.
+- Publicação: `cargo publish --no-verify` em job separado, conferindo que o checksum do `.crate` bate com o artefato atestado; build offline em sandbox; `cargo-vet`/`cargo-deny`; Actions por SHA; snapshots de macros de autorização sob CODEOWNERS.
+- `base check` recalcula `cedar_attr`/`role`/`owner` quando policies mudam.
+
+## B6. Público/privado
+- Base MIT pública; app privado separado; dependência só app → base; exemplos genéricos.

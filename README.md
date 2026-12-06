@@ -1,0 +1,45 @@
+# aprumo
+
+**A primitives-first framework for business systems, in Rust.**
+
+*Aprumar* (Portuguese): to set something plumb, to keep it straight.
+aprumo exists so that business code stays in shape as it grows.
+
+Everything is built from six primitives:
+
+| Primitive | What it is |
+|---|---|
+| **Object** | Any entity. Knows only itself, its outgoing Links and its parent. |
+| **Link** | A relation between two Objects. Every interaction between Objects lives here. |
+| **Event** | An immutable record of what happened, chained by hash. |
+| **Run** | A unit of work with inputs, outputs and state. |
+| **Blob** | Raw content attached to an Object. |
+| **Policy** | Authorization rules in [Cedar](https://www.cedarpolicy.com/), deny by default. |
+
+Principles:
+
+- **One way to do each thing.** Drifting from the pattern costs more than following it.
+- **Locality.** An action is understandable by opening a single file.
+- **Explicit over magic.** No hidden limits, no hidden behavior.
+- **Secure by construction.** Tenant isolation, per-operation authorization,
+  provenance tracking and data-protection support are part of the base, not add-ons.
+
+## Status
+
+Early development (`0.0.x`). This release ships the first building blocks:
+
+- `aprumo::id`: identifiers that always carry their tenant, so cross-tenant
+  references fail at construction time.
+- `aprumo::commitment`: salted commitments for the event chain, so personal
+  data can be erased without breaking audit integrity.
+
+The full design (in Portuguese) is in [`docs/design.md`](docs/design.md).
+APIs will change until `0.1`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Security
+
+See [SECURITY.md](SECURITY.md) to report vulnerabilities.

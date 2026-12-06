@@ -1,0 +1,21 @@
+[package]
+name = "aprumo"
+description = "Primitives-first framework for business systems: Objects, Links, Events, Runs, Blobs and Cedar policies, built so code stays in shape as it grows."
+readme = "../../README.md"
+keywords = ["framework", "authorization", "cedar", "event-sourcing", "multi-tenant"]
+categories = ["web-programming", "database", "authentication"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+getrandom = "0.3"
+subtle = "2"
+
+[lints]
+workspace = true
