@@ -32,6 +32,10 @@ Early development (`0.0.x`). This release ships the first building blocks:
   references fail at construction time.
 - `aprumo::commitment`: salted commitments for the event chain, so personal
   data can be erased without breaking audit integrity.
+- `aprumo::event`: the per-root Event chain over those commitments, a signed
+  (Ed25519) erasure list and a verifier that never reads values.
+- `aprumo-postgres`: root isolation enforced by Postgres row-level security,
+  and storage of the Event chain.
 
 The workspace is split into crates with one role each; `aprumo-macros`,
 `aprumo-axum` and `aprumo-cli` are placeholders for now:

@@ -17,8 +17,9 @@ const SCANNED_EXTENSIONS: [&str; 2] = ["rs", "sql"];
 const SKIPPED_DIRS: [&str; 3] = ["target", ".git", "snapshots"];
 
 /// Files that write forbidden SQL on purpose: this lint and the attack tests.
-const EXEMPT_FILES: [&str; 3] = [
+const EXEMPT_FILES: [&str; 4] = [
     "crates/aprumo-postgres/tests/lint.rs",
+    "crates/aprumo-postgres/tests/chain.rs",
     "crates/aprumo-postgres/tests/isolation.rs",
     "crates/aprumo-postgres/tests/schema.rs",
 ];

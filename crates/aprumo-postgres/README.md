@@ -7,7 +7,8 @@ schema, its migrations and the per-root transaction.
 
 Postgres enforces it, not application code:
 
-- Every root table (`roots`, `objects`, `links`, `events`, `event_values`) is
+- Every root table (`roots`, `objects`, `links`, `events`,
+  `event_commitments`, `event_values`, `erasures`) is
   owned by `aprumo_owner` and has `FORCE ROW LEVEL SECURITY`. Its policy
   compares the row's root with `nullif(current_setting('app.root', true), '')`
   in both `USING` and `WITH CHECK`. Without `app.root`, nothing is visible or
@@ -48,6 +49,32 @@ code that deliberately subverts them while holding `aprumo_app`:
   it in code.
 - To limit the impact of a compromised process, run workers per group of
   roots (design B1).
+
+## Event chain
+
+`aprumo_postgres::chain` stores the per-root Event chain of
+[`aprumo::event`](https://docs.rs/aprumo):
+
+- `append` takes the root's chain lock, seals the draft (fresh 128-bit salt
+  per field), and writes the header and chain hash to `events`, each field's
+  commitment to `event_commitments` and value plus salt to `event_values`.
+  The chain hash never depends on a value in clear.
+- `erase` (as `aprumo_shredder`) signs an entry (Ed25519 over root,
+  sequence, field and commitment), puts it on the list in `erasures`, and
+  only then deletes the value and its salt, in one transaction. A trigger
+  refuses deleting a value whose entry is not on the list.
+- `verify` reads Events in batches of short transactions, then the list, and
+  checks the chain without reading any value: hashes, sequence, and that
+  every missing value has a validly signed entry from a trusted key. A
+  missing value without one is reported as that Event and field.
+
+`event_commitments` and `erasures` are append-only for everyone, like
+`events`. The private signing key is never stored in the database.
+Truncating the end of a chain is not visible to `verify` alone; the anchor
+(design B4) covers it.
+
+Migration 2 adds `NOT NULL` columns to `events` without defaults, so it
+requires the table to be empty (Events written before it have no hash).
 
 ## Roles
 
