@@ -110,6 +110,8 @@ pub struct TypeMeta {
     pub ops: &'static [&'static str],
     /// Links its `interaction:` ends go through.
     pub links: &'static [&'static str],
+    /// Types at its `interaction:` ends: the only Objects it may write.
+    pub ends: &'static [&'static str],
 }
 
 /// A Link declared with `define_link!`.
@@ -127,6 +129,8 @@ pub struct LinkMeta {
     pub kind: LinkKind,
     /// Groups a `grant` Link gives.
     pub grants: &'static [&'static str],
+    /// Operations creating or removing it requires (`type.op`).
+    pub requires: &'static [&'static str],
 }
 
 /// A write target of an Operation: an action, or an Operation of that type.
@@ -140,6 +144,9 @@ pub struct WriteMeta {
     pub can_violate: bool,
     /// Declares `reveals availability(max: N)`.
     pub reveals: bool,
+    /// An Operation marked `sensitive: true` (sensitivity is inherited by
+    /// whoever writes through it).
+    pub sensitive: bool,
 }
 
 /// An Operation declared with `define_operation!`.
@@ -157,6 +164,11 @@ pub struct OperationMeta {
     pub links: &'static [&'static str],
     /// Every Link it cites: created, removed or followed (`links(L)`).
     pub cites: &'static [&'static str],
+    /// Every Object type it cites (paths and writes).
+    pub types: &'static [&'static str],
+    /// Operations it writes through (`read + order.close`); empty strings
+    /// stand for actions.
+    pub nested: &'static [&'static str],
 }
 
 /// A role declared with `define_role!`.
@@ -310,6 +322,30 @@ pub const fn gives_sensitive_grant(
     false
 }
 
+/// Whether every type in `names` is in `types`.
+pub const fn types_listed(names: &[&str], types: &[TypeMeta]) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if !type_listed(types, names[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every non-empty name in `names` is an Operation in `operations`.
+pub const fn operations_listed(names: &[&str], operations: &[OperationMeta]) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if !names[i].is_empty() && !operation_listed(operations, names[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether every Link in `names` is in `links`.
 pub const fn links_listed(names: &[&str], links: &[LinkMeta]) -> bool {
     let mut i = 0;
@@ -406,6 +442,8 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     sensitive: false,
     links: &[],
     cites: &[],
+    types: &[],
+    nested: &[],
 };
 
 /// The Operation metadata of a write target listed as Operation.

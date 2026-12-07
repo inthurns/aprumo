@@ -25,8 +25,8 @@ use syn::parse::ParseStream;
 use syn::{Ident, LitBool, Token};
 
 use crate::common::{
-    PRINCIPALS, camel, entries, group, ident_list, parse_path, parse_with, principal_kind, snake,
-    split_top,
+    Origin, PRINCIPALS, Step, camel, entries, group, ident_list, parse_path, parse_with,
+    principal_kind, snake, split_top,
 };
 
 /// Context attribute types an Operation may declare.
@@ -134,6 +134,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut checks = Vec::new();
     let on_text = on.to_string();
     let mut cites: Vec<String> = Vec::new();
+    let mut cited_types: Vec<String> = Vec::new();
+    let mut nested = Vec::new();
     for target in &uses {
         let target_name = &target.name;
         let (types, followed) = target.path.named();
@@ -144,6 +146,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             checks.push(
                 quote!(const _: ::aprumo::decl::TypeMeta = <#ty as ::aprumo::decl::Type>::META;),
             );
+            cited_types.push(ty.to_string());
         }
         for link in followed {
             checks.push(
@@ -152,30 +155,41 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             cites.push(link.to_string());
         }
 
-        // A Link created or removed here starts from this Operation's type.
-        let created: Vec<&Ident> = target
-            .modes
-            .iter()
-            .filter_map(|m| match m {
-                Mode::Link(link) | Mode::Unlink(link) => Some(link),
-                _ => None,
-            })
-            .collect();
-        for link in &created {
+        // A Link created or removed here starts from this Operation's type,
+        // and creating or removing a `member_of` is sensitive (until M4b
+        // defines what a membership gives).
+        let mut created: Vec<&Ident> = Vec::new();
+        for mode in &target.modes {
+            let (Mode::Link(link) | Mode::Unlink(link)) = mode else {
+                continue;
+            };
+            if matches!(mode, Mode::Link(_)) {
+                created.push(link);
+            }
             cites.push(link.to_string());
-            let message = format!(
+            let from = format!(
                 "operation `{full}`, target `{target_name}`: Link `{link}` must start from `{on_text}`"
             );
+            let member = format!(
+                "operation `{full}` creates or removes `member_of` Link `{link}`: it must be `sensitive: true`"
+            );
             checks.push(quote! {
-                const _: () = assert!(
-                    ::aprumo::decl::same_name(<#link as ::aprumo::decl::Link>::META.from, #on_text),
-                    #message
-                );
+                const _: () = {
+                    let link = <#link as ::aprumo::decl::Link>::META;
+                    assert!(::aprumo::decl::same_name(link.from, #on_text), #from);
+                    assert!(!matches!(link.kind, ::aprumo::catalog::LinkKind::MemberOf) || #sensitive, #member);
+                };
             });
         }
+        // Following an existing Link counts only along this type's own
+        // Link: `self.links(L)` or `self.links(L).to`.
+        let own_link = match (&target.path.origin, target.path.steps.as_slice()) {
+            (Origin::SelfObject, [Step::Links(link)] | [Step::Links(link), Step::To]) => Some(link),
+            _ => None,
+        };
 
         let has_read = target.modes.iter().any(|m| matches!(m, Mode::Read));
-        let follows_link = target.path.follows_link() || !created.is_empty();
+        let along_links: Vec<&Ident> = created.iter().copied().chain(own_link).collect();
         for mode in &target.modes {
             let Mode::Write {
                 module,
@@ -196,8 +210,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     ),
                 ));
             }
+            cited_types.push(ty_text.clone());
+            nested.push(quote! {
+                if <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE.is_action {
+                    ""
+                } else {
+                    #write_text
+                }
+            });
             let collision =
                 format!("`{write_text}` resolved to another declaration (name collision)");
+            let inherits = format!(
+                "operation `{full}` writes through sensitive Operation `{write_text}`: it must be `sensitive: true`"
+            );
             let through_op = format!(
                 "operation `{full}`, target `{target_name}`: writing through Operation `{write_text}` needs `read` on the target"
             );
@@ -209,27 +234,40 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     let w = <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE;
                     assert!(::aprumo::decl::same_name(w.name, #write_text), #collision);
                     assert!(w.is_action || #has_read, #through_op);
+                    assert!(!w.sensitive || #sensitive, #inherits);
                     assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
                 };
             });
-            // A Link created here reaches the type the write names.
-            for link in &created {
+            if target.path.is_self() {
+                continue;
+            }
+            // Another Object: along a Link of this type to the written type,
+            // or as an end of this interaction type.
+            for link in &along_links {
                 let message = format!(
-                    "operation `{full}`, target `{target_name}`: Link `{link}` does not point to `{ty_text}`, the type `{write_text}` writes"
+                    "operation `{full}`, target `{target_name}`: Link `{link}` does not lead from `{on_text}` to `{ty_text}`, the type `{write_text}` writes"
                 );
                 checks.push(quote! {
                     const _: () = {
                         let link = <#link as ::aprumo::decl::Link>::META;
-                        assert!(link.to_type && ::aprumo::decl::same_name(link.to, #ty_text), #message);
+                        assert!(
+                            ::aprumo::decl::same_name(link.from, #on_text)
+                                && link.to_type
+                                && ::aprumo::decl::same_name(link.to, #ty_text),
+                            #message
+                        );
                     };
                 });
             }
-            if !target.path.is_self() && !follows_link {
-                let not_interaction = format!(
-                    "operation `{full}`, target `{target_name}`: `{on_text}` is not an interaction type, so it cannot write to another Object; the interaction lives in a Link (reach the target through links(L), or create one with link(L))"
+            if along_links.is_empty() {
+                let not_an_end = format!(
+                    "operation `{full}`, target `{target_name}`: `{on_text}` cannot write a `{ty_text}`; another Object is written only as an end of an interaction type, or along a Link of `{on_text}` (self.links(L).to, or link(L) on the target)"
                 );
                 checks.push(quote! {
-                    const _: () = assert!(<#on as ::aprumo::decl::Type>::META.interaction, #not_interaction);
+                    const _: () = assert!(
+                        ::aprumo::decl::contains(<#on as ::aprumo::decl::Type>::META.ends, #ty_text),
+                        #not_an_end
+                    );
                 });
             }
         }
@@ -254,7 +292,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     Ok(quote! {
         impl ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#short_text) }> for #on {
             const WRITE: ::aprumo::decl::WriteMeta = ::aprumo::decl::WriteMeta {
-                name: #full, is_action: false, can_violate: false, reveals: false,
+                name: #full, is_action: false, can_violate: false, reveals: false, sensitive: #sensitive,
             };
             const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> =
                 Some(::aprumo::decl::OperationMeta {
@@ -264,6 +302,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     sensitive: #sensitive,
                     links: &[#(#all_links),*],
                     cites: &[#(#cites),*],
+                    types: &[#(#cited_types),*],
+                    nested: &[#(#nested),*],
                 });
             fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
                 Some(::aprumo::catalog::OperationDecl {
@@ -409,6 +449,15 @@ fn check_apply_links(
             continue;
         };
         let method_name = method.to_string();
+        // Ways to hide which Link is meant: `use ... as` renames, raw identifiers.
+        if method_name == "use" || method_name.starts_with("r#") {
+            return Err(syn::Error::new(
+                method.span(),
+                format!(
+                    "operation `{full}`: `apply` cannot hold `use` items or raw identifiers; name Links directly"
+                ),
+            ));
+        }
         let is_link = method_name == "link" || method_name == "link_all";
         if !is_link && method_name != "unlink" {
             continue;
@@ -427,7 +476,12 @@ fn check_apply_links(
             }
         }
         let Some(TokenTree::Group(args)) = next else {
-            continue;
+            return Err(syn::Error::new(
+                method.span(),
+                format!(
+                    "operation `{full}`: `apply` must call `{method_name}(..)` directly, naming the Link"
+                ),
+            ));
         };
         if args.delimiter() != Delimiter::Parenthesis {
             continue;

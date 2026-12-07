@@ -59,6 +59,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         let mut requires = Vec::new();
         let mut requirement_checks = Vec::new();
+        let mut required: Vec<String> = Vec::new();
         let mut cedar_attr = quote!(None);
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -98,6 +99,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     let message = format!(
                         "Link `{name}` requires `{operation}`, which is no Operation of `{end}`"
                     );
+                    required.push(format!(
+                        "{}.{operation}",
+                        crate::common::snake(&end.to_string())
+                    ));
                     requirement_checks.push(quote! {
                         const _: () = assert!(
                             <#end as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
@@ -168,6 +173,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     to_type: #to_type,
                     kind: ::aprumo::catalog::LinkKind::#kind,
                     grants: &[#(#grant_names),*],
+                    requires: &[#(#required),*],
                 };
                 fn decl() -> ::aprumo::catalog::LinkDecl {
                     ::aprumo::catalog::LinkDecl {

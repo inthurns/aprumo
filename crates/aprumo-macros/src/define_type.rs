@@ -192,6 +192,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     };
     let interaction = !interactions.is_empty();
     let interaction_links = interactions.iter().map(|i| i.link.to_string());
+    let interaction_ends = interactions.iter().map(|i| i.to.to_string());
 
     // Authorization view: `access` attributes.
     let mut access = Vec::new();
@@ -229,7 +230,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         quote! {
             impl ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#short) }> for #name {
                 const WRITE: ::aprumo::decl::WriteMeta = ::aprumo::decl::WriteMeta {
-                    name: #full, is_action: true, can_violate: #can_violate, reveals: #reveals,
+                    name: #full, is_action: true, can_violate: #can_violate, reveals: #reveals, sensitive: false,
                 };
                 const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> = None;
                 fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
@@ -288,6 +289,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 reservation_ttl_secs: #ttl,
                 ops: &[#(#op_names),*],
                 links: &[#(#interaction_links),*],
+                ends: &[#(#interaction_ends),*],
             };
             fn decl() -> ::aprumo::catalog::TypeDecl {
                 ::aprumo::catalog::TypeDecl { name: #type_name, access: vec![#(#access),*] }

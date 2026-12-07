@@ -1,0 +1,5 @@
+error: operation `order.pay`: `apply` cannot hold `use` items or raw identifiers; name Links directly
+ --> tests/macros/fail/apply_hides_a_link.rs:8:23
+  |
+8 |     apply: |o, p| { o.r#link(OrderItem, p) },
+  |                       ^^^^^^

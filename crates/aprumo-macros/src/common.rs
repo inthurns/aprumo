@@ -184,11 +184,6 @@ pub struct UsePath {
 }
 
 impl UsePath {
-    /// The path follows an existing Link: a `links(L)` step.
-    pub fn follows_link(&self) -> bool {
-        self.steps.iter().any(|s| matches!(s, Step::Links(_)))
-    }
-
     /// Object types and Links the path names, for compile-time checks.
     pub fn named(&self) -> (Vec<&Ident>, Vec<&Ident>) {
         let mut types = Vec::new();

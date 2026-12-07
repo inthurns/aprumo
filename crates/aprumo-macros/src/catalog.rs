@@ -74,11 +74,20 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             format!("catalog!: Operation `{name}` runs on a type missing from `types`");
         let link_missing =
             format!("catalog!: Operation `{name}` cites a Link missing from `links`");
+        let renamed =
+            format!("catalog!: `{name}` resolved to another declaration (name collision)");
+        let cited_type = format!("catalog!: Operation `{name}` cites a type missing from `types`");
+        let nested = format!(
+            "catalog!: Operation `{name}` writes through an Operation missing from `operations`"
+        );
         let grant = format!(
             "Operation `{name}` gives a grant of a group that has a sensitive Operation: it must be `sensitive: true`"
         );
         checks.push(quote! {
             assert!(#path::OPERATION.is_some(), #not_op);
+            assert!(!#path::OPERATION.is_some() || ::aprumo::decl::same_name(OPERATIONS[#i].name, #name), #renamed);
+            assert!(::aprumo::decl::types_listed(OPERATIONS[#i].types, TYPES), #cited_type);
+            assert!(::aprumo::decl::operations_listed(OPERATIONS[#i].nested, OPERATIONS), #nested);
             assert!(::aprumo::decl::type_listed(TYPES, OPERATIONS[#i].on), #type_missing);
             assert!(::aprumo::decl::links_listed(OPERATIONS[#i].cites, LINKS), #link_missing);
             assert!(
@@ -93,10 +102,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             format!("catalog!: Link `{link}` starts from a type missing from `types`");
         let to_missing = format!("catalog!: Link `{link}` points to a type missing from `types`");
         let no_group = format!("catalog!: Link `{link}` grants a group no Operation is in");
+        let requires =
+            format!("catalog!: Link `{link}` requires an Operation missing from `operations`");
         checks.push(quote! {
             assert!(::aprumo::decl::type_listed(TYPES, LINKS[#i].from), #from_missing);
             assert!(!LINKS[#i].to_type || ::aprumo::decl::type_listed(TYPES, LINKS[#i].to), #to_missing);
             assert!(::aprumo::decl::groups_exist(OPERATIONS, LINKS[#i].grants), #no_group);
+            assert!(::aprumo::decl::operations_listed(LINKS[#i].requires, OPERATIONS), #requires);
         });
     }
     for role in &roles {

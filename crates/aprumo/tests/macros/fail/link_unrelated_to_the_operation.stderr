@@ -6,7 +6,7 @@ error[E0080]: evaluation panicked: operation `account.touch`, target `o`: Link `
 12 | | }
    | |_^ evaluation of `_` failed here
 
-error[E0080]: evaluation panicked: operation `account.touch`, target `o`: Link `Approver` does not point to `Account`, the type `account.credit` writes
+error[E0080]: evaluation panicked: operation `account.touch`, target `o`: Link `Approver` does not lead from `Account` to `Account`, the type `account.credit` writes
   --> tests/macros/fail/link_unrelated_to_the_operation.rs:10:1
    |
 10 | / define_operation! { touch on Account, group: g,
