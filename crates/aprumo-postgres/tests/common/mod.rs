@@ -50,6 +50,12 @@ pub struct TestDb {
 impl TestDb {
     /// Creates an empty database and applies the base migration to it.
     pub async fn fresh() -> Result<Self, Box<dyn Error>> {
+        Self::fresh_after("").await
+    }
+
+    /// Like [`TestDb::fresh`], but first runs `setup` as superuser on the
+    /// new database, before the migration (to plant a dirty cluster state).
+    pub async fn fresh_after(setup: &str) -> Result<Self, Box<dyn Error>> {
         let url =
             env::var(URL_VAR).map_err(|_| format!("{URL_VAR} is not set; see the crate docs"))?;
         let admin = Config::from_str(&url)?;
@@ -65,6 +71,7 @@ impl TestDb {
 
         let db = Self { name, admin };
         let mut client = db.connect_as(Role::Admin).await?;
+        client.batch_execute(setup).await?;
         aprumo_postgres::migrate(&mut client).await?;
         client
             .batch_execute(&format!(

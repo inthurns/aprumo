@@ -4,64 +4,81 @@
 mod common;
 
 use common::{ROOT_TABLES, Role, TestDb, TestResult, run};
+use tokio_postgres::Client;
+
+/// Asserts the base roles are exactly what the migration promises, whatever
+/// state the cluster was in before.
+async fn assert_roles_are_clean(admin: &Client) -> TestResult {
+    for role in ["aprumo_app", "aprumo_shredder"] {
+        let row = admin
+            .query_one(
+                "SELECT rolsuper, rolbypassrls, rolcanlogin,
+                        coalesce(array_to_string(rolconfig, ','), '')
+                 FROM pg_roles WHERE rolname = $1",
+                &[&role],
+            )
+            .await?;
+        assert!(!row.try_get::<_, bool>(0)?, "{role} is superuser");
+        assert!(!row.try_get::<_, bool>(1)?, "{role} has BYPASSRLS");
+        assert!(row.try_get::<_, bool>(2)?, "{role} cannot log in");
+        assert_eq!(
+            row.try_get::<_, String>(3)?,
+            "transaction_timeout=5s,idle_in_transaction_session_timeout=5s",
+            "{role} has other per-role settings"
+        );
+
+        let owned = admin
+            .query_one(
+                "SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+                 WHERE r.rolname = $1",
+                &[&role],
+            )
+            .await?;
+        assert_eq!(owned.try_get::<_, i64>(0)?, 0, "{role} owns relations");
+    }
+
+    let owner = admin
+        .query_one(
+            "SELECT rolcanlogin, rolbypassrls, rolsuper, rolconfig IS NULL
+             FROM pg_roles WHERE rolname = 'aprumo_owner'",
+            &[],
+        )
+        .await?;
+    assert!(!owner.try_get::<_, bool>(0)?, "aprumo_owner can log in");
+    assert!(!owner.try_get::<_, bool>(1)?, "aprumo_owner has BYPASSRLS");
+    assert!(!owner.try_get::<_, bool>(2)?, "aprumo_owner is superuser");
+    assert!(
+        owner.try_get::<_, bool>(3)?,
+        "aprumo_owner has per-role settings"
+    );
+
+    // The base roles belong to no role, and nobody belongs to aprumo_owner
+    // (a member could disable row-level security on its tables).
+    let memberships = admin
+        .query(
+            "SELECT m.rolname::text || ' in ' || g.rolname::text
+             FROM pg_auth_members a
+             JOIN pg_roles m ON m.oid = a.member
+             JOIN pg_roles g ON g.oid = a.roleid
+             WHERE m.rolname IN ('aprumo_owner', 'aprumo_app', 'aprumo_shredder')
+                OR g.rolname = 'aprumo_owner'",
+            &[],
+        )
+        .await?;
+    let memberships: Vec<String> = memberships
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?;
+    assert!(memberships.is_empty(), "memberships: {memberships:?}");
+    Ok(())
+}
 
 #[test]
 fn app_roles_cannot_bypass_rls_nor_own_tables() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let admin = db.connect_as(Role::Admin).await?;
-
-        for role in ["aprumo_app", "aprumo_shredder"] {
-            let row = admin
-                .query_one(
-                    "SELECT rolsuper, rolbypassrls, rolcanlogin,
-                            pg_has_role(rolname, 'aprumo_owner', 'MEMBER')
-                     FROM pg_roles WHERE rolname = $1",
-                    &[&role],
-                )
-                .await?;
-            assert!(!row.try_get::<_, bool>(0)?, "{role} is superuser");
-            assert!(!row.try_get::<_, bool>(1)?, "{role} has BYPASSRLS");
-            assert!(row.try_get::<_, bool>(2)?, "{role} cannot log in");
-            assert!(
-                !row.try_get::<_, bool>(3)?,
-                "{role} is a member of aprumo_owner"
-            );
-
-            let owned = admin
-                .query_one(
-                    "SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
-                     WHERE r.rolname = $1",
-                    &[&role],
-                )
-                .await?;
-            assert_eq!(owned.try_get::<_, i64>(0)?, 0, "{role} owns relations");
-
-            let config = admin
-                .query_one(
-                    "SELECT coalesce(array_to_string(rolconfig, ','), '') FROM pg_roles WHERE rolname = $1",
-                    &[&role],
-                )
-                .await?;
-            let config: String = config.try_get(0)?;
-            assert!(
-                config.contains("transaction_timeout=5s"),
-                "{role}: {config}"
-            );
-            assert!(
-                config.contains("idle_in_transaction_session_timeout=5s"),
-                "{role}: {config}"
-            );
-        }
-
-        let owner = admin
-            .query_one(
-                "SELECT rolcanlogin, rolbypassrls FROM pg_roles WHERE rolname = 'aprumo_owner'",
-                &[],
-            )
-            .await?;
-        assert!(!owner.try_get::<_, bool>(0)?, "aprumo_owner can log in");
-        assert!(!owner.try_get::<_, bool>(1)?, "aprumo_owner has BYPASSRLS");
+        assert_roles_are_clean(&admin).await?;
 
         let not_owned = admin
             .query_one(
@@ -75,6 +92,34 @@ fn app_roles_cannot_bypass_rls_nor_own_tables() -> TestResult {
             0,
             "relations not owned by aprumo_owner"
         );
+        db.drop().await
+    })
+}
+
+/// Runs alone (see `.config/nextest.toml`): it dirties the cluster-wide roles
+/// that every other test uses, then checks the migration cleans them.
+#[test]
+fn migration_cleans_dirty_preexisting_roles() -> TestResult {
+    run(async {
+        let dirty = "
+            DO $$ BEGIN CREATE ROLE aprumo_owner; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            DO $$ BEGIN CREATE ROLE aprumo_app; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            DO $$ BEGIN CREATE ROLE aprumo_shredder; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            DO $$ BEGIN CREATE ROLE aprumo_t_grantor; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            GRANT aprumo_owner TO aprumo_t_grantor WITH ADMIN OPTION;
+            GRANT aprumo_owner TO aprumo_app GRANTED BY aprumo_t_grantor;
+            GRANT aprumo_t_grantor TO aprumo_shredder;
+            ALTER ROLE aprumo_app BYPASSRLS;
+            ALTER ROLE aprumo_app SET session_replication_role = replica;
+            ALTER ROLE aprumo_owner SET row_security = off;
+        ";
+        let db = TestDb::fresh_after(dirty).await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        let checked = assert_roles_are_clean(&admin).await;
+        admin
+            .batch_execute("DROP ROLE IF EXISTS aprumo_t_grantor")
+            .await?;
+        checked?;
         db.drop().await
     })
 }

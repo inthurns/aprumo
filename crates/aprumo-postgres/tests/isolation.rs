@@ -12,6 +12,7 @@ use tokio_postgres::Client;
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
 const FOREIGN_KEY_VIOLATION: &str = "23503";
 const UNIQUE_VIOLATION: &str = "23505";
+const TRANSACTION_TIMEOUT: &str = "25P04";
 
 async fn seeded() -> Result<(TestDb, common::Seed, common::Seed), Box<dyn std::error::Error>> {
     let db = TestDb::fresh().await?;
@@ -353,9 +354,72 @@ fn transaction_longer_than_5s_is_aborted() -> TestResult {
 
         let started = Instant::now();
         let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
-        let result = tx.execute("SELECT pg_sleep(10)", &[]).await;
-        assert!(result.is_err(), "a 10 s transaction was not aborted");
+        let error = tx
+            .execute("SELECT pg_sleep(10)", &[])
+            .await
+            .err()
+            .ok_or("a 10 s transaction was not aborted")?;
+        assert!(
+            sqlstate(&error) == Some(TRANSACTION_TIMEOUT) || error.is_closed(),
+            "aborted for another reason: {:?}",
+            sqlstate(&error)
+        );
         assert!(started.elapsed() < Duration::from_secs(9));
+        db.drop().await
+    })
+}
+
+#[test]
+fn transaction_idle_for_5s_is_aborted() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let row = app
+            .query_one("SHOW idle_in_transaction_session_timeout", &[])
+            .await?;
+        assert_eq!(row.try_get::<_, String>(0)?, "5s");
+
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let result = tx.execute("SELECT 1", &[]).await;
+        assert!(
+            result.is_err(),
+            "a transaction idle for 6 s was not aborted"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn immediate_constraints_cannot_mix_roots_in_one_transaction() -> TestResult {
+    run(async {
+        let (db, _, b) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        // Forces the deferred check to run at once, so it cannot see the switch.
+        tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
+            &[&uuid(ROOT_A.raw()), &uuid(0x996)],
+        )
+        .await?;
+        tx.execute("SELECT set_config('app.root', $1, true)", &[&b.root])
+            .await?;
+        let mixed = tx
+            .execute(
+                "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
+                &[&b.root, &uuid(0x995)],
+            )
+            .await;
+        let error = match mixed {
+            Err(error) => error,
+            Ok(_) => tx
+                .commit()
+                .await
+                .err()
+                .ok_or("one transaction wrote to two roots")?,
+        };
+        assert!(matches!(Error::from(error), Error::RootChanged));
         db.drop().await
     })
 }

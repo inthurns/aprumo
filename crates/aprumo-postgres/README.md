@@ -16,18 +16,39 @@ Postgres enforces it, not application code:
   root. A Link cannot point to an Object of another root, even through
   hand-written SQL.
 - `begin_root` sets `app.root` for one transaction only
-  (`set_config(..., true)`) and checks that the server sees it. A deferred
-  constraint trigger refuses the commit if `app.root` changed in between.
+  (`set_config(..., true)`) and checks that the server sees it. Writes are
+  checked twice: a trigger refuses at once a write to a second root in the
+  same transaction, and a deferred constraint trigger refuses the commit if a
+  written row no longer matches `app.root`.
 - `events` is append-only for everyone, owner and superuser included. Rows of
   `event_values` can only be deleted, and only by `aprumo_shredder`.
-- A lint test fails the build on session-level `SET`/`RESET` of `app.root`,
-  `set_config(..., false)`, `SECURITY DEFINER`, `ALTER ROLE/DATABASE ... SET
-  app.root` and `CREATE FUNCTION ... SET app.root`.
+- A lint test fails the build on any change to protected settings outside
+  `begin_root` and the migration: `SET`/`RESET`/`set_config` of `app.root`
+  (any spelling), `aprumo.tx_root`, the timeouts,
+  `session_replication_role` and `row_security`; also `SECURITY DEFINER`,
+  `SET ROLE`, `SET SESSION AUTHORIZATION` and `SET CONSTRAINTS`.
+
+### Limits
+
+These guarantees protect against mistakes in application code, not against
+code that deliberately subverts them while holding `aprumo_app`:
+
+- `app.root` is a setting the session controls. Code that changes it in the
+  middle of a transaction can read another root's rows; only writes are
+  checked. The lint is the control: it forbids any such change outside
+  `begin_root`. It sees literal SQL only, not names built at run time.
+- The 5 s limits are role defaults. A session can lower or remove them for
+  itself; again the lint forbids it in code.
+- To limit the impact of a compromised process, run workers per group of
+  roots (design B1).
 
 ## Roles
 
 The first migration creates the roles and enforces their attributes. It must
-run as a superuser.
+run as a superuser. Pre-existing roles with the same names are reset: their
+per-role settings are cleared and every membership they hold, or that anyone
+holds in `aprumo_owner`, is revoked. Roles are shared by the whole server:
+never migrate two databases of one server at the same time.
 
 | Role | Login | Purpose |
 |---|---|---|

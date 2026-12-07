@@ -90,8 +90,11 @@ impl From<tokio_postgres::Error> for Error {
 
 /// Applies the pending base migrations.
 ///
-/// Must run as a superuser: the first migration creates the base roles. Safe
-/// to call concurrently and repeatedly; applied migrations are skipped.
+/// Must run as a superuser: the first migration creates the base roles and
+/// resets their attributes, settings and memberships. Repeated and concurrent
+/// calls on one database are safe (applied migrations are skipped). The roles
+/// are shared by the whole server, so never migrate two databases of the same
+/// server at the same time.
 pub async fn migrate(client: &mut Client) -> Result<(), Error> {
     let tx = client.transaction().await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
@@ -126,8 +129,9 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,
 /// that the server sees it. Row-level security then limits every query to the
-/// root, and a deferred constraint trigger refuses the commit if `app.root`
-/// was changed in between.
+/// root. Writes are checked too: a transaction writes to one root only, and a
+/// deferred constraint trigger refuses the commit if a written row no longer
+/// matches `app.root`.
 pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
     let expected = root_setting(root);
     let tx = client.transaction().await?;

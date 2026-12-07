@@ -25,7 +25,34 @@ END $$;
 ALTER ROLE aprumo_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 ALTER ROLE aprumo_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 ALTER ROLE aprumo_shredder LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-REVOKE aprumo_owner FROM aprumo_app, aprumo_shredder;
+
+-- Configurações por papel herdadas de antes (ex.: session_replication_role
+-- = replica desligaria triggers e FKs) são apagadas; as nossas vêm abaixo.
+ALTER ROLE aprumo_owner RESET ALL;
+ALTER ROLE aprumo_app RESET ALL;
+ALTER ROLE aprumo_shredder RESET ALL;
+
+-- Os papéis da base não pertencem a nenhum papel, e ninguém pertence a
+-- aprumo_owner (um membro poderia desligar o RLS das tabelas). Desde o
+-- Postgres 16 cada concessão tem seu concedente, então cada uma é revogada
+-- em nome de quem a concedeu.
+DO $$
+DECLARE
+    grant_row record;
+BEGIN
+    FOR grant_row IN
+        SELECT g.rolname AS role_name, m.rolname AS member_name, c.rolname AS grantor_name
+        FROM pg_auth_members a
+        JOIN pg_roles g ON g.oid = a.roleid
+        JOIN pg_roles m ON m.oid = a.member
+        JOIN pg_roles c ON c.oid = a.grantor
+        WHERE m.rolname IN ('aprumo_owner', 'aprumo_app', 'aprumo_shredder')
+           OR g.rolname = 'aprumo_owner'
+    LOOP
+        EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE',
+                       grant_row.role_name, grant_row.member_name, grant_row.grantor_name);
+    END LOOP;
+END $$;
 
 -- Nenhuma transação longa (B1): os dois prazos valem por sessão desses papéis.
 ALTER ROLE aprumo_app SET transaction_timeout = '5s';
@@ -149,6 +176,45 @@ CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON aprumo.event_values
     FOR EACH ROW EXECUTE FUNCTION aprumo.refuse_change();
 CREATE TRIGGER append_only_truncate BEFORE TRUNCATE ON aprumo.event_values
     FOR EACH STATEMENT EXECUTE FUNCTION aprumo.refuse_change();
+
+-- Uma transação escreve numa raiz só: a primeira escrita guarda a raiz em
+-- aprumo.tx_root (local à transação) e qualquer escrita noutra raiz falha na
+-- hora. Não é adiável: tornar as constraints imediatas não a contorna.
+-- SQLSTATE AP001.
+CREATE FUNCTION aprumo.one_root_per_transaction() RETURNS trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    written uuid;
+    first_root uuid;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        written := (to_jsonb(OLD) ->> TG_ARGV[0])::uuid;
+    ELSE
+        written := (to_jsonb(NEW) ->> TG_ARGV[0])::uuid;
+    END IF;
+    first_root := nullif(current_setting('aprumo.tx_root', true), '')::uuid;
+    IF first_root IS NULL THEN
+        PERFORM set_config('aprumo.tx_root', written::text, true);
+    ELSIF first_root <> written THEN
+        RAISE EXCEPTION 'aprumo: one transaction wrote to two roots' USING ERRCODE = 'AP001';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END $$;
+ALTER FUNCTION aprumo.one_root_per_transaction() OWNER TO aprumo_owner;
+
+CREATE TRIGGER one_root_per_transaction BEFORE INSERT OR UPDATE OR DELETE ON aprumo.roots
+    FOR EACH ROW EXECUTE FUNCTION aprumo.one_root_per_transaction('id');
+CREATE TRIGGER one_root_per_transaction BEFORE INSERT OR UPDATE OR DELETE ON aprumo.objects
+    FOR EACH ROW EXECUTE FUNCTION aprumo.one_root_per_transaction('root');
+CREATE TRIGGER one_root_per_transaction BEFORE INSERT OR UPDATE OR DELETE ON aprumo.links
+    FOR EACH ROW EXECUTE FUNCTION aprumo.one_root_per_transaction('root');
+CREATE TRIGGER one_root_per_transaction BEFORE INSERT OR UPDATE OR DELETE ON aprumo.events
+    FOR EACH ROW EXECUTE FUNCTION aprumo.one_root_per_transaction('root');
+CREATE TRIGGER one_root_per_transaction BEFORE INSERT OR UPDATE OR DELETE ON aprumo.event_values
+    FOR EACH ROW EXECUTE FUNCTION aprumo.one_root_per_transaction('root');
 
 -- app.root não pode mudar no meio da transação: no commit, toda linha
 -- escrita precisa pertencer ao app.root vigente. SQLSTATE AP001.
