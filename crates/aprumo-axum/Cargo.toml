@@ -1,0 +1,14 @@
+[package]
+name = "aprumo-axum"
+description = "HTTP API for aprumo, generated from declared Operations, on top of axum."
+keywords = ["framework", "axum", "http", "openapi"]
+categories = ["web-programming::http-server"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "aprumo-cli"
+description = "The base command for aprumo projects: new, check, explain and fix."
+keywords = ["framework", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "base"
+path = "src/main.rs"
+
+[lints]
+workspace = true
