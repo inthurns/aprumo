@@ -132,8 +132,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
     // Compile-time checks per target.
     let mut checks = Vec::new();
+    let on_text = on.to_string();
+    let mut cites: Vec<String> = Vec::new();
     for target in &uses {
-        let (types, links) = target.path.named();
+        let target_name = &target.name;
+        let (types, followed) = target.path.named();
         for ty in types
             .into_iter()
             .filter(|t| !PRINCIPALS.contains(&t.to_string().as_str()))
@@ -142,57 +145,99 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 quote!(const _: ::aprumo::decl::TypeMeta = <#ty as ::aprumo::decl::Type>::META;),
             );
         }
-        for link in links {
+        for link in followed {
             checks.push(
                 quote!(const _: ::aprumo::decl::LinkMeta = <#link as ::aprumo::decl::Link>::META;),
             );
+            cites.push(link.to_string());
         }
+
+        // A Link created or removed here starts from this Operation's type.
+        let created: Vec<&Ident> = target
+            .modes
+            .iter()
+            .filter_map(|m| match m {
+                Mode::Link(link) | Mode::Unlink(link) => Some(link),
+                _ => None,
+            })
+            .collect();
+        for link in &created {
+            cites.push(link.to_string());
+            let message = format!(
+                "operation `{full}`, target `{target_name}`: Link `{link}` must start from `{on_text}`"
+            );
+            checks.push(quote! {
+                const _: () = assert!(
+                    ::aprumo::decl::same_name(<#link as ::aprumo::decl::Link>::META.from, #on_text),
+                    #message
+                );
+            });
+        }
+
         let has_read = target.modes.iter().any(|m| matches!(m, Mode::Read));
-        let follows_link =
-            target.path.follows_link() || target.modes.iter().any(|m| matches!(m, Mode::Link(_)));
+        let follows_link = target.path.follows_link() || !created.is_empty();
         for mode in &target.modes {
-            match mode {
-                Mode::Link(link) | Mode::Unlink(link) => {
-                    checks.push(quote!(const _: ::aprumo::decl::LinkMeta = <#link as ::aprumo::decl::Link>::META;));
-                }
-                Mode::Write {
-                    module,
-                    short: write,
-                } => {
-                    let ty = Ident::new(&camel(&module.to_string()), module.span());
-                    let write_text = format!("{module}.{write}");
-                    let write_short = write.to_string();
-                    let target_name = &target.name;
-                    let through_op = format!(
-                        "operation `{full}`, target `{target_name}`: writing through Operation `{write_text}` needs `read` on the target"
-                    );
-                    let may_violate = format!(
-                        "operation `{full}`, target `{target_name}`: action `{write_text}` may violate an invariant; the target needs `read`, or the action must declare `reveals availability(max: N)`"
-                    );
-                    checks.push(quote! {
-                        const _: () = {
-                            let w = <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE;
-                            assert!(w.is_action || #has_read, #through_op);
-                            assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
-                        };
-                    });
-                    if !target.path.is_self() && !follows_link {
-                        let on_text = on.to_string();
-                        let not_interaction = format!(
-                            "operation `{full}`, target `{target_name}`: `{on_text}` is not an interaction type, so it cannot write to another Object; the interaction lives in a Link (reach the target through links(L), .to/.from, or create one with link(L))"
-                        );
-                        checks.push(quote! {
-                            const _: () = assert!(<#on as ::aprumo::decl::Type>::META.interaction, #not_interaction);
-                        });
-                    }
-                }
-                Mode::Read | Mode::Reference | Mode::Create => {}
+            let Mode::Write {
+                module,
+                short: write,
+            } = mode
+            else {
+                continue;
+            };
+            let ty_text = camel(&module.to_string());
+            let ty = Ident::new(&ty_text, module.span());
+            let write_text = format!("{module}.{write}");
+            let write_short = write.to_string();
+            if target.path.is_self() && ty_text != on_text {
+                return Err(syn::Error::new(
+                    module.span(),
+                    format!(
+                        "operation `{full}`, target `{target_name}` is `self`, a `{on_text}`: it cannot be written as `{ty_text}`"
+                    ),
+                ));
+            }
+            let collision =
+                format!("`{write_text}` resolved to another declaration (name collision)");
+            let through_op = format!(
+                "operation `{full}`, target `{target_name}`: writing through Operation `{write_text}` needs `read` on the target"
+            );
+            let may_violate = format!(
+                "operation `{full}`, target `{target_name}`: action `{write_text}` may violate an invariant; the target needs `read`, or the action must declare `reveals availability(max: N)`"
+            );
+            checks.push(quote! {
+                const _: () = {
+                    let w = <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE;
+                    assert!(::aprumo::decl::same_name(w.name, #write_text), #collision);
+                    assert!(w.is_action || #has_read, #through_op);
+                    assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
+                };
+            });
+            // A Link created here reaches the type the write names.
+            for link in &created {
+                let message = format!(
+                    "operation `{full}`, target `{target_name}`: Link `{link}` does not point to `{ty_text}`, the type `{write_text}` writes"
+                );
+                checks.push(quote! {
+                    const _: () = {
+                        let link = <#link as ::aprumo::decl::Link>::META;
+                        assert!(link.to_type && ::aprumo::decl::same_name(link.to, #ty_text), #message);
+                    };
+                });
+            }
+            if !target.path.is_self() && !follows_link {
+                let not_interaction = format!(
+                    "operation `{full}`, target `{target_name}`: `{on_text}` is not an interaction type, so it cannot write to another Object; the interaction lives in a Link (reach the target through links(L), or create one with link(L))"
+                );
+                checks.push(quote! {
+                    const _: () = assert!(<#on as ::aprumo::decl::Type>::META.interaction, #not_interaction);
+                });
             }
         }
     }
+    cites.sort();
+    cites.dedup();
 
     let group_text = group_name.to_string();
-    let on_text = on.to_string();
     let short_text = short.to_string();
     let caller_kinds = callers.iter().map(|c| principal_kind(&c.to_string()));
     let mut all_links = declared_links.clone();
@@ -218,6 +263,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     group: #group_text,
                     sensitive: #sensitive,
                     links: &[#(#all_links),*],
+                    cites: &[#(#cites),*],
                 });
             fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
                 Some(::aprumo::catalog::OperationDecl {
@@ -344,8 +390,10 @@ fn links_of(uses: &[Use], pick: impl Fn(&Mode) -> bool) -> Vec<String> {
     out
 }
 
-/// Finds `.link(L ...)`, `.link_all(L ...)` and `.unlink(L ...)` in `apply`
-/// and refuses Links not declared on a target.
+/// Finds `link(L ..)`, `link_all(L ..)` and `unlink(L ..)` calls in
+/// `apply` (as methods, `Type::link(..)`, `link::<L>(..)`, with `&L` or a
+/// path like `crate::L { .. }`) and refuses Links not declared on a target.
+/// M4b enforces the same through the types `apply` receives.
 fn check_apply_links(
     apply: &TokenStream,
     links: &[String],
@@ -365,28 +413,68 @@ fn check_apply_links(
         if !is_link && method_name != "unlink" {
             continue;
         }
-        let after_dot =
-            i > 0 && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
-        let Some(TokenTree::Group(args)) = tokens.get(i + 1) else {
+        // `link::<L>(..)`: the Link is the turbofish argument.
+        let mut rest = tokens[i + 1..].iter();
+        let mut turbofish = Vec::new();
+        let mut next = rest.next();
+        if matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+            for tt in rest.by_ref() {
+                if let TokenTree::Group(_) = tt {
+                    next = Some(tt);
+                    break;
+                }
+                turbofish.push(tt.clone());
+            }
+        }
+        let Some(TokenTree::Group(args)) = next else {
             continue;
         };
-        if !after_dot || args.delimiter() != Delimiter::Parenthesis {
+        if args.delimiter() != Delimiter::Parenthesis {
             continue;
         }
-        let Some(TokenTree::Ident(link)) = args.stream().into_iter().next() else {
-            continue;
+        let named = link_name(&turbofish).or_else(|| first_argument_link(args.stream()));
+        let Some(link) = named else {
+            return Err(syn::Error::new(
+                method.span(),
+                format!(
+                    "operation `{full}`: `apply` calls `{method_name}` without naming a declared Link"
+                ),
+            ));
         };
-        let link_name = link.to_string();
+        let link_text = link.to_string();
         let declared = if is_link { links } else { unlinks };
-        if !declared.contains(&link_name) {
+        if !declared.contains(&link_text) {
             let mode = if is_link { "link" } else { "unlink" };
             return Err(syn::Error::new(
                 link.span(),
                 format!(
-                    "operation `{full}`: `apply` uses `{method_name}({link_name}, ..)` but no `uses` target declares `{mode}({link_name})`"
+                    "operation `{full}`: `apply` uses `{method_name}({link_text}, ..)` but no `uses` target declares `{mode}({link_text})`"
                 ),
             ));
         }
     }
     Ok(())
+}
+
+/// The last identifier of the tokens before the first `,`, `{` or `(`,
+/// skipping `&`: `&L`, `crate::L { .. }`, `L`.
+fn first_argument_link(args: TokenStream) -> Option<Ident> {
+    let mut last = None;
+    for tt in args {
+        match tt {
+            TokenTree::Ident(ident) => last = Some(ident),
+            TokenTree::Punct(p) if p.as_char() == ',' => break,
+            TokenTree::Punct(_) => {}
+            TokenTree::Group(_) | TokenTree::Literal(_) => break,
+        }
+    }
+    last
+}
+
+/// The Link named in a turbofish `::<L>`.
+fn link_name(turbofish: &[TokenTree]) -> Option<Ident> {
+    turbofish.iter().rev().find_map(|tt| match tt {
+        TokenTree::Ident(ident) => Some(ident.clone()),
+        _ => None,
+    })
 }

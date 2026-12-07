@@ -1,0 +1,13 @@
+error[E0277]: `Account` has no action or Operation by this name
+ --> tests/macros/fail/requires_unknown_operation.rs:5:24
+  |
+5 | define_link! { Holder: Account -> Person, ref, requires: edit(from) }
+  |                        ^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `aprumo::decl::Write<4206689019978932209>` is not implemented for `Account`
+ --> tests/macros/fail/requires_unknown_operation.rs:4:1
+  |
+4 | define_type! { Account { attrs: { frozen: Bool } } }
+  | ^^^^^^^^^^^^^^^^^^^^^^
+  = note: actions come from `actions:` in define_type!, Operations from `define_operation! { <name> on Account, ... }`
+  = note: this error originates in the macro `define_type` (in Nightly builds, run with -Z macro-backtrace for more info)

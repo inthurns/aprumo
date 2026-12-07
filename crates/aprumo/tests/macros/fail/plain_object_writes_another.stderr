@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: operation `comment.tip`, target `account`: `Comment` is not an interaction type, so it cannot write to another Object; the interaction lives in a Link (reach the target through links(L), .to/.from, or create one with link(L))
+error[E0080]: evaluation panicked: operation `comment.tip`, target `account`: `Comment` is not an interaction type, so it cannot write to another Object; the interaction lives in a Link (reach the target through links(L), or create one with link(L))
   --> tests/macros/fail/plain_object_writes_another.rs:8:1
    |
  8 | / define_operation! { tip on Comment, group: comments,

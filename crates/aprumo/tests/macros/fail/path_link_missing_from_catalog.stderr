@@ -1,0 +1,10 @@
+error[E0080]: evaluation panicked: catalog!: Operation `order.view` cites a Link missing from `links`
+  --> tests/macros/fail/path_link_missing_from_catalog.rs:9:1
+   |
+ 9 | / catalog! {
+10 | |     types: [Order, Product],
+11 | |     links: [],
+12 | |     operations: [order.view],
+13 | |     roles: [],
+14 | | }
+   | |_^ evaluation of `_` failed here

@@ -108,6 +108,8 @@ pub struct TypeMeta {
     pub reservation_ttl_secs: Option<u64>,
     /// Operation names (`ops: [...]`).
     pub ops: &'static [&'static str],
+    /// Links its `interaction:` ends go through.
+    pub links: &'static [&'static str],
 }
 
 /// A Link declared with `define_link!`.
@@ -153,6 +155,8 @@ pub struct OperationMeta {
     pub sensitive: bool,
     /// Links it creates or removes (`link(L)`, `unlink(L)` in `uses`).
     pub links: &'static [&'static str],
+    /// Every Link it cites: created, removed or followed (`links(L)`).
+    pub cites: &'static [&'static str],
 }
 
 /// A role declared with `define_role!`.
@@ -165,6 +169,10 @@ pub struct RoleMeta {
 }
 
 /// Implemented by `define_type!` on the type.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an Object type declared with define_type!",
+    note = "types are declared with `define_type! {{ {Self} {{ ... }} }}`"
+)]
 pub trait Type {
     /// Metadata.
     const META: TypeMeta;
@@ -175,6 +183,10 @@ pub trait Type {
 /// Implemented on a type for each of its actions and Operations, keyed by
 /// [`name_key`] of the short name (`debit`, `make`). This is how
 /// `account.debit` in a `uses` resolves to the declaration.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no action or Operation by this name",
+    note = "actions come from `actions:` in define_type!, Operations from `define_operation! {{ <name> on {Self}, ... }}`"
+)]
 pub trait Write<const KEY: u64> {
     /// Metadata as a write target.
     const WRITE: WriteMeta;
@@ -185,6 +197,10 @@ pub trait Write<const KEY: u64> {
 }
 
 /// Implemented by `define_link!` on the Link.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a Link declared with define_link!",
+    note = "Links are declared with `define_link! {{ {Self}: From -> To, kind }}`"
+)]
 pub trait Link {
     /// Metadata.
     const META: LinkMeta;
@@ -193,6 +209,10 @@ pub trait Link {
 }
 
 /// Implemented by `define_role!` on the role.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a role declared with define_role!",
+    note = "roles are declared with `define_role! {{ {Self}: [group, ...] }}`"
+)]
 pub trait Role {
     /// Metadata.
     const META: RoleMeta;
@@ -290,14 +310,14 @@ pub const fn gives_sensitive_grant(
     false
 }
 
-/// Whether every Link `operation` names is in `links`.
-pub const fn links_listed(operation: &OperationMeta, links: &[LinkMeta]) -> bool {
+/// Whether every Link in `names` is in `links`.
+pub const fn links_listed(names: &[&str], links: &[LinkMeta]) -> bool {
     let mut i = 0;
-    while i < operation.links.len() {
+    while i < names.len() {
         let mut found = false;
         let mut j = 0;
         while j < links.len() {
-            if str_eq(links[j].name, operation.links[i]) {
+            if str_eq(links[j].name, names[i]) {
                 found = true;
             }
             j += 1;
@@ -385,6 +405,7 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     group: "",
     sensitive: false,
     links: &[],
+    cites: &[],
 };
 
 /// The Operation metadata of a write target listed as Operation.

@@ -43,9 +43,15 @@ pub fn principal_kind(name: &str) -> TokenStream {
 /// Splits the content of a `{ key: value, ... }` body into its entries. A
 /// value runs until the next top-level comma.
 pub fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Ident, TokenStream)> = Vec::new();
     while !input.is_empty() {
         let key: Ident = input.parse()?;
+        if out.iter().any(|(k, _)| *k == key) {
+            return Err(syn::Error::new(
+                key.span(),
+                format!("`{key}` is written twice"),
+            ));
+        }
         input.parse::<Token![:]>()?;
         // Expressions (`check`, `apply`) may hold top-level commas, as in
         // closure parameters: parse them whole.
@@ -149,8 +155,8 @@ pub enum Step {
 pub enum Origin {
     /// `self`
     SelfObject,
-    /// `parent`, `actor`, `link`, `from`, `to`
-    Named(Ident),
+    /// `parent` or `actor`
+    Named,
     /// `input.x`
     Input,
     /// `root.T[attr == input.x]`
@@ -178,16 +184,9 @@ pub struct UsePath {
 }
 
 impl UsePath {
-    /// The path follows a Link (`links(L)`, `.to`, `.from`, or starts at
-    /// `link`/`from`/`to`).
+    /// The path follows an existing Link: a `links(L)` step.
     pub fn follows_link(&self) -> bool {
-        let from_link =
-            matches!(&self.origin, Origin::Named(n) if n == "link" || n == "from" || n == "to");
-        from_link
-            || self
-                .steps
-                .iter()
-                .any(|s| matches!(s, Step::Links(_) | Step::To | Step::From))
+        self.steps.iter().any(|s| matches!(s, Step::Links(_)))
     }
 
     /// Object types and Links the path names, for compile-time checks.
@@ -216,8 +215,13 @@ impl UsePath {
 /// Parses a `uses` path.
 pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
     let text = tokens.to_string();
+    let span = tokens
+        .clone()
+        .into_iter()
+        .next()
+        .map_or_else(Span::call_site, |t| t.span());
     parse_with(tokens, |input| {
-        let origin = parse_origin(input, &text)?;
+        let origin = parse_origin(input, &text, span)?;
         let mut steps = Vec::new();
         while input.peek(Token![.]) {
             input.parse::<Token![.]>()?;
@@ -249,7 +253,7 @@ pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
         }
         if steps.len() > MAX_STEPS {
             return Err(syn::Error::new(
-                Span::call_site(),
+                span,
                 format!(
                     "path `{text}` takes {} steps; at most {MAX_STEPS} are allowed",
                     steps.len()
@@ -263,15 +267,21 @@ pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
     })
 }
 
-fn parse_origin(input: ParseStream<'_>, text: &str) -> syn::Result<Origin> {
+fn parse_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Result<Origin> {
     if input.peek(Token![self]) {
         input.parse::<Token![self]>()?;
         return Ok(Origin::SelfObject);
     }
     let head: Ident = syn::ext::IdentExt::parse_any(input)?;
     match head.to_string().as_str() {
-        "parent" | "actor" | "link" | "from" | "to" => Ok(Origin::Named(head)),
-        "input" => parse_input_origin(input, text),
+        "parent" | "actor" => Ok(Origin::Named),
+        "link" | "from" | "to" => Err(syn::Error::new(
+            head.span(),
+            format!(
+                "path origin `{head}` belongs to Operations on a Link, which are not supported yet"
+            ),
+        )),
+        "input" => parse_input_origin(input, text, span),
         "root" => {
             input.parse::<Token![.]>()?;
             let ty: Ident = input.parse()?;
@@ -299,7 +309,7 @@ fn parse_origin(input: ParseStream<'_>, text: &str) -> syn::Result<Origin> {
     }
 }
 
-fn parse_input_origin(input: ParseStream<'_>, text: &str) -> syn::Result<Origin> {
+fn parse_input_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Result<Origin> {
     input.parse::<Token![.]>()?;
     let field: Ident = input.parse()?;
     if !input.peek(syn::token::Bracket) {
@@ -338,7 +348,7 @@ fn parse_input_origin(input: ParseStream<'_>, text: &str) -> syn::Result<Origin>
         }
         _ => {
             return Err(syn::Error::new(
-                Span::call_site(),
+                span,
                 format!("list path `{text}` needs `max N`: the most ids one call may name"),
             ));
         }

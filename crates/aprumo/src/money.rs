@@ -24,7 +24,7 @@ const _: () = assert!(REACHABLE <= i128::MAX - i64::MAX as i128);
 /// ISO 4217 currencies with a defined minor unit (list one, 2026): code and
 /// number of decimal places. Funds codes are included; precious metals,
 /// testing and "no currency" codes are not.
-const CURRENCIES: [(&str, u8); 163] = [
+const CURRENCIES: [(&str, u8); 164] = [
     ("AED", 2),
     ("AFN", 2),
     ("ALL", 2),
@@ -188,6 +188,7 @@ const CURRENCIES: [(&str, u8); 163] = [
     ("YER", 2),
     ("ZAR", 2),
     ("ZMW", 2),
+    ("ZWG", 2),
 ];
 
 /// An ISO 4217 currency.

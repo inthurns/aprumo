@@ -1,0 +1,5 @@
+error: operation `account.open` needs `group: <name>`: its permission group is its only rule
+ --> tests/macros/fail/operation_without_group.rs:4:21
+  |
+4 | define_operation! { open on Account, callers: [Person] }
+  |                     ^^^^

@@ -1,9 +1,5 @@
 error: path `self.parent.parent.parent.parent` takes 4 steps; at most 3 are allowed
- --> tests/macros/fail/path_too_long.rs:4:1
+ --> tests/macros/fail/path_too_long.rs:5:18
   |
-4 | / define_operation! { approve on Approval, group: approvals,
-5 | |     uses: { far: self.parent.parent.parent.parent => read },
-6 | | }
-  | |_^
-  |
-  = note: this error originates in the macro `define_operation` (in Nightly builds, run with -Z macro-backtrace for more info)
+5 |     uses: { far: self.parent.parent.parent.parent => read },
+  |                  ^^^^

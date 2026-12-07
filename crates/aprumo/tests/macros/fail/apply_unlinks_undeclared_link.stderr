@@ -1,0 +1,5 @@
+error: operation `comment.edit`: `apply` uses `unlink(Mention, ..)` but no `uses` target declares `unlink(Mention)`
+ --> tests/macros/fail/apply_unlinks_undeclared_link.rs:7:33
+  |
+7 |     apply: |c, who| { c.unlink(&Mention, who) },
+  |                                 ^^^^^^^

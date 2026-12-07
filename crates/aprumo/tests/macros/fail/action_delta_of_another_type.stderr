@@ -1,0 +1,5 @@
+error: an action's delta matches its attribute: `Money+` on Money, `Qty+` on Qty
+ --> tests/macros/fail/action_delta_of_another_type.rs:5:23
+  |
+5 |     actions: { weird: label += Qty+ },
+  |                       ^^^^^

@@ -58,6 +58,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         };
 
         let mut requires = Vec::new();
+        let mut requirement_checks = Vec::new();
         let mut cedar_attr = quote!(None);
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -72,9 +73,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     let side;
                     syn::parenthesized!(side in input);
                     let side: Ident = side.parse()?;
-                    let side = match side.to_string().as_str() {
-                        "from" => quote!(From),
-                        "to" => quote!(To),
+                    let end = match side.to_string().as_str() {
+                        "from" => &from,
+                        "to" => &to,
                         _ => {
                             return Err(syn::Error::new(
                                 side.span(),
@@ -82,7 +83,27 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                             ));
                         }
                     };
+                    if PRINCIPALS.contains(&end.to_string().as_str()) {
+                        return Err(syn::Error::new(
+                            side.span(),
+                            "requires names an Operation of an Object type, not of a principal",
+                        ));
+                    }
+                    let side = if side == "from" {
+                        quote!(From)
+                    } else {
+                        quote!(To)
+                    };
                     let operation = operation.to_string();
+                    let message = format!(
+                        "Link `{name}` requires `{operation}`, which is no Operation of `{end}`"
+                    );
+                    requirement_checks.push(quote! {
+                        const _: () = assert!(
+                            <#end as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
+                            #message
+                        );
+                    });
                     requires.push(quote!(::aprumo::catalog::Requirement {
                         operation: #operation,
                         side: ::aprumo::catalog::LinkSide::#side,
@@ -163,6 +184,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
             const _: ::aprumo::decl::TypeMeta = <#from as ::aprumo::decl::Type>::META;
             #to_check
+            #(#requirement_checks)*
         })
     })
 }

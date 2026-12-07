@@ -1,9 +1,5 @@
 error: list path `input.mentions [] in root.Person` needs `max N`: the most ids one call may name
- --> tests/macros/fail/list_without_max.rs:4:1
+ --> tests/macros/fail/list_without_max.rs:5:18
   |
-4 | / define_operation! { create on Comment, group: commenting,
-5 | |     uses: { who: input.mentions[] in root.Person => reference },
-6 | | }
-  | |_^
-  |
-  = note: this error originates in the macro `define_operation` (in Nightly builds, run with -Z macro-backtrace for more info)
+5 |     uses: { who: input.mentions[] in root.Person => reference },
+  |                  ^^^^^

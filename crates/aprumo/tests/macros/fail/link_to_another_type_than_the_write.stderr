@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `order.pay`, target `o`: Link `PaysTo` does not point to `Account`, the type `account.credit` writes
+  --> tests/macros/fail/link_to_another_type_than_the_write.rs:13:1
+   |
+13 | / define_operation! { pay on Order, group: g,
+14 | |     uses: { o: input.x => read + link(PaysTo) + account.credit },
+15 | | }
+   | |_^ evaluation of `_` failed here

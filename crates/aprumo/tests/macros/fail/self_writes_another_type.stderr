@@ -1,0 +1,5 @@
+error: operation `account.touch`, target `o` is `self`, a `Account`: it cannot be written as `Wallet`
+ --> tests/macros/fail/self_writes_another_type.rs:9:31
+  |
+9 |     uses: { o: self => read + wallet.credit },
+  |                               ^^^^^^

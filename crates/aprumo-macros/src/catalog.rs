@@ -41,6 +41,23 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     }
 
+    // Each item once.
+    let mut seen = Vec::new();
+    let items = types
+        .iter()
+        .chain(&links)
+        .chain(&roles)
+        .map(ToString::to_string);
+    for name in items.chain(operations.iter().map(|(m, s)| format!("{m}.{s}"))) {
+        if seen.contains(&name) {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!("catalog! lists `{name}` twice"),
+            ));
+        }
+        seen.push(name);
+    }
+
     let write = |(module, short): &(Ident, Ident)| {
         let ty = Ident::new(&camel(&module.to_string()), module.span());
         let short = short.to_string();
@@ -56,14 +73,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let type_missing =
             format!("catalog!: Operation `{name}` runs on a type missing from `types`");
         let link_missing =
-            format!("catalog!: Operation `{name}` creates or removes a Link missing from `links`");
+            format!("catalog!: Operation `{name}` cites a Link missing from `links`");
         let grant = format!(
             "Operation `{name}` gives a grant of a group that has a sensitive Operation: it must be `sensitive: true`"
         );
         checks.push(quote! {
             assert!(#path::OPERATION.is_some(), #not_op);
             assert!(::aprumo::decl::type_listed(TYPES, OPERATIONS[#i].on), #type_missing);
-            assert!(::aprumo::decl::links_listed(&OPERATIONS[#i], LINKS), #link_missing);
+            assert!(::aprumo::decl::links_listed(OPERATIONS[#i].cites, LINKS), #link_missing);
             assert!(
                 !::aprumo::decl::gives_sensitive_grant(&OPERATIONS[#i], OPERATIONS, LINKS)
                     || OPERATIONS[#i].sensitive,
@@ -92,11 +109,22 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let prefix = snake(&ty.to_string());
         let message =
             format!("catalog!: type `{ty}` lists in `ops` an Operation missing from `operations`");
+        let parent = format!("catalog!: the parent of `{ty}` is missing from `types`");
+        let interaction =
+            format!("catalog!: an interaction Link of `{ty}` is missing from `links`");
         checks.push(quote! {
             assert!(
                 ::aprumo::decl::type_ops_listed(&<#ty as ::aprumo::decl::Type>::META, #prefix, OPERATIONS),
                 #message
             );
+            assert!(
+                match <#ty as ::aprumo::decl::Type>::META.parent {
+                    Some(parent) => ::aprumo::decl::type_listed(TYPES, parent),
+                    None => true,
+                },
+                #parent
+            );
+            assert!(::aprumo::decl::links_listed(<#ty as ::aprumo::decl::Type>::META.links, LINKS), #interaction);
         });
     }
 

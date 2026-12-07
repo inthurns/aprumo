@@ -193,6 +193,8 @@ Dividido em dois PRs (decisão de 2026-12-07), cada um com revisão independente
 **Pronto quando:** o `examples/bank` (Account, Transfer) roda ponta a ponta nos testes.
 
 ### Pendências registradas
+- Operations sobre um Link (`define_operation! { x on <Link> }`, com origens `link`/`from`/`to` nos caminhos), previstas no desenho §4: entram no M4b. Até lá, essas origens são recusadas em compilação.
+- No M4b, o `apply` passa a receber tipos que só permitem criar/remover os Links declarados com `link(L)`/`unlink(L)`; no M4a a regra é conferida por leitura dos tokens.
 - Cargos criados por raiz em runtime (compostos de grupos, Operation `sensitive`, "não escalar") fazem parte do desenho e não entram no M4. Os cargos de `define_role!` são só os padrão de cada raiz nova.
 - Do M3: efeito do `grant` na autorização (subárvore do `from`), `cedar_attr` "role nunca para si"/"owner pode apontar para si", "não escalar" na escrita de `access`, Contact "só entrega e só lê".
 - Criar raiz deve virar Operation do sistema (hoje o papel do app insere em `roots`).

@@ -46,6 +46,7 @@ struct Action {
     name: Ident,
     attr: Ident,
     up: bool,
+    money: bool,
     reveals_max: Option<u64>,
 }
 
@@ -104,8 +105,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     }
     for action in &actions {
-        if find(&action.attr).is_none() {
+        let Some(a) = find(&action.attr) else {
             return Err(syn::Error::new(action.attr.span(), "unknown attribute"));
+        };
+        let fits = match a.ty {
+            AttrType::Money(_) => action.money,
+            AttrType::Qty => !action.money,
+            AttrType::Text | AttrType::Bool | AttrType::Int => false,
+        };
+        if !fits {
+            return Err(syn::Error::new(
+                action.attr.span(),
+                "an action's delta matches its attribute: `Money+` on Money, `Qty+` on Qty",
+            ));
         }
     }
     for key in &uniques {
@@ -179,6 +191,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         None => quote!(None),
     };
     let interaction = !interactions.is_empty();
+    let interaction_links = interactions.iter().map(|i| i.link.to_string());
 
     // Authorization view: `access` attributes.
     let mut access = Vec::new();
@@ -274,6 +287,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 uniques: &[#(#unique_metas),*],
                 reservation_ttl_secs: #ttl,
                 ops: &[#(#op_names),*],
+                links: &[#(#interaction_links),*],
             };
             fn decl() -> ::aprumo::catalog::TypeDecl {
                 ::aprumo::catalog::TypeDecl { name: #type_name, access: vec![#(#access),*] }
@@ -460,6 +474,7 @@ fn parse_actions(value: &TokenStream) -> syn::Result<(Vec<Action>, Option<u64>)>
                 name: name.clone(),
                 attr,
                 up,
+                money: delta == "Money",
                 reveals_max,
             })
         })?;
