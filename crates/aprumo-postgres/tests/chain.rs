@@ -384,3 +384,94 @@ fn verifies_a_chain_of_100k_events() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn an_erased_value_cannot_be_put_back() -> TestResult {
+    run(async {
+        let (db, mut app) = three_events().await?;
+        let mut shredder = db.connect_as(Role::Shredder).await?;
+        chain::erase(&mut shredder, ROOT_A, 2, "holder", &signer()).await?;
+
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let error = tx
+            .execute(
+                "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
+                 VALUES ($1::text::uuid, 2, 'holder', '\\x000102030405060708090a0b0c0d0e0f', 'forged')",
+                &[&uuid(ROOT_A.raw())],
+            )
+            .await
+            .err()
+            .ok_or("an erased value was put back")?;
+        assert!(
+            matches!(Error::from(error), Error::ValueErased),
+            "wrong error"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn appending_outside_read_committed_is_refused() -> TestResult {
+    run(async {
+        let (db, mut app) = three_events().await?;
+        // Under REPEATABLE READ the snapshot predates the chain lock, so the
+        // head read after the lock could be stale.
+        let tx = app
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        tx.execute(
+            "SELECT set_config('app.root', $1, true)",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let result = chain::append(&tx, ROOT_A, draft(9)).await;
+        assert!(
+            matches!(result, Err(Error::UnsupportedIsolation)),
+            "{result:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn verify_holds_while_appends_and_erasures_run() -> TestResult {
+    run(async {
+        let (db, app) = three_events().await?;
+        let mut writer = app;
+        let mut shredder = db.connect_as(Role::Shredder).await?;
+        let mut checker = db.connect_as(Role::App).await?;
+        let trusted = [signer().verifying_key()];
+
+        let appends = async {
+            for n in 4..=40 {
+                append(&mut writer, ROOT_A, n).await?;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        let erasures = async {
+            for seq in 1..=30 {
+                // Events not yet appended are skipped.
+                match chain::erase(&mut shredder, ROOT_A, seq, "holder", &signer()).await {
+                    Ok(_) | Err(Error::NoSuchField) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        let checks = async {
+            for _ in 0..10 {
+                chain::verify(&mut checker, ROOT_A, &trusted).await?;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        let (a, e, c) = tokio::join!(appends, erasures, checks);
+        a?;
+        e?;
+        c?;
+        let head = chain::verify(&mut checker, ROOT_A, &trusted).await?;
+        assert_eq!(head.events, 40);
+        db.drop().await
+    })
+}

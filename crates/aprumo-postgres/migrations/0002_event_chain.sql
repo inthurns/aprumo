@@ -107,3 +107,21 @@ ALTER FUNCTION aprumo.require_erasure() OWNER TO aprumo_owner;
 
 CREATE TRIGGER require_erasure BEFORE DELETE ON aprumo.event_values
     FOR EACH ROW EXECUTE FUNCTION aprumo.require_erasure();
+
+-- Apagado é para sempre: um valor cujo campo está na lista não volta (nem o
+-- mesmo, nem outro sob o mesmo compromisso). SQLSTATE AP004.
+CREATE FUNCTION aprumo.refuse_erased_value() RETURNS trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM aprumo.erasures e
+        WHERE e.root = NEW.root AND e.seq = NEW.seq AND e.field = NEW.field
+    ) THEN
+        RAISE EXCEPTION 'aprumo: field was erased' USING ERRCODE = 'AP004';
+    END IF;
+    RETURN NEW;
+END $$;
+ALTER FUNCTION aprumo.refuse_erased_value() OWNER TO aprumo_owner;
+
+CREATE TRIGGER refuse_erased_value BEFORE INSERT ON aprumo.event_values
+    FOR EACH ROW EXECUTE FUNCTION aprumo.refuse_erased_value();

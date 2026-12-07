@@ -69,7 +69,15 @@ code that deliberately subverts them while holding `aprumo_app`:
   missing value without one is reported as that Event and field.
 
 `event_commitments` and `erasures` are append-only for everyone, like
-`events`. The private signing key is never stored in the database.
+`events`, and an erased field never gets a value again (a trigger refuses
+the insert). The private signing key is never stored in the database.
+`append` requires READ COMMITTED, the Postgres default: it reads the chain
+head after taking the chain lock.
+
+The list fails closed: one entry with a bad signature, from an untrusted
+key or from another root makes `verify` refuse the whole list. The list is
+append-only, so that alarm stays on until someone investigates; keys
+retired after signing entries must stay in `trusted`.
 Truncating the end of a chain is not visible to `verify` alone; the anchor
 (design B4) covers it.
 

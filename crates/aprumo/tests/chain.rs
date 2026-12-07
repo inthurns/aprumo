@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use aprumo::commitment::Commitment;
 use aprumo::event::{
     ChainError, ChainHash, Draft, Erasure, Origin, Provenance, Recorded, Sealed, SignedErasure,
-    SigningKey, Verifier, VerifyingKey, seal,
+    SigningKey, Verifier, VerifyingKey, field_domain, seal,
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Principal, PrincipalKind};
@@ -402,6 +402,7 @@ proptest! {
                 );
             }
         }
+        prop_assume!(!erasures.is_empty());
         prop_assert_eq!(verify(&chain, &erasures, &[signer.verifying_key()]), Ok(()));
     }
 
@@ -555,4 +556,51 @@ fn chain_head_reports_the_last_event() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(head.events, 1);
     assert_eq!(head.hash, chain[0].hash);
     Ok(())
+}
+
+#[test]
+fn duplicate_entry_refuses_the_list() -> Result<(), Box<dyn std::error::Error>> {
+    let (chain, erasure) = one_event_chain()?;
+    let signer = key(1);
+    let entry = erasure.sign(&signer);
+    assert_eq!(
+        verify(&chain, &[entry.clone(), entry], &[signer.verifying_key()]),
+        Err(ChainError::DuplicateErasure {
+            seq: 1,
+            field: "national_id".into()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn signature_with_non_canonical_s_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    // Order of the Ed25519 group, little-endian. Adding it to S gives a
+    // second encoding of the same signature (malleability).
+    const L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+    let (chain, erasure) = one_event_chain()?;
+    let signer = key(1);
+    let mut entry = erasure.sign(&signer);
+    let mut carry = 0u16;
+    for (byte, l) in entry.signature[32..].iter_mut().zip(L) {
+        let sum = u16::from(*byte) + u16::from(l) + carry;
+        *byte = sum.to_le_bytes()[0];
+        carry = sum >> 8;
+    }
+    assert_eq!(
+        verify(&chain, &[entry], &[signer.verifying_key()]),
+        Err(ChainError::InvalidErasure {
+            seq: 1,
+            field: "national_id".into()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn field_domain_is_unambiguous() {
+    assert_ne!(field_domain("a/b", "c"), field_domain("a", "b/c"));
 }

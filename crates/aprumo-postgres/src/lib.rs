@@ -51,6 +51,8 @@ const ROOT_CHANGED: &str = "AP001";
 const APPEND_ONLY: &str = "AP002";
 /// SQLSTATE raised when a value is erased before its erasure entry exists.
 const ERASURE_NOT_LISTED: &str = "AP003";
+/// SQLSTATE raised when a value is stored for a field already erased.
+const VALUE_ERASED: &str = "AP004";
 
 /// Errors from the storage layer.
 ///
@@ -89,6 +91,13 @@ pub enum Error {
     /// A value was erased without an entry on the signed erasure list.
     #[error("value erased without an erasure entry")]
     ErasureNotListed,
+    /// A value was stored for a field already on the erasure list.
+    #[error("the field was erased; its value cannot be stored again")]
+    ValueErased,
+    /// Appending requires READ COMMITTED: under a stricter level the chain
+    /// head would be read from a snapshot older than the chain lock.
+    #[error("appending to the event chain requires READ COMMITTED")]
+    UnsupportedIsolation,
     /// The Event chain does not verify: the alarm. Names the Event and field.
     #[error("event chain broken: {0}")]
     Chain(#[from] ChainError),
@@ -119,6 +128,7 @@ impl From<tokio_postgres::Error> for Error {
             ROOT_CHANGED => Self::RootChanged,
             APPEND_ONLY => Self::AppendOnly { table },
             ERASURE_NOT_LISTED => Self::ErasureNotListed,
+            VALUE_ERASED => Self::ValueErased,
             code => Self::Database {
                 code: code.to_owned(),
                 table,

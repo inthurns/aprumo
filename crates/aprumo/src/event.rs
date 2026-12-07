@@ -149,8 +149,9 @@ pub fn chain_hash(
 }
 
 /// Domain of a field's commitment: binds it to the Event type and field.
+/// The type's length is part of it, so no type/field pair can spell another.
 pub fn field_domain(kind: &str, field: &str) -> String {
-    format!("aprumo/event/{kind}/{field}")
+    format!("aprumo/event/v1/{}/{kind}/{field}", kind.len())
 }
 
 /// An Event about to be appended: header data and field values in clear.
@@ -440,7 +441,10 @@ impl Verifier {
     /// Checks the erasure list and that it covers every missing value.
     ///
     /// The list is refused as a whole if any entry is unsigned, signed by a
-    /// key outside `trusted`, from another root, or duplicated. Entries for
+    /// key outside `trusted`, from another root, or duplicated. Since the
+    /// list is append-only, such an entry keeps the alarm on until someone
+    /// investigates; keys retired after signing entries must stay in
+    /// `trusted`. Entries for
     /// values still present, or for Events past the ones pushed, are
     /// accepted: the value may not be erased yet, or the Event may have been
     /// appended after the read.

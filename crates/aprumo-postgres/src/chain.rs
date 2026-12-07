@@ -33,12 +33,19 @@ const VERIFY_BATCH: i64 = 5_000;
 pub async fn append(tx: &Transaction<'_>, root: RootId, draft: Draft) -> Result<Sealed, Error> {
     let root_text = uuid_text(root.raw());
 
-    // 1. One writer per chain at a time.
-    tx.execute(
-        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-        &[&CHAIN_LOCK, &root_text],
-    )
-    .await?;
+    // 1. One writer per chain at a time. The head is read after the lock,
+    //    which only sees the latest head under READ COMMITTED.
+    let isolation: String = tx
+        .query_one(
+            "SELECT current_setting('transaction_isolation'),
+                    pg_advisory_xact_lock($1, hashtext($2))::text",
+            &[&CHAIN_LOCK, &root_text],
+        )
+        .await?
+        .try_get(0)?;
+    if isolation != "read committed" {
+        return Err(Error::UnsupportedIsolation);
+    }
 
     // 2. Current head of the chain.
     let head = tx
@@ -269,9 +276,14 @@ fn recorded(root: RootId, row: &Row) -> Result<Recorded, Error> {
     if author_kinds.len() != author_ids.len() {
         return Err(malformed);
     }
+    // Authors are stored as written by append: sorted, without repeats.
     let mut authors = BTreeSet::new();
     for (kind, id) in author_kinds.iter().zip(&author_ids) {
-        authors.insert(principal(kind, id).ok_or(Error::Malformed { seq: seq_sql })?);
+        let author = principal(kind, id).ok_or(Error::Malformed { seq: seq_sql })?;
+        if authors.last().is_some_and(|last| *last >= author) {
+            return Err(Error::Malformed { seq: seq_sql });
+        }
+        authors.insert(author);
     }
     let hash = bytes32(row.try_get(7)?).ok_or(Error::Malformed { seq: seq_sql })?;
 
