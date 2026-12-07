@@ -453,3 +453,37 @@ fn database_errors_never_carry_row_values() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn begin_root_refuses_a_session_that_weakens_the_guarantees() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+
+        // Startup options override the role defaults.
+        for options in [
+            "-c transaction_timeout=0",
+            "-c idle_in_transaction_session_timeout=0",
+            "-c transaction_timeout=10s",
+        ] {
+            let mut app = db.connect_with_options(Role::App, options).await?;
+            let refused = aprumo_postgres::begin_root(&mut app, ROOT_A).await;
+            assert!(
+                matches!(refused, Err(Error::UnsafeSession)),
+                "accepted {options}"
+            );
+        }
+
+        // A per-database role setting would turn off every trigger and FK.
+        let admin = db.connect_as(Role::Admin).await?;
+        admin
+            .batch_execute(&format!(
+                "ALTER ROLE aprumo_app IN DATABASE {} SET session_replication_role = replica",
+                db.name
+            ))
+            .await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let refused = aprumo_postgres::begin_root(&mut app, ROOT_A).await;
+        assert!(matches!(refused, Err(Error::UnsafeSession)));
+        db.drop().await
+    })
+}

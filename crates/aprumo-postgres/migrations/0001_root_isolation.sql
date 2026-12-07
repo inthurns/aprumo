@@ -31,6 +31,14 @@ ALTER ROLE aprumo_shredder LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATI
 ALTER ROLE aprumo_owner RESET ALL;
 ALTER ROLE aprumo_app RESET ALL;
 ALTER ROLE aprumo_shredder RESET ALL;
+-- Também as configurações por papel nesta base (ALTER ROLE ... IN DATABASE),
+-- que valem antes das do papel.
+DO $$
+BEGIN
+    EXECUTE format('ALTER ROLE aprumo_owner IN DATABASE %I RESET ALL', current_database());
+    EXECUTE format('ALTER ROLE aprumo_app IN DATABASE %I RESET ALL', current_database());
+    EXECUTE format('ALTER ROLE aprumo_shredder IN DATABASE %I RESET ALL', current_database());
+END $$;
 
 -- Os papéis da base não pertencem a nenhum papel, e ninguém pertence a
 -- aprumo_owner (um membro poderia desligar o RLS das tabelas). Desde o
@@ -49,6 +57,10 @@ BEGIN
         WHERE m.rolname IN ('aprumo_owner', 'aprumo_app', 'aprumo_shredder')
            OR g.rolname = 'aprumo_owner'
     LOOP
+        -- CASCADE também revoga o que foi concedido com base nessa concessão,
+        -- inclusive a papéis de fora; cada revogação fica registrada.
+        RAISE NOTICE 'aprumo: revoking % from % (granted by %)',
+            grant_row.role_name, grant_row.member_name, grant_row.grantor_name;
         EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE',
                        grant_row.role_name, grant_row.member_name, grant_row.grantor_name);
     END LOOP;

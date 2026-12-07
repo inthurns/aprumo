@@ -13,7 +13,11 @@
 //! ```text
 //! docker run -d --rm -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
 //! export APRUMO_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+//! cargo nextest run -p aprumo-postgres
 //! ```
+//!
+//! Use `cargo nextest`: one test changes the server-wide roles and must run
+//! alone, which `.config/nextest.toml` arranges.
 
 use aprumo::id::RootId;
 use tokio_postgres::{Client, Transaction};
@@ -30,6 +34,10 @@ const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("../migrations/0001_root_
 
 /// Advisory lock key that serializes concurrent migrators on one database.
 const MIGRATION_LOCK: i64 = 0x6170_7275_6d6f_0001;
+
+/// Longest a transaction may stay open, and stay idle, in milliseconds. The
+/// migration sets the same 5 s on the base roles.
+const TRANSACTION_LIMIT_MS: i64 = 5_000;
 
 /// SQLSTATE raised when `app.root` changed during a transaction.
 const ROOT_CHANGED: &str = "AP001";
@@ -49,6 +57,10 @@ pub enum Error {
     /// The transaction did not see the root it was opened for.
     #[error("the transaction is not bound to the expected root")]
     RootNotApplied,
+    /// The session runs with settings that weaken isolation: triggers turned
+    /// off (`session_replication_role`) or the time limits lifted.
+    #[error("the session settings weaken isolation; refusing to open a root transaction")]
+    UnsafeSession,
     /// An append-only table refused an update, delete or truncate.
     #[error("append-only table refused the change (table {table:?})")]
     AppendOnly {
@@ -128,8 +140,9 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
 /// Opens a transaction bound to one root.
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,
-/// that the server sees it. Row-level security then limits every query to the
-/// root. Writes are checked too: a transaction writes to one root only, and a
+/// that the server sees it and that the session does not weaken isolation
+/// (triggers off, or no 5 s limits for a non-superuser). Row-level security
+/// then limits every query to the root. Writes are checked too: a transaction writes to one root only, and a
 /// deferred constraint trigger refuses the commit if a written row no longer
 /// matches `app.root`.
 pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
@@ -137,12 +150,28 @@ pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction
     let tx = client.transaction().await?;
     tx.execute("SELECT set_config('app.root', $1, true)", &[&expected])
         .await?;
+    // Settings can come from many places (role, database, server, startup
+    // options, an earlier SET), so the effective values are checked here.
+    // Superusers skip the time limits: they bypass isolation anyway.
     let row = tx
-        .query_one("SELECT current_setting('app.root', true)", &[])
+        .query_one(
+            "SELECT current_setting('app.root', true),
+                    current_setting('session_replication_role') = 'origin',
+                    (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+                    OR (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
+                        FROM pg_settings
+                        WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout'))",
+            &[&TRANSACTION_LIMIT_MS],
+        )
         .await?;
     let found: Option<String> = row.try_get(0)?;
+    let triggers_on: bool = row.try_get(1)?;
+    let limited: bool = row.try_get(2)?;
     if found.as_deref() != Some(expected.as_str()) {
         return Err(Error::RootNotApplied);
+    }
+    if !triggers_on || !limited {
+        return Err(Error::UnsafeSession);
     }
     Ok(tx)
 }

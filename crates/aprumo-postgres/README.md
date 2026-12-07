@@ -16,7 +16,11 @@ Postgres enforces it, not application code:
   root. A Link cannot point to an Object of another root, even through
   hand-written SQL.
 - `begin_root` sets `app.root` for one transaction only
-  (`set_config(..., true)`) and checks that the server sees it. Writes are
+  (`set_config(..., true)`) and checks that the server sees it. It also
+  refuses a session that weakens isolation, wherever the setting came from
+  (role, database, startup options, an earlier `SET`): triggers turned off
+  by `session_replication_role`, or, for a non-superuser, transaction or
+  idle limits missing or above 5 s. Writes are
   checked twice: a trigger refuses at once a write to a second root in the
   same transaction, and a deferred constraint trigger refuses the commit if a
   written row no longer matches `app.root`.
@@ -37,8 +41,9 @@ code that deliberately subverts them while holding `aprumo_app`:
   middle of a transaction can read another root's rows; only writes are
   checked. The lint is the control: it forbids any such change outside
   `begin_root`. It sees literal SQL only, not names built at run time.
-- The 5 s limits are role defaults. A session can lower or remove them for
-  itself; again the lint forbids it in code.
+- The 5 s limits are role defaults, checked when the transaction opens. A
+  session can still lift them inside the transaction; again the lint forbids
+  it in code.
 - To limit the impact of a compromised process, run workers per group of
   roots (design B1).
 
@@ -46,8 +51,11 @@ code that deliberately subverts them while holding `aprumo_app`:
 
 The first migration creates the roles and enforces their attributes. It must
 run as a superuser. Pre-existing roles with the same names are reset: their
-per-role settings are cleared and every membership they hold, or that anyone
-holds in `aprumo_owner`, is revoked. Roles are shared by the whole server:
+per-role settings are cleared (also those set `IN DATABASE` for this
+database) and every membership they hold, or that anyone
+holds in `aprumo_owner`, is revoked with `CASCADE` (grants made on top of
+it, even to unrelated roles, go too; each revocation is logged as a
+`NOTICE`). Roles are shared by the whole server:
 never migrate two databases of one server at the same time.
 
 | Role | Login | Purpose |

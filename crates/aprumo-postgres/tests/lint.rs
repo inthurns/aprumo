@@ -25,45 +25,74 @@ const EXEMPT_FILES: [&str; 3] = [
 
 /// Settings no code may change. Any spelling of `app.root` and
 /// `aprumo.tx_root` counts (`app . root`, `"app"."root"`, `"app.root"`).
-const PROTECTED: &str = r#"(?:"?app"?\s*\.\s*"?root"?|"?aprumo"?\s*\.\s*"?tx_root"?|transaction_timeout|idle_in_transaction_session_timeout|statement_timeout|session_replication_role|row_security)"#;
+const PROTECTED: &str = r#"(?:"?app"?{O}\.{O}"?root"?|"?aprumo"?{O}\.{O}"?tx_root"?|transaction_timeout|idle_in_transaction_session_timeout|statement_timeout|session_replication_role|row_security)"#;
 
-/// The only statements allowed to touch protected settings, removed from the
-/// text before the rules run.
-const SANCTIONED: [&str; 4] = [
-    // begin_root (src/lib.rs): app.root for one transaction.
-    r"set_config\('app\.root', \$1, true\)",
-    // one_root_per_transaction (migration): first root of the transaction.
-    r"set_config\('aprumo\.tx_root', written::text, true\)",
-    // Migration: base roles start clean, then get the 5 s limits.
-    r"alter role aprumo_(owner|app|shredder) reset all;",
-    r"alter role aprumo_(app|shredder) set (transaction_timeout|idle_in_transaction_session_timeout) = '5s';",
+/// Separator between SQL tokens: whitespace or comments. `{S}` is one or
+/// more, `{O}` zero or more.
+const SEPARATOR: &str = r"(?:\s|/\*.*?\*/|--[^\n]*)";
+
+const MIGRATION: &str = "crates/aprumo-postgres/migrations/0001_root_isolation.sql";
+const LIB: &str = "crates/aprumo-postgres/src/lib.rs";
+
+/// The only statements allowed to touch protected settings: each one in one
+/// file, exactly that many times. They are removed from that file's text
+/// before the rules run.
+const SANCTIONED: [(&str, &str, usize); 5] = [
+    // begin_root: app.root for one transaction.
+    (LIB, r"set_config\('app\.root', \$1, true\)", 1),
+    // one_root_per_transaction: first root written by the transaction.
+    (
+        MIGRATION,
+        r"set_config\('aprumo\.tx_root', written::text, true\)",
+        1,
+    ),
+    // Base roles start clean, then get the 5 s limits.
+    (
+        MIGRATION,
+        r"alter role aprumo_(owner|app|shredder) reset all;",
+        3,
+    ),
+    (
+        MIGRATION,
+        r"format\('alter role aprumo_(owner|app|shredder) in database %I reset all', current_database\(\)\)",
+        3,
+    ),
+    (
+        MIGRATION,
+        r"alter role aprumo_(app|shredder) set (transaction_timeout|idle_in_transaction_session_timeout) = '5s';",
+        4,
+    ),
 ];
 
 /// Each forbidden pattern with the reason it is forbidden. `{P}` stands for
-/// [`PROTECTED`].
-const RULES: [(&str, &str); 6] = [
+/// [`PROTECTED`]; `{S}`/`{O}` for [`SEPARATOR`].
+const RULES: [(&str, &str); 7] = [
     (
-        r"\bset\s+(session\s+|local\s+)?{P}",
+        r"\bset{S}(session{S}|local{S})?{P}",
         "SET of a protected setting (also in ALTER ROLE/DATABASE/SYSTEM and CREATE FUNCTION)",
     ),
-    (r"\breset\s+(all\b|{P})", "RESET of a protected setting"),
+    (r"\breset{S}(all\b|{P})", "RESET of a protected setting"),
     (
-        r"\bset_config\s*\(",
+        r#"set_config"?{O}\("#,
         "set_config outside the sanctioned calls",
     ),
-    (r"\bsecurity\s+definer\b", "SECURITY DEFINER"),
     (
-        r"\bset\s+(session\s+|local\s+)?(role|session\s+authorization)\b",
+        r"(-c{O}|--){P}{O}=",
+        "protected setting in startup options (-c name=value)",
+    ),
+    (r"\bsecurity{S}definer\b", "SECURITY DEFINER"),
+    (
+        r"\bset{S}(session{S}|local{S})?(role|session{S}authorization)\b",
         "SET ROLE / SET SESSION AUTHORIZATION",
     ),
     (
-        r"\bset\s+constraints\b",
+        r"\bset{S}constraints\b",
         "SET CONSTRAINTS (would move the deferred root check)",
     ),
 ];
 
 struct Lint {
-    sanctioned: Vec<Regex>,
+    sanctioned: Vec<(&'static str, Regex, usize)>,
     rules: Vec<(Regex, &'static str)>,
 }
 
@@ -71,29 +100,48 @@ impl Lint {
     fn new() -> Result<Self, regex::Error> {
         let sanctioned = SANCTIONED
             .iter()
-            .map(|pattern| Regex::new(&format!("(?i){pattern}")))
-            .collect::<Result<_, _>>()?;
+            .map(|(file, pattern, count)| {
+                Ok((*file, Regex::new(&format!("(?i){pattern}"))?, *count))
+            })
+            .collect::<Result<_, regex::Error>>()?;
         let rules = RULES
             .iter()
             .map(|(pattern, reason)| {
-                let pattern = pattern.replace("{P}", PROTECTED);
+                let pattern = pattern
+                    .replace("{P}", PROTECTED)
+                    .replace("{S}", &format!("{SEPARATOR}+"))
+                    .replace("{O}", &format!("{SEPARATOR}*"));
                 Ok((Regex::new(&format!("(?is){pattern}"))?, *reason))
             })
             .collect::<Result<_, regex::Error>>()?;
         Ok(Self { sanctioned, rules })
     }
 
-    /// Reasons of every rule the text breaks.
-    fn violations(&self, text: &str) -> Vec<&'static str> {
+    /// Every problem in `text`, the content of `file` (workspace-relative).
+    /// A sanctioned statement found more or fewer times than expected is a
+    /// problem too.
+    fn violations(&self, file: &str, text: &str) -> Vec<String> {
+        let mut problems = Vec::new();
         let mut text = text.to_owned();
-        for regex in &self.sanctioned {
+        for (owner, regex, expected) in &self.sanctioned {
+            if *owner != file {
+                continue;
+            }
+            let found = regex.find_iter(&text).count();
+            if found != *expected {
+                problems.push(format!(
+                    "sanctioned `{}` found {found} times, expected {expected}",
+                    regex.as_str()
+                ));
+            }
             text = regex.replace_all(&text, "").into_owned();
         }
-        self.rules
-            .iter()
-            .filter(|(regex, _)| regex.is_match(&text))
-            .map(|(_, reason)| *reason)
-            .collect()
+        for (regex, reason) in &self.rules {
+            if regex.is_match(&text) {
+                problems.push((*reason).to_owned());
+            }
+        }
+        problems
     }
 }
 
@@ -145,9 +193,13 @@ fn workspace_has_no_forbidden_patterns() -> Result<(), Box<dyn Error>> {
         if exempt.contains(&file.canonicalize()?) {
             continue;
         }
+        let relative = file
+            .strip_prefix(&workspace)?
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = fs::read_to_string(&file)?;
-        for reason in lint.violations(&text) {
-            found.push(format!("{}: {reason}", file.display()));
+        for problem in lint.violations(&relative, &text) {
+            found.push(format!("{relative}: {problem}"));
         }
     }
     assert!(
@@ -196,23 +248,43 @@ fn lint_catches_each_planted_pattern() -> Result<(), Box<dyn Error>> {
         "SET ROLE aprumo_owner;",
         "SET SESSION AUTHORIZATION aprumo_owner;",
         "SET CONSTRAINTS ALL IMMEDIATE;",
+        "SET/**/app.root = 'a'",
+        "SET -- comment\n app.root = 'a'",
+        "SELECT set_config/**/('app.root', $1, true)",
+        "SELECT pg_catalog.\"set_config\"('app.root', $1, true)",
+        "config.options(\"-c transaction_timeout=0\")",
+        "PGOPTIONS='-c session_replication_role=replica'",
+        "options=--statement_timeout=0",
     ];
     for text in planted {
-        assert!(!lint.violations(text).is_empty(), "lint missed: {text}");
+        for file in ["src/new_module.rs", LIB, MIGRATION] {
+            assert!(
+                !lint.violations(file, text).is_empty(),
+                "lint missed in {file}: {text}"
+            );
+        }
     }
 
+    // A sanctioned call is only sanctioned in its own file, and only once.
+    let begin_root_call = "tx.execute(\"SELECT set_config('app.root', $1, true)\", &[&x])";
+    assert!(
+        !lint
+            .violations("src/new_module.rs", begin_root_call)
+            .is_empty()
+    );
+    let twice = format!("{begin_root_call}\n{begin_root_call}");
+    assert!(!lint.violations(LIB, &twice).is_empty());
+
     let allowed = [
-        "SELECT set_config('app.root', $1, true)",
         "SELECT current_setting('app.root', true)",
         "RESET ROLE;",
-        "ALTER ROLE aprumo_app SET transaction_timeout = '5s';",
-        "ALTER ROLE aprumo_app RESET ALL;",
         "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN RETURN NULL; END $$;",
+        "-- transaction_timeout and idle_in_transaction_session_timeout are role defaults",
     ];
     for text in allowed {
         assert_eq!(
-            lint.violations(text),
-            Vec::<&str>::new(),
+            lint.violations("src/new_module.rs", text),
+            Vec::<String>::new(),
             "false positive: {text}"
         );
     }

@@ -43,7 +43,7 @@ pub enum Role {
 }
 
 pub struct TestDb {
-    name: String,
+    pub name: String,
     admin: Config,
 }
 
@@ -86,8 +86,17 @@ impl TestDb {
     }
 
     pub async fn connect_as(&self, role: Role) -> Result<Client, Box<dyn Error>> {
+        self.connect_with_options(role, "").await
+    }
+
+    /// Connects passing startup `options` (as in `-c name=value`).
+    pub async fn connect_with_options(
+        &self,
+        role: Role,
+        options: &str,
+    ) -> Result<Client, Box<dyn Error>> {
         let mut config = self.admin.clone();
-        config.dbname(&self.name);
+        config.dbname(&self.name).options(options);
         match role {
             Role::Admin => {}
             Role::App => {

@@ -52,6 +52,22 @@ async fn assert_roles_are_clean(admin: &Client) -> TestResult {
         "aprumo_owner has per-role settings"
     );
 
+    // No per-database settings for the base roles in this database either.
+    let per_database = admin
+        .query_one(
+            "SELECT count(*) FROM pg_db_role_setting s
+             JOIN pg_database d ON d.oid = s.setdatabase
+             JOIN pg_roles r ON r.oid = s.setrole
+             WHERE d.datname = current_database() AND r.rolname LIKE 'aprumo\\_%'",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        per_database.try_get::<_, i64>(0)?,
+        0,
+        "base roles have per-database settings"
+    );
+
     // The base roles belong to no role, and nobody belongs to aprumo_owner
     // (a member could disable row-level security on its tables).
     let memberships = admin
@@ -112,6 +128,10 @@ fn migration_cleans_dirty_preexisting_roles() -> TestResult {
             ALTER ROLE aprumo_app BYPASSRLS;
             ALTER ROLE aprumo_app SET session_replication_role = replica;
             ALTER ROLE aprumo_owner SET row_security = off;
+            DO $$ BEGIN
+                EXECUTE format('ALTER ROLE aprumo_app IN DATABASE %I SET session_replication_role = replica',
+                               current_database());
+            END $$;
         ";
         let db = TestDb::fresh_after(dirty).await?;
         let admin = db.connect_as(Role::Admin).await?;
