@@ -1,15 +1,24 @@
 [workspace]
 resolver = "3"
-members = ["crates/aprumo"]
+members = [
+    "crates/aprumo",
+    "crates/aprumo-macros",
+    "crates/aprumo-postgres",
+    "crates/aprumo-axum",
+    "crates/aprumo-cli",
+    "examples/bank",
+]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/inthurns/aprumo"
-homepage = "https://github.com/inthurns/aprumo"
 authors = ["Inthurn"]
+
+[workspace.dependencies]
+aprumo = { path = "crates/aprumo", version = "0.0.1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

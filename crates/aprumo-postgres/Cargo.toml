@@ -1,0 +1,18 @@
+[package]
+name = "aprumo-postgres"
+description = "Postgres storage for aprumo: base schema, migrations and per-root transactions with row-level security."
+keywords = ["framework", "postgres", "multi-tenant", "row-level-security"]
+categories = ["database", "web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+
+[lints]
+workspace = true

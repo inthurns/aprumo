@@ -33,6 +33,19 @@ Early development (`0.0.x`). This release ships the first building blocks:
 - `aprumo::commitment`: salted commitments for the event chain, so personal
   data can be erased without breaking audit integrity.
 
+The workspace is split into crates with one role each; all but `aprumo` are
+placeholders for now:
+
+| Crate | Role |
+|---|---|
+| `aprumo` | Core types, executor and errors. No network I/O. |
+| `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`. |
+| `aprumo-postgres` | Schema, base migrations, per-root transactions. |
+| `aprumo-axum` | HTTP API generated from Operations. |
+| `aprumo-cli` | The `base` command. |
+
+`examples/bank` is an example app that grows with the framework.
+
 The full design (in Portuguese) is in [`docs/design.md`](docs/design.md).
 APIs will change until `0.1`.
 

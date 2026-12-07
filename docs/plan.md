@@ -1,0 +1,222 @@
+# aprumo — plano de construção do núcleo
+
+Este plano leva o aprumo da 0.0.1 (ids por raiz + compromissos com sal) até um **núcleo funcional**: um app CRUD com permissões em Cedar, isolamento por raiz no Postgres e cadeia de Events auditável. A referência de comportamento é `docs/design.md` (v17). Quando este plano e o desenho divergirem, o desenho vence; quando o desenho for ambíguo, pare e pergunte.
+
+Fora deste plano (vêm depois, em planos próprios): handlers, agentes, dados pessoais/DEK, read models, importação, integrações, SCIM/Shared Signals, Blobs, offline.
+
+---
+
+## Como trabalhar
+
+### Regras de código
+- Rust 2024, `unsafe` proibido, `unwrap`/`expect`/`panic` negados pelo lint (já no workspace). Erros com tipos próprios (`thiserror`), nunca `String`.
+- **Guard clauses e early return.** Nada de `if` aninhado além de dois níveis.
+- **Localidade:** o comportamento de uma ação se entende num único arquivo. Prefira código explícito e repetido a camadas genéricas. Tipos podem ser compartilhados; comportamento não vira abstração.
+- Nada de mágica: todo limite, prazo e teto aparece escrito (constante nomeada ou `base.toml`), nunca um padrão escondido.
+- Nada do app privado entra aqui. Exemplos são genéricos (banco, pedidos, aprovação).
+- Docs públicas (`///`, README) em inglês. Comentários internos podem ser em português.
+
+### Fluxo por marco
+1. Branch `m<N>-<nome>` a partir da `main`.
+2. Implementar o marco **com os testes primeiro** para as garantias de segurança (os testes de ataque listados).
+3. Rodar a **verificação do marco** (abaixo) até passar inteira.
+4. Abrir PR com: o que entrou, como cada item da seção "Pronto quando" foi verificado, e desvios do desenho com justificativa.
+5. Antes de pedir merge, rodar uma **revisão independente**: um subagente que não escreveu o código lê o diff contra `docs/design.md` e procura falhas de segurança e quebras de localidade. Corrigir o que ele achar ou justificar no PR.
+6. Não fazer push direto na `main`. Não publicar no crates.io (a publicação será por job com Trusted Publishing, M7).
+
+### Verificação padrão (todo marco)
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo nextest run --workspace --locked
+cargo test --workspace --doc --locked
+cargo deny check
+```
+Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 real (container), nunca mock de banco.
+
+### Ferramentas de teste
+- `cargo-nextest` para rodar os testes.
+- `proptest` para propriedades (cadeia, compromissos, ordem de travas, caminhos).
+- `trybuild` para testes de **não compila** (as regras que o compilador deve recusar).
+- `insta` para snapshots (SQL gerado, schema Cedar gerado, saída do `explain`, OpenAPI).
+- `testcontainers` (ou serviço Postgres no CI) com `postgres:17`.
+- `cargo-llvm-cov` para cobertura; meta: ≥ 90% de linhas nos módulos de autorização, isolamento e cadeia.
+
+---
+
+## M0 — Fundação do workspace
+
+**Entrega**
+- Crates (cada um com um papel só):
+  - `aprumo` — tipos do núcleo, executor, erros. Sem I/O de rede.
+  - `aprumo-macros` — `define_type!`, `define_link!`, `define_operation!` (proc macros).
+  - `aprumo-postgres` — schema, migrações da base, transação por raiz.
+  - `aprumo-axum` — API gerada (M5).
+  - `aprumo-cli` — binário `base` (M6).
+- CI: job de Postgres 17 como serviço; nextest; cobertura publicada como artefato; atualizar `actions/checkout` para a versão com Node 24 (fixado por SHA).
+- `CLAUDE.md` na raiz com as regras de código acima (só regras genéricas, nada de produto).
+- `examples/bank` vazio, compilando, para ser preenchido ao longo dos marcos.
+
+**Testes:** os 10 atuais continuam passando; um teste de fumaça conectando ao Postgres do CI.
+
+**Pronto quando:** a verificação padrão passa no CI com o Postgres de pé.
+
+---
+
+## M1 — Isolamento por raiz no Postgres (desenho B1)
+
+**Entrega**
+- Migração da base: tabelas `objects`, `links`, `events`, `event_values` (valores redigíveis à parte), `roots`.
+- Papéis: `aprumo_owner` (NOLOGIN, dono das tabelas), `aprumo_app` (sem `BYPASSRLS`), `aprumo_shredder` (único que apaga em `event_values`).
+- `FORCE ROW LEVEL SECURITY` em todas as tabelas de raiz; policies com `nullif(current_setting('app.root', true), '')` em `USING` e `WITH CHECK`.
+- Chaves estrangeiras compostas `(root, id)`; `unique` sempre incluindo a raiz.
+- `events` append-only: sem `UPDATE`/`DELETE` para `aprumo_app` (por grant e por trigger).
+- `transaction_timeout = 5s` e `idle_in_transaction_session_timeout` por `ALTER ROLE`.
+- Função de transação por raiz: `SET LOCAL app.root`, confere `current_setting` logo no início e por constraint trigger diferida antes do commit.
+- Lint (teste que varre o código e as migrações) que falha com `SET app.root` de sessão, `RESET`, `set_config(..., false)`, `SECURITY DEFINER`, `ALTER ROLE/DATABASE SET app.root`, `CREATE FUNCTION ... SET app.root`.
+- Mapeamento de erro do Postgres sem `detail()`; configuração de logs do B1 documentada no README do crate.
+
+**Testes de ataque (todos devem falhar do lado do atacante)**
+- Consulta sem `app.root` definido retorna zero linhas em toda tabela.
+- Com `app.root = A`, ler, inserir, atualizar ou apagar linha da raiz B: zero linhas / erro de `WITH CHECK`.
+- Inserir Link com `from` na raiz A e `to` na raiz B: recusado pela FK composta, mesmo escrevendo SQL direto.
+- `UPDATE`/`DELETE` em `events` com o papel do app: recusado.
+- Transação que muda `app.root` no meio: recusada pela constraint trigger no commit.
+- Transação que passa de 5 s: abortada.
+- O papel do app não tem `BYPASSRLS` nem é dono de nenhuma tabela (consulta em `pg_roles`/`pg_class`).
+- Lint encontra cada padrão proibido num arquivo de exemplo plantado no teste.
+
+**Pronto quando:** todos os testes de ataque passam contra Postgres 17 real, e o snapshot das policies (`insta`) está revisado.
+
+---
+
+## M2 — Cadeia de Events (desenho §1.4, B4)
+
+**Entrega**
+- Event com cabeçalho (raiz, sequência, tipo, ator, proveniência) e campos como compromissos (`Commitment`, já existe).
+- Encadeamento: `hash_n = H(domínio ‖ hash_{n-1} ‖ cabeçalho_n ‖ compromissos_n)`, por raiz.
+- Valor e sal gravados em `event_values`; o hash da cadeia nunca depende do valor em claro.
+- Lista de apagamento assinada (Ed25519): cada redação entra na lista **antes** de executar.
+- `verify(raiz)`: confere a estrutura sem decifrar; valor ausente sem entrada na lista → alarme (erro tipado).
+
+**Testes**
+- Propriedade: qualquer alteração em qualquer byte de cabeçalho, compromisso ou ordem é detectada.
+- Propriedade: apagar valores listados na lista assinada mantém a verificação válida.
+- Apagar valor sem entrada na lista → `verify` acusa exatamente aquele Event e campo.
+- Lista com assinatura inválida → recusada.
+- Dois Events com o mesmo valor têm compromissos diferentes (não relacionáveis).
+
+**Pronto quando:** as propriedades rodam com ≥ 10.000 casos sem falha, e a verificação de uma cadeia de 100.000 Events cabe num tempo medido e anotado no PR.
+
+---
+
+## M3 — Autorização com Cedar (desenho §7)
+
+**Entrega**
+- Dependência `cedar-policy`. Schema Cedar **gerado** a partir dos tipos e Operations declarados (snapshot com `insta`).
+- Tipos de principal: `Person`, `Agent`, `Integration`, `Contact`, `System`.
+- `authorize(principal, operation, recurso, contexto) -> Decision`, padrão negar.
+- Regras da base como `forbid`: agente fora de `agents: allow`; agente ou integração em Operation `sensitive`; qualquer coisa entre raízes; `Contact` fora do que foi ligado a ele.
+- Grupos de permissões e cargos em código; uma regra por Operation; Operation sem regra não roda.
+- Policies da raiz restritas a atributos `access`/`cedar_attr` e `context` (validador recusa o resto).
+- "Não escalar" ao dar cargo, grant ou `cedar_attr`: quem dá precisa ter tudo o que está dando.
+
+**Testes de ataque**
+- Operation sem regra → negada.
+- Agente chamando Operation sem `agents: allow` → negada, mesmo com `permit` explícito na policy da raiz.
+- Agente ou integração em `sensitive` → negada.
+- Principal da raiz A em recurso da raiz B → negado.
+- Policy da raiz usando atributo que não é `access`/`cedar_attr` → recusada pelo validador.
+- Policy da raiz com `action` irrestrita → recusada.
+- Usuário dando um cargo que ele mesmo não tem → negado.
+- Propriedade: para policies e principais gerados aleatoriamente, nenhum `forbid` da base é contornado por um `permit` da raiz.
+
+**Pronto quando:** todos os ataques passam e o schema gerado do `examples/bank` está em snapshot revisado.
+
+---
+
+## M4 — Macros e executor (desenho §3, §4)
+
+**Entrega**
+- `define_type!`: attrs, `invariants`, `actions` (deltas `Money+`/`Qty+`), `ops`, `parent`, `constraints` (`unique`).
+- `define_link!`: kinds `parent`, `member_of`, `grant`, `ref`; `requires`; `cedar_attr`.
+- `define_operation!`: `uses { nome: caminho => modos }` com `read`, `reference`, `create` e escrita por action/Operation; `check`; `apply` puro devolvendo rascunhos de Event; `sensitive`.
+- Caminhos: `self | parent | input.x | actor`, `root.T[attr == input.x]`, `input.xs[] in root.T max N`, até 3 passos.
+- **Executor em ordem fixa**, num arquivo só e lido de cima a baixo:
+  1. Abre a transação da raiz (M1).
+  2. Autoriza a Operation (M3).
+  3. Resolve os caminhos de `uses`.
+  4. Trava as leituras em ordem canônica `(root, id)` (`FOR SHARE`/`FOR KEY SHARE`).
+  5. Autoriza cada modo de cada alvo.
+  6. Roda `check`.
+  7. Roda `apply` e obtém os rascunhos.
+  8. Confere invariantes e o teto de 500 escritas.
+  9. Grava estado e Events (M2), commita.
+- `member_of` pega o advisory lock `(namespace, raiz)` como primeiro comando.
+
+**Testes de não compila (`trybuild`)** — cada um com a mensagem de erro em snapshot:
+- Atributo com id de outro Object (tem que ser Link).
+- Operation de Object comum escrevendo em outro Object.
+- Escrita em outro alvo sem nome de action/Operation.
+- Action que pode violar invariante sem `read` e sem `reveals`.
+- Operation que dá `grant` com Operation sensível sem `sensitive: true`.
+- Caminho com mais de 3 passos ou lista sem `max`.
+
+**Testes de execução**
+- Transferência do `examples/bank`: sucesso; saldo insuficiente → erro de invariante e nada gravado.
+- Propriedade: execuções concorrentes de transferências aleatórias nunca deixam saldo negativo e a soma total é preservada (sem write skew).
+- Propriedade: para qualquer conjunto de alvos, a ordem de travas é sempre a canônica (sem deadlock entre duas transferências cruzadas).
+- Alvo sem permissão de `read` → falha com o mesmo erro e o mesmo tamanho de resposta que "não existe".
+- 501 escritas → recusado.
+
+**Pronto quando:** o `examples/bank` (Account, Transfer) roda ponta a ponta nos testes, e todos os `trybuild` passam.
+
+---
+
+## M5 — API gerada (desenho §11, §12, §13)
+
+**Entrega**
+- `aprumo-axum`: rotas `/r/<raiz>/<tipo>/...` geradas das Operations com `expose: http`.
+- Autenticação plugável por trait (o app conecta o próprio OIDC); a base só recebe um principal verificado. Implementação de referência que valida JWT EdDSA por JWKS.
+- `Idempotency-Key` com escopo (raiz, ator, Operation, hash do corpo); resposta guardada só com ids e status.
+- Erros: principal ilegível → 404; falha em alvo sem `read` → conflito genérico.
+- OpenAPI gerado (snapshot).
+
+**Testes de ataque**
+- Raiz do path diferente da audience do token → 404.
+- Mesma `Idempotency-Key` com corpo diferente → recusado.
+- Respostas de "não existe" e "existe mas sem permissão" são **idênticas em status, headers e tamanho** (comparação byte a byte).
+- Token expirado, assinatura errada, `alg: none` → 401.
+
+**Pronto quando:** o `examples/bank` sobe como servidor e um teste HTTP faz a transferência de ponta a ponta.
+
+---
+
+## M6 — CLI `base` (desenho §0)
+
+**Entrega**
+- `base new <tipo|operation>`: gera o arquivo com todos os limites escritos (nada implícito).
+- `base check`: confere `triggers`, lista os `.trust`, recalcula `cedar_attr` quando policies mudam.
+- `base explain <operation>`: mostra travas, alvos, autorização e efeitos em linha.
+- `base fix`: mantém `triggers` atualizado.
+
+**Testes:** snapshots da saída de cada comando sobre o `examples/bank`; `base check` falha num exemplo plantado com `triggers` errado.
+
+**Pronto quando:** um arquivo criado pelo `base new` compila e passa no `base check` sem edição.
+
+---
+
+## M7 — Publicação 0.1
+
+**Entrega**
+- Job de publicação separado, com Trusted Publishing do crates.io (sem token guardado), conferindo o checksum do `.crate` contra o artefato atestado.
+- `cargo-vet` inicializado.
+- README com o exemplo do banco e o que está pronto e o que não está.
+- `CHANGELOG.md`.
+
+**Pronto quando:** uma tag `v0.1.0` publica os crates pelo job, e o docs.rs gera a documentação de todos.
+
+---
+
+## Revisão final do núcleo
+Antes da tag 0.1, rodar uma rodada de revisão com subagentes independentes (segurança, isolamento, DX), cada um recebendo só `docs/design.md` e o código. Cada falha encontrada vira primeiro um teste que falha e depois a correção.
