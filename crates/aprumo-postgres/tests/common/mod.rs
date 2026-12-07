@@ -9,7 +9,11 @@ use std::future::Future;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use aprumo::event::{Draft, DraftField, Origin, SigningKey};
 use aprumo::id::RootId;
+use aprumo::principal::{Actor, Principal, PrincipalKind};
 use tokio_postgres::{Client, Config, NoTls};
 
 pub type TestResult = Result<(), Box<dyn Error>>;
@@ -164,16 +168,18 @@ pub struct Seed {
     pub link: String,
 }
 
-/// Seeds one root with two objects, a link between them, an event and an
-/// event value. `base` keeps ids distinct between roots.
-pub async fn seed(client: &mut Client, root: RootId, base: u128) -> Result<Seed, Box<dyn Error>> {
+/// Seeds one root with two objects, a link between them, an Event with two
+/// fields (through the real chain append) and an erasure of one of them.
+/// `base` keeps ids distinct between roots.
+pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn Error>> {
     let seed = Seed {
         root: uuid(root.raw()),
         object: uuid(base + 1),
         other_object: uuid(base + 2),
         link: uuid(base + 3),
     };
-    let tx = aprumo_postgres::begin_root(client, root).await?;
+    let mut app = db.connect_as(Role::App).await?;
+    let tx = aprumo_postgres::begin_root(&mut app, root).await?;
     tx.execute(
         "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
         &[&seed.root],
@@ -191,23 +197,49 @@ pub async fn seed(client: &mut Client, root: RootId, base: u128) -> Result<Seed,
         &[&seed.root, &seed.link, &seed.object, &seed.other_object],
     )
     .await?;
-    tx.execute(
-        "INSERT INTO aprumo.events (root, seq, kind) VALUES ($1::text::uuid, 1, 'account.opened')",
-        &[&seed.root],
-    )
-    .await?;
-    tx.execute(
-        "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
-         VALUES ($1::text::uuid, 1, 'number', '\\x000102030405060708090a0b0c0d0e0f', 'secret')",
-        &[&seed.root],
-    )
-    .await?;
+    let person = Principal {
+        kind: PrincipalKind::Person,
+        id: base,
+    };
+    let field = |value: &[u8]| DraftField {
+        value: value.to_vec(),
+        authors: BTreeSet::from([person]),
+    };
+    let draft = Draft {
+        kind: "account.opened".into(),
+        actor: Actor {
+            principal: person,
+            on_behalf_of: None,
+        },
+        origin: Origin::Direct,
+        fields: BTreeMap::from([
+            ("number".to_string(), field(b"secret")),
+            ("holder".to_string(), field(b"Ana")),
+        ]),
+    };
+    aprumo_postgres::chain::append(&tx, root, draft).await?;
     tx.commit().await?;
+
+    let mut shredder = db.connect_as(Role::Shredder).await?;
+    aprumo_postgres::chain::erase(&mut shredder, root, 1, "holder", &seed_signer()).await?;
     Ok(seed)
 }
 
+/// Key that signs the seeded erasures.
+pub fn seed_signer() -> SigningKey {
+    SigningKey::from_bytes(&[42; 32])
+}
+
 /// Every table that holds root data.
-pub const ROOT_TABLES: [&str; 5] = ["roots", "objects", "links", "events", "event_values"];
+pub const ROOT_TABLES: [&str; 7] = [
+    "roots",
+    "objects",
+    "links",
+    "events",
+    "event_commitments",
+    "event_values",
+    "erasures",
+];
 
 /// The SQLSTATE of a database error, if it is one.
 pub fn sqlstate(error: &tokio_postgres::Error) -> Option<&str> {

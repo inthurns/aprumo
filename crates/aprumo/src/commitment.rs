@@ -67,6 +67,11 @@ impl Commitment {
         self.0.ct_eq(&candidate.0).into()
     }
 
+    /// Rebuilds a commitment read from storage.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Bytes, for storage in the chain.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0

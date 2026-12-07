@@ -4,8 +4,8 @@
 //! transaction. Isolation between roots is enforced by Postgres itself:
 //! every root table forces row-level security keyed on the transaction-local
 //! setting `app.root`, foreign keys are composite `(root, id)`, and Events are
-//! append-only. See the crate README for the roles and the required server
-//! log settings.
+//! append-only. [`chain`] stores the Event chain. See the crate README for
+//! the roles and the required server log settings.
 //!
 //! Tests in this crate run against a real Postgres 17 server, never a mock.
 //! Point them at one with `APRUMO_TEST_DATABASE_URL`, for example:
@@ -19,8 +19,11 @@
 //! Use `cargo nextest`: one test changes the server-wide roles and must run
 //! alone, which `.config/nextest.toml` arranges.
 
+use aprumo::event::ChainError;
 use aprumo::id::RootId;
 use tokio_postgres::{Client, Transaction};
+
+pub mod chain;
 
 /// Role that owns every table of the base. Cannot log in.
 pub const OWNER_ROLE: &str = "aprumo_owner";
@@ -30,7 +33,10 @@ pub const APP_ROLE: &str = "aprumo_app";
 pub const SHREDDER_ROLE: &str = "aprumo_shredder";
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("../migrations/0001_root_isolation.sql"))];
+const MIGRATIONS: [(i32, &str); 2] = [
+    (1, include_str!("../migrations/0001_root_isolation.sql")),
+    (2, include_str!("../migrations/0002_event_chain.sql")),
+];
 
 /// Advisory lock key that serializes concurrent migrators on one database.
 const MIGRATION_LOCK: i64 = 0x6170_7275_6d6f_0001;
@@ -43,6 +49,10 @@ const TRANSACTION_LIMIT_MS: i64 = 5_000;
 const ROOT_CHANGED: &str = "AP001";
 /// SQLSTATE raised on any change to an append-only table.
 const APPEND_ONLY: &str = "AP002";
+/// SQLSTATE raised when a value is erased before its erasure entry exists.
+const ERASURE_NOT_LISTED: &str = "AP003";
+/// SQLSTATE raised when a value is stored for a field already erased.
+const VALUE_ERASED: &str = "AP004";
 
 /// Errors from the storage layer.
 ///
@@ -78,6 +88,31 @@ pub enum Error {
         /// Constraint involved, when the server names one.
         constraint: Option<String>,
     },
+    /// A value was erased without an entry on the signed erasure list.
+    #[error("value erased without an erasure entry")]
+    ErasureNotListed,
+    /// A value was stored for a field already on the erasure list.
+    #[error("the field was erased; its value cannot be stored again")]
+    ValueErased,
+    /// Appending requires READ COMMITTED: under a stricter level the chain
+    /// head would be read from a snapshot older than the chain lock.
+    #[error("appending to the event chain requires READ COMMITTED")]
+    UnsupportedIsolation,
+    /// The Event chain does not verify: the alarm. Names the Event and field.
+    #[error("event chain broken: {0}")]
+    Chain(#[from] ChainError),
+    /// There is no such Event field to erase.
+    #[error("no such event field")]
+    NoSuchField,
+    /// Stored data cannot be read back as an Event (wrong type or length).
+    #[error("stored event data is malformed (event {seq})")]
+    Malformed {
+        /// Sequence of the Event.
+        seq: i64,
+    },
+    /// The operating system could not provide randomness for salts.
+    #[error("no randomness available for salts")]
+    Randomness,
     /// The client failed without a server error (connection, protocol, types).
     #[error("database client error")]
     Client(#[source] tokio_postgres::Error),
@@ -92,6 +127,8 @@ impl From<tokio_postgres::Error> for Error {
         match db.code().code() {
             ROOT_CHANGED => Self::RootChanged,
             APPEND_ONLY => Self::AppendOnly { table },
+            ERASURE_NOT_LISTED => Self::ErasureNotListed,
+            VALUE_ERASED => Self::ValueErased,
             code => Self::Database {
                 code: code.to_owned(),
                 table,
@@ -147,7 +184,7 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
 /// deferred constraint trigger refuses the commit if a written row no longer
 /// matches `app.root`.
 pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
-    let expected = root_setting(root);
+    let expected = uuid_text(root.raw());
     let tx = client.transaction().await?;
     tx.execute("SELECT set_config('app.root', $1, true)", &[&expected])
         .await?;
@@ -179,9 +216,9 @@ pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction
     Ok(tx)
 }
 
-/// Text form of a root as stored in `app.root`: a lowercase hyphenated uuid.
-fn root_setting(root: RootId) -> String {
-    let raw = root.raw();
+/// Text form of a uuid (roots in `app.root`, ids in queries): lowercase and
+/// hyphenated, as Postgres prints it.
+fn uuid_text(raw: u128) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
         raw >> 96,
@@ -192,17 +229,25 @@ fn root_setting(root: RootId) -> String {
     )
 }
 
+/// Parses the text form of a uuid back to its raw value.
+fn parse_uuid(text: &str) -> Option<u128> {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    u128::from_str_radix(&hex, 16).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn root_setting_is_a_canonical_uuid() {
-        let root = RootId::from_raw(0x0123_4567_89ab_cdef_0011_2233_4455_6677);
-        assert_eq!(root_setting(root), "01234567-89ab-cdef-0011-223344556677");
-        assert_eq!(
-            root_setting(RootId::from_raw(0xa)),
-            "00000000-0000-0000-0000-00000000000a"
-        );
+    fn uuid_text_is_canonical_and_round_trips() {
+        let raw = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+        assert_eq!(uuid_text(raw), "01234567-89ab-cdef-0011-223344556677");
+        assert_eq!(parse_uuid(&uuid_text(raw)), Some(raw));
+        assert_eq!(parse_uuid("not-a-uuid"), None);
+        assert_eq!(uuid_text(0xa), "00000000-0000-0000-0000-00000000000a");
     }
 }

@@ -2,6 +2,12 @@
 source: crates/aprumo-postgres/tests/schema.rs
 expression: rendered
 ---
+erasures.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+event_commitments.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
 event_values.root_isolation (PERMISSIVE to public for ALL)
   using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
   with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)

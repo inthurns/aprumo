@@ -17,9 +17,8 @@ const TRANSACTION_TIMEOUT: &str = "25P04";
 
 async fn seeded() -> Result<(TestDb, common::Seed, common::Seed), Box<dyn std::error::Error>> {
     let db = TestDb::fresh().await?;
-    let mut app = db.connect_as(Role::App).await?;
-    let a = seed(&mut app, ROOT_A, 0x100).await?;
-    let b = seed(&mut app, ROOT_B, 0x200).await?;
+    let a = seed(&db, ROOT_A, 0x100).await?;
+    let b = seed(&db, ROOT_B, 0x200).await?;
     Ok((db, a, b))
 }
 
@@ -111,9 +110,14 @@ fn root_a_cannot_insert_into_root_b() -> TestResult {
             "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
             "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
              VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)",
-            "INSERT INTO aprumo.events (root, seq, kind) VALUES ($1::text::uuid, 2, 'x')",
+            "INSERT INTO aprumo.events
+               (root, seq, format_version, kind, actor_kind, actor_id, origin, hash)
+             VALUES ($1::text::uuid, 2, 1, 'x', 'person', $1::text::uuid, 'direct', sha256('x'))",
+            "INSERT INTO aprumo.event_commitments
+               (root, seq, field, commitment, author_kinds, author_ids)
+             VALUES ($1::text::uuid, 1, 'other', sha256('x'), '{}', '{}')",
             "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
-             VALUES ($1::text::uuid, 1, 'other', '\\x000102030405060708090a0b0c0d0e0f', 'x')",
+             VALUES ($1::text::uuid, 1, 'holder', '\\x000102030405060708090a0b0c0d0e0f', 'x')",
         ];
         let b_root = uuid(0xbb);
         for sql in attempts {
@@ -233,6 +237,10 @@ fn events_are_append_only() -> TestResult {
             "DELETE FROM aprumo.events",
             "UPDATE aprumo.event_values SET value = 'forged'",
             "DELETE FROM aprumo.event_values",
+            "UPDATE aprumo.event_commitments SET commitment = sha256(commitment)",
+            "DELETE FROM aprumo.event_commitments",
+            "UPDATE aprumo.erasures SET field = 'number'",
+            "DELETE FROM aprumo.erasures",
         ];
 
         // The app role has no grant for any of them.
@@ -256,6 +264,12 @@ fn events_are_append_only() -> TestResult {
             "UPDATE aprumo.event_values SET value = 'forged'",
             "TRUNCATE aprumo.event_values",
             "DELETE FROM aprumo.event_values",
+            "UPDATE aprumo.event_commitments SET commitment = sha256(commitment)",
+            "DELETE FROM aprumo.event_commitments",
+            "TRUNCATE aprumo.event_commitments CASCADE",
+            "UPDATE aprumo.erasures SET field = 'number'",
+            "DELETE FROM aprumo.erasures",
+            "TRUNCATE aprumo.erasures",
         ] {
             let tx = superuser_tx(&mut admin, ROOT_A).await?;
             let error = tx
@@ -288,10 +302,23 @@ fn events_are_append_only() -> TestResult {
             .ok_or("shredder updated a value")?;
         assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE));
         drop(tx);
+        // It deletes a value only once its signed entry is on the list.
+        let error = {
+            let tx = aprumo_postgres::begin_root(&mut shredder, ROOT_A).await?;
+            tx.execute("DELETE FROM aprumo.event_values", &[])
+                .await
+                .err()
+                .ok_or("shredder deleted a value without an erasure entry")?
+        };
+        assert!(matches!(Error::from(error), Error::ErasureNotListed));
+        aprumo_postgres::chain::erase(&mut shredder, ROOT_A, 1, "number", &common::seed_signer())
+            .await?;
         let tx = aprumo_postgres::begin_root(&mut shredder, ROOT_A).await?;
-        let deleted = tx.execute("DELETE FROM aprumo.event_values", &[]).await?;
-        assert_eq!(deleted, 1);
-        tx.commit().await?;
+        let left = tx
+            .query_one("SELECT count(*) FROM aprumo.event_values", &[])
+            .await?;
+        assert_eq!(left.try_get::<_, i64>(0)?, 0);
+        tx.rollback().await?;
         db.drop().await
     })
 }

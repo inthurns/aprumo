@@ -28,3 +28,14 @@ missing_docs = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+# Crypto dependencies are optimized even in dev builds: the chain properties
+# sign and hash tens of thousands of times, which is minutes unoptimized.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

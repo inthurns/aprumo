@@ -12,8 +12,13 @@
 //! - [`commitment`]: salted commitments used by the event chain, so values can
 //!   be redacted (e.g. for data-protection requests) without breaking the
 //!   chain's integrity.
+//! - [`event`]: the per-root Event chain over those commitments, the signed
+//!   erasure list and the verifier.
+//! - [`principal`]: who acts in a root.
 //!
 //! The design document lives in the repository under `docs/`.
 
 pub mod commitment;
+pub mod event;
 pub mod id;
+pub mod principal;
