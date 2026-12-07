@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use aprumo::commitment::Commitment;
 use aprumo::event::{
     ChainError, ChainHash, Draft, DraftField, Erasure, FORMAT_VERSION, Origin, Recorded, Sealed,
-    SignedErasure, SigningKey, Verifier, VerifyingKey, field_domain, seal,
+    SignedErasure, SigningKey, Verifier, VerifyingKey, chain_hash, field_domain, seal,
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
@@ -677,4 +677,19 @@ fn signature_with_non_canonical_s_is_refused() -> Result<(), Box<dyn std::error:
 #[test]
 fn field_domain_is_unambiguous() {
     assert_ne!(field_domain("a/b", "c"), field_domain("a", "b/c"));
+}
+
+#[test]
+fn the_hash_covers_the_format_version() -> Result<(), Box<dyn std::error::Error>> {
+    // verify refuses unknown versions before hashing; this checks the hash
+    // itself also binds the version, for when a second version exists.
+    let prev = ChainHash::genesis(ROOT);
+    let sealed = seal(national_id_draft(), ROOT, 1, &prev)?;
+    let mut other = sealed.header.clone();
+    other.format_version = FORMAT_VERSION + 1;
+    assert_ne!(
+        chain_hash(&prev, &sealed.header, &sealed.fields),
+        chain_hash(&prev, &other, &sealed.fields)
+    );
+    Ok(())
 }

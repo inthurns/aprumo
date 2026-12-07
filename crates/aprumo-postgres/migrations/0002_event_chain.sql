@@ -33,6 +33,13 @@ CREATE TABLE aprumo.event_commitments (
         CHECK (author_kinds <@ ARRAY['person', 'agent', 'integration', 'contact', 'system', 'external']),
     author_ids uuid[] NOT NULL,
     CONSTRAINT authors_aligned CHECK (cardinality(author_kinds) = cardinality(author_ids)),
+    -- Listas simples: uma dimensão e sem NULL.
+    CONSTRAINT authors_flat CHECK (
+        coalesce(array_length(author_kinds, 1), 0) = cardinality(author_kinds)
+        AND coalesce(array_length(author_ids, 1), 0) = cardinality(author_ids)
+        AND array_position(author_kinds, NULL) IS NULL
+        AND array_position(author_ids, NULL) IS NULL
+    ),
     PRIMARY KEY (root, seq, field),
     UNIQUE (root, seq, field, commitment),
     FOREIGN KEY (root, seq) REFERENCES aprumo.events (root, seq)

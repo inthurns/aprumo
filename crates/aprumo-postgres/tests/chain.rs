@@ -186,17 +186,26 @@ fn value_removed_behind_the_base_is_reported_by_event_and_field() -> TestResult 
     })
 }
 
+/// How `verify` must report a tampered row.
+enum Expect {
+    HashMismatch,
+    UnsupportedFormat,
+    Malformed,
+}
+
 #[test]
 fn tampered_header_or_field_breaks_the_chain() -> TestResult {
     run(async {
         let root = uuid(ROOT_A.raw());
         let other = "'00000000-0000-0000-0000-0000000000ff'";
+        let holder = "WHERE seq = 2 AND field = 'holder'";
         let tampering = [
             (
                 "event_commitments",
                 "UPDATE aprumo.event_commitments SET commitment = sha256(commitment)
                  WHERE seq = 2 AND field = 'number'"
                     .to_string(),
+                Expect::HashMismatch,
             ),
             (
                 "event_commitments",
@@ -204,40 +213,76 @@ fn tampered_header_or_field_breaks_the_chain() -> TestResult {
                     "UPDATE aprumo.event_commitments SET author_ids = ARRAY[{other}::uuid]
                      WHERE seq = 2 AND field = 'number'"
                 ),
+                Expect::HashMismatch,
             ),
             (
                 "event_commitments",
                 "UPDATE aprumo.event_commitments SET author_kinds = ARRAY['contact']
                  WHERE seq = 2 AND field = 'number'"
                     .to_string(),
+                Expect::HashMismatch,
+            ),
+            (
+                "event_commitments",
+                format!(
+                    "UPDATE aprumo.event_commitments
+                     SET author_kinds = author_kinds[1:1], author_ids = author_ids[1:1] {holder}"
+                ),
+                Expect::HashMismatch,
+            ),
+            // Same set of authors, stored out of order or repeated: a set
+            // would hide it, so reading refuses it.
+            (
+                "event_commitments",
+                format!(
+                    "UPDATE aprumo.event_commitments
+                     SET author_kinds = ARRAY[author_kinds[2], author_kinds[1]],
+                         author_ids = ARRAY[author_ids[2], author_ids[1]] {holder}"
+                ),
+                Expect::Malformed,
+            ),
+            (
+                "event_commitments",
+                format!(
+                    "UPDATE aprumo.event_commitments
+                     SET author_kinds = author_kinds || author_kinds[2],
+                         author_ids = author_ids || author_ids[2] {holder}"
+                ),
+                Expect::Malformed,
             ),
             (
                 "events",
                 format!("UPDATE aprumo.events SET actor_id = {other} WHERE seq = 2"),
+                Expect::HashMismatch,
             ),
             (
                 "events",
                 format!("UPDATE aprumo.events SET on_behalf_id = {other} WHERE seq = 2"),
+                Expect::HashMismatch,
             ),
             (
                 "events",
                 "UPDATE aprumo.events SET on_behalf_kind = 'role' WHERE seq = 2".to_string(),
+                Expect::HashMismatch,
             ),
             (
                 "events",
                 "UPDATE aprumo.events SET on_behalf_kind = NULL, on_behalf_id = NULL WHERE seq = 2"
                     .to_string(),
+                Expect::HashMismatch,
             ),
             (
                 "events",
                 "UPDATE aprumo.events SET origin = 'direct' WHERE seq = 2".to_string(),
+                Expect::HashMismatch,
             ),
             (
                 "events",
                 "UPDATE aprumo.events SET format_version = 2 WHERE seq = 2".to_string(),
+                Expect::UnsupportedFormat,
             ),
         ];
-        for (table, sql) in tampering {
+        for (table, sql, expect) in tampering {
             let (db, mut app) = three_events().await?;
             let admin = db.connect_as(Role::Admin).await?;
             admin
@@ -250,16 +295,21 @@ fn tampered_header_or_field_breaks_the_chain() -> TestResult {
                 ))
                 .await?;
             let result = chain::verify(&mut app, ROOT_A, &[]).await;
-            assert!(
-                matches!(
+            let caught = match expect {
+                Expect::HashMismatch => matches!(
                     result,
-                    Err(Error::Chain(
-                        ChainError::HashMismatch { seq: 2 }
-                            | ChainError::UnsupportedFormat { seq: 2, .. }
-                    ))
+                    Err(Error::Chain(ChainError::HashMismatch { seq: 2 }))
                 ),
-                "{sql}: {result:?}"
-            );
+                Expect::UnsupportedFormat => matches!(
+                    result,
+                    Err(Error::Chain(ChainError::UnsupportedFormat {
+                        seq: 2,
+                        version: 2
+                    }))
+                ),
+                Expect::Malformed => matches!(result, Err(Error::Malformed { seq: 2 })),
+            };
+            assert!(caught, "{sql}: {result:?}");
             db.drop().await?;
         }
         Ok(())

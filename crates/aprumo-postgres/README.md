@@ -85,6 +85,12 @@ matters for a value that is missing; if someone removes the entry, the value
 is still missing, so `verify` raises the alarm for that Event and field
 anyway. Adding a forged entry is caught by its signature.
 
+That argument holds within what `verify` checks: it never compares a stored
+value with its commitment. Someone able to delete an entry (a superuser with
+triggers off) could also put a value back, and `verify` would pass; that is a
+value substitution, the same class as replacing any stored value, and
+outside what `verify` detects.
+
 The list fails closed: one entry with a bad signature, from an untrusted
 key or from another root makes `verify` refuse the whole list. The list is
 append-only, so that alarm stays on until someone investigates; keys
