@@ -1,0 +1,36 @@
+---
+source: examples/bank/tests/authorization.rs
+expression: authz.base_text()
+---
+@id("rule:account.open")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.open", resource);
+
+@id("rule:account.freeze")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.freeze", resource);
+
+@id("rule:account.close")
+permit(principal in Aprumo::Group::"closing", action == Aprumo::Action::"account.close", resource);
+
+@id("rule:transfer.make")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.make", resource);
+
+@id("base:cross_root")
+forbid(principal, action, resource)
+  unless { principal.root == resource.root };
+
+@id("base:contacts")
+forbid(principal is Aprumo::Contact, action, resource)
+  unless { principal in resource.linked_contacts };
+
+@id("base:callers")
+forbid(principal, action, resource)
+  when { (principal is Aprumo::Integration && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close"])
+    || (principal is Aprumo::Contact && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make"])
+    || (principal is Aprumo::System && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make"]) };
+
+@id("base:agents")
+forbid(principal is Aprumo::Agent, action in [Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make"], resource);
+
+@id("base:sensitive")
+forbid(principal, action in [Aprumo::Action::"account.close"], resource)
+  when { principal is Aprumo::Agent || principal is Aprumo::Integration || principal is Aprumo::System };

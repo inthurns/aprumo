@@ -36,6 +36,12 @@ Early development (`0.0.x`). This release ships the first building blocks:
   (Ed25519) erasure list and a verifier that never reads values.
 - `aprumo-postgres`: root isolation enforced by Postgres row-level security,
   and storage of the Event chain.
+- `aprumo::catalog` and `aprumo::authz`: what an app declares (types,
+  Operations, permission groups, roles) and authorization in
+  [Cedar](https://www.cedarpolicy.com/) generated from it: one rule per
+  Operation, base forbids that root policies cannot override, root policies
+  limited to `access`/`cedar_attr` attributes and context, and a
+  "do not escalate" check.
 
 The workspace is split into crates with one role each; `aprumo-macros`,
 `aprumo-axum` and `aprumo-cli` are placeholders for now:

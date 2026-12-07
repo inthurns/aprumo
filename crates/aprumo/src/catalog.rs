@@ -1,0 +1,361 @@
+//! What an app declares: types, Links that feed authorization, Operations,
+//! permission groups and roles.
+//!
+//! The declaration macros will generate a [`Catalog`]; until then it is
+//! written by hand. [`Catalog::check`] refuses inconsistent catalogs and
+//! warns about unused groups.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::principal::PrincipalKind;
+
+/// Names the base reserves in the authorization schema.
+pub const RESERVED_NAMES: [&str; 9] = [
+    "Root",
+    "Group",
+    "Role",
+    "Person",
+    "Agent",
+    "Integration",
+    "Contact",
+    "System",
+    "External",
+];
+
+/// Attribute names the base puts on every resource. Root policies cannot
+/// read them.
+pub const BASE_ATTRIBUTES: [&str; 2] = ["root", "linked_contacts"];
+
+/// Type of an attribute visible to authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrType {
+    /// `true` or `false`.
+    Bool,
+    /// 64-bit signed integer.
+    Long,
+    /// Text.
+    Text,
+}
+
+/// An attribute visible to authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attr {
+    /// Name.
+    pub name: &'static str,
+    /// Type.
+    pub ty: AttrType,
+}
+
+/// A type of Object and its `access` attributes (usable in root policies).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeDecl {
+    /// Type name, e.g. `Account`.
+    pub name: &'static str,
+    /// Attributes marked `access`.
+    pub access: Vec<Attr>,
+}
+
+/// How a Link to a principal shows up in authorization (`cedar_attr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CedarAttr {
+    /// `owner(name)`: the resource gets attribute `name`, one principal.
+    Owner(&'static str),
+    /// `role(name)`: the resource gets attribute `name`, a set of principals.
+    Role(&'static str),
+}
+
+impl CedarAttr {
+    /// Attribute name on the resource.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Owner(name) | Self::Role(name) => name,
+        }
+    }
+}
+
+/// A Link from an Object type to a principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkDecl {
+    /// Link name, e.g. `Holder`.
+    pub name: &'static str,
+    /// Object type it starts from.
+    pub from: &'static str,
+    /// Kind of principal it points to.
+    pub to: PrincipalKind,
+    /// Attribute it becomes in authorization, if any.
+    pub cedar_attr: Option<CedarAttr>,
+}
+
+/// An Operation, as far as authorization is concerned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationDecl {
+    /// Name, e.g. `transfer.make`.
+    pub name: &'static str,
+    /// Object type it runs on.
+    pub on: &'static str,
+    /// Principal kinds that may call it (agents are governed by `agents`).
+    pub callers: Vec<PrincipalKind>,
+    /// `agents: allow`.
+    pub agents: bool,
+    /// `sensitive: true`.
+    pub sensitive: bool,
+    /// Context the caller passes, usable in root policies.
+    pub context: Vec<Attr>,
+}
+
+/// A permission group: the rule of each Operation in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupDecl {
+    /// Name.
+    pub name: &'static str,
+    /// Operations it allows. Each Operation is in exactly one group.
+    pub operations: Vec<&'static str>,
+}
+
+/// A role (cargo): a set of permission groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleDecl {
+    /// Name.
+    pub name: &'static str,
+    /// Groups it includes.
+    pub groups: Vec<&'static str>,
+}
+
+/// Everything an app declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Catalog {
+    /// Object types.
+    pub types: Vec<TypeDecl>,
+    /// Links to principals.
+    pub links: Vec<LinkDecl>,
+    /// Operations.
+    pub operations: Vec<OperationDecl>,
+    /// Permission groups.
+    pub groups: Vec<GroupDecl>,
+    /// Roles.
+    pub roles: Vec<RoleDecl>,
+}
+
+/// A catalog that cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogError {
+    /// Two declarations share a name.
+    #[error("`{name}` is declared twice")]
+    Duplicate {
+        /// The name.
+        name: String,
+    },
+    /// A name the base reserves.
+    #[error("`{name}` is reserved by the base")]
+    Reserved {
+        /// The name.
+        name: String,
+    },
+    /// A reference to an undeclared type.
+    #[error("unknown type `{name}`")]
+    UnknownType {
+        /// The name.
+        name: String,
+    },
+    /// A reference to an undeclared Operation.
+    #[error("unknown operation `{name}`")]
+    UnknownOperation {
+        /// The name.
+        name: String,
+    },
+    /// A reference to an undeclared group.
+    #[error("unknown group `{name}`")]
+    UnknownGroup {
+        /// The name.
+        name: String,
+    },
+    /// An Operation in no group: it would never run.
+    #[error("operation `{operation}` has no rule (it is in no group)")]
+    NoRule {
+        /// The Operation.
+        operation: String,
+    },
+    /// An Operation in more than one group.
+    #[error("operation `{operation}` is in more than one group")]
+    SeveralRules {
+        /// The Operation.
+        operation: String,
+    },
+    /// A caller kind that cannot call Operations (agents use `agents`).
+    #[error("operation `{operation}` lists `{kind}` as caller")]
+    InvalidCaller {
+        /// The Operation.
+        operation: String,
+        /// The kind.
+        kind: &'static str,
+    },
+    /// Cedar refuses the generated schema or base policies (e.g. a name that
+    /// is not a valid Cedar identifier).
+    #[error("generated authorization schema refused: {message}")]
+    Schema {
+        /// Cedar's message.
+        message: String,
+    },
+    /// Two attributes with the same name on one type, or a base attribute.
+    #[error("type `{type_name}` has attribute `{attr}` twice or reserved")]
+    AttributeClash {
+        /// The type.
+        type_name: String,
+        /// The attribute.
+        attr: String,
+    },
+}
+
+/// A catalog that works but probably is not what was meant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogWarning {
+    /// A group no role includes: its Operations can only be reached through
+    /// grants or root policies.
+    GroupInNoRole {
+        /// The group.
+        group: String,
+    },
+}
+
+impl Catalog {
+    /// Checks the catalog. Returns warnings when it is usable.
+    pub fn check(&self) -> Result<Vec<CatalogWarning>, CatalogError> {
+        // 1. Names: unique within their kind, none reserved.
+        let mut names = BTreeSet::new();
+        for name in self.types.iter().map(|t| t.name) {
+            if RESERVED_NAMES.contains(&name) {
+                return Err(CatalogError::Reserved { name: name.into() });
+            }
+            if !names.insert(name) {
+                return Err(CatalogError::Duplicate { name: name.into() });
+            }
+        }
+        unique(self.operations.iter().map(|o| o.name))?;
+        unique(self.groups.iter().map(|g| g.name))?;
+        unique(self.roles.iter().map(|r| r.name))?;
+        unique(self.links.iter().map(|l| l.name))?;
+
+        // 2. Attributes of each type: access ones plus cedar_attr ones,
+        //    unique and never a base attribute.
+        let mut attrs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for decl in &self.types {
+            attrs.insert(decl.name, BTreeSet::new());
+        }
+        let cedar_attrs = self
+            .links
+            .iter()
+            .filter_map(|l| l.cedar_attr.map(|a| (l.from, a.name())));
+        let access = self
+            .types
+            .iter()
+            .flat_map(|t| t.access.iter().map(move |a| (t.name, a.name)));
+        for (type_name, attr) in access.chain(cedar_attrs) {
+            let Some(set) = attrs.get_mut(type_name) else {
+                return Err(CatalogError::UnknownType {
+                    name: type_name.into(),
+                });
+            };
+            if BASE_ATTRIBUTES.contains(&attr) || !set.insert(attr) {
+                return Err(CatalogError::AttributeClash {
+                    type_name: type_name.into(),
+                    attr: attr.into(),
+                });
+            }
+        }
+
+        // 3. Operations: known type, valid callers.
+        for decl in &self.operations {
+            if !names.contains(decl.on) {
+                return Err(CatalogError::UnknownType {
+                    name: decl.on.into(),
+                });
+            }
+            if let Some(kind) = decl
+                .callers
+                .iter()
+                .find(|k| matches!(k, PrincipalKind::Agent | PrincipalKind::External))
+            {
+                return Err(CatalogError::InvalidCaller {
+                    operation: decl.name.into(),
+                    kind: kind.as_str(),
+                });
+            }
+        }
+
+        // 4. One rule per Operation: exactly one group.
+        let mut rule_of: BTreeMap<&str, usize> = BTreeMap::new();
+        for group in &self.groups {
+            for operation in &group.operations {
+                if !self.operations.iter().any(|o| o.name == *operation) {
+                    return Err(CatalogError::UnknownOperation {
+                        name: (*operation).into(),
+                    });
+                }
+                *rule_of.entry(operation).or_default() += 1;
+            }
+        }
+        for decl in &self.operations {
+            match rule_of.get(decl.name) {
+                None => {
+                    return Err(CatalogError::NoRule {
+                        operation: decl.name.into(),
+                    });
+                }
+                Some(1) => {}
+                Some(_) => {
+                    return Err(CatalogError::SeveralRules {
+                        operation: decl.name.into(),
+                    });
+                }
+            }
+        }
+
+        // 5. Roles reference known groups; unused groups are a warning.
+        let mut used = BTreeSet::new();
+        for role in &self.roles {
+            for group in &role.groups {
+                if !self.groups.iter().any(|g| g.name == *group) {
+                    return Err(CatalogError::UnknownGroup {
+                        name: (*group).into(),
+                    });
+                }
+                used.insert(*group);
+            }
+        }
+        Ok(self
+            .groups
+            .iter()
+            .filter(|g| !used.contains(g.name))
+            .map(|g| CatalogWarning::GroupInNoRole {
+                group: g.name.into(),
+            })
+            .collect())
+    }
+
+    /// The group (rule) of an Operation.
+    pub fn group_of(&self, operation: &str) -> Option<&'static str> {
+        self.groups
+            .iter()
+            .find(|g| g.operations.contains(&operation))
+            .map(|g| g.name)
+    }
+
+    /// Groups a role includes; empty for an unknown role.
+    pub fn groups_of_role(&self, role: &str) -> Vec<&'static str> {
+        self.roles
+            .iter()
+            .find(|r| r.name == role)
+            .map(|r| r.groups.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), CatalogError> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(CatalogError::Duplicate { name: name.into() });
+        }
+    }
+    Ok(())
+}

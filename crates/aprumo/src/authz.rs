@@ -1,0 +1,826 @@
+//! Authorization (design §7): one place, Cedar, deny by default.
+//!
+//! From a [`Catalog`] the base generates, in order:
+//!
+//! 1. The Cedar schema: principals, resources with their `access` and
+//!    `cedar_attr` attributes, one action per Operation.
+//! 2. One `permit` per Operation: its permission group (the only rule).
+//! 3. The base `forbid`s, which no root policy can override: across roots,
+//!    Contacts outside what is linked to them, callers outside `callers`,
+//!    agents outside `agents: allow`, and agents, integrations and the system
+//!    on `sensitive` Operations.
+//!
+//! Each root adds its own policies, checked by [`Authorizer::root_policies`]:
+//! every policy names its actions, and conditions read only `access` and
+//! `cedar_attr` attributes of the resource and the `context`.
+//!
+//! [`Authorizer::authorize`] answers a request and explains it: which group
+//! permit, root policy or base forbid decided.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+use cedar_policy::{
+    ActionConstraint, Context, Entities, EntityId, EntityTypeName, EntityUid, PolicyId, PolicySet,
+    Schema, ValidationMode, Validator,
+};
+use serde_json::{Value as Json, json};
+
+use crate::catalog::{AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr};
+use crate::id::RootId;
+use crate::principal::{Principal, PrincipalKind};
+
+/// Cedar namespace of everything the base generates.
+const NAMESPACE: &str = "Aprumo";
+
+/// Principal kinds that exist in Cedar. `External` only authors content; it
+/// never calls an Operation, so requests from it are denied.
+const CALLER_KINDS: [PrincipalKind; 5] = [
+    PrincipalKind::Person,
+    PrincipalKind::Agent,
+    PrincipalKind::Integration,
+    PrincipalKind::Contact,
+    PrincipalKind::System,
+];
+
+/// Kinds forbidden on `sensitive` Operations (design §4: agents,
+/// integrations and `system` handlers).
+const NEVER_SENSITIVE: [PrincipalKind; 3] = [
+    PrincipalKind::Agent,
+    PrincipalKind::Integration,
+    PrincipalKind::System,
+];
+
+/// A value of an attribute or of the context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// Boolean.
+    Bool(bool),
+    /// Integer.
+    Long(i64),
+    /// Text.
+    Text(String),
+    /// A principal of the resource's root (`cedar_attr: owner`).
+    Principal(Principal),
+    /// Principals of the resource's root (`cedar_attr: role`).
+    Principals(BTreeSet<Principal>),
+}
+
+/// Who calls: a principal of a root, with the roles it holds there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The principal.
+    pub principal: Principal,
+    /// Its root.
+    pub root: RootId,
+    /// Roles it holds in that root. This is a trust boundary: it must come
+    /// from the caller's structural `member_of` Links, never from request
+    /// data.
+    pub roles: Vec<String>,
+}
+
+/// What the Operation runs on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// Object type.
+    pub type_name: String,
+    /// Object id inside its root.
+    pub id: u128,
+    /// Its root.
+    pub root: RootId,
+    /// Its `access` and `cedar_attr` attributes.
+    pub attrs: BTreeMap<String, Value>,
+    /// Contacts linked to it.
+    pub contacts: BTreeSet<u128>,
+}
+
+/// An authorization request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Who calls.
+    pub caller: Caller,
+    /// Operation name.
+    pub operation: String,
+    /// What it runs on.
+    pub target: Target,
+    /// Context declared by the Operation.
+    pub context: BTreeMap<String, Value>,
+}
+
+/// What decided a request.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Grounds {
+    /// The permit of the Operation's permission group (through a role).
+    Group(String),
+    /// A root policy, by its position in the root's policy text.
+    RootPolicy(usize),
+    /// A base forbid, by id (`base:cross_root`, `base:sensitive`, ...).
+    Base(String),
+}
+
+/// The answer to a request, with what decided it. A denial without grounds
+/// is the default deny: nothing permitted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Allowed by the listed permits.
+    Allow(Vec<Grounds>),
+    /// Denied by the listed forbids, or by default when empty.
+    Deny(Vec<Grounds>),
+}
+
+/// What someone gives, for the "do not escalate" check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gift<'a> {
+    /// A role.
+    Role(&'a str),
+    /// A grant of a permission group.
+    Grant(&'a str),
+    /// A `cedar_attr` pointing at someone else, by attribute name.
+    CedarAttr(&'a str),
+}
+
+/// Giving would escalate: the giver lacks these groups.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the giver lacks groups {missing:?}")]
+pub struct Escalation {
+    /// Groups (or unknown roles/groups) the giver does not hold.
+    pub missing: Vec<String>,
+}
+
+/// A root policy text that cannot be installed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyError {
+    /// Not Cedar.
+    #[error("policy text does not parse: {message}")]
+    Parse {
+        /// Parser message.
+        message: String,
+    },
+    /// Templates are not allowed in root policies.
+    #[error("root policies cannot be templates")]
+    Template,
+    /// The policy applies to every action.
+    #[error("policy {policy} does not name its actions")]
+    UnrestrictedAction {
+        /// Position in the text.
+        policy: usize,
+    },
+    /// The policy reads an attribute outside `access`, `cedar_attr` and
+    /// `context`.
+    #[error("policy {policy} reads attribute `{attr}`")]
+    ForbiddenAttribute {
+        /// Position in the text.
+        policy: usize,
+        /// The attribute.
+        attr: String,
+    },
+    /// The policy names a role or permission group. Roles and groups are
+    /// declared in code (one rule per Operation); root policies cannot
+    /// extend them.
+    #[error("policy {policy} names `{entity_type}` entities")]
+    ForbiddenEntity {
+        /// Position in the text.
+        policy: usize,
+        /// The entity type.
+        entity_type: String,
+    },
+    /// The Cedar validator refuses it against the schema.
+    #[error("policies do not validate: {messages:?}")]
+    Invalid {
+        /// Validator messages.
+        messages: Vec<String>,
+    },
+}
+
+/// The policies of one root, checked, merged with the base ones.
+#[derive(Clone, Debug)]
+pub struct RootPolicies {
+    root: RootId,
+    set: PolicySet,
+    /// For each root policy, permit or forbid: the Operations it names and
+    /// the resource attributes it reads. Changing one of those attributes can
+    /// unlock those Operations (a permit that starts to hold, or a forbid
+    /// that stops holding).
+    unlocks: Vec<(BTreeSet<String>, BTreeSet<String>)>,
+}
+
+/// The authorizer of an app: schema and base policies built from its catalog.
+#[derive(Clone, Debug)]
+pub struct Authorizer {
+    catalog: Catalog,
+    warnings: Vec<CatalogWarning>,
+    schema: Schema,
+    schema_text: String,
+    base_text: String,
+    base: PolicySet,
+}
+
+impl Authorizer {
+    /// Checks the catalog and builds the schema and base policies.
+    pub fn new(catalog: Catalog) -> Result<Self, CatalogError> {
+        let warnings = catalog.check()?;
+        let schema_text = schema_text(&catalog);
+        let (schema, _) =
+            Schema::from_cedarschema_str(&schema_text).map_err(|e| CatalogError::Schema {
+                message: e.to_string(),
+            })?;
+        let base_text = base_text(&catalog);
+        let base = named_policies(&base_text).ok_or_else(|| CatalogError::Schema {
+            message: "base policies do not parse".into(),
+        })?;
+        let validation = Validator::new(schema.clone()).validate(&base, ValidationMode::Strict);
+        if !validation.validation_passed() {
+            return Err(CatalogError::Schema {
+                message: validation
+                    .validation_errors()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            });
+        }
+        Ok(Self {
+            catalog,
+            warnings,
+            schema,
+            schema_text,
+            base_text,
+            base,
+        })
+    }
+
+    /// Warnings from the catalog check.
+    pub fn warnings(&self) -> &[CatalogWarning] {
+        &self.warnings
+    }
+
+    /// The generated Cedar schema.
+    pub fn schema_text(&self) -> &str {
+        &self.schema_text
+    }
+
+    /// The generated base policies: one permit per Operation, then the base
+    /// forbids.
+    pub fn base_text(&self) -> &str {
+        &self.base_text
+    }
+
+    /// Checks a root's policy text and merges it with the base policies.
+    pub fn root_policies(&self, root: RootId, text: &str) -> Result<RootPolicies, PolicyError> {
+        let parsed = PolicySet::from_str(text).map_err(|e| PolicyError::Parse {
+            message: e.to_string(),
+        })?;
+        if parsed.templates().next().is_some() {
+            return Err(PolicyError::Template);
+        }
+
+        // Policies in text order (the parser names them policy0, policy1...).
+        let mut ordered: Vec<_> = parsed.policies().collect();
+        ordered.sort_by_key(|p| {
+            AsRef::<str>::as_ref(p.id())
+                .trim_start_matches("policy")
+                .parse::<usize>()
+                .unwrap_or(usize::MAX)
+        });
+
+        let allowed = self.root_readable_attrs();
+        let mut set = self.base.clone();
+        let mut unlocks = Vec::new();
+        for (index, policy) in ordered.into_iter().enumerate() {
+            // 1. Every policy names its actions.
+            let actions: BTreeSet<String> = match policy.action_constraint() {
+                ActionConstraint::Any => {
+                    return Err(PolicyError::UnrestrictedAction { policy: index });
+                }
+                ActionConstraint::Eq(uid) => BTreeSet::from([uid.id().unescaped().to_owned()]),
+                ActionConstraint::In(uids) => {
+                    uids.iter().map(|u| u.id().unescaped().to_owned()).collect()
+                }
+            };
+
+            // 2. Conditions read only access/cedar_attr attributes and context.
+            let json = policy.to_json().map_err(|e| PolicyError::Parse {
+                message: e.to_string(),
+            })?;
+            let mut read = BTreeSet::new();
+            if let Some(attr) = forbidden_attr(&json, &allowed, &mut read) {
+                return Err(PolicyError::ForbiddenAttribute {
+                    policy: index,
+                    attr,
+                });
+            }
+            // 3. Roles and groups belong to the code, not to root policies.
+            if let Some(entity_type) = names_role_or_group(&json) {
+                return Err(PolicyError::ForbiddenEntity {
+                    policy: index,
+                    entity_type,
+                });
+            }
+            unlocks.push((actions, read));
+
+            let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
+            set.add(renamed).map_err(|e| PolicyError::Parse {
+                message: e.to_string(),
+            })?;
+        }
+
+        // 4. The Cedar validator, against the schema.
+        let validation = Validator::new(self.schema.clone()).validate(&set, ValidationMode::Strict);
+        if !validation.validation_passed() {
+            return Err(PolicyError::Invalid {
+                messages: validation
+                    .validation_errors()
+                    .map(|e| e.to_string())
+                    .collect(),
+            });
+        }
+        Ok(RootPolicies { root, set, unlocks })
+    }
+
+    /// Decides a request against the base and the target root's policies.
+    /// Anything malformed (unknown Operation, wrong resource type, missing
+    /// context, undeclared attribute, policies of another root) is denied,
+    /// and so is any request where a policy fails to evaluate.
+    pub fn authorize(&self, request: &Request, policies: &RootPolicies) -> Decision {
+        if policies.root != request.target.root {
+            return Decision::Deny(vec![]);
+        }
+        let Some((cedar_request, entities)) = self.cedar_inputs(request) else {
+            return Decision::Deny(vec![]);
+        };
+        let response =
+            cedar_policy::Authorizer::new().is_authorized(&cedar_request, &policies.set, &entities);
+        // Cedar skips a policy whose evaluation errors (e.g. overflow); a
+        // skipped forbid would let the request through. Fail closed.
+        if response.diagnostics().errors().next().is_some() {
+            return Decision::Deny(vec![]);
+        }
+        let mut grounds: Vec<Grounds> = response
+            .diagnostics()
+            .reason()
+            .filter_map(|id| self.grounds(AsRef::<str>::as_ref(id)))
+            .collect();
+        grounds.sort();
+        match response.decision() {
+            cedar_policy::Decision::Allow => Decision::Allow(grounds),
+            cedar_policy::Decision::Deny => Decision::Deny(grounds),
+        }
+    }
+
+    /// "Do not escalate": whoever gives a role, a grant or a `cedar_attr`
+    /// must hold every permission group it unlocks. An unknown role or group
+    /// cannot be checked and counts as missing.
+    pub fn may_give(
+        &self,
+        giver_roles: &[String],
+        gift: &Gift<'_>,
+        policies: &RootPolicies,
+    ) -> Result<(), Escalation> {
+        let held: BTreeSet<&str> = giver_roles
+            .iter()
+            .flat_map(|r| self.catalog.groups_of_role(r))
+            .collect();
+        let needed: BTreeSet<String> = match *gift {
+            Gift::Role(role) if self.catalog.roles.iter().any(|r| r.name == role) => self
+                .catalog
+                .groups_of_role(role)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            Gift::Grant(group) if self.catalog.groups.iter().any(|g| g.name == group) => {
+                BTreeSet::from([group.to_owned()])
+            }
+            Gift::CedarAttr(attr) if self.cedar_attr_names().contains(attr) => policies
+                .unlocks
+                .iter()
+                .filter(|(_, read)| read.contains(attr))
+                .flat_map(|(actions, _)| actions.iter())
+                .filter_map(|op| self.catalog.group_of(op))
+                .map(String::from)
+                .collect(),
+            Gift::Role(name) | Gift::Grant(name) | Gift::CedarAttr(name) => {
+                return Err(Escalation {
+                    missing: vec![name.to_owned()],
+                });
+            }
+        };
+        let missing: Vec<String> = needed
+            .into_iter()
+            .filter(|g| !held.contains(g.as_str()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Escalation { missing })
+    }
+
+    /// Names of every `cedar_attr`.
+    fn cedar_attr_names(&self) -> BTreeSet<&'static str> {
+        self.catalog
+            .links
+            .iter()
+            .filter_map(|l| l.cedar_attr.map(CedarAttr::name))
+            .collect()
+    }
+
+    /// Attributes a target of `type_name` may carry: its `access` ones and
+    /// the `cedar_attr`s of Links from it. The base attributes are set by the
+    /// base alone.
+    fn declared_attrs(&self, type_name: &str) -> BTreeSet<&'static str> {
+        let access = self
+            .catalog
+            .types
+            .iter()
+            .filter(|t| t.name == type_name)
+            .flat_map(|t| t.access.iter().map(|a| a.name));
+        let cedar = self
+            .catalog
+            .links
+            .iter()
+            .filter(|l| l.from == type_name)
+            .filter_map(|l| l.cedar_attr.map(CedarAttr::name));
+        access.chain(cedar).collect()
+    }
+
+    /// Attributes root policies may read on a resource.
+    fn root_readable_attrs(&self) -> BTreeSet<&'static str> {
+        let access = self
+            .catalog
+            .types
+            .iter()
+            .flat_map(|t| t.access.iter().map(|a| a.name));
+        let cedar = self
+            .catalog
+            .links
+            .iter()
+            .filter_map(|l| l.cedar_attr.map(CedarAttr::name));
+        access.chain(cedar).collect()
+    }
+
+    fn grounds(&self, id: &str) -> Option<Grounds> {
+        if let Some(operation) = id.strip_prefix("rule:") {
+            return self
+                .catalog
+                .group_of(operation)
+                .map(|g| Grounds::Group(g.to_owned()));
+        }
+        if let Some(index) = id.strip_prefix("root:") {
+            return index.parse().ok().map(Grounds::RootPolicy);
+        }
+        Some(Grounds::Base(id.to_owned()))
+    }
+
+    /// The Cedar request and entities for a request, if it is well formed.
+    fn cedar_inputs(&self, request: &Request) -> Option<(cedar_policy::Request, Entities)> {
+        let operation = self
+            .catalog
+            .operations
+            .iter()
+            .find(|o| o.name == request.operation)?;
+        let caller = &request.caller;
+        let target = &request.target;
+        let principal_kind = cedar_kind(caller.principal.kind)?;
+
+        let action = uid("Action", operation.name)?;
+        let principal = uid(principal_kind, &entity_id(caller.root, caller.principal.id))?;
+        let resource = uid(&target.type_name, &entity_id(target.root, target.id))?;
+
+        // Entities: the root(s), every group, the caller's roles, the caller
+        // and the target.
+        let roots = BTreeSet::from([root_id(caller.root), root_id(target.root)]);
+        let mut entities: Vec<Json> = roots
+            .iter()
+            .map(|r| entity("Root", r, json!({}), &[]))
+            .collect();
+        for group in &self.catalog.groups {
+            entities.push(entity("Group", group.name, json!({}), &[]));
+        }
+        let mut role_refs = Vec::new();
+        let roles: BTreeSet<&String> = caller.roles.iter().collect();
+        for role in roles {
+            let id = format!("{}/{role}", root_id(caller.root));
+            let groups: Vec<Json> = self
+                .catalog
+                .groups_of_role(role)
+                .into_iter()
+                .map(|g| entity_ref("Group", g))
+                .collect();
+            entities.push(entity("Role", &id, json!({}), &groups));
+            role_refs.push(entity_ref("Role", &id));
+        }
+        entities.push(entity(
+            principal_kind,
+            &entity_id(caller.root, caller.principal.id),
+            json!({ "root": entity_ref("Root", &root_id(caller.root)) }),
+            &role_refs,
+        ));
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("root".into(), entity_ref("Root", &root_id(target.root)));
+        attrs.insert(
+            "linked_contacts".into(),
+            Json::Array(
+                target
+                    .contacts
+                    .iter()
+                    .map(|c| entity_ref("Contact", &entity_id(target.root, *c)))
+                    .collect(),
+            ),
+        );
+        let declared = self.declared_attrs(&target.type_name);
+        for (name, value) in &target.attrs {
+            if !declared.contains(name.as_str()) {
+                return None;
+            }
+            attrs.insert(name.clone(), value_json(value, target.root)?);
+        }
+        entities.push(entity(
+            &target.type_name,
+            &entity_id(target.root, target.id),
+            Json::Object(attrs),
+            &[],
+        ));
+        let entities = Entities::from_json_value(Json::Array(entities), Some(&self.schema)).ok()?;
+
+        let mut context = serde_json::Map::new();
+        for (name, value) in &request.context {
+            context.insert(name.clone(), value_json(value, target.root)?);
+        }
+        let context =
+            Context::from_json_value(Json::Object(context), Some((&self.schema, &action))).ok()?;
+        let cedar_request =
+            cedar_policy::Request::new(principal, action, resource, context, Some(&self.schema))
+                .ok()?;
+        Some((cedar_request, entities))
+    }
+}
+
+/// The Cedar schema for a catalog.
+fn schema_text(catalog: &Catalog) -> String {
+    let mut out = format!("namespace {NAMESPACE} {{\n");
+    out.push_str("  entity Root;\n  entity Group;\n  entity Role in [Group];\n");
+    for kind in CALLER_KINDS.iter().filter_map(|k| cedar_kind(*k)) {
+        out.push_str(&format!("  entity {kind} in [Role] {{ root: Root }};\n"));
+    }
+    for decl in &catalog.types {
+        let mut attrs = vec![
+            "root: Root".to_string(),
+            "linked_contacts: Set<Contact>".to_string(),
+        ];
+        attrs.extend(
+            decl.access
+                .iter()
+                .map(|a| format!("{}: {}", a.name, attr_type(a.ty))),
+        );
+        for link in catalog.links.iter().filter(|l| l.from == decl.name) {
+            let (Some(cedar_attr), Some(kind)) = (link.cedar_attr, cedar_kind(link.to)) else {
+                continue;
+            };
+            attrs.push(match cedar_attr {
+                CedarAttr::Owner(name) => format!("{name}?: {kind}"),
+                CedarAttr::Role(name) => format!("{name}?: Set<{kind}>"),
+            });
+        }
+        out.push_str(&format!(
+            "  entity {} {{ {} }};\n",
+            decl.name,
+            attrs.join(", ")
+        ));
+    }
+    let principals: Vec<&str> = CALLER_KINDS.iter().filter_map(|k| cedar_kind(*k)).collect();
+    for decl in &catalog.operations {
+        let context: Vec<String> = decl
+            .context
+            .iter()
+            .map(|a| format!("{}: {}", a.name, attr_type(a.ty)))
+            .collect();
+        let context = if context.is_empty() {
+            "{}".to_string()
+        } else {
+            format!("{{ {} }}", context.join(", "))
+        };
+        out.push_str(&format!(
+            "  action \"{}\" appliesTo {{ principal: [{}], resource: [{}], context: {context} }};\n",
+            decl.name,
+            principals.join(", "),
+            decl.on,
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// The base policies for a catalog, each with an `@id`.
+fn base_text(catalog: &Catalog) -> String {
+    let action = |name: &str| format!("{NAMESPACE}::Action::\"{name}\"");
+    let actions = |names: Vec<&str>| names.into_iter().map(action).collect::<Vec<_>>().join(", ");
+    let mut out = String::new();
+
+    // One rule per Operation: its permission group.
+    for decl in &catalog.operations {
+        let Some(group) = catalog.group_of(decl.name) else {
+            continue;
+        };
+        out.push_str(&format!(
+            "@id(\"rule:{}\")\npermit(principal in {NAMESPACE}::Group::\"{group}\", action == {}, resource);\n\n",
+            decl.name,
+            action(decl.name)
+        ));
+    }
+
+    // Nothing crosses roots.
+    out.push_str(
+        "@id(\"base:cross_root\")\nforbid(principal, action, resource)\n  unless { principal.root == resource.root };\n\n",
+    );
+
+    // A Contact only reaches what is linked to it.
+    out.push_str(&format!(
+        "@id(\"base:contacts\")\nforbid(principal is {NAMESPACE}::Contact, action, resource)\n  unless {{ principal in resource.linked_contacts }};\n\n"
+    ));
+
+    // Callers outside `callers` (agents are handled by `agents`).
+    let mut callers = Vec::new();
+    for kind in CALLER_KINDS.iter().filter(|k| **k != PrincipalKind::Agent) {
+        let excluded: Vec<&str> = catalog
+            .operations
+            .iter()
+            .filter(|o| !o.callers.contains(kind))
+            .map(|o| o.name)
+            .collect();
+        let (Some(name), false) = (cedar_kind(*kind), excluded.is_empty()) else {
+            continue;
+        };
+        callers.push(format!(
+            "(principal is {NAMESPACE}::{name} && action in [{}])",
+            actions(excluded)
+        ));
+    }
+    if !callers.is_empty() {
+        out.push_str(&format!(
+            "@id(\"base:callers\")\nforbid(principal, action, resource)\n  when {{ {} }};\n\n",
+            callers.join("\n    || ")
+        ));
+    }
+
+    // Agents only on `agents: allow`.
+    let not_for_agents: Vec<&str> = catalog
+        .operations
+        .iter()
+        .filter(|o| !o.agents)
+        .map(|o| o.name)
+        .collect();
+    if !not_for_agents.is_empty() {
+        out.push_str(&format!(
+            "@id(\"base:agents\")\nforbid(principal is {NAMESPACE}::Agent, action in [{}], resource);\n\n",
+            actions(not_for_agents)
+        ));
+    }
+
+    // Never sensitive: agents, integrations, the system.
+    let sensitive: Vec<&str> = catalog
+        .operations
+        .iter()
+        .filter(|o| o.sensitive)
+        .map(|o| o.name)
+        .collect();
+    if !sensitive.is_empty() {
+        let kinds: Vec<String> = NEVER_SENSITIVE
+            .iter()
+            .filter_map(|k| cedar_kind(*k))
+            .map(|k| format!("principal is {NAMESPACE}::{k}"))
+            .collect();
+        out.push_str(&format!(
+            "@id(\"base:sensitive\")\nforbid(principal, action in [{}], resource)\n  when {{ {} }};\n",
+            actions(sensitive),
+            kinds.join(" || ")
+        ));
+    }
+    out
+}
+
+/// Parses policies and renames each to its `@id` annotation.
+fn named_policies(text: &str) -> Option<PolicySet> {
+    let parsed = PolicySet::from_str(text).ok()?;
+    let renamed: Option<Vec<_>> = parsed
+        .policies()
+        .map(|p| p.annotation("id").map(|id| p.new_id(PolicyId::new(id))))
+        .collect();
+    PolicySet::from_policies(renamed?).ok()
+}
+
+/// The first attribute a policy reads that root policies may not, while
+/// collecting into `read` the resource attributes it does read. Allowed:
+/// `context.*`, and `access`/`cedar_attr` attributes read directly on
+/// `resource`.
+fn forbidden_attr(
+    json: &Json,
+    allowed: &BTreeSet<&str>,
+    read: &mut BTreeSet<String>,
+) -> Option<String> {
+    match json {
+        Json::Object(map) => {
+            for key in [".", "has"] {
+                let Some(Json::Object(access)) = map.get(key) else {
+                    continue;
+                };
+                let attr = access
+                    .get("attr")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default();
+                let var = access
+                    .get("left")
+                    .and_then(|l| l.get("Var"))
+                    .and_then(Json::as_str);
+                match var {
+                    Some("context") => {}
+                    Some("resource") if allowed.contains(attr) => {
+                        read.insert(attr.to_owned());
+                    }
+                    _ => return Some(attr.to_owned()),
+                }
+            }
+            map.values()
+                .find_map(|value| forbidden_attr(value, allowed, read))
+        }
+        Json::Array(items) => items
+            .iter()
+            .find_map(|value| forbidden_attr(value, allowed, read)),
+        _ => None,
+    }
+}
+
+/// The first role or group entity type a policy mentions, anywhere: scope
+/// constraints, literals or type tests.
+fn names_role_or_group(json: &Json) -> Option<String> {
+    let reserved = [format!("{NAMESPACE}::Role"), format!("{NAMESPACE}::Group")];
+    match json {
+        Json::String(text) if reserved.contains(text) => Some(text.clone()),
+        Json::Object(map) => map.values().find_map(names_role_or_group),
+        Json::Array(items) => items.iter().find_map(names_role_or_group),
+        _ => None,
+    }
+}
+
+const fn cedar_kind(kind: PrincipalKind) -> Option<&'static str> {
+    match kind {
+        PrincipalKind::Person => Some("Person"),
+        PrincipalKind::Agent => Some("Agent"),
+        PrincipalKind::Integration => Some("Integration"),
+        PrincipalKind::Contact => Some("Contact"),
+        PrincipalKind::System => Some("System"),
+        PrincipalKind::External => None,
+    }
+}
+
+const fn attr_type(ty: AttrType) -> &'static str {
+    match ty {
+        AttrType::Bool => "Bool",
+        AttrType::Long => "Long",
+        AttrType::Text => "String",
+    }
+}
+
+fn root_id(root: RootId) -> String {
+    format!("{:032x}", root.raw())
+}
+
+/// Entity ids carry the root, so equal ids in two roots never meet.
+fn entity_id(root: RootId, id: u128) -> String {
+    format!("{:032x}/{id:032x}", root.raw())
+}
+
+fn uid(type_name: &str, id: &str) -> Option<EntityUid> {
+    let type_name = EntityTypeName::from_str(&format!("{NAMESPACE}::{type_name}")).ok()?;
+    Some(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(id),
+    ))
+}
+
+fn entity_ref(type_name: &str, id: &str) -> Json {
+    json!({ "__entity": { "type": format!("{NAMESPACE}::{type_name}"), "id": id } })
+}
+
+fn entity(type_name: &str, id: &str, attrs: Json, parents: &[Json]) -> Json {
+    let parents: Vec<Json> = parents
+        .iter()
+        .filter_map(|p| p.get("__entity").cloned())
+        .collect();
+    json!({
+        "uid": { "type": format!("{NAMESPACE}::{type_name}"), "id": id },
+        "attrs": attrs,
+        "parents": parents,
+    })
+}
+
+fn value_json(value: &Value, root: RootId) -> Option<Json> {
+    Some(match value {
+        Value::Bool(b) => json!(b),
+        Value::Long(n) => json!(n),
+        Value::Text(t) => json!(t),
+        Value::Principal(p) => entity_ref(cedar_kind(p.kind)?, &entity_id(root, p.id)),
+        Value::Principals(set) => Json::Array(
+            set.iter()
+                .map(|p| Some(entity_ref(cedar_kind(p.kind)?, &entity_id(root, p.id))))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+    })
+}
