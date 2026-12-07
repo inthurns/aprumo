@@ -1,30 +1,38 @@
 -- Cadeia de Events (desenho §1.4, B4).
 --
 -- Cada Event guarda o cabeçalho e o hash da cadeia; cada campo, o
--- compromisso (coberto pela cadeia) em event_commitments, e o valor com o
--- sal (apagáveis) em event_values. A lista de apagamento assinada fica em
+-- compromisso e os autores (cobertos pela cadeia) em event_commitments, e o
+-- valor com o sal (apagáveis) em event_values. A lista de apagamento assinada fica em
 -- erasures: um valor só pode ser apagado se a entrada já estiver lá.
 --
 -- Esta migração exige que events esteja vazia (colunas NOT NULL novas sem
 -- padrão): Events anteriores não têm hash e não entram numa cadeia.
 
+-- format_version: lido pelo verify, que recusa versões que não conhece.
+-- on_behalf_of: humano delegante ou cargo dono (agente, handler system).
 ALTER TABLE aprumo.events
+    ADD COLUMN format_version smallint NOT NULL CHECK (format_version > 0),
     ADD COLUMN actor_kind text NOT NULL
-        CHECK (actor_kind IN ('person', 'agent', 'integration', 'contact', 'system')),
+        CHECK (actor_kind IN ('person', 'agent', 'integration', 'contact', 'system', 'external')),
     ADD COLUMN actor_id uuid NOT NULL,
+    ADD COLUMN on_behalf_kind text CHECK (on_behalf_kind IN ('person', 'role')),
+    ADD COLUMN on_behalf_id uuid,
     ADD COLUMN origin text NOT NULL
         CHECK (origin IN ('direct', 'by_agent', 'system', 'imported')),
-    ADD COLUMN author_kinds text[] NOT NULL
-        CHECK (author_kinds <@ ARRAY['person', 'agent', 'integration', 'contact', 'system']),
-    ADD COLUMN author_ids uuid[] NOT NULL,
     ADD COLUMN hash bytea NOT NULL CHECK (octet_length(hash) = 32),
-    ADD CONSTRAINT authors_aligned CHECK (cardinality(author_kinds) = cardinality(author_ids));
+    ADD CONSTRAINT on_behalf_complete CHECK ((on_behalf_kind IS NULL) = (on_behalf_id IS NULL));
 
+-- Autores por campo, junto do compromisso e cobertos pelo hash; o verify
+-- exige que venham ordenados e sem repetição.
 CREATE TABLE aprumo.event_commitments (
     root uuid NOT NULL,
     seq bigint NOT NULL,
     field text NOT NULL,
     commitment bytea NOT NULL CHECK (octet_length(commitment) = 32),
+    author_kinds text[] NOT NULL
+        CHECK (author_kinds <@ ARRAY['person', 'agent', 'integration', 'contact', 'system', 'external']),
+    author_ids uuid[] NOT NULL,
+    CONSTRAINT authors_aligned CHECK (cardinality(author_kinds) = cardinality(author_ids)),
     PRIMARY KEY (root, seq, field),
     UNIQUE (root, seq, field, commitment),
     FOREIGN KEY (root, seq) REFERENCES aprumo.events (root, seq)

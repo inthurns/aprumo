@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aprumo::commitment::Commitment;
 use aprumo::event::{
-    ChainError, ChainHash, Draft, Erasure, Origin, Provenance, Recorded, Sealed, SignedErasure,
-    SigningKey, Verifier, VerifyingKey, field_domain, seal,
+    ChainError, ChainHash, Draft, DraftField, Erasure, FORMAT_VERSION, Origin, Recorded, Sealed,
+    SignedErasure, SigningKey, Verifier, VerifyingKey, field_domain, seal,
 };
 use aprumo::id::RootId;
-use aprumo::principal::{Principal, PrincipalKind};
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use proptest::prelude::*;
 
 /// Cases per property. The plan asks for at least 10,000.
@@ -18,21 +18,39 @@ const CASES: u32 = 10_000;
 /// discarded ones do not count toward `CASES`.
 const MAX_DISCARDED: u32 = CASES;
 const ROOT: RootId = RootId::from_raw(0xa);
+const KINDS: [PrincipalKind; 6] = [
+    PrincipalKind::Person,
+    PrincipalKind::Agent,
+    PrincipalKind::Integration,
+    PrincipalKind::Contact,
+    PrincipalKind::System,
+    PrincipalKind::External,
+];
+const ORIGINS: [Origin; 4] = [
+    Origin::Direct,
+    Origin::ByAgent,
+    Origin::System,
+    Origin::Imported,
+];
 
 fn key(byte: u8) -> SigningKey {
     SigningKey::from_bytes(&[byte; 32])
 }
 
 fn principal() -> impl Strategy<Value = Principal> {
-    (0u8..5, any::<u128>()).prop_map(|(kind, id)| Principal {
-        kind: [
-            PrincipalKind::Person,
-            PrincipalKind::Agent,
-            PrincipalKind::Integration,
-            PrincipalKind::Contact,
-            PrincipalKind::System,
-        ][usize::from(kind)],
+    (0..KINDS.len(), any::<u128>()).prop_map(|(kind, id)| Principal {
+        kind: KINDS[kind],
         id,
+    })
+}
+
+fn delegator() -> impl Strategy<Value = Delegator> {
+    (any::<bool>(), any::<u128>()).prop_map(|(role, id)| {
+        if role {
+            Delegator::Role(id)
+        } else {
+            Delegator::Person(id)
+        }
     })
 }
 
@@ -40,27 +58,28 @@ fn draft() -> impl Strategy<Value = Draft> {
     (
         "[a-z]{1,8}\\.[a-z]{1,8}",
         principal(),
-        0u8..4,
-        prop::collection::btree_set(principal(), 0..3),
+        prop::option::of(delegator()),
+        0..ORIGINS.len(),
         prop::collection::btree_map(
             "[a-z]{1,6}",
-            prop::collection::vec(any::<u8>(), 0..12),
+            (
+                prop::collection::vec(any::<u8>(), 0..12),
+                prop::collection::btree_set(principal(), 0..3),
+            ),
             0..4,
         ),
     )
-        .prop_map(|(kind, actor, origin, authors, fields)| Draft {
+        .prop_map(|(kind, principal, on_behalf_of, origin, fields)| Draft {
             kind,
-            actor,
-            provenance: Provenance {
-                origin: [
-                    Origin::Direct,
-                    Origin::ByAgent,
-                    Origin::System,
-                    Origin::Imported,
-                ][usize::from(origin)],
-                authors,
+            actor: Actor {
+                principal,
+                on_behalf_of,
             },
-            fields,
+            origin: ORIGINS[origin],
+            fields: fields
+                .into_iter()
+                .map(|(name, (value, authors))| (name, DraftField { value, authors }))
+                .collect(),
         })
 }
 
@@ -82,8 +101,8 @@ fn build(drafts: Vec<Draft>) -> Result<Vec<Recorded>, TestCaseError> {
 fn recorded(sealed: &Sealed) -> Recorded {
     Recorded {
         header: sealed.header.clone(),
-        commitments: sealed.commitments.clone(),
-        present: sealed.commitments.keys().cloned().collect(),
+        fields: sealed.fields.clone(),
+        present: sealed.fields.keys().cloned().collect(),
         hash: sealed.hash,
     }
 }
@@ -103,6 +122,10 @@ fn verify(
 /// Ways to tamper with a recorded chain.
 #[derive(Debug, Clone)]
 enum Tamper {
+    FormatVersion {
+        event: usize,
+        version: u16,
+    },
     KindByte {
         event: usize,
         byte: usize,
@@ -113,6 +136,17 @@ enum Tamper {
     ActorId {
         event: usize,
         bit: u32,
+    },
+    SetOnBehalfOf {
+        event: usize,
+        delegator: Delegator,
+    },
+    ClearOnBehalfOf {
+        event: usize,
+    },
+    /// Same id, Person ↔ Role.
+    SwitchDelegatorKind {
+        event: usize,
     },
     Origin {
         event: usize,
@@ -128,8 +162,8 @@ enum Tamper {
         event: usize,
         author: Principal,
     },
-    /// Replaces an Event with the same-position Event of another valid chain.
-    Splice {
+    /// Moves an author from one field to another of the same Event.
+    MoveAuthor {
         event: usize,
     },
     CommitmentByte {
@@ -140,7 +174,7 @@ enum Tamper {
     FieldNameByte {
         event: usize,
     },
-    DropCommitment {
+    DropField {
         event: usize,
     },
     HashByte {
@@ -158,66 +192,54 @@ enum Tamper {
     Remove {
         event: usize,
     },
+    /// Replaces an Event with the same-position Event of another valid chain.
+    Splice {
+        event: usize,
+    },
+}
+
+fn index() -> impl Strategy<Value = usize> {
+    any::<prop::sample::Index>().prop_map(|i| i.index(usize::MAX))
 }
 
 fn tamper() -> impl Strategy<Value = Tamper> {
-    let i = any::<prop::sample::Index>();
     prop_oneof![
-        (i.clone(), any::<prop::sample::Index>()).prop_map(|(e, b)| Tamper::KindByte {
-            event: e.index(usize::MAX),
-            byte: b.index(usize::MAX)
-        }),
-        i.clone().prop_map(|e| Tamper::ActorKind {
-            event: e.index(usize::MAX)
-        }),
-        (i.clone(), 0u32..128).prop_map(|(e, bit)| Tamper::ActorId {
-            event: e.index(usize::MAX),
-            bit
-        }),
-        i.clone().prop_map(|e| Tamper::Origin {
-            event: e.index(usize::MAX)
-        }),
-        (i.clone(), principal()).prop_map(|(e, author)| Tamper::AddAuthor {
-            event: e.index(usize::MAX),
-            author
-        }),
-        i.clone().prop_map(|e| Tamper::DropAuthor {
-            event: e.index(usize::MAX)
-        }),
-        (i.clone(), principal()).prop_map(|(e, author)| Tamper::ReplaceAuthor {
-            event: e.index(usize::MAX),
-            author
-        }),
-        i.clone().prop_map(|e| Tamper::Splice {
-            event: e.index(usize::MAX)
-        }),
-        (i.clone(), 0usize..32, 0u8..8).prop_map(|(e, byte, bit)| Tamper::CommitmentByte {
-            event: e.index(usize::MAX),
+        (index(), any::<u16>())
+            .prop_map(|(event, version)| Tamper::FormatVersion { event, version }),
+        (index(), index()).prop_map(|(event, byte)| Tamper::KindByte { event, byte }),
+        index().prop_map(|event| Tamper::ActorKind { event }),
+        (index(), 0u32..128).prop_map(|(event, bit)| Tamper::ActorId { event, bit }),
+        (index(), delegator())
+            .prop_map(|(event, delegator)| Tamper::SetOnBehalfOf { event, delegator }),
+        index().prop_map(|event| Tamper::ClearOnBehalfOf { event }),
+        index().prop_map(|event| Tamper::SwitchDelegatorKind { event }),
+        index().prop_map(|event| Tamper::Origin { event }),
+        (index(), principal()).prop_map(|(event, author)| Tamper::AddAuthor { event, author }),
+        index().prop_map(|event| Tamper::DropAuthor { event }),
+        (index(), principal()).prop_map(|(event, author)| Tamper::ReplaceAuthor { event, author }),
+        index().prop_map(|event| Tamper::MoveAuthor { event }),
+        (index(), 0usize..32, 0u8..8).prop_map(|(event, byte, bit)| Tamper::CommitmentByte {
+            event,
             byte,
             bit
         }),
-        i.clone().prop_map(|e| Tamper::FieldNameByte {
-            event: e.index(usize::MAX)
-        }),
-        i.clone().prop_map(|e| Tamper::DropCommitment {
-            event: e.index(usize::MAX)
-        }),
-        (i.clone(), 0usize..32, 0u8..8).prop_map(|(e, byte, bit)| Tamper::HashByte {
-            event: e.index(usize::MAX),
+        index().prop_map(|event| Tamper::FieldNameByte { event }),
+        index().prop_map(|event| Tamper::DropField { event }),
+        (index(), 0usize..32, 0u8..8).prop_map(|(event, byte, bit)| Tamper::HashByte {
+            event,
             byte,
             bit
         }),
-        i.clone().prop_map(|e| Tamper::SeqShift {
-            event: e.index(usize::MAX)
-        }),
-        (i.clone(), any::<prop::sample::Index>()).prop_map(|(a, b)| Tamper::Swap {
-            a: a.index(usize::MAX),
-            b: b.index(usize::MAX)
-        }),
-        i.prop_map(|e| Tamper::Remove {
-            event: e.index(usize::MAX)
-        }),
+        index().prop_map(|event| Tamper::SeqShift { event }),
+        (index(), index()).prop_map(|(a, b)| Tamper::Swap { a, b }),
+        index().prop_map(|event| Tamper::Remove { event }),
+        index().prop_map(|event| Tamper::Splice { event }),
     ]
+}
+
+/// Authors of the first field of a record, if it has one.
+fn first_authors(record: &mut Recorded) -> Option<&mut BTreeSet<Principal>> {
+    record.fields.values_mut().next().map(|f| &mut f.authors)
 }
 
 /// Applies the tamper. Returns false when it does not apply (e.g. an event
@@ -225,6 +247,14 @@ fn tamper() -> impl Strategy<Value = Tamper> {
 fn apply(chain: &mut Vec<Recorded>, other: &[Recorded], tamper: &Tamper) -> bool {
     let n = chain.len();
     match *tamper {
+        Tamper::FormatVersion { event, version } => {
+            let header = &mut chain[event % n].header;
+            if header.format_version == version {
+                return false;
+            }
+            header.format_version = version;
+            true
+        }
         Tamper::KindByte { event, byte } => {
             let header = &mut chain[event % n].header;
             let mut bytes = header.kind.clone().into_bytes();
@@ -238,8 +268,8 @@ fn apply(chain: &mut Vec<Recorded>, other: &[Recorded], tamper: &Tamper) -> bool
             true
         }
         Tamper::ActorKind { event } => {
-            let actor = &mut chain[event % n].header.actor;
-            actor.kind = if actor.kind == PrincipalKind::Person {
+            let principal = &mut chain[event % n].header.actor.principal;
+            principal.kind = if principal.kind == PrincipalKind::Person {
                 PrincipalKind::Agent
             } else {
                 PrincipalKind::Person
@@ -247,11 +277,31 @@ fn apply(chain: &mut Vec<Recorded>, other: &[Recorded], tamper: &Tamper) -> bool
             true
         }
         Tamper::ActorId { event, bit } => {
-            chain[event % n].header.actor.id ^= 1u128 << bit;
+            chain[event % n].header.actor.principal.id ^= 1u128 << bit;
+            true
+        }
+        Tamper::SetOnBehalfOf { event, delegator } => {
+            let on_behalf_of = &mut chain[event % n].header.actor.on_behalf_of;
+            if *on_behalf_of == Some(delegator) {
+                return false;
+            }
+            *on_behalf_of = Some(delegator);
+            true
+        }
+        Tamper::ClearOnBehalfOf { event } => {
+            chain[event % n].header.actor.on_behalf_of.take().is_some()
+        }
+        Tamper::SwitchDelegatorKind { event } => {
+            let on_behalf_of = &mut chain[event % n].header.actor.on_behalf_of;
+            *on_behalf_of = match *on_behalf_of {
+                None => return false,
+                Some(Delegator::Person(id)) => Some(Delegator::Role(id)),
+                Some(Delegator::Role(id)) => Some(Delegator::Person(id)),
+            };
             true
         }
         Tamper::Origin { event } => {
-            let origin = &mut chain[event % n].header.provenance.origin;
+            let origin = &mut chain[event % n].header.origin;
             *origin = if *origin == Origin::Direct {
                 Origin::ByAgent
             } else {
@@ -260,69 +310,61 @@ fn apply(chain: &mut Vec<Recorded>, other: &[Recorded], tamper: &Tamper) -> bool
             true
         }
         Tamper::AddAuthor { event, author } => {
-            chain[event % n].header.provenance.authors.insert(author)
+            first_authors(&mut chain[event % n]).is_some_and(|authors| authors.insert(author))
         }
-        Tamper::DropAuthor { event } => {
-            let authors = &mut chain[event % n].header.provenance.authors;
-            authors.pop_first().is_some()
-        }
+        Tamper::DropAuthor { event } => first_authors(&mut chain[event % n])
+            .is_some_and(|authors| authors.pop_first().is_some()),
         Tamper::ReplaceAuthor { event, author } => {
-            let authors = &mut chain[event % n].header.provenance.authors;
+            let Some(authors) = first_authors(&mut chain[event % n]) else {
+                return false;
+            };
             if authors.contains(&author) || authors.pop_first().is_none() {
                 return false;
             }
             authors.insert(author)
         }
-        Tamper::Splice { event } => {
-            // Splicing the last Event is a truncation plus an append: only
-            // the anchor (B4) can see it.
-            let at = event % n;
-            if at == n - 1 || other[at].hash == chain[at].hash {
-                return false;
-            }
-            chain[at] = other[at].clone();
-            true
-        }
-        Tamper::CommitmentByte { event, byte, bit } => {
-            let record = &mut chain[event % n];
-            let Some((field, commitment)) = record
-                .commitments
-                .iter()
-                .next()
-                .map(|(f, c)| (f.clone(), *c))
-            else {
+        Tamper::MoveAuthor { event } => {
+            let mut fields = chain[event % n].fields.values_mut();
+            let (Some(from), Some(to)) = (fields.next(), fields.next()) else {
                 return false;
             };
-            let mut bytes = *commitment.as_bytes();
+            let Some(author) = from.authors.pop_first() else {
+                return false;
+            };
+            to.authors.insert(author)
+        }
+        Tamper::CommitmentByte { event, byte, bit } => {
+            let Some(entry) = chain[event % n].fields.values_mut().next() else {
+                return false;
+            };
+            let mut bytes = *entry.commitment.as_bytes();
             bytes[byte] ^= 1 << bit;
-            record
-                .commitments
-                .insert(field, Commitment::from_bytes(bytes));
+            entry.commitment = Commitment::from_bytes(bytes);
             true
         }
         Tamper::FieldNameByte { event } => {
             let record = &mut chain[event % n];
-            let Some(field) = record.commitments.keys().next().cloned() else {
+            let Some(field) = record.fields.keys().next().cloned() else {
                 return false;
             };
             let renamed = format!("{field}x");
-            if record.commitments.contains_key(&renamed) {
+            if record.fields.contains_key(&renamed) {
                 return false;
             }
-            if let Some(commitment) = record.commitments.remove(&field) {
-                record.commitments.insert(renamed.clone(), commitment);
+            if let Some(entry) = record.fields.remove(&field) {
+                record.fields.insert(renamed.clone(), entry);
             }
             if record.present.remove(&field) {
                 record.present.insert(renamed);
             }
             true
         }
-        Tamper::DropCommitment { event } => {
+        Tamper::DropField { event } => {
             let record = &mut chain[event % n];
-            let Some(field) = record.commitments.keys().next().cloned() else {
+            let Some(field) = record.fields.keys().next().cloned() else {
                 return false;
             };
-            record.commitments.remove(&field);
+            record.fields.remove(&field);
             record.present.remove(&field);
             true
         }
@@ -355,6 +397,16 @@ fn apply(chain: &mut Vec<Recorded>, other: &[Recorded], tamper: &Tamper) -> bool
             chain.remove(at);
             true
         }
+        Tamper::Splice { event } => {
+            // Splicing the last Event is a truncation plus an append: only
+            // the anchor (B4) can see it.
+            let at = event % n;
+            if at == n - 1 || other[at].hash == chain[at].hash {
+                return false;
+            }
+            chain[at] = other[at].clone();
+            true
+        }
     }
 }
 
@@ -365,8 +417,9 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Any change to any header field, commitment, stored hash or order is
-    /// detected.
+    /// Any change to the format version, any header field (on_behalf_of
+    /// included), any field's commitment or authors, the stored hash or the
+    /// order is detected.
     #[test]
     fn any_tampering_is_detected(
         drafts in prop::collection::vec(draft(), 1..8),
@@ -391,14 +444,19 @@ proptest! {
         let mut erasures = Vec::new();
         let mut pick = picks.into_iter().cycle();
         for record in &mut chain {
-            for (field, commitment) in &record.commitments {
+            for (field, entry) in &record.fields {
                 if !pick.next().unwrap_or(false) {
                     continue;
                 }
                 record.present.remove(field);
                 erasures.push(
-                    Erasure { root: ROOT, seq: record.header.seq, field: field.clone(), commitment: *commitment }
-                        .sign(&signer),
+                    Erasure {
+                        root: ROOT,
+                        seq: record.header.seq,
+                        field: field.clone(),
+                        commitment: entry.commitment,
+                    }
+                    .sign(&signer),
                 );
             }
         }
@@ -417,7 +475,7 @@ proptest! {
         let fields: Vec<(usize, String)> = chain
             .iter()
             .enumerate()
-            .flat_map(|(i, r)| r.commitments.keys().map(move |f| (i, f.clone())))
+            .flat_map(|(i, r)| r.fields.keys().map(move |f| (i, f.clone())))
             .collect();
         prop_assume!(!fields.is_empty());
         let (event, field) = fields[which.index(fields.len())].clone();
@@ -427,27 +485,40 @@ proptest! {
     }
 }
 
-fn one_event_chain() -> Result<(Vec<Recorded>, Erasure), Box<dyn std::error::Error>> {
-    let draft = Draft {
+fn person(id: u128) -> Principal {
+    Principal {
+        kind: PrincipalKind::Person,
+        id,
+    }
+}
+
+fn national_id_draft() -> Draft {
+    Draft {
         kind: "person.registered".into(),
-        actor: Principal {
-            kind: PrincipalKind::Person,
-            id: 7,
+        actor: Actor {
+            principal: person(7),
+            on_behalf_of: None,
         },
-        provenance: Provenance {
-            origin: Origin::Direct,
-            authors: BTreeSet::new(),
-        },
-        fields: BTreeMap::from([("national_id".to_string(), b"12345678900".to_vec())]),
-    };
-    let sealed = seal(draft, ROOT, 1, &ChainHash::genesis(ROOT))?;
+        origin: Origin::Direct,
+        fields: BTreeMap::from([(
+            "national_id".to_string(),
+            DraftField {
+                value: b"12345678900".to_vec(),
+                authors: BTreeSet::from([person(7)]),
+            },
+        )]),
+    }
+}
+
+fn one_event_chain() -> Result<(Vec<Recorded>, Erasure), Box<dyn std::error::Error>> {
+    let sealed = seal(national_id_draft(), ROOT, 1, &ChainHash::genesis(ROOT))?;
     let mut record = recorded(&sealed);
     record.present.clear();
     let erasure = Erasure {
         root: ROOT,
         seq: 1,
         field: "national_id".into(),
-        commitment: sealed.commitments["national_id"],
+        commitment: sealed.fields["national_id"].commitment,
     };
     Ok((vec![record], erasure))
 }
@@ -521,23 +592,11 @@ fn erasure_of_another_root_is_refused() -> Result<(), Box<dyn std::error::Error>
 #[test]
 fn same_value_in_two_events_gives_unrelated_commitments() -> Result<(), Box<dyn std::error::Error>>
 {
-    let draft = || Draft {
-        kind: "person.registered".into(),
-        actor: Principal {
-            kind: PrincipalKind::System,
-            id: 0,
-        },
-        provenance: Provenance {
-            origin: Origin::System,
-            authors: BTreeSet::new(),
-        },
-        fields: BTreeMap::from([("national_id".to_string(), b"12345678900".to_vec())]),
-    };
-    let first = seal(draft(), ROOT, 1, &ChainHash::genesis(ROOT))?;
-    let second = seal(draft(), ROOT, 2, &first.hash)?;
+    let first = seal(national_id_draft(), ROOT, 1, &ChainHash::genesis(ROOT))?;
+    let second = seal(national_id_draft(), ROOT, 2, &first.hash)?;
     assert_ne!(
-        first.commitments["national_id"],
-        second.commitments["national_id"]
+        first.fields["national_id"].commitment,
+        second.fields["national_id"].commitment
     );
     assert_ne!(
         first.values[0].salt.as_bytes(),
@@ -547,9 +606,24 @@ fn same_value_in_two_events_gives_unrelated_commitments() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn unknown_format_version_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut chain, _) = one_event_chain()?;
+    chain[0].present = chain[0].fields.keys().cloned().collect();
+    chain[0].header.format_version = FORMAT_VERSION + 1;
+    assert_eq!(
+        verify(&chain, &[], &[]),
+        Err(ChainError::UnsupportedFormat {
+            seq: 1,
+            version: FORMAT_VERSION + 1
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn chain_head_reports_the_last_event() -> Result<(), Box<dyn std::error::Error>> {
     let (mut chain, _) = one_event_chain()?;
-    chain[0].present = chain[0].commitments.keys().cloned().collect();
+    chain[0].present = chain[0].fields.keys().cloned().collect();
     let mut verifier = Verifier::new(ROOT);
     verifier.push(&chain[0])?;
     let head = verifier.finish(&[], &[])?;

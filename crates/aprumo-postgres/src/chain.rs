@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aprumo::commitment::Commitment;
 use aprumo::event::{
-    ChainHash, ChainHead, Draft, Erasure, Header, Origin, Provenance, Recorded, Sealed,
+    ChainHash, ChainHead, Draft, Erasure, FieldCommitment, Header, Origin, Recorded, Sealed,
     SignedErasure, SigningKey, Verifier, VerifyingKey, seal,
 };
 use aprumo::id::RootId;
-use aprumo::principal::{Principal, PrincipalKind};
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use tokio_postgres::{Client, Row, Transaction};
 
 use crate::{Error, begin_root, parse_uuid, uuid_text};
@@ -69,52 +69,63 @@ pub async fn append(tx: &Transaction<'_>, root: RootId, draft: Draft) -> Result<
     let sealed = seal(draft, root, seq, &prev).map_err(|_| Error::Randomness)?;
     let header = &sealed.header;
     let seq_sql = i64::try_from(seq).map_err(|_| Error::Malformed { seq: i64::MAX })?;
+    let version =
+        i16::try_from(header.format_version).map_err(|_| Error::Malformed { seq: seq_sql })?;
 
     // 4. Header and hash.
-    let (author_kinds, author_ids): (Vec<&str>, Vec<String>) = header
-        .provenance
-        .authors
-        .iter()
-        .map(|a| (a.kind.as_str(), uuid_text(a.id)))
-        .unzip();
+    let on_behalf_kind = header.actor.on_behalf_of.map(Delegator::kind_str);
+    let on_behalf_id = header.actor.on_behalf_of.map(|d| uuid_text(d.id()));
     tx.execute(
         "INSERT INTO aprumo.events
-           (root, seq, kind, actor_kind, actor_id, origin, author_kinds, author_ids, hash)
-         VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7, $8::text[]::uuid[], $9)",
+           (root, seq, format_version, kind, actor_kind, actor_id, on_behalf_kind, on_behalf_id,
+            origin, hash)
+         VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, $7, $8::text::uuid, $9, $10)",
         &[
             &root_text,
             &seq_sql,
+            &version,
             &header.kind,
-            &header.actor.kind.as_str(),
-            &uuid_text(header.actor.id),
-            &header.provenance.origin.as_str(),
-            &author_kinds,
-            &author_ids,
+            &header.actor.principal.kind.as_str(),
+            &uuid_text(header.actor.principal.id),
+            &on_behalf_kind,
+            &on_behalf_id,
+            &header.origin.as_str(),
             &sealed.hash.as_bytes().as_slice(),
         ],
     )
     .await?;
 
-    // 5. Commitments (covered by the chain), then values and salts (erasable).
+    // 5. Each field's commitment and authors (covered by the chain).
+    for (field, entry) in &sealed.fields {
+        let (author_kinds, author_ids): (Vec<&str>, Vec<String>) = entry
+            .authors
+            .iter()
+            .map(|a| (a.kind.as_str(), uuid_text(a.id)))
+            .unzip();
+        tx.execute(
+            "INSERT INTO aprumo.event_commitments
+               (root, seq, field, commitment, author_kinds, author_ids)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text[]::uuid[])",
+            &[
+                &root_text,
+                &seq_sql,
+                field,
+                &entry.commitment.as_bytes().as_slice(),
+                &author_kinds,
+                &author_ids,
+            ],
+        )
+        .await?;
+    }
+
+    // 6. Values and salts (erasable).
     let fields: Vec<&str> = sealed.values.iter().map(|v| v.field.as_str()).collect();
-    let commitments: Vec<&[u8]> = sealed
-        .values
-        .iter()
-        .filter_map(|v| sealed.commitments.get(&v.field))
-        .map(|c| c.as_bytes().as_slice())
-        .collect();
     let salts: Vec<&[u8]> = sealed
         .values
         .iter()
         .map(|v| v.salt.as_bytes().as_slice())
         .collect();
     let values: Vec<&[u8]> = sealed.values.iter().map(|v| v.value.as_slice()).collect();
-    tx.execute(
-        "INSERT INTO aprumo.event_commitments (root, seq, field, commitment)
-         SELECT $1::text::uuid, $2, f, c FROM unnest($3::text[], $4::bytea[]) AS t(f, c)",
-        &[&root_text, &seq_sql, &fields, &commitments],
-    )
-    .await?;
     tx.execute(
         "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
          SELECT $1::text::uuid, $2, f, s, v FROM unnest($3::text[], $4::bytea[], $5::bytea[]) AS t(f, s, v)",
@@ -155,29 +166,42 @@ pub async fn verify(
     while after < last {
         let until = last.min(after + VERIFY_BATCH);
         let tx = begin_root(client, root).await?;
-        let rows = tx
+        let headers = tx
             .query(
-                "SELECT e.seq, e.kind, e.actor_kind, e.actor_id::text, e.origin,
-                        e.author_kinds, e.author_ids::text[], e.hash,
-                        coalesce(array_agg(c.field ORDER BY c.field)
-                                 FILTER (WHERE c.field IS NOT NULL), '{}'),
-                        coalesce(array_agg(c.commitment ORDER BY c.field)
-                                 FILTER (WHERE c.field IS NOT NULL), '{}'),
-                        coalesce(array_agg(v.field IS NOT NULL ORDER BY c.field)
-                                 FILTER (WHERE c.field IS NOT NULL), '{}')
-                 FROM aprumo.events e
-                 LEFT JOIN aprumo.event_commitments c ON c.root = e.root AND c.seq = e.seq
+                "SELECT seq, format_version, kind, actor_kind, actor_id::text,
+                        on_behalf_kind, on_behalf_id::text, origin, hash
+                 FROM aprumo.events
+                 WHERE root = $1::text::uuid AND seq > $2 AND seq <= $3
+                 ORDER BY seq",
+                &[&root_text, &after, &until],
+            )
+            .await?;
+        let field_rows = tx
+            .query(
+                "SELECT c.seq, c.field, c.commitment, c.author_kinds, c.author_ids::text[],
+                        v.field IS NOT NULL
+                 FROM aprumo.event_commitments c
                  LEFT JOIN aprumo.event_values v
                         ON v.root = c.root AND v.seq = c.seq AND v.field = c.field
-                 WHERE e.root = $1::text::uuid AND e.seq > $2 AND e.seq <= $3
-                 GROUP BY e.root, e.seq
-                 ORDER BY e.seq",
+                 WHERE c.root = $1::text::uuid AND c.seq > $2 AND c.seq <= $3
+                 ORDER BY c.seq, c.field",
                 &[&root_text, &after, &until],
             )
             .await?;
         tx.commit().await?;
-        for row in &rows {
-            verifier.push(&recorded(root, row)?)?;
+
+        let mut fields = fields_by_seq(&field_rows)?;
+        for row in &headers {
+            let seq: i64 = row.try_get(0)?;
+            let (fields, present) = fields.remove(&seq).unwrap_or_default();
+            verifier.push(&Recorded {
+                header: header(root, row)?,
+                fields,
+                present,
+                hash: ChainHash::from_bytes(
+                    bytes32(row.try_get(8)?).ok_or(Error::Malformed { seq })?,
+                ),
+            })?;
         }
         after = until;
     }
@@ -262,59 +286,79 @@ pub async fn erase(
     Ok(entry)
 }
 
-/// Rebuilds a stored Event from a row of the verify query.
-fn recorded(root: RootId, row: &Row) -> Result<Recorded, Error> {
+/// Rebuilds an Event header from a row of the verify header query.
+fn header(root: RootId, row: &Row) -> Result<Header, Error> {
     let seq_sql: i64 = row.try_get(0)?;
-    let malformed = Error::Malformed { seq: seq_sql };
-    let seq = u64::try_from(seq_sql).map_err(|_| Error::Malformed { seq: seq_sql })?;
+    let malformed = || Error::Malformed { seq: seq_sql };
+    let seq = u64::try_from(seq_sql).map_err(|_| malformed())?;
+    let version: i16 = row.try_get(1)?;
+    let format_version = u16::try_from(version).map_err(|_| malformed())?;
 
-    let actor =
-        principal(row.try_get(2)?, row.try_get(3)?).ok_or(Error::Malformed { seq: seq_sql })?;
-    let origin = Origin::parse(row.try_get(4)?).ok_or(Error::Malformed { seq: seq_sql })?;
-    let author_kinds: Vec<String> = row.try_get(5)?;
-    let author_ids: Vec<String> = row.try_get(6)?;
-    if author_kinds.len() != author_ids.len() {
-        return Err(malformed);
-    }
-    // Authors are stored as written by append: sorted, without repeats.
-    let mut authors = BTreeSet::new();
-    for (kind, id) in author_kinds.iter().zip(&author_ids) {
-        let author = principal(kind, id).ok_or(Error::Malformed { seq: seq_sql })?;
-        if authors.last().is_some_and(|last| *last >= author) {
-            return Err(Error::Malformed { seq: seq_sql });
+    let principal = principal(row.try_get(3)?, row.try_get(4)?).ok_or_else(malformed)?;
+    let on_behalf_kind: Option<&str> = row.try_get(5)?;
+    let on_behalf_id: Option<&str> = row.try_get(6)?;
+    let on_behalf_of = match (on_behalf_kind, on_behalf_id) {
+        (None, None) => None,
+        (Some(kind), Some(id)) => Some(
+            Delegator::parse(kind, parse_uuid(id).ok_or_else(malformed)?).ok_or_else(malformed)?,
+        ),
+        _ => return Err(malformed()),
+    };
+
+    Ok(Header {
+        format_version,
+        root,
+        seq,
+        kind: row.try_get(2)?,
+        actor: Actor {
+            principal,
+            on_behalf_of,
+        },
+        origin: Origin::parse(row.try_get(7)?).ok_or_else(malformed)?,
+    })
+}
+
+/// Fields of a batch of Events, by sequence: what the chain holds for each
+/// field, and which fields still have their value stored.
+type BatchFields = BTreeMap<i64, (BTreeMap<String, FieldCommitment>, BTreeSet<String>)>;
+
+/// Groups the rows of the verify field query by Event.
+fn fields_by_seq(rows: &[Row]) -> Result<BatchFields, Error> {
+    let mut by_seq = BatchFields::new();
+    for row in rows {
+        let seq: i64 = row.try_get(0)?;
+        let malformed = || Error::Malformed { seq };
+        let field: String = row.try_get(1)?;
+        let commitment = bytes32(row.try_get(2)?).ok_or_else(malformed)?;
+
+        // Authors are stored as written by append: sorted, without repeats.
+        let author_kinds: Vec<String> = row.try_get(3)?;
+        let author_ids: Vec<String> = row.try_get(4)?;
+        if author_kinds.len() != author_ids.len() {
+            return Err(malformed());
         }
-        authors.insert(author);
-    }
-    let hash = bytes32(row.try_get(7)?).ok_or(Error::Malformed { seq: seq_sql })?;
+        let mut authors = BTreeSet::new();
+        for (kind, id) in author_kinds.iter().zip(&author_ids) {
+            let author = principal(kind, id).ok_or_else(malformed)?;
+            if authors.last().is_some_and(|last| *last >= author) {
+                return Err(malformed());
+            }
+            authors.insert(author);
+        }
 
-    let fields: Vec<String> = row.try_get(8)?;
-    let commitment_bytes: Vec<Vec<u8>> = row.try_get(9)?;
-    let stored: Vec<bool> = row.try_get(10)?;
-    if fields.len() != commitment_bytes.len() || fields.len() != stored.len() {
-        return Err(malformed);
-    }
-    let mut commitments = BTreeMap::new();
-    let mut present = BTreeSet::new();
-    for ((field, bytes), is_stored) in fields.into_iter().zip(commitment_bytes).zip(stored) {
-        let commitment = bytes32(bytes).ok_or(Error::Malformed { seq: seq_sql })?;
-        if is_stored {
+        let (fields, present) = by_seq.entry(seq).or_default();
+        if row.try_get(5)? {
             present.insert(field.clone());
         }
-        commitments.insert(field, Commitment::from_bytes(commitment));
+        fields.insert(
+            field,
+            FieldCommitment {
+                commitment: Commitment::from_bytes(commitment),
+                authors,
+            },
+        );
     }
-
-    Ok(Recorded {
-        header: Header {
-            root,
-            seq,
-            kind: row.try_get(1)?,
-            actor,
-            provenance: Provenance { origin, authors },
-        },
-        commitments,
-        present,
-        hash: ChainHash::from_bytes(hash),
-    })
+    Ok(by_seq)
 }
 
 /// Rebuilds an erasure list entry from a row.

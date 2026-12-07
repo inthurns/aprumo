@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aprumo::event::{Draft, Origin, Provenance, SigningKey};
+use aprumo::event::{Draft, DraftField, Origin, SigningKey};
 use aprumo::id::RootId;
-use aprumo::principal::{Principal, PrincipalKind};
+use aprumo::principal::{Actor, Principal, PrincipalKind};
 use tokio_postgres::{Client, Config, NoTls};
 
 pub type TestResult = Result<(), Box<dyn Error>>;
@@ -197,20 +197,24 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         &[&seed.root, &seed.link, &seed.object, &seed.other_object],
     )
     .await?;
-    let actor = Principal {
+    let person = Principal {
         kind: PrincipalKind::Person,
         id: base,
     };
+    let field = |value: &[u8]| DraftField {
+        value: value.to_vec(),
+        authors: BTreeSet::from([person]),
+    };
     let draft = Draft {
         kind: "account.opened".into(),
-        actor,
-        provenance: Provenance {
-            origin: Origin::Direct,
-            authors: BTreeSet::from([actor]),
+        actor: Actor {
+            principal: person,
+            on_behalf_of: None,
         },
+        origin: Origin::Direct,
         fields: BTreeMap::from([
-            ("number".to_string(), b"secret".to_vec()),
-            ("holder".to_string(), b"Ana".to_vec()),
+            ("number".to_string(), field(b"secret")),
+            ("holder".to_string(), field(b"Ana")),
         ]),
     };
     aprumo_postgres::chain::append(&tx, root, draft).await?;

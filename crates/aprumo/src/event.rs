@@ -2,10 +2,11 @@
 //!
 //! Events of a root form a hash chain:
 //!
-//! `hash_n = SHA-256(domain ‖ hash_{n-1} ‖ header_n ‖ commitments_n)`
+//! `hash_n = SHA-256(domain ‖ hash_{n-1} ‖ header_n ‖ fields_n)`
 //!
-//! The chain covers each field through its salted [`Commitment`], never the
-//! value itself. Value and salt are stored apart and can be erased together;
+//! The header carries the format version, root, sequence, type, actor (with
+//! `on_behalf_of`) and origin. Each field contributes its salted
+//! [`Commitment`] and the authors of its value, never the value itself. Value and salt are stored apart and can be erased together;
 //! the chain stays verifiable as long as every missing value is on the signed
 //! erasure list. Verification checks structure only: it never needs a value.
 //!
@@ -21,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::commitment::{Commitment, Salt};
 use crate::id::RootId;
-use crate::principal::Principal;
+use crate::principal::{Actor, Principal};
 
 /// Domain of the chain hash. The version changes with the encoding.
 const CHAIN_DOMAIN: &str = "aprumo/event-chain/v1";
@@ -75,28 +76,35 @@ impl Origin {
     }
 }
 
-/// Provenance of an Event: its origin and the authors of its content.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Provenance {
-    /// How the content came to be.
-    pub origin: Origin,
-    /// Authors of the content, as a set.
-    pub authors: BTreeSet<Principal>,
-}
+/// Version of the Event format this code writes and verifies. Stored with
+/// every Event and covered by its hash.
+pub const FORMAT_VERSION: u16 = 1;
 
 /// Header of an Event: everything but the fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
+    /// Format the Event was written in.
+    pub format_version: u16,
     /// Root the Event belongs to.
     pub root: RootId,
     /// Position in the root's chain, starting at 1.
     pub seq: u64,
     /// Event type, e.g. `account.opened`.
     pub kind: String,
-    /// Who caused it.
-    pub actor: Principal,
-    /// Where its content came from.
-    pub provenance: Provenance,
+    /// Who caused it, and on whose behalf.
+    pub actor: Actor,
+    /// How its content came to be.
+    pub origin: Origin,
+}
+
+/// What the chain holds for one field: the commitment to its value and the
+/// authors of that value (design §5: provenance is per author, per value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldCommitment {
+    /// Commitment to the value.
+    pub commitment: Commitment,
+    /// Authors of the value, sorted and without repeats.
+    pub authors: BTreeSet<Principal>,
 }
 
 /// A link of the chain.
@@ -122,28 +130,36 @@ impl ChainHash {
     }
 }
 
-/// Computes the hash of an Event from the previous hash, its header and its
-/// field commitments.
+/// Computes the hash of an Event from the previous hash, its header and what
+/// it holds for each field.
 pub fn chain_hash(
     prev: &ChainHash,
     header: &Header,
-    commitments: &BTreeMap<String, Commitment>,
+    fields: &BTreeMap<String, FieldCommitment>,
 ) -> ChainHash {
     let mut out = Encoder::new(CHAIN_DOMAIN);
     out.raw(&prev.0);
+    out.u16(header.format_version);
     out.u128(header.root.raw());
     out.u64(header.seq);
     out.text(&header.kind);
-    out.principal(&header.actor);
-    out.u8(header.provenance.origin.tag());
-    out.len(header.provenance.authors.len());
-    for author in &header.provenance.authors {
-        out.principal(author);
+    out.principal(&header.actor.principal);
+    match header.actor.on_behalf_of {
+        None => out.u8(0),
+        Some(delegator) => {
+            out.u8(delegator.tag());
+            out.u128(delegator.id());
+        }
     }
-    out.len(commitments.len());
-    for (field, commitment) in commitments {
+    out.u8(header.origin.tag());
+    out.len(fields.len());
+    for (field, entry) in fields {
         out.text(field);
-        out.raw(commitment.as_bytes());
+        out.raw(entry.commitment.as_bytes());
+        out.len(entry.authors.len());
+        for author in &entry.authors {
+            out.principal(author);
+        }
     }
     ChainHash(out.digest())
 }
@@ -154,17 +170,26 @@ pub fn field_domain(kind: &str, field: &str) -> String {
     format!("aprumo/event/v1/{}/{kind}/{field}", kind.len())
 }
 
+/// A field value about to be appended, with its authors.
+#[derive(Clone, Debug)]
+pub struct DraftField {
+    /// Value in clear.
+    pub value: Vec<u8>,
+    /// Authors of the value.
+    pub authors: BTreeSet<Principal>,
+}
+
 /// An Event about to be appended: header data and field values in clear.
 #[derive(Clone, Debug)]
 pub struct Draft {
     /// Event type.
     pub kind: String,
-    /// Who causes it.
-    pub actor: Principal,
-    /// Where its content comes from.
-    pub provenance: Provenance,
+    /// Who causes it, and on whose behalf.
+    pub actor: Actor,
+    /// How its content comes to be.
+    pub origin: Origin,
     /// Field values, by field name.
-    pub fields: BTreeMap<String, Vec<u8>>,
+    pub fields: BTreeMap<String, DraftField>,
 }
 
 /// A field value with its salt: what goes to redactable storage.
@@ -183,16 +208,17 @@ pub struct FieldValue {
 pub struct Sealed {
     /// Header.
     pub header: Header,
-    /// Commitment of each field, covered by the chain.
-    pub commitments: BTreeMap<String, Commitment>,
+    /// Commitment and authors of each field, covered by the chain.
+    pub fields: BTreeMap<String, FieldCommitment>,
     /// Values and salts, stored apart and erasable.
     pub values: Vec<FieldValue>,
     /// Hash of this Event in the chain.
     pub hash: ChainHash,
 }
 
-/// Seals a draft as Event `seq` of `root`, after `prev`. Every field gets a
-/// fresh salt, so the same value in two Events gives unrelated commitments.
+/// Seals a draft as Event `seq` of `root`, after `prev`, in the current
+/// [`FORMAT_VERSION`]. Every field gets a fresh salt, so the same value in
+/// two Events gives unrelated commitments.
 pub fn seal(
     draft: Draft,
     root: RootId,
@@ -200,24 +226,31 @@ pub fn seal(
     prev: &ChainHash,
 ) -> Result<Sealed, getrandom::Error> {
     let header = Header {
+        format_version: FORMAT_VERSION,
         root,
         seq,
         kind: draft.kind,
         actor: draft.actor,
-        provenance: draft.provenance,
+        origin: draft.origin,
     };
-    let mut commitments = BTreeMap::new();
+    let mut fields = BTreeMap::new();
     let mut values = Vec::with_capacity(draft.fields.len());
-    for (field, value) in draft.fields {
+    for (field, DraftField { value, authors }) in draft.fields {
         let salt = Salt::generate()?;
         let commitment = Commitment::new(&field_domain(&header.kind, &field), &salt, &value);
-        commitments.insert(field.clone(), commitment);
+        fields.insert(
+            field.clone(),
+            FieldCommitment {
+                commitment,
+                authors,
+            },
+        );
         values.push(FieldValue { field, salt, value });
     }
-    let hash = chain_hash(prev, &header, &commitments);
+    let hash = chain_hash(prev, &header, &fields);
     Ok(Sealed {
         header,
-        commitments,
+        fields,
         values,
         hash,
     })
@@ -288,8 +321,8 @@ impl SignedErasure {
 pub struct Recorded {
     /// Header.
     pub header: Header,
-    /// Field commitments.
-    pub commitments: BTreeMap<String, Commitment>,
+    /// Commitment and authors of each field.
+    pub fields: BTreeMap<String, FieldCommitment>,
     /// Fields whose value is still stored.
     pub present: BTreeSet<String>,
     /// Hash stored with the Event.
@@ -308,6 +341,14 @@ pub struct ChainHead {
 /// A broken chain. Each variant names the Event (and field) at fault.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ChainError {
+    /// The Event was written in a format this code does not verify.
+    #[error("event {seq} has unsupported format version {version}")]
+    UnsupportedFormat {
+        /// Sequence of the Event.
+        seq: u64,
+        /// Format version found.
+        version: u16,
+    },
     /// An Event of another root showed up in this root's chain.
     #[error("event {seq} belongs to another root")]
     WrongRoot {
@@ -406,6 +447,12 @@ impl Verifier {
     /// Checks the next Event.
     pub fn push(&mut self, record: &Recorded) -> Result<(), ChainError> {
         let seq = record.header.seq;
+        if record.header.format_version != FORMAT_VERSION {
+            return Err(ChainError::UnsupportedFormat {
+                seq,
+                version: record.header.format_version,
+            });
+        }
         if record.header.root != self.root {
             return Err(ChainError::WrongRoot { seq });
         }
@@ -418,19 +465,19 @@ impl Verifier {
         if let Some(field) = record
             .present
             .iter()
-            .find(|f| !record.commitments.contains_key(*f))
+            .find(|f| !record.fields.contains_key(*f))
         {
             return Err(ChainError::UnknownValue {
                 seq,
                 field: field.clone(),
             });
         }
-        if chain_hash(&self.prev, &record.header, &record.commitments) != record.hash {
+        if chain_hash(&self.prev, &record.header, &record.fields) != record.hash {
             return Err(ChainError::HashMismatch { seq });
         }
-        for (field, commitment) in &record.commitments {
+        for (field, entry) in &record.fields {
             if !record.present.contains(field) {
-                self.missing.push((seq, field.clone(), *commitment));
+                self.missing.push((seq, field.clone(), entry.commitment));
             }
         }
         self.prev = record.hash;
@@ -518,6 +565,10 @@ impl Encoder {
 
     fn u8(&mut self, value: u8) {
         self.bytes.push(value);
+    }
+
+    fn u16(&mut self, value: u16) {
+        self.raw(&value.to_be_bytes());
     }
 
     fn u64(&mut self, value: u64) {

@@ -57,8 +57,14 @@ code that deliberately subverts them while holding `aprumo_app`:
 
 - `append` takes the root's chain lock, seals the draft (fresh 128-bit salt
   per field), and writes the header and chain hash to `events`, each field's
-  commitment to `event_commitments` and value plus salt to `event_values`.
-  The chain hash never depends on a value in clear.
+  commitment and authors to `event_commitments` and value plus salt to
+  `event_values`. The chain hash never depends on a value in clear.
+- The header holds `format_version`, root, sequence, type, the actor (kind
+  and id, plus an optional `on_behalf_of`: the delegating person or the role
+  that owns an agent or `system` handler) and the origin (`direct`,
+  `by_agent`, `system`, `imported`). Authors are per field, sorted and
+  without repeats, next to the commitment. All of it is covered by the hash;
+  `verify` refuses a `format_version` it does not know.
 - `erase` (as `aprumo_shredder`) signs an entry (Ed25519 over root,
   sequence, field and commitment), puts it on the list in `erasures`, and
   only then deletes the value and its salt, in one transaction. A trigger
@@ -73,6 +79,11 @@ code that deliberately subverts them while holding `aprumo_app`:
 the insert). The private signing key is never stored in the database.
 `append` requires READ COMMITTED, the Postgres default: it reads the chain
 head after taking the chain lock.
+
+The list itself is not chained, and does not need to be. An entry only
+matters for a value that is missing; if someone removes the entry, the value
+is still missing, so `verify` raises the alarm for that Event and field
+anyway. Adding a forged entry is caught by its signature.
 
 The list fails closed: one entry with a bad signature, from an untrusted
 key or from another root makes `verify` refuse the whole list. The list is

@@ -111,11 +111,11 @@ fn root_a_cannot_insert_into_root_b() -> TestResult {
             "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
              VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)",
             "INSERT INTO aprumo.events
-               (root, seq, kind, actor_kind, actor_id, origin, author_kinds, author_ids, hash)
-             VALUES ($1::text::uuid, 2, 'x', 'person', $1::text::uuid, 'direct', '{}', '{}',
-                     sha256('x'))",
-            "INSERT INTO aprumo.event_commitments (root, seq, field, commitment)
-             VALUES ($1::text::uuid, 1, 'other', sha256('x'))",
+               (root, seq, format_version, kind, actor_kind, actor_id, origin, hash)
+             VALUES ($1::text::uuid, 2, 1, 'x', 'person', $1::text::uuid, 'direct', sha256('x'))",
+            "INSERT INTO aprumo.event_commitments
+               (root, seq, field, commitment, author_kinds, author_ids)
+             VALUES ($1::text::uuid, 1, 'other', sha256('x'), '{}', '{}')",
             "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
              VALUES ($1::text::uuid, 1, 'holder', '\\x000102030405060708090a0b0c0d0e0f', 'x')",
         ];

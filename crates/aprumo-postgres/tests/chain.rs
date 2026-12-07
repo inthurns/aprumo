@@ -5,9 +5,9 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use aprumo::event::{ChainError, ChainHash, Draft, Origin, Provenance, SigningKey, seal};
+use aprumo::event::{ChainError, ChainHash, Draft, DraftField, Origin, SigningKey, seal};
 use aprumo::id::RootId;
-use aprumo::principal::{Principal, PrincipalKind};
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo_postgres::{Error, chain};
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, sqlstate, uuid};
 use tokio_postgres::Client;
@@ -24,22 +24,39 @@ fn signer() -> SigningKey {
 }
 
 fn draft(n: u64) -> Draft {
+    let person = Principal {
+        kind: PrincipalKind::Person,
+        id: u128::from(n),
+    };
+    let outsider = Principal {
+        kind: PrincipalKind::External,
+        id: u128::from(n),
+    };
     Draft {
         kind: "account.opened".into(),
-        actor: Principal {
-            kind: PrincipalKind::Person,
-            id: u128::from(n),
-        },
-        provenance: Provenance {
-            origin: Origin::Direct,
-            authors: BTreeSet::from([Principal {
-                kind: PrincipalKind::Person,
+        actor: Actor {
+            principal: Principal {
+                kind: PrincipalKind::Agent,
                 id: u128::from(n),
-            }]),
+            },
+            on_behalf_of: Some(Delegator::Person(u128::from(n) + 1_000)),
         },
+        origin: Origin::ByAgent,
         fields: BTreeMap::from([
-            ("number".to_string(), format!("{n:08}").into_bytes()),
-            ("holder".to_string(), b"Ana".to_vec()),
+            (
+                "number".to_string(),
+                DraftField {
+                    value: format!("{n:08}").into_bytes(),
+                    authors: BTreeSet::from([person]),
+                },
+            ),
+            (
+                "holder".to_string(),
+                DraftField {
+                    value: b"Ana".to_vec(),
+                    authors: BTreeSet::from([person, outsider]),
+                },
+            ),
         ]),
     }
 }
@@ -170,22 +187,54 @@ fn value_removed_behind_the_base_is_reported_by_event_and_field() -> TestResult 
 }
 
 #[test]
-fn tampered_commitment_or_header_breaks_the_chain() -> TestResult {
+fn tampered_header_or_field_breaks_the_chain() -> TestResult {
     run(async {
         let root = uuid(ROOT_A.raw());
+        let other = "'00000000-0000-0000-0000-0000000000ff'";
         let tampering = [
             (
                 "event_commitments",
                 "UPDATE aprumo.event_commitments SET commitment = sha256(commitment)
-                 WHERE seq = 2 AND field = 'number'",
+                 WHERE seq = 2 AND field = 'number'"
+                    .to_string(),
+            ),
+            (
+                "event_commitments",
+                format!(
+                    "UPDATE aprumo.event_commitments SET author_ids = ARRAY[{other}::uuid]
+                     WHERE seq = 2 AND field = 'number'"
+                ),
+            ),
+            (
+                "event_commitments",
+                "UPDATE aprumo.event_commitments SET author_kinds = ARRAY['contact']
+                 WHERE seq = 2 AND field = 'number'"
+                    .to_string(),
             ),
             (
                 "events",
-                "UPDATE aprumo.events SET actor_id = '00000000-0000-0000-0000-0000000000ff' WHERE seq = 2",
+                format!("UPDATE aprumo.events SET actor_id = {other} WHERE seq = 2"),
             ),
             (
                 "events",
-                "UPDATE aprumo.events SET origin = 'by_agent' WHERE seq = 2",
+                format!("UPDATE aprumo.events SET on_behalf_id = {other} WHERE seq = 2"),
+            ),
+            (
+                "events",
+                "UPDATE aprumo.events SET on_behalf_kind = 'role' WHERE seq = 2".to_string(),
+            ),
+            (
+                "events",
+                "UPDATE aprumo.events SET on_behalf_kind = NULL, on_behalf_id = NULL WHERE seq = 2"
+                    .to_string(),
+            ),
+            (
+                "events",
+                "UPDATE aprumo.events SET origin = 'direct' WHERE seq = 2".to_string(),
+            ),
+            (
+                "events",
+                "UPDATE aprumo.events SET format_version = 2 WHERE seq = 2".to_string(),
             ),
         ];
         for (table, sql) in tampering {
@@ -204,7 +253,10 @@ fn tampered_commitment_or_header_breaks_the_chain() -> TestResult {
             assert!(
                 matches!(
                     result,
-                    Err(Error::Chain(ChainError::HashMismatch { seq: 2 }))
+                    Err(Error::Chain(
+                        ChainError::HashMismatch { seq: 2 }
+                            | ChainError::UnsupportedFormat { seq: 2, .. }
+                    ))
                 ),
                 "{sql}: {result:?}"
             );
@@ -315,27 +367,35 @@ fn verifies_a_chain_of_100k_events() -> TestResult {
                 prev = event.hash;
                 sealed.push(event);
             }
-            let mut columns: [Vec<String>; 6] = Default::default();
+            let mut columns: [Vec<String>; 5] = Default::default();
+            let mut on_behalf: [Vec<Option<String>>; 2] = Default::default();
             let mut hashes = Vec::new();
             let mut fields = Vec::new();
             let mut field_seqs = Vec::new();
             let mut commitments = Vec::new();
+            let mut authors: [Vec<String>; 2] = Default::default();
             let mut salts = Vec::new();
             let mut values = Vec::new();
             for event in &sealed {
                 let header = &event.header;
                 columns[0].push(header.seq.to_string());
                 columns[1].push(header.kind.clone());
-                columns[2].push(header.actor.kind.as_str().to_string());
-                columns[3].push(uuid(header.actor.id));
-                columns[4].push(header.provenance.origin.as_str().to_string());
-                let author = header.provenance.authors.first().ok_or("no author")?;
-                columns[5].push(uuid(author.id));
+                columns[2].push(header.actor.principal.kind.as_str().to_string());
+                columns[3].push(uuid(header.actor.principal.id));
+                columns[4].push(header.origin.as_str().to_string());
+                on_behalf[0].push(header.actor.on_behalf_of.map(|d| d.kind_str().to_string()));
+                on_behalf[1].push(header.actor.on_behalf_of.map(|d| uuid(d.id())));
                 hashes.push(event.hash.as_bytes().to_vec());
-                for value in &event.values {
+                for (field, entry) in &event.fields {
                     field_seqs.push(header.seq.to_string());
-                    fields.push(value.field.clone());
-                    commitments.push(event.commitments[&value.field].as_bytes().to_vec());
+                    fields.push(field.clone());
+                    commitments.push(entry.commitment.as_bytes().to_vec());
+                    let kinds: Vec<&str> = entry.authors.iter().map(|a| a.kind.as_str()).collect();
+                    let ids: Vec<String> = entry.authors.iter().map(|a| uuid(a.id)).collect();
+                    authors[0].push(kinds.join(","));
+                    authors[1].push(ids.join(","));
+                }
+                for value in &event.values {
                     salts.push(value.salt.as_bytes().to_vec());
                     values.push(value.value.clone());
                 }
@@ -343,10 +403,12 @@ fn verifies_a_chain_of_100k_events() -> TestResult {
             let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
             tx.execute(
                 "INSERT INTO aprumo.events
-                   (root, seq, kind, actor_kind, actor_id, origin, author_kinds, author_ids, hash)
-                 SELECT $1::text::uuid, s::bigint, k, ak, ai::uuid, o, ARRAY['person'], ARRAY[au::uuid], h
-                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bytea[])
-                   AS t(s, k, ak, ai, o, au, h)",
+                   (root, seq, format_version, kind, actor_kind, actor_id, on_behalf_kind,
+                    on_behalf_id, origin, hash)
+                 SELECT $1::text::uuid, s::bigint, 1, k, ak, ai::uuid, ok, oi::uuid, o, h
+                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+                             $7::text[], $8::text[], $9::bytea[])
+                   AS t(s, k, ak, ai, o, ok, oi, h)",
                 &[
                     &root,
                     &columns[0],
@@ -354,15 +416,27 @@ fn verifies_a_chain_of_100k_events() -> TestResult {
                     &columns[2],
                     &columns[3],
                     &columns[4],
-                    &columns[5],
+                    &on_behalf[0],
+                    &on_behalf[1],
                     &hashes,
                 ],
             )
             .await?;
             tx.execute(
-                "INSERT INTO aprumo.event_commitments (root, seq, field, commitment)
-                 SELECT $1::text::uuid, s::bigint, f, c FROM unnest($2::text[], $3::text[], $4::bytea[]) AS t(s, f, c)",
-                &[&root, &field_seqs, &fields, &commitments],
+                "INSERT INTO aprumo.event_commitments
+                   (root, seq, field, commitment, author_kinds, author_ids)
+                 SELECT $1::text::uuid, s::bigint, f, c,
+                        string_to_array(ak, ','), string_to_array(ai, ',')::uuid[]
+                 FROM unnest($2::text[], $3::text[], $4::bytea[], $5::text[], $6::text[])
+                   AS t(s, f, c, ak, ai)",
+                &[
+                    &root,
+                    &field_seqs,
+                    &fields,
+                    &commitments,
+                    &authors[0],
+                    &authors[1],
+                ],
             )
             .await?;
             tx.execute(
