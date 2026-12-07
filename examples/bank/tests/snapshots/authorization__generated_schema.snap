@@ -1,0 +1,20 @@
+---
+source: examples/bank/tests/authorization.rs
+expression: authz.schema_text()
+---
+namespace Aprumo {
+  entity Root;
+  entity Group;
+  entity Role in [Group];
+  entity Person in [Role] { root: Root };
+  entity Agent in [Role] { root: Root };
+  entity Integration in [Role] { root: Root };
+  entity Contact in [Role] { root: Root };
+  entity System in [Role] { root: Root };
+  entity Account { root: Root, linked_contacts: Set<Contact>, frozen: Bool, holder?: Person };
+  entity Transfer { root: Root, linked_contacts: Set<Contact>, approvers?: Set<Person> };
+  action "account.open" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "account.freeze" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "account.close" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "transfer.make" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: { amount: Long } };
+}

@@ -9,13 +9,19 @@ yanked = "deny"
 version = 2
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause"]
 confidence-threshold = 0.9
-# Unicode-3.0 is allowed only for these crates: unicode-ident (proc-macro2,
-# needed by every proc macro) and unicode-normalization/unicode-properties
-# (stringprep, needed by Postgres SCRAM authentication).
+# Licenses outside the allow list are allowed only for these crates:
+# - Unicode-3.0: unicode-ident (proc-macro2, needed by every proc macro) and
+#   unicode-normalization/unicode-properties (stringprep, needed by Postgres
+#   SCRAM authentication);
+# - Zlib: foldhash (serde_json, via cedar-policy);
+# - Apache-2.0 WITH LLVM-exception: ar_archive_writer (build dependency of
+#   psm/stacker, via cedar-policy).
 exceptions = [
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
     { crate = "unicode-normalization", allow = ["Unicode-3.0"] },
     { crate = "unicode-properties", allow = ["Unicode-3.0"] },
+    { crate = "foldhash", allow = ["Zlib"] },
+    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 [bans]

@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 655d816469df5a9bbf86ae169ea8d8e466f0949164fbbec29efe91bc38512ea4 # shrinks to policies = [], kind = 0, same_root = false, roles = ["teller"], operation = "transfer.make", linked = false
+cc 09de19cb74415dc40747db604a45229783f9ac7486cbe892574c1aa3a51eee83 # shrinks to policies = [], kind = 3, same_root = true, roles = ["teller"], operation = "transfer.view", linked = false
+cc b67a32fb1c868a25bf8eb3289aba993d10bd4e83ff87402dae1d22a5c5ea96a5 # shrinks to policies = [], kind = 2, same_root = true, roles = ["manager"], operation = "account.open", linked = false
+cc 72d9225e5681a6795d66d479adc7ecf19451655c8ff6084f3faa721beacbcc62 # shrinks to policies = [], kind = 1, same_root = true, roles = ["teller"], operation = "transfer.make", linked = false
+cc 4584b3590a7938da6a708da6fecb926665696cb53788ba1ce962b379d7e3fcf8 # shrinks to policies = ["permit(principal, action == Aprumo::Action::\"account.close\", resource) when { !resource.frozen };"], kind = 1, same_root = true, roles = [], operation = "account.close", linked = false
+cc 7e01ef8a3c315ffadd70e7434382881bb618b90f6629b0dc798f7c4bf30896d9 # shrinks to policies = ["permit(principal, action in [Aprumo::Action::\"account.open\", Aprumo::Action::\"account.close\"], resource);"], kind = 4, same_root = true, roles = [], operation = "account.close", linked = false

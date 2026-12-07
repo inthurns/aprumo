@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/inthurns/aprumo"
 authors = ["Inthurn"]
@@ -29,8 +29,9 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
-# Crypto dependencies are optimized even in dev builds: the chain properties
-# sign and hash tens of thousands of times, which is minutes unoptimized.
+# Crypto and Cedar are optimized even in dev builds: the chain and
+# authorization properties sign, hash and authorize thousands of times,
+# which takes minutes unoptimized.
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
 
@@ -38,4 +39,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.cedar-policy]
+opt-level = 3
+
+[profile.dev.package.cedar-policy-core]
 opt-level = 3
