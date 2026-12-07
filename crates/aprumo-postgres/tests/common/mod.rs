@@ -1,0 +1,188 @@
+//! Shared harness for the database tests: one fresh database per test, built
+//! by the real migration, on the server named by `APRUMO_TEST_DATABASE_URL`.
+
+#![allow(dead_code)]
+
+use std::env;
+use std::error::Error;
+use std::future::Future;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aprumo::id::RootId;
+use tokio_postgres::{Client, Config, NoTls};
+
+pub type TestResult = Result<(), Box<dyn Error>>;
+
+const URL_VAR: &str = "APRUMO_TEST_DATABASE_URL";
+/// Password given to the base roles in tests only. Production sets its own
+/// credentials out of band.
+const TEST_PASSWORD: &str = "aprumo_test";
+/// Serializes migrations across test processes: roles are cluster-wide and
+/// concurrent `ALTER ROLE` on the same role fails.
+const HARNESS_LOCK: i64 = 0x6170_7275_6d6f_7400;
+
+/// Runs an async test body on a single-threaded runtime.
+pub fn run<F>(body: F) -> TestResult
+where
+    F: Future<Output = TestResult>,
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(body)
+}
+
+/// Login roles the tests connect as.
+#[derive(Clone, Copy)]
+pub enum Role {
+    /// The server superuser from `APRUMO_TEST_DATABASE_URL`.
+    Admin,
+    App,
+    Shredder,
+}
+
+pub struct TestDb {
+    name: String,
+    admin: Config,
+}
+
+impl TestDb {
+    /// Creates an empty database and applies the base migration to it.
+    pub async fn fresh() -> Result<Self, Box<dyn Error>> {
+        let url =
+            env::var(URL_VAR).map_err(|_| format!("{URL_VAR} is not set; see the crate docs"))?;
+        let admin = Config::from_str(&url)?;
+        let name = unique_name()?;
+
+        let lock_client = connect(&admin).await?;
+        lock_client
+            .execute("SELECT pg_advisory_lock($1)", &[&HARNESS_LOCK])
+            .await?;
+        lock_client
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await?;
+
+        let db = Self { name, admin };
+        let mut client = db.connect_as(Role::Admin).await?;
+        aprumo_postgres::migrate(&mut client).await?;
+        client
+            .batch_execute(&format!(
+                "ALTER ROLE aprumo_app PASSWORD '{TEST_PASSWORD}';
+                 ALTER ROLE aprumo_shredder PASSWORD '{TEST_PASSWORD}';"
+            ))
+            .await?;
+        lock_client
+            .execute("SELECT pg_advisory_unlock($1)", &[&HARNESS_LOCK])
+            .await?;
+        Ok(db)
+    }
+
+    pub async fn connect_as(&self, role: Role) -> Result<Client, Box<dyn Error>> {
+        let mut config = self.admin.clone();
+        config.dbname(&self.name);
+        match role {
+            Role::Admin => {}
+            Role::App => {
+                config.user("aprumo_app").password(TEST_PASSWORD);
+            }
+            Role::Shredder => {
+                config.user("aprumo_shredder").password(TEST_PASSWORD);
+            }
+        }
+        connect(&config).await
+    }
+
+    /// Drops the database. Call at the end of each test.
+    pub async fn drop(self) -> TestResult {
+        let client = connect(&self.admin).await?;
+        client
+            .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+            .await?;
+        Ok(())
+    }
+}
+
+async fn connect(config: &Config) -> Result<Client, Box<dyn Error>> {
+    let (client, connection) = config.connect(NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+fn unique_name() -> Result<String, Box<dyn Error>> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    Ok(format!("aprumo_t_{}_{nanos}", std::process::id()))
+}
+
+/// Text form of a uuid built from a raw 128-bit value.
+pub fn uuid(raw: u128) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        raw >> 96,
+        (raw >> 80) & 0xffff,
+        (raw >> 64) & 0xffff,
+        (raw >> 48) & 0xffff,
+        raw & 0xffff_ffff_ffff
+    )
+}
+
+pub const ROOT_A: RootId = RootId::from_raw(0xa);
+pub const ROOT_B: RootId = RootId::from_raw(0xb);
+
+/// Ids of the rows seeded in one root.
+pub struct Seed {
+    pub root: String,
+    pub object: String,
+    pub other_object: String,
+    pub link: String,
+}
+
+/// Seeds one root with two objects, a link between them, an event and an
+/// event value. `base` keeps ids distinct between roots.
+pub async fn seed(client: &mut Client, root: RootId, base: u128) -> Result<Seed, Box<dyn Error>> {
+    let seed = Seed {
+        root: uuid(root.raw()),
+        object: uuid(base + 1),
+        other_object: uuid(base + 2),
+        link: uuid(base + 3),
+    };
+    let tx = aprumo_postgres::begin_root(client, root).await?;
+    tx.execute(
+        "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+        &[&seed.root],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type) VALUES
+           ($1::text::uuid, $2::text::uuid, 'Account'), ($1::text::uuid, $3::text::uuid, 'Account')",
+        &[&seed.root, &seed.object, &seed.other_object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)",
+        &[&seed.root, &seed.link, &seed.object, &seed.other_object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.events (root, seq, kind) VALUES ($1::text::uuid, 1, 'account.opened')",
+        &[&seed.root],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
+         VALUES ($1::text::uuid, 1, 'number', '\\x000102030405060708090a0b0c0d0e0f', 'secret')",
+        &[&seed.root],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(seed)
+}
+
+/// Every table that holds root data.
+pub const ROOT_TABLES: [&str; 5] = ["roots", "objects", "links", "events", "event_values"];
+
+/// The SQLSTATE of a database error, if it is one.
+pub fn sqlstate(error: &tokio_postgres::Error) -> Option<&str> {
+    error.as_db_error().map(|db| db.code().code())
+}

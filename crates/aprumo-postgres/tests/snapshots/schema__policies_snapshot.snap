@@ -1,0 +1,19 @@
+---
+source: crates/aprumo-postgres/tests/schema.rs
+expression: rendered
+---
+event_values.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+events.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+links.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+objects.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+roots.root_isolation (PERMISSIVE to public for ALL)
+  using:      (id = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (id = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)

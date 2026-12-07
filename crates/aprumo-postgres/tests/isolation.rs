@@ -1,0 +1,391 @@
+//! Attack tests for root isolation (design B1). Every test plays the attacker
+//! and expects to fail.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use aprumo_postgres::Error;
+use common::{ROOT_A, ROOT_B, ROOT_TABLES, Role, TestDb, TestResult, run, seed, sqlstate, uuid};
+use tokio_postgres::Client;
+
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
+const FOREIGN_KEY_VIOLATION: &str = "23503";
+const UNIQUE_VIOLATION: &str = "23505";
+
+async fn seeded() -> Result<(TestDb, common::Seed, common::Seed), Box<dyn std::error::Error>> {
+    let db = TestDb::fresh().await?;
+    let mut admin = db.connect_as(Role::Admin).await?;
+    let a = seed(&mut admin, ROOT_A, 0x100).await?;
+    let b = seed(&mut admin, ROOT_B, 0x200).await?;
+    Ok((db, a, b))
+}
+
+async fn count(client: &Client, table: &str) -> Result<i64, tokio_postgres::Error> {
+    let row = client
+        .query_one(&format!("SELECT count(*) FROM aprumo.{table}"), &[])
+        .await?;
+    row.try_get(0)
+}
+
+#[test]
+fn without_app_root_every_table_is_empty() -> TestResult {
+    run(async {
+        let (db, _, _) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        for table in ROOT_TABLES {
+            assert_eq!(count(&app, table).await?, 0, "{table} without app.root");
+        }
+
+        let tx = app.transaction().await?;
+        tx.execute("SELECT set_config('app.root', '', true)", &[])
+            .await?;
+        for table in ROOT_TABLES {
+            let row = tx
+                .query_one(&format!("SELECT count(*) FROM aprumo.{table}"), &[])
+                .await?;
+            assert_eq!(row.try_get::<_, i64>(0)?, 0, "{table} with empty app.root");
+        }
+        tx.rollback().await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn root_a_cannot_read_root_b() -> TestResult {
+    run(async {
+        let (db, _, b) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        for table in ROOT_TABLES {
+            let key = if table == "roots" { "id" } else { "root" };
+            let row = tx
+                .query_one(
+                    &format!("SELECT count(*) FROM aprumo.{table} WHERE {key} = $1::text::uuid"),
+                    &[&b.root],
+                )
+                .await?;
+            assert_eq!(
+                row.try_get::<_, i64>(0)?,
+                0,
+                "{table} rows of B seen from A"
+            );
+            let total = tx
+                .query_one(&format!("SELECT count(*) FROM aprumo.{table}"), &[])
+                .await?;
+            assert!(
+                total.try_get::<_, i64>(0)? > 0,
+                "{table} rows of A are visible"
+            );
+        }
+        tx.rollback().await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn root_a_cannot_insert_into_root_b() -> TestResult {
+    run(async {
+        let (db, _, b) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let new_id = uuid(0x999);
+        let attempts = [
+            "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+            "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)",
+            "INSERT INTO aprumo.events (root, seq, kind) VALUES ($1::text::uuid, 2, 'x')",
+            "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
+             VALUES ($1::text::uuid, 1, 'other', '\\x000102030405060708090a0b0c0d0e0f', 'x')",
+        ];
+        let b_root = uuid(0xbb);
+        for sql in attempts {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                if sql.contains("aprumo.roots") {
+                    vec![&b_root]
+                } else if sql.contains("aprumo.objects") {
+                    vec![&b.root, &new_id]
+                } else if sql.contains("aprumo.links") {
+                    vec![&b.root, &new_id, &b.object, &b.other_object]
+                } else {
+                    vec![&b.root]
+                };
+            let result = tx.execute(sql, &params).await;
+            let error = result.err().ok_or("insert into another root succeeded")?;
+            assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{sql}");
+        }
+        db.drop().await
+    })
+}
+
+#[test]
+fn root_a_cannot_update_or_delete_root_b() -> TestResult {
+    run(async {
+        let (db, a, b) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let updated = tx
+            .execute(
+                "UPDATE aprumo.objects SET type = 'Stolen' WHERE root = $1::text::uuid",
+                &[&b.root],
+            )
+            .await?;
+        assert_eq!(updated, 0);
+        let deleted = tx
+            .execute(
+                "DELETE FROM aprumo.links WHERE root = $1::text::uuid",
+                &[&b.root],
+            )
+            .await?;
+        assert_eq!(deleted, 0);
+        let deleted = tx
+            .execute(
+                "DELETE FROM aprumo.objects WHERE root = $1::text::uuid",
+                &[&b.root],
+            )
+            .await?;
+        assert_eq!(deleted, 0);
+        tx.commit().await?;
+
+        // Moving a row of A into B is refused by WITH CHECK.
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let moved = tx
+            .execute(
+                "UPDATE aprumo.objects SET root = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&b.root, &a.object],
+            )
+            .await;
+        let error = moved
+            .err()
+            .ok_or("moving a row to another root succeeded")?;
+        assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE));
+        drop(tx);
+
+        let mut b_view = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut b_view, ROOT_B).await?;
+        let row = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.objects WHERE type = 'Account'",
+                &[],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, i64>(0)?, 2, "B's objects are untouched");
+        let row = tx
+            .query_one("SELECT count(*) FROM aprumo.links", &[])
+            .await?;
+        assert_eq!(row.try_get::<_, i64>(0)?, 1, "B's link is untouched");
+        tx.rollback().await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn link_across_roots_is_refused_by_the_composite_foreign_key() -> TestResult {
+    run(async {
+        let (db, a, b) = seeded().await?;
+        let sql = "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                   VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)";
+        let new_link = uuid(0x998);
+        // Same result through the app role and through direct SQL as superuser.
+        for role in [Role::App, Role::Admin] {
+            let mut client = db.connect_as(role).await?;
+            for (from, to) in [(&a.object, &b.object), (&b.object, &a.object)] {
+                let tx = aprumo_postgres::begin_root(&mut client, ROOT_A).await?;
+                let result = tx.execute(sql, &[&a.root, &new_link, from, to]).await;
+                let error = result.err().ok_or("link across roots was accepted")?;
+                assert_eq!(sqlstate(&error), Some(FOREIGN_KEY_VIOLATION));
+            }
+        }
+        db.drop().await
+    })
+}
+
+#[test]
+fn events_are_append_only() -> TestResult {
+    run(async {
+        let (db, a, _) = seeded().await?;
+        let attempts = [
+            "UPDATE aprumo.events SET kind = 'forged'",
+            "DELETE FROM aprumo.events",
+            "UPDATE aprumo.event_values SET value = 'forged'",
+            "DELETE FROM aprumo.event_values",
+        ];
+
+        // The app role has no grant for any of them.
+        let mut app = db.connect_as(Role::App).await?;
+        for sql in attempts {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            let error = tx
+                .execute(sql, &[])
+                .await
+                .err()
+                .ok_or("app changed an event")?;
+            assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{sql}");
+        }
+
+        // Even a superuser is stopped by the trigger (TRUNCATE included).
+        let mut admin = db.connect_as(Role::Admin).await?;
+        for sql in [
+            "UPDATE aprumo.events SET kind = 'forged'",
+            "DELETE FROM aprumo.events",
+            "TRUNCATE aprumo.events CASCADE",
+            "UPDATE aprumo.event_values SET value = 'forged'",
+            "TRUNCATE aprumo.event_values",
+            "DELETE FROM aprumo.event_values",
+        ] {
+            let tx = aprumo_postgres::begin_root(&mut admin, ROOT_A).await?;
+            let error = tx
+                .execute(sql, &[])
+                .await
+                .err()
+                .ok_or("superuser changed an event")?;
+            assert!(
+                matches!(Error::from(error), Error::AppendOnly { .. }),
+                "{sql} was not stopped by the append-only trigger"
+            );
+        }
+
+        // Only the shredder deletes redactable values, and only in its root.
+        let mut shredder = db.connect_as(Role::Shredder).await?;
+        let tx = aprumo_postgres::begin_root(&mut shredder, ROOT_B).await?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM aprumo.event_values WHERE root = $1::text::uuid",
+                &[&a.root],
+            )
+            .await?;
+        assert_eq!(deleted, 0, "shredder in B deleted values of A");
+        tx.commit().await?;
+        let tx = aprumo_postgres::begin_root(&mut shredder, ROOT_A).await?;
+        let error = tx
+            .execute("UPDATE aprumo.event_values SET value = 'forged'", &[])
+            .await
+            .err()
+            .ok_or("shredder updated a value")?;
+        assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE));
+        drop(tx);
+        let tx = aprumo_postgres::begin_root(&mut shredder, ROOT_A).await?;
+        let deleted = tx.execute("DELETE FROM aprumo.event_values", &[]).await?;
+        assert_eq!(deleted, 1);
+        tx.commit().await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn changing_app_root_mid_transaction_is_refused_at_commit() -> TestResult {
+    run(async {
+        let (db, _, b) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let new_id = uuid(0x997);
+        for switched_to in [b.root.as_str(), ""] {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
+                &[&uuid(ROOT_A.raw()), &new_id],
+            )
+            .await?;
+            tx.execute("SELECT set_config('app.root', $1, true)", &[&switched_to])
+                .await?;
+            let error = tx
+                .commit()
+                .await
+                .err()
+                .ok_or("commit after switching root succeeded")?;
+            assert!(
+                matches!(Error::from(error), Error::RootChanged),
+                "switched to {switched_to:?}"
+            );
+        }
+
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.objects WHERE id = $1::text::uuid",
+                &[&new_id],
+            )
+            .await?;
+        assert_eq!(
+            row.try_get::<_, i64>(0)?,
+            0,
+            "nothing from the refused transactions was kept"
+        );
+        tx.rollback().await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn app_root_does_not_outlive_its_transaction() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let row = tx
+            .query_one("SELECT current_setting('app.root', true)", &[])
+            .await?;
+        assert_eq!(
+            row.try_get::<_, Option<String>>(0)?,
+            Some(uuid(ROOT_A.raw()))
+        );
+        tx.commit().await?;
+
+        let row = app
+            .query_one(
+                "SELECT coalesce(current_setting('app.root', true), '')",
+                &[],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, String>(0)?, "");
+        db.drop().await
+    })
+}
+
+#[test]
+fn transaction_longer_than_5s_is_aborted() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let row = app.query_one("SHOW transaction_timeout", &[]).await?;
+        assert_eq!(row.try_get::<_, String>(0)?, "5s");
+
+        let started = Instant::now();
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let result = tx.execute("SELECT pg_sleep(10)", &[]).await;
+        assert!(result.is_err(), "a 10 s transaction was not aborted");
+        assert!(started.elapsed() < Duration::from_secs(9));
+        db.drop().await
+    })
+}
+
+#[test]
+fn database_errors_never_carry_row_values() -> TestResult {
+    run(async {
+        let (db, a, _) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let error = tx
+            .execute(
+                "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
+                &[&a.root, &a.object],
+            )
+            .await
+            .err()
+            .ok_or("duplicate insert succeeded")?;
+        let error = Error::from(error);
+        assert!(matches!(&error, Error::Database { code, .. } if code == UNIQUE_VIOLATION));
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(
+                !rendered.contains(&a.object),
+                "error leaks the key: {rendered}"
+            );
+            assert!(
+                !rendered.contains(&a.root),
+                "error leaks the root: {rendered}"
+            );
+        }
+        db.drop().await
+    })
+}
