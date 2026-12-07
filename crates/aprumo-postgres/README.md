@@ -17,10 +17,12 @@ Postgres enforces it, not application code:
   hand-written SQL.
 - `begin_root` sets `app.root` for one transaction only
   (`set_config(..., true)`) and checks that the server sees it. It also
-  refuses a session that weakens isolation, wherever the setting came from
-  (role, database, startup options, an earlier `SET`): triggers turned off
-  by `session_replication_role`, or, for a non-superuser, transaction or
-  idle limits missing or above 5 s. Writes are
+  refuses a session that weakens isolation: one running as a superuser or a
+  `BYPASSRLS` role (they ignore row-level security even with `FORCE`, so a
+  database URL pointing at `postgres` by mistake fails loudly), and,
+  wherever the setting came from (role, database, startup options, an
+  earlier `SET`), triggers turned off by `session_replication_role` or
+  transaction/idle limits missing or above 5 s. Writes are
   checked twice: a trigger refuses at once a write to a second root in the
   same transaction, and a deferred constraint trigger refuses the commit if a
   written row no longer matches `app.root`.

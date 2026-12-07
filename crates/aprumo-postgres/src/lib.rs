@@ -57,8 +57,9 @@ pub enum Error {
     /// The transaction did not see the root it was opened for.
     #[error("the transaction is not bound to the expected root")]
     RootNotApplied,
-    /// The session runs with settings that weaken isolation: triggers turned
-    /// off (`session_replication_role`) or the time limits lifted.
+    /// The session cannot be isolated: it runs as a superuser or a role with
+    /// `BYPASSRLS`, has triggers turned off (`session_replication_role`), or
+    /// lacks the time limits.
     #[error("the session settings weaken isolation; refusing to open a root transaction")]
     UnsafeSession,
     /// An append-only table refused an update, delete or truncate.
@@ -141,7 +142,7 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,
 /// that the server sees it and that the session does not weaken isolation
-/// (triggers off, or no 5 s limits for a non-superuser). Row-level security
+/// (superuser or `BYPASSRLS` role, triggers off, or no 5 s limits). Row-level security
 /// then limits every query to the root. Writes are checked too: a transaction writes to one root only, and a
 /// deferred constraint trigger refuses the commit if a written row no longer
 /// matches `app.root`.
@@ -152,25 +153,27 @@ pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction
         .await?;
     // Settings can come from many places (role, database, server, startup
     // options, an earlier SET), so the effective values are checked here.
-    // Superusers skip the time limits: they bypass isolation anyway.
+    // Superusers and BYPASSRLS roles ignore row-level security even with
+    // FORCE, so a session running as one is refused outright.
     let row = tx
         .query_one(
             "SELECT current_setting('app.root', true),
                     current_setting('session_replication_role') = 'origin',
-                    (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
-                    OR (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
-                        FROM pg_settings
-                        WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout'))",
+                    (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
+                     FROM pg_settings
+                     WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout')),
+                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)",
             &[&TRANSACTION_LIMIT_MS],
         )
         .await?;
     let found: Option<String> = row.try_get(0)?;
     let triggers_on: bool = row.try_get(1)?;
     let limited: bool = row.try_get(2)?;
+    let bypasses_rls: bool = row.try_get(3)?;
     if found.as_deref() != Some(expected.as_str()) {
         return Err(Error::RootNotApplied);
     }
-    if !triggers_on || !limited {
+    if bypasses_rls || !triggers_on || !limited {
         return Err(Error::UnsafeSession);
     }
     Ok(tx)

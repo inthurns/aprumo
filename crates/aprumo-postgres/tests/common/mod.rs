@@ -109,6 +109,17 @@ impl TestDb {
         connect(&config).await
     }
 
+    /// Connects as any login role.
+    pub async fn connect_as_user(
+        &self,
+        user: &str,
+        password: &str,
+    ) -> Result<Client, Box<dyn Error>> {
+        let mut config = self.admin.clone();
+        config.dbname(&self.name).user(user).password(password);
+        connect(&config).await
+    }
+
     /// Drops the database. Call at the end of each test.
     pub async fn drop(self) -> TestResult {
         let client = connect(&self.admin).await?;

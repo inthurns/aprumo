@@ -5,6 +5,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use aprumo::id::RootId;
 use aprumo_postgres::Error;
 use common::{ROOT_A, ROOT_B, ROOT_TABLES, Role, TestDb, TestResult, run, seed, sqlstate, uuid};
 use tokio_postgres::Client;
@@ -16,10 +17,25 @@ const TRANSACTION_TIMEOUT: &str = "25P04";
 
 async fn seeded() -> Result<(TestDb, common::Seed, common::Seed), Box<dyn std::error::Error>> {
     let db = TestDb::fresh().await?;
-    let mut admin = db.connect_as(Role::Admin).await?;
-    let a = seed(&mut admin, ROOT_A, 0x100).await?;
-    let b = seed(&mut admin, ROOT_B, 0x200).await?;
+    let mut app = db.connect_as(Role::App).await?;
+    let a = seed(&mut app, ROOT_A, 0x100).await?;
+    let b = seed(&mut app, ROOT_B, 0x200).await?;
     Ok((db, a, b))
+}
+
+/// A superuser transaction bound to `root` by hand: `begin_root` refuses
+/// superusers, but these tests need one to show what holds even for them.
+async fn superuser_tx(
+    client: &mut Client,
+    root: RootId,
+) -> Result<tokio_postgres::Transaction<'_>, tokio_postgres::Error> {
+    let tx = client.transaction().await?;
+    tx.execute(
+        "SELECT set_config('app.root', $1, true)",
+        &[&uuid(root.raw())],
+    )
+    .await?;
+    Ok(tx)
 }
 
 async fn count(client: &Client, table: &str) -> Result<i64, tokio_postgres::Error> {
@@ -190,14 +206,19 @@ fn link_across_roots_is_refused_by_the_composite_foreign_key() -> TestResult {
                    VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)";
         let new_link = uuid(0x998);
         // Same result through the app role and through direct SQL as superuser.
-        for role in [Role::App, Role::Admin] {
-            let mut client = db.connect_as(role).await?;
-            for (from, to) in [(&a.object, &b.object), (&b.object, &a.object)] {
-                let tx = aprumo_postgres::begin_root(&mut client, ROOT_A).await?;
-                let result = tx.execute(sql, &[&a.root, &new_link, from, to]).await;
-                let error = result.err().ok_or("link across roots was accepted")?;
-                assert_eq!(sqlstate(&error), Some(FOREIGN_KEY_VIOLATION));
-            }
+        let mut app = db.connect_as(Role::App).await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        for (from, to) in [(&a.object, &b.object), (&b.object, &a.object)] {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            let result = tx.execute(sql, &[&a.root, &new_link, from, to]).await;
+            let error = result.err().ok_or("link across roots was accepted")?;
+            assert_eq!(sqlstate(&error), Some(FOREIGN_KEY_VIOLATION));
+            drop(tx);
+
+            let tx = superuser_tx(&mut admin, ROOT_A).await?;
+            let result = tx.execute(sql, &[&a.root, &new_link, from, to]).await;
+            let error = result.err().ok_or("superuser linked across roots")?;
+            assert_eq!(sqlstate(&error), Some(FOREIGN_KEY_VIOLATION));
         }
         db.drop().await
     })
@@ -236,7 +257,7 @@ fn events_are_append_only() -> TestResult {
             "TRUNCATE aprumo.event_values",
             "DELETE FROM aprumo.event_values",
         ] {
-            let tx = aprumo_postgres::begin_root(&mut admin, ROOT_A).await?;
+            let tx = superuser_tx(&mut admin, ROOT_A).await?;
             let error = tx
                 .execute(sql, &[])
                 .await
@@ -484,6 +505,46 @@ fn begin_root_refuses_a_session_that_weakens_the_guarantees() -> TestResult {
         let mut app = db.connect_as(Role::App).await?;
         let refused = aprumo_postgres::begin_root(&mut app, ROOT_A).await;
         assert!(matches!(refused, Err(Error::UnsafeSession)));
+        db.drop().await
+    })
+}
+
+#[test]
+fn begin_root_refuses_roles_that_bypass_rls() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+
+        // A database URL pointing at a superuser by mistake: RLS would not
+        // apply at all, even with FORCE.
+        let mut admin = db.connect_as(Role::Admin).await?;
+        let refused = matches!(
+            aprumo_postgres::begin_root(&mut admin, ROOT_A).await,
+            Err(Error::UnsafeSession)
+        );
+        assert!(refused, "superuser accepted");
+
+        // Same for any role with BYPASSRLS, limits and all.
+        let bypass = format!("{}_bypass", db.name);
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {bypass} LOGIN BYPASSRLS PASSWORD 'bypass_test';
+                 ALTER ROLE {bypass} SET transaction_timeout = '5s';
+                 ALTER ROLE {bypass} SET idle_in_transaction_session_timeout = '5s';
+                 GRANT aprumo_app TO {bypass};"
+            ))
+            .await?;
+        let mut client = db.connect_as_user(&bypass, "bypass_test").await?;
+        let refused = matches!(
+            aprumo_postgres::begin_root(&mut client, ROOT_A).await,
+            Err(Error::UnsafeSession)
+        );
+        drop(client);
+        admin
+            .batch_execute(&format!(
+                "REVOKE aprumo_app FROM {bypass}; DROP ROLE {bypass};"
+            ))
+            .await?;
+        assert!(refused, "BYPASSRLS accepted");
         db.drop().await
     })
 }
