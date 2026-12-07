@@ -503,11 +503,32 @@ fn root_policy() -> impl Strategy<Value = String> {
             ops[a], ops[b]
         )),
         Just(r#"permit(principal, action == Aprumo::Action::"account.close", resource) when { !resource.frozen };"#.to_string()),
+        (0..ops.len()).prop_map(move |o| format!(
+            r#"forbid(principal, action == Aprumo::Action::"{}", resource)
+               unless {{ resource has holder && resource.holder == principal }};"#,
+            ops[o]
+        )),
+        (0..ops.len(), any::<bool>()).prop_map(move |(o, b)| format!(
+            r#"permit(principal == Aprumo::Person::"{:032x}/{:032x}", action == Aprumo::Action::"{}", resource);"#,
+            if b { ROOT_A.raw() } else { ROOT_B.raw() },
+            1,
+            ops[o]
+        )),
+        // Refused by root_policies: roles and groups belong to the code.
+        (0..ops.len()).prop_map(move |o| format!(
+            r#"permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"{}", resource);"#,
+            ops[o]
+        )),
     ]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(CASES))]
+    #![proptest_config(ProptestConfig {
+        cases: CASES,
+        // Policy sets the validator or root_policies refuse are discarded.
+        max_global_rejects: CASES,
+        ..ProptestConfig::default()
+    })]
 
     /// For random root policies and requests, no base forbid is bypassed.
     #[test]
@@ -518,12 +539,13 @@ proptest! {
         roles in prop::collection::vec(prop::sample::select(vec!["teller", "manager", "customer"]), 0..3),
         operation in prop::sample::select(vec!["account.open", "account.close", "transfer.make", "transfer.view"]),
         linked in any::<bool>(),
+        forge_contacts in any::<bool>(),
     ) {
         let catalog = catalog();
         let authz = SHARED.as_ref().map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let installed = authz
-            .root_policies(ROOT_B, &policies.join("\n"))
-            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let installed = authz.root_policies(ROOT_B, &policies.join("\n"));
+        prop_assume!(installed.is_ok());
+        let installed = installed.map_err(|e| TestCaseError::fail(e.to_string()))?;
         let kind = [
             PrincipalKind::Person,
             PrincipalKind::Agent,
@@ -537,6 +559,13 @@ proptest! {
         let mut resource = target(decl.on, ROOT_B);
         if linked {
             resource.contacts.insert(caller.principal.id);
+        }
+        if forge_contacts {
+            // A caller-built target claiming the link: must not count.
+            resource.attrs.insert(
+                "linked_contacts".into(),
+                Value::Principals(BTreeSet::from([caller.principal])),
+            );
         }
 
         let base_violated = !same_root
@@ -748,5 +777,91 @@ fn text_attributes_and_warnings_reach_cedar() -> Result<(), Box<dyn std::error::
         &policies,
     );
     assert_eq!(decision, Decision::Deny(vec![Grounds::RootPolicy(0)]));
+    Ok(())
+}
+
+#[test]
+fn an_erroring_root_forbid_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let policies = authz.root_policies(
+        ROOT_A,
+        r#"forbid(principal, action == Aprumo::Action::"transfer.make", resource)
+           when { context.amount + 1 > 100 };"#,
+    )?;
+    let mut overflow = request(
+        caller(PrincipalKind::Person, ROOT_A, &["teller"]),
+        "transfer.make",
+        target("Transfer", ROOT_A),
+    );
+    overflow
+        .context
+        .insert("amount".into(), Value::Long(i64::MAX));
+    assert!(matches!(
+        authz.authorize(&overflow, &policies),
+        Decision::Deny(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn root_policies_cannot_name_roles_or_groups() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let role = format!("{:032x}/customer", ROOT_A.raw());
+    for text in [
+        format!(
+            r#"permit(principal in Aprumo::Role::"{role}", action == Aprumo::Action::"account.close", resource);"#
+        ),
+        r#"permit(principal in Aprumo::Group::"viewing", action == Aprumo::Action::"account.open", resource);"#
+            .to_string(),
+        r#"permit(principal, action == Aprumo::Action::"account.open", resource)
+           when { principal in Aprumo::Group::"viewing" };"#
+            .to_string(),
+    ] {
+        let refused = authz.root_policies(ROOT_A, &text);
+        assert!(
+            matches!(refused, Err(PolicyError::ForbiddenEntity { policy: 0, .. })),
+            "{text}: {refused:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_forbid_lifted_by_a_cedar_attr_counts_as_unlocking() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let policies = authz.root_policies(
+        ROOT_A,
+        r#"forbid(principal, action == Aprumo::Action::"account.close", resource)
+           unless { resource has holder && resource.holder == principal };"#,
+    )?;
+    let customer = vec!["customer".to_string()];
+    assert_eq!(
+        authz.may_give(&customer, &Gift::CedarAttr("holder"), &policies),
+        Err(Escalation {
+            missing: vec!["accounts".into()]
+        })
+    );
+    // An attribute that is no cedar_attr cannot be checked: missing.
+    assert_eq!(
+        authz.may_give(&customer, &Gift::CedarAttr("owner"), &policies),
+        Err(Escalation {
+            missing: vec!["owner".into()]
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn target_attributes_cannot_overwrite_base_attributes() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let none = authz.root_policies(ROOT_A, "")?;
+    let customer = caller(PrincipalKind::Contact, ROOT_A, &["customer"]);
+    let mut forged = target("Transfer", ROOT_A);
+    forged.attrs.insert(
+        "linked_contacts".into(),
+        Value::Principals(BTreeSet::from([customer.principal])),
+    );
+    let decision = authz.authorize(&request(customer, "transfer.view", forged), &none);
+    assert!(matches!(decision, Decision::Deny(_)), "{decision:?}");
     Ok(())
 }

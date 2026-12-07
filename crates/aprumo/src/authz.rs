@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use cedar_policy::{
-    ActionConstraint, Context, Effect, Entities, EntityId, EntityTypeName, EntityUid, PolicyId,
-    PolicySet, Schema, ValidationMode, Validator,
+    ActionConstraint, Context, Entities, EntityId, EntityTypeName, EntityUid, PolicyId, PolicySet,
+    Schema, ValidationMode, Validator,
 };
 use serde_json::{Value as Json, json};
 
@@ -73,7 +73,9 @@ pub struct Caller {
     pub principal: Principal,
     /// Its root.
     pub root: RootId,
-    /// Roles it holds in that root (through `member_of`).
+    /// Roles it holds in that root. This is a trust boundary: it must come
+    /// from the caller's structural `member_of` Links, never from request
+    /// data.
     pub roles: Vec<String>,
 }
 
@@ -172,6 +174,16 @@ pub enum PolicyError {
         /// The attribute.
         attr: String,
     },
+    /// The policy names a role or permission group. Roles and groups are
+    /// declared in code (one rule per Operation); root policies cannot
+    /// extend them.
+    #[error("policy {policy} names `{entity_type}` entities")]
+    ForbiddenEntity {
+        /// Position in the text.
+        policy: usize,
+        /// The entity type.
+        entity_type: String,
+    },
     /// The Cedar validator refuses it against the schema.
     #[error("policies do not validate: {messages:?}")]
     Invalid {
@@ -185,9 +197,11 @@ pub enum PolicyError {
 pub struct RootPolicies {
     root: RootId,
     set: PolicySet,
-    /// For each root `permit`: the Operations it names and the resource
-    /// attributes it reads.
-    permits: Vec<(BTreeSet<String>, BTreeSet<String>)>,
+    /// For each root policy, permit or forbid: the Operations it names and
+    /// the resource attributes it reads. Changing one of those attributes can
+    /// unlock those Operations (a permit that starts to hold, or a forbid
+    /// that stops holding).
+    unlocks: Vec<(BTreeSet<String>, BTreeSet<String>)>,
 }
 
 /// The authorizer of an app: schema and base policies built from its catalog.
@@ -270,7 +284,7 @@ impl Authorizer {
 
         let allowed = self.root_readable_attrs();
         let mut set = self.base.clone();
-        let mut permits = Vec::new();
+        let mut unlocks = Vec::new();
         for (index, policy) in ordered.into_iter().enumerate() {
             // 1. Every policy names its actions.
             let actions: BTreeSet<String> = match policy.action_constraint() {
@@ -294,9 +308,14 @@ impl Authorizer {
                     attr,
                 });
             }
-            if policy.effect() == Effect::Permit {
-                permits.push((actions, read));
+            // 3. Roles and groups belong to the code, not to root policies.
+            if let Some(entity_type) = names_role_or_group(&json) {
+                return Err(PolicyError::ForbiddenEntity {
+                    policy: index,
+                    entity_type,
+                });
             }
+            unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
             set.add(renamed).map_err(|e| PolicyError::Parse {
@@ -304,7 +323,7 @@ impl Authorizer {
             })?;
         }
 
-        // 3. The Cedar validator, against the schema.
+        // 4. The Cedar validator, against the schema.
         let validation = Validator::new(self.schema.clone()).validate(&set, ValidationMode::Strict);
         if !validation.validation_passed() {
             return Err(PolicyError::Invalid {
@@ -314,12 +333,13 @@ impl Authorizer {
                     .collect(),
             });
         }
-        Ok(RootPolicies { root, set, permits })
+        Ok(RootPolicies { root, set, unlocks })
     }
 
     /// Decides a request against the base and the target root's policies.
     /// Anything malformed (unknown Operation, wrong resource type, missing
-    /// context, policies of another root) is denied.
+    /// context, undeclared attribute, policies of another root) is denied,
+    /// and so is any request where a policy fails to evaluate.
     pub fn authorize(&self, request: &Request, policies: &RootPolicies) -> Decision {
         if policies.root != request.target.root {
             return Decision::Deny(vec![]);
@@ -329,6 +349,11 @@ impl Authorizer {
         };
         let response =
             cedar_policy::Authorizer::new().is_authorized(&cedar_request, &policies.set, &entities);
+        // Cedar skips a policy whose evaluation errors (e.g. overflow); a
+        // skipped forbid would let the request through. Fail closed.
+        if response.diagnostics().errors().next().is_some() {
+            return Decision::Deny(vec![]);
+        }
         let mut grounds: Vec<Grounds> = response
             .diagnostics()
             .reason()
@@ -364,19 +389,19 @@ impl Authorizer {
             Gift::Grant(group) if self.catalog.groups.iter().any(|g| g.name == group) => {
                 BTreeSet::from([group.to_owned()])
             }
-            Gift::Role(name) | Gift::Grant(name) => {
-                return Err(Escalation {
-                    missing: vec![name.to_owned()],
-                });
-            }
-            Gift::CedarAttr(attr) => policies
-                .permits
+            Gift::CedarAttr(attr) if self.cedar_attr_names().contains(attr) => policies
+                .unlocks
                 .iter()
                 .filter(|(_, read)| read.contains(attr))
                 .flat_map(|(actions, _)| actions.iter())
                 .filter_map(|op| self.catalog.group_of(op))
                 .map(String::from)
                 .collect(),
+            Gift::Role(name) | Gift::Grant(name) | Gift::CedarAttr(name) => {
+                return Err(Escalation {
+                    missing: vec![name.to_owned()],
+                });
+            }
         };
         let missing: Vec<String> = needed
             .into_iter()
@@ -386,6 +411,34 @@ impl Authorizer {
             return Ok(());
         }
         Err(Escalation { missing })
+    }
+
+    /// Names of every `cedar_attr`.
+    fn cedar_attr_names(&self) -> BTreeSet<&'static str> {
+        self.catalog
+            .links
+            .iter()
+            .filter_map(|l| l.cedar_attr.map(CedarAttr::name))
+            .collect()
+    }
+
+    /// Attributes a target of `type_name` may carry: its `access` ones and
+    /// the `cedar_attr`s of Links from it. The base attributes are set by the
+    /// base alone.
+    fn declared_attrs(&self, type_name: &str) -> BTreeSet<&'static str> {
+        let access = self
+            .catalog
+            .types
+            .iter()
+            .filter(|t| t.name == type_name)
+            .flat_map(|t| t.access.iter().map(|a| a.name));
+        let cedar = self
+            .catalog
+            .links
+            .iter()
+            .filter(|l| l.from == type_name)
+            .filter_map(|l| l.cedar_attr.map(CedarAttr::name));
+        access.chain(cedar).collect()
     }
 
     /// Attributes root policies may read on a resource.
@@ -472,7 +525,11 @@ impl Authorizer {
                     .collect(),
             ),
         );
+        let declared = self.declared_attrs(&target.type_name);
         for (name, value) in &target.attrs {
+            if !declared.contains(name.as_str()) {
+                return None;
+            }
             attrs.insert(name.clone(), value_json(value, target.root)?);
         }
         entities.push(entity(
@@ -686,6 +743,18 @@ fn forbidden_attr(
         Json::Array(items) => items
             .iter()
             .find_map(|value| forbidden_attr(value, allowed, read)),
+        _ => None,
+    }
+}
+
+/// The first role or group entity type a policy mentions, anywhere: scope
+/// constraints, literals or type tests.
+fn names_role_or_group(json: &Json) -> Option<String> {
+    let reserved = [format!("{NAMESPACE}::Role"), format!("{NAMESPACE}::Group")];
+    match json {
+        Json::String(text) if reserved.contains(text) => Some(text.clone()),
+        Json::Object(map) => map.values().find_map(names_role_or_group),
+        Json::Array(items) => items.iter().find_map(names_role_or_group),
         _ => None,
     }
 }
