@@ -1,8 +1,11 @@
 //! Postgres storage for aprumo.
 //!
-//! This crate will own the base schema, its migrations and the per-root
-//! transaction (row-level security keyed on `app.root`). It exports nothing
-//! yet.
+//! Owns the base schema (`aprumo.*`), its migrations and the per-root
+//! transaction. Isolation between roots is enforced by Postgres itself:
+//! every root table forces row-level security keyed on the transaction-local
+//! setting `app.root`, foreign keys are composite `(root, id)`, and Events are
+//! append-only. See the crate README for the roles and the required server
+//! log settings.
 //!
 //! Tests in this crate run against a real Postgres 17 server, never a mock.
 //! Point them at one with `APRUMO_TEST_DATABASE_URL`, for example:
@@ -10,4 +13,196 @@
 //! ```text
 //! docker run -d --rm -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
 //! export APRUMO_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+//! cargo nextest run -p aprumo-postgres
 //! ```
+//!
+//! Use `cargo nextest`: one test changes the server-wide roles and must run
+//! alone, which `.config/nextest.toml` arranges.
+
+use aprumo::id::RootId;
+use tokio_postgres::{Client, Transaction};
+
+/// Role that owns every table of the base. Cannot log in.
+pub const OWNER_ROLE: &str = "aprumo_owner";
+/// Role the application logs in as. Never bypasses row-level security.
+pub const APP_ROLE: &str = "aprumo_app";
+/// The only role allowed to delete redactable Event values.
+pub const SHREDDER_ROLE: &str = "aprumo_shredder";
+
+/// Base migrations, applied in order. Each runs once, in one transaction.
+const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("../migrations/0001_root_isolation.sql"))];
+
+/// Advisory lock key that serializes concurrent migrators on one database.
+const MIGRATION_LOCK: i64 = 0x6170_7275_6d6f_0001;
+
+/// Longest a transaction may stay open, and stay idle, in milliseconds. The
+/// migration sets the same 5 s on the base roles.
+const TRANSACTION_LIMIT_MS: i64 = 5_000;
+
+/// SQLSTATE raised when `app.root` changed during a transaction.
+const ROOT_CHANGED: &str = "AP001";
+/// SQLSTATE raised on any change to an append-only table.
+const APPEND_ONLY: &str = "AP002";
+
+/// Errors from the storage layer.
+///
+/// Database errors keep only the SQLSTATE and schema names. Postgres puts row
+/// values in the message and detail fields (for example the duplicated key of
+/// a unique violation), so those are never kept, logged or shown (design B1).
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `app.root` was changed before commit; the transaction was rolled back.
+    #[error("app.root changed during the transaction")]
+    RootChanged,
+    /// The transaction did not see the root it was opened for.
+    #[error("the transaction is not bound to the expected root")]
+    RootNotApplied,
+    /// The session cannot be isolated: it runs as a superuser or a role with
+    /// `BYPASSRLS`, has triggers turned off (`session_replication_role`), or
+    /// lacks the time limits.
+    #[error("the session settings weaken isolation; refusing to open a root transaction")]
+    UnsafeSession,
+    /// An append-only table refused an update, delete or truncate.
+    #[error("append-only table refused the change (table {table:?})")]
+    AppendOnly {
+        /// Table that refused the change.
+        table: Option<String>,
+    },
+    /// Any other error reported by the server.
+    #[error("database error {code} (table {table:?}, constraint {constraint:?})")]
+    Database {
+        /// SQLSTATE code.
+        code: String,
+        /// Table involved, when the server names one.
+        table: Option<String>,
+        /// Constraint involved, when the server names one.
+        constraint: Option<String>,
+    },
+    /// The client failed without a server error (connection, protocol, types).
+    #[error("database client error")]
+    Client(#[source] tokio_postgres::Error),
+}
+
+impl From<tokio_postgres::Error> for Error {
+    fn from(error: tokio_postgres::Error) -> Self {
+        let Some(db) = error.as_db_error() else {
+            return Self::Client(error);
+        };
+        let table = db.table().map(str::to_owned);
+        match db.code().code() {
+            ROOT_CHANGED => Self::RootChanged,
+            APPEND_ONLY => Self::AppendOnly { table },
+            code => Self::Database {
+                code: code.to_owned(),
+                table,
+                constraint: db.constraint().map(str::to_owned),
+            },
+        }
+    }
+}
+
+/// Applies the pending base migrations.
+///
+/// Must run as a superuser: the first migration creates the base roles and
+/// resets their attributes, settings and memberships. Repeated and concurrent
+/// calls on one database are safe (applied migrations are skipped). The roles
+/// are shared by the whole server, so never migrate two databases of the same
+/// server at the same time.
+pub async fn migrate(client: &mut Client) -> Result<(), Error> {
+    let tx = client.transaction().await?;
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+        .await?;
+    tx.batch_execute(
+        "CREATE SCHEMA IF NOT EXISTS aprumo;
+         CREATE TABLE IF NOT EXISTS aprumo.migrations (version integer PRIMARY KEY);",
+    )
+    .await?;
+    for (version, sql) in MIGRATIONS {
+        let applied = tx
+            .query_opt(
+                "SELECT 1 FROM aprumo.migrations WHERE version = $1",
+                &[&version],
+            )
+            .await?;
+        if applied.is_some() {
+            continue;
+        }
+        tx.batch_execute(sql).await?;
+        tx.execute(
+            "INSERT INTO aprumo.migrations (version) VALUES ($1)",
+            &[&version],
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Opens a transaction bound to one root.
+///
+/// Sets `app.root` for this transaction only and checks, before returning,
+/// that the server sees it and that the session does not weaken isolation
+/// (superuser or `BYPASSRLS` role, triggers off, or no 5 s limits). Row-level security
+/// then limits every query to the root. Writes are checked too: a transaction writes to one root only, and a
+/// deferred constraint trigger refuses the commit if a written row no longer
+/// matches `app.root`.
+pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
+    let expected = root_setting(root);
+    let tx = client.transaction().await?;
+    tx.execute("SELECT set_config('app.root', $1, true)", &[&expected])
+        .await?;
+    // Settings can come from many places (role, database, server, startup
+    // options, an earlier SET), so the effective values are checked here.
+    // Superusers and BYPASSRLS roles ignore row-level security even with
+    // FORCE, so a session running as one is refused outright.
+    let row = tx
+        .query_one(
+            "SELECT current_setting('app.root', true),
+                    current_setting('session_replication_role') = 'origin',
+                    (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
+                     FROM pg_settings
+                     WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout')),
+                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)",
+            &[&TRANSACTION_LIMIT_MS],
+        )
+        .await?;
+    let found: Option<String> = row.try_get(0)?;
+    let triggers_on: bool = row.try_get(1)?;
+    let limited: bool = row.try_get(2)?;
+    let bypasses_rls: bool = row.try_get(3)?;
+    if found.as_deref() != Some(expected.as_str()) {
+        return Err(Error::RootNotApplied);
+    }
+    if bypasses_rls || !triggers_on || !limited {
+        return Err(Error::UnsafeSession);
+    }
+    Ok(tx)
+}
+
+/// Text form of a root as stored in `app.root`: a lowercase hyphenated uuid.
+fn root_setting(root: RootId) -> String {
+    let raw = root.raw();
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        raw >> 96,
+        (raw >> 80) & 0xffff,
+        (raw >> 64) & 0xffff,
+        (raw >> 48) & 0xffff,
+        raw & 0xffff_ffff_ffff
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_setting_is_a_canonical_uuid() {
+        let root = RootId::from_raw(0x0123_4567_89ab_cdef_0011_2233_4455_6677);
+        assert_eq!(root_setting(root), "01234567-89ab-cdef-0011-223344556677");
+        assert_eq!(
+            root_setting(RootId::from_raw(0xa)),
+            "00000000-0000-0000-0000-00000000000a"
+        );
+    }
+}

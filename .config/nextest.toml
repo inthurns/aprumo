@@ -1,0 +1,5 @@
+# Tests that change cluster-wide state (the base roles) must not overlap with
+# any other test.
+[[profile.default.overrides]]
+filter = "test(migration_cleans_dirty_preexisting_roles)"
+threads-required = "num-test-threads"
