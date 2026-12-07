@@ -1,4 +1,4 @@
-# aprumo — desenho (v17)
+# aprumo — desenho (v18)
 
 Framework público (MIT), todo em Rust, para sistemas de negócio (CRUD com permissões, auditoria e integrações). Não é para simuladores. Postgres 17+ (ltree, btree_gist), base dedicada; Cedar.
 
@@ -41,7 +41,8 @@ define_type! { Account {
 ```
 - Marcadores: `display`; `personal` (dono do dado = o próprio Object; `personal(of: actor)` ou `personal(of: link L)` com L estrutural); `retain(legal, 5y)`; `access` (usável em policy da raiz; escrever é estrutural); `unique(lookup)` (buscável por igualdade); `owned_by(integração)`; `payment_data`; `sequence(by: attr | parent | root)`.
 - `invariants`, `constraints` (`unique`, `no_overlap`), `inherited`, `custom_fields`, `interaction: { ponta: Link -> T }`.
-- **`actions`**: deltas permitidos sobre o tipo quando o ator não tem `read` (`Money+`, `Qty+`: estritamente > 0). Se uma action **pode violar alguma invariante** (em qualquer direção, inclusive overflow), o compilador exige `read` do ator **ou** `reveals: availability(max: N)` declarado na action: quantidade máxima por chamada escrita no arquivo, e reservas feitas por quem não tem `read` expiram (prazo escrito). Assim o oráculo fica limitado a "tem/não tem até N".
+- **`Money` e `Qty`**: `Money` = (inteiro em unidade mínima, moeda ISO 4217), com as casas decimais da tabela ISO; somar moedas diferentes é erro. O atributo fixa a moeda (`Money(BRL)`, conferido em compilação) ou aceita qualquer uma (`Money`, conferido em execução). `Qty` é inteiro. Valores guardados são i128 (no jsonb como string decimal, nunca número JSON); deltas `Money+`/`Qty+` vão até i64 por chamada e são estritamente > 0. A base só soma e subtrai: sem multiplicação, divisão, arredondamento ou ponto flutuante. Aritmética `checked_*`; um overflow (inalcançável na prática com deltas i64 sobre i128) vira o conflito genérico do §12 e não serve de oráculo.
+- **`actions`**: deltas permitidos sobre o tipo quando o ator não tem `read` (`Money+`, `Qty+`). Se uma action **pode violar alguma invariante**, o compilador exige `read` do ator **ou** `reveals: availability(max: N)` declarado na action: quantidade máxima por chamada escrita no arquivo, e reservas feitas por quem não tem `read` expiram (prazo escrito). Assim o oráculo fica limitado a "tem/não tem até N". **Pela direção:** `+=` só pode violar invariantes que limitam por cima (`attr <= k`, `attr < k`); `-=`, as que limitam por baixo (`attr >= k`, `attr > k`); invariante de outra forma conta como violável nas duas direções. Ex.: com só `balance >= 0`, `credit` (`+=`) não exige `read`; `debit` (`-=`) exige.
 - `Text` comum não é cifrado; dado pessoal precisa de `personal`. Campos personalizados de texto livre são `personal` por padrão (`personal: false` ao definir).
 
 ### 3.2 `define_link!`
@@ -49,7 +50,7 @@ define_type! { Account {
 define_link! { BookedBy: Booking -> Person, ref, cedar_attr: owner("booked_by") }
 define_link! { Approver: Expense -> Person, ref, cedar_attr: role("approver") }
 ```
-- Kinds: `parent`, `member_of`, `grant` (estruturais), `ref`.
+- Kinds: `parent`, `member_of`, `grant(grupo, ...)` (estruturais), `ref`. `grant` dá uma lista fechada de grupos de permissões (nunca um cargo), válida na subárvore do `from`; é sensível se algum desses grupos tem Operation `sensitive` (conferido no `catalog!`).
 - `requires` (o `base new` escreve `edit(from)`) vale para criar e remover; remover estrutural segue "não escalar"; renunciar ao próprio grant é sempre permitido.
 - "Si mesmo" em `role(...)` é sempre o **humano** por trás do ator (o delegante, quando o ator é agente).
 - `cedar_attr: owner(nome)` (pode apontar para si; para outro, "não escalar") ou `role(nome)` (nunca para si; para outro, "não escalar"). Estrutural.
@@ -61,17 +62,19 @@ define_link! { Approver: Expense -> Person, ref, cedar_attr: role("approver") }
 ## 4. Operations (`define_operation!`)
 ```
 define_type! { Transfer { attrs:{ amount: Money+ }, interaction:{ src: Debit -> Account, dst: Credit -> Account }, ops:[make] } }
-define_operation! { make on Transfer,
+define_operation! { make on Transfer, group: payments,
   uses: { src: input.src => read + account.debit,
           dst: root.Account[number == input.dst] => account.credit },
   apply: |t, src, dst| { src.debit(t.amount); dst.credit(t.amount) },
 }
 ```
+- `group:` obrigatório e único: o grupo de permissões da Operation é a regra dela (§7). `define_role! { nome: [grupos] }` declara os cargos padrão que toda raiz recebe ao nascer; grupo inexistente é erro de compilação. Cargos criados por raiz em runtime também são compostos de grupos.
+- `catalog! { types: [...], links: [...], operations: [...], roles: [...] }`: lista explícita de tudo o que o app declara. Item citado e ausente da lista é erro de compilação; `define_*!` fora da lista é acusado pelo `base check`.
 - `callers` padrão `Person`. Agentes só chamam Operations com `agents: allow` (qualquer transporte). `expose` padrão `http`.
-- **`uses { nome: caminho => modos }`**, modos combináveis com `+`: `read`, `reference`, `<tipo>.<op_ou_action>` (escrita), `create`.
+- **`uses { nome: caminho => modos }`**, modos combináveis com `+`: `read`, `reference`, `<tipo>.<op_ou_action>` (escrita), `create`, `link(L)` e `unlink(L)` (cria ou remove o Link `L` até o alvo; o `apply` só cria e remove Links declarados assim, e a macro usa o kind, os `requires`, o "não escalar" e o `sensitive` de `L`).
   - `read` sempre trava (`FOR KEY SHARE`/`FOR SHARE`, em ordem canônica): não há modo sem trava nem write skew.
   - **Escrita em alvo que não é `self`:** sempre por nome. Com `read`, o modo pode ser uma `action` do tipo ou uma **Operation** daquele tipo (ex.: `read + order.close`), que executa a lógica dela (check, apply, invariantes) sobre o alvo, autorizada como se o ator a chamasse. Sem `read`, só `actions`. Nunca há escrita livre em outro Object.
-  - **A interação mora no Link:** o compilador só aceita escrita em outro alvo se a Operation for de um tipo de interação ou de Link, ou se o caminho seguir um Link existente ou criado na mesma Operation. Uma Operation de Object comum não escreve em outro Object.
+  - **A interação mora no Link:** o compilador só aceita escrita em outro alvo se a Operation for de um tipo de interação ou de Link, ou se o caminho seguir um Link existente (`links(L)`, `.to`, `.from`) ou criado na mesma Operation (`link(L)` no alvo). Uma Operation de Object comum não escreve em outro Object.
   - **Operation aninhada:** grafo acíclico e profundidade máxima escrita (padrão 2); `sensitive`, `agents: allow`, step-up, confirmação e `triggers` são transitivos (a de fora herda os da de dentro); travas de toda a árvore em ordem canônica; escritas aninhadas contam no limite de 500; o `explain` mostra o efeito em linha.
 - **`sensitive`** é declarado na Operation (`sensitive: true`) e é obrigatório (o compilador marca e exige a declaração) para: dar ou tirar `grant`/`member_of` com Operation sensível, `cedar_attr` ou `access` **apontando para outro principal quando isso libera Operation sensível** (atribuir aprovador ou responsável comum segue só "não escalar", rate limit e auditoria; quando uma policy muda e uma atribuição existente passa a liberar Operation sensível, o `base check` sinaliza e a atribuição fica suspensa até reconfirmação com step-up), `payment_data`, policies, cargos, exportação (Operation marcada `export` acima do teto escrito), exclusão definitiva, identidade. **Não é sensitive:** criar com pai e `cedar_attr: owner(...)` apontando para si mesmo (continuam estruturais para auditoria e epoch). Efeitos de `sensitive`: step-up humano, proibido para agentes e integrações, proibido em importação e em handler `system`.
 - **Caminhos:** origem `self | parent | link | from | to | input.x | actor`, mais:
@@ -163,7 +166,7 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 - `personal` com `filter(exact)` de baixa cardinalidade (gênero, faixa etária) exige `low_cardinality: accepted` explícito, porque o índice revela a distribuição.
 
 ## 10. Leitura entre tipos, feed, tempo real
-- Read models com `Scoped<T>`: padrão, `owner(dimensão)` (gestor via `grant` de `<read_model>.view`, válido na subárvore onde foi concedido) e `aggregate` (k ≥ 5 titulares distintos, supressão; mudança de dimensão só vale no agregado depois de carência, padrão 30 dias, escrita no arquivo).
+- Read models com `Scoped<T>`: padrão, `owner(dimensão)` (gestor via `grant` do grupo da Operation `<read_model>.view`, que fica num grupo próprio, válido na subárvore onde foi concedido) e `aggregate` (k ≥ 5 titulares distintos, supressão; mudança de dimensão só vale no agregado depois de carência, padrão 30 dias, escrita no arquivo).
 - Feed por raiz/canal, filtrado na entrega.
 - Efêmeros: `POST /r/<raiz>/ephemeral/<tipo>`, autorizados pela action `<tipo>.emit` sobre o recurso; payload enum/booleano/número/ref (o emissor precisa de `reference` sobre cada ref); fora da cadeia; não são gatilho; rate limit.
 - `aggregate`: só combinações de dimensões declaradas no arquivo; consultas auditadas; residual de diferenciação entre consultas e no tempo documentado (ruído opcional).
@@ -181,8 +184,8 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 ```
 // Comentário com menções
 define_link!{ Mention: Comment -> Person, ref }
-define_operation!{ create on Comment,
-  uses:{ post: input.post => create, who: input.mentions[] in root.Person max 20 => reference },
+define_operation!{ create on Comment, group: commenting,
+  uses:{ post: input.post => create, who: input.mentions[] in root.Person max 20 => reference + link(Mention) },
   triggers:[notify_mention],
   apply:|c| c.new(Comment{body}).link_all(Mention, who) }
 define_handler!{ notify_mention, on: Mention.created, as: causer, do: deliver(to) }
@@ -191,18 +194,18 @@ define_handler!{ notify_mention, on: Mention.created, as: causer, do: deliver(to
 define_type!{ Product { attrs:{ stock: Qty }, invariants:[stock >= 0],
   actions:{ reserve: stock -= Qty+ reveals availability(max: 20), reservation_ttl: 30m } } }
 define_type!{ Order { interaction:{ items: OrderItem -> Product }, ops:[place] } }
-define_operation!{ place on Order,
-  uses:{ order: input.customer => create, ps: input.items[].product in root.Product max 50 => product.reserve },
+define_operation!{ place on Order, group: sales,
+  uses:{ order: input.customer => create, ps: input.items[].product in root.Product max 50 => product.reserve + link(OrderItem) },
   apply:|o, ps| for (item, p) in o.input.items.zip(ps) { o.link(OrderItem{ qty: item.qty }, p); p.reserve(item.qty) } }
 
 // Aprovação com SLA
-define_operation!{ approve on Approval, uses:{ others: parent.children(Approval) => read },
+define_operation!{ approve on Approval, group: approvals, uses:{ others: parent.children(Approval) => read },
   check: guard!(self.state == Pending), apply:|a| a.state = Approved }
 
 // NF: rejeição mantém o número; abandono inutiliza
 define_handler!{ send_sefaz, on: Invoice.issued, as: system(owner: fiscal, ops: [invoice.authorize, invoice.reject]),
   do: call(sefaz.send, on_response: invoice.authorize, on_reject: invoice.reject, on_unknown: reconcile(sefaz.status)) }
-define_operation!{ abandon on Invoice, triggers:[inutilizar_sefaz], apply:|i| n.void(i.number) }
+define_operation!{ abandon on Invoice, group: invoicing, triggers:[inutilizar_sefaz], apply:|i| n.void(i.number) }
 ```
 Demais: transferência (acima), reserva com dono (`owner("booked_by")`), CPF único, compartilhar (`grant`), vendas (`owner(seller)` + `view` do gestor), campo personalizado (`dims`, `personal: false`), pagamento (`call` + `route`), chat (efêmero `typing.emit`), importação, agente que resume (escrita `by_agent`) e responde (`deliver` com confirmação, ou `off` dentro das condições de §4.1).
 

@@ -137,11 +137,39 @@ Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 
 
 ## M4 — Macros e executor (desenho §3, §4)
 
+Dividido em dois PRs (decisão de 2026-12-07), cada um com revisão independente e CI verde: **M4a** (macros) e **M4b** (executor).
+
+### M4a — Macros
+
 **Entrega**
 - `define_type!`: attrs, `invariants`, `actions` (deltas `Money+`/`Qty+`), `ops`, `parent`, `constraints` (`unique`).
-- `define_link!`: kinds `parent`, `member_of`, `grant`, `ref`; `requires`; `cedar_attr`.
-- `define_operation!`: `uses { nome: caminho => modos }` com `read`, `reference`, `create` e escrita por action/Operation; `check`; `apply` puro devolvendo rascunhos de Event; `sensitive`.
+- `define_link!`: kinds `parent`, `member_of`, `grant(grupo, ...)`, `ref`; `requires`; `cedar_attr`.
+- `define_operation!`: `group:` (obrigatório e único: a regra da Operation); `uses { nome: caminho => modos }` com `read`, `reference`, `create`, `link(L)`/`unlink(L)` e escrita por action/Operation; `check`; `apply`; `sensitive`; `callers`; `agents`; `context`.
+- `define_role!`: cargos padrão que toda raiz recebe ao nascer, compostos de grupos.
+- `catalog!`: lista explícita de tipos, Links, Operations e cargos; gera o `Catalog` do M3.
 - Caminhos: `self | parent | input.x | actor`, `root.T[attr == input.x]`, `input.xs[] in root.T max N`, até 3 passos.
+- Money = (i128 em unidade mínima, moeda ISO 4217); deltas `Money+`/`Qty+` de até i64 por chamada (desenho §3.1).
+
+**Testes de não compila (`trybuild`)**, cada um com a mensagem de erro em snapshot:
+- Atributo com id de outro Object (tem que ser Link).
+- Operation de Object comum escrevendo em outro Object.
+- Escrita em outro alvo sem nome de action/Operation.
+- Action que pode violar invariante sem `read` e sem `reveals` (e: `credit` sem `read` compila quando só há invariante `>=`).
+- Operation que dá `grant` com Operation sensível sem `sensitive: true`.
+- Caminho com mais de 3 passos ou lista sem `max`.
+- `apply` criando ou removendo Link não declarado com `link(L)`/`unlink(L)`.
+- `define_role!` com grupo inexistente; item citado e ausente do `catalog!`; moeda que não existe.
+
+**Outros testes**
+- Propriedade: nenhuma sequência de deltas i64 dentro do teto escrito chega ao overflow de i128.
+- O `examples/bank` confere que todo `define_*!` dele está no `catalog!` (até o `base check` do M6 fazer isso).
+
+**Pronto quando:** as macros do `examples/bank` geram exatamente o catálogo escrito à mão no M3 (que então é removido), e todos os `trybuild` passam.
+
+### M4b — Executor
+
+**Entrega**
+- Caminhos resolvidos no banco.
 - **Executor em ordem fixa**, num arquivo só e lido de cima a baixo:
   1. Abre a transação da raiz (M1).
   2. Autoriza a Operation (M3).
@@ -152,15 +180,8 @@ Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 
   7. Roda `apply` e obtém os rascunhos.
   8. Confere invariantes e o teto de 500 escritas.
   9. Grava estado e Events (M2), commita.
+- Events: 1 Event da Operation (kind = nome da Operation, ator, input, autores por campo) + 1 Event por Object/Link escrito (kind = `<Tipo>.<action|created|removed>`, só os campos daquele Object), cada um com referência ao seq do Event da Operation, na mesma transação. O estado continua em `objects.attrs`.
 - `member_of` pega o advisory lock `(namespace, raiz)` como primeiro comando.
-
-**Testes de não compila (`trybuild`)** — cada um com a mensagem de erro em snapshot:
-- Atributo com id de outro Object (tem que ser Link).
-- Operation de Object comum escrevendo em outro Object.
-- Escrita em outro alvo sem nome de action/Operation.
-- Action que pode violar invariante sem `read` e sem `reveals`.
-- Operation que dá `grant` com Operation sensível sem `sensitive: true`.
-- Caminho com mais de 3 passos ou lista sem `max`.
 
 **Testes de execução**
 - Transferência do `examples/bank`: sucesso; saldo insuficiente → erro de invariante e nada gravado.
@@ -169,7 +190,12 @@ Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 
 - Alvo sem permissão de `read` → falha com o mesmo erro e o mesmo tamanho de resposta que "não existe".
 - 501 escritas → recusado.
 
-**Pronto quando:** o `examples/bank` (Account, Transfer) roda ponta a ponta nos testes, e todos os `trybuild` passam.
+**Pronto quando:** o `examples/bank` (Account, Transfer) roda ponta a ponta nos testes.
+
+### Pendências registradas
+- Cargos criados por raiz em runtime (compostos de grupos, Operation `sensitive`, "não escalar") fazem parte do desenho e não entram no M4. Os cargos de `define_role!` são só os padrão de cada raiz nova.
+- Do M3: efeito do `grant` na autorização (subárvore do `from`), `cedar_attr` "role nunca para si"/"owner pode apontar para si", "não escalar" na escrita de `access`, Contact "só entrega e só lê".
+- Criar raiz deve virar Operation do sistema (hoje o papel do app insere em `roots`).
 
 ---
 
