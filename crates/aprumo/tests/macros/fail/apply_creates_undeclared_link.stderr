@@ -1,0 +1,5 @@
+error: operation `comment.create`: `apply` uses `link_all(Mention, ..)` but no `uses` target declares `link(Mention)`
+ --> tests/macros/fail/apply_creates_undeclared_link.rs:7:34
+  |
+7 |     apply: |c, who| { c.link_all(Mention, who) },
+  |                                  ^^^^^^^

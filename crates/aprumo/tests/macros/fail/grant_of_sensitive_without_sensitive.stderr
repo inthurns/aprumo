@@ -1,0 +1,10 @@
+error[E0080]: evaluation panicked: Operation `account.share` gives a grant of a group that has a sensitive Operation: it must be `sensitive: true`
+  --> tests/macros/fail/grant_of_sensitive_without_sensitive.rs:9:1
+   |
+ 9 | / catalog! {
+10 | |     types: [Account],
+11 | |     links: [CanClose],
+12 | |     operations: [account.close, account.share],
+13 | |     roles: [],
+14 | | }
+   | |_^ evaluation of `_` failed here

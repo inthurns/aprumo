@@ -26,7 +26,7 @@ use cedar_policy::{
 };
 use serde_json::{Value as Json, json};
 
-use crate::catalog::{AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr};
+use crate::catalog::{AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, LinkEnd};
 use crate::id::RootId;
 use crate::principal::{Principal, PrincipalKind};
 
@@ -571,7 +571,10 @@ fn schema_text(catalog: &Catalog) -> String {
                 .map(|a| format!("{}: {}", a.name, attr_type(a.ty))),
         );
         for link in catalog.links.iter().filter(|l| l.from == decl.name) {
-            let (Some(cedar_attr), Some(kind)) = (link.cedar_attr, cedar_kind(link.to)) else {
+            let LinkEnd::Principal(to) = link.to else {
+                continue;
+            };
+            let (Some(cedar_attr), Some(kind)) = (link.cedar_attr, cedar_kind(to)) else {
                 continue;
             };
             attrs.push(match cedar_attr {

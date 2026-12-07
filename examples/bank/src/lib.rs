@@ -1,102 +1,36 @@
 //! Example aprumo app: a bank with accounts and transfers.
-//!
-//! Until the declaration macros exist, the catalog is written by hand.
 
-use aprumo::catalog::{
-    Attr, AttrType, Catalog, CedarAttr, GroupDecl, LinkDecl, OperationDecl, RoleDecl, TypeDecl,
-};
-use aprumo::principal::PrincipalKind::{Integration, Person, System};
+use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
-/// Everything the bank declares.
-pub fn catalog() -> Catalog {
-    Catalog {
-        types: vec![
-            TypeDecl {
-                name: "Account",
-                access: vec![Attr {
-                    name: "frozen",
-                    ty: AttrType::Bool,
-                }],
-            },
-            TypeDecl {
-                name: "Transfer",
-                access: vec![],
-            },
-        ],
-        links: vec![
-            LinkDecl {
-                name: "Holder",
-                from: "Account",
-                to: Person,
-                cedar_attr: Some(CedarAttr::Owner("holder")),
-            },
-            LinkDecl {
-                name: "Approver",
-                from: "Transfer",
-                to: Person,
-                cedar_attr: Some(CedarAttr::Role("approvers")),
-            },
-        ],
-        operations: vec![
-            OperationDecl {
-                name: "account.open",
-                on: "Account",
-                callers: vec![Person],
-                agents: true,
-                sensitive: false,
-                context: vec![],
-            },
-            OperationDecl {
-                name: "account.freeze",
-                on: "Account",
-                callers: vec![Person, System],
-                agents: false,
-                sensitive: false,
-                context: vec![],
-            },
-            OperationDecl {
-                name: "account.close",
-                on: "Account",
-                callers: vec![Person],
-                agents: false,
-                sensitive: true,
-                context: vec![],
-            },
-            OperationDecl {
-                name: "transfer.make",
-                on: "Transfer",
-                callers: vec![Person, Integration],
-                agents: false,
-                sensitive: false,
-                context: vec![Attr {
-                    name: "amount",
-                    ty: AttrType::Long,
-                }],
-            },
-        ],
-        groups: vec![
-            GroupDecl {
-                name: "accounts",
-                operations: vec!["account.open", "account.freeze"],
-            },
-            GroupDecl {
-                name: "closing",
-                operations: vec!["account.close"],
-            },
-            GroupDecl {
-                name: "payments",
-                operations: vec!["transfer.make"],
-            },
-        ],
-        roles: vec![
-            RoleDecl {
-                name: "teller",
-                groups: vec!["accounts", "payments"],
-            },
-            RoleDecl {
-                name: "manager",
-                groups: vec!["accounts", "closing", "payments"],
-            },
-        ],
-    }
+define_type! { Account {
+    attrs: { number: Text unique(lookup), balance: Money(BRL), frozen: Bool access },
+    invariants: [balance >= 0],
+    actions: { credit: balance += Money+, debit: balance -= Money+ },
+    ops: [open, freeze, close],
+}}
+
+define_type! { Transfer {
+    attrs: { amount: Money(BRL) },
+    ops: [make],
+}}
+
+define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }
+define_link! { Approver: Transfer -> Person, ref, cedar_attr: role("approvers") }
+
+define_operation! { open on Account, group: accounts, agents: allow }
+define_operation! { freeze on Account, group: accounts, callers: [Person, System] }
+define_operation! { close on Account, group: closing, sensitive: true }
+define_operation! { make on Transfer, group: payments,
+    callers: [Person, Integration],
+    context: { amount: Int },
+}
+
+define_role! { teller: [accounts, payments] }
+define_role! { manager: [accounts, closing, payments] }
+
+catalog! {
+    types: [Account, Transfer],
+    links: [Holder, Approver],
+    operations: [account.open, account.freeze, account.close, transfer.make],
+    roles: [teller, manager],
 }

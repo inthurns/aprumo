@@ -1,5 +1,57 @@
-//! Declaration macros for aprumo.
+//! Declaration macros for aprumo, re-exported by the `aprumo` crate.
 //!
-//! This crate will provide `define_type!`, `define_link!` and
-//! `define_operation!`. It is a placeholder until those macros land; it
-//! exports nothing yet.
+//! - `define_type!`: an Object type with attributes, invariants, actions.
+//! - `define_link!`: a Link and its kind (`parent`, `member_of`,
+//!   `grant(groups)`, `ref`).
+//! - `define_operation!`: an Operation, its group, targets and modes.
+//! - `define_role!`: a default role, made of permission groups.
+//! - `catalog!`: the explicit list of all of the above.
+//!
+//! Rules that cross declarations are checked when the app compiles; see each
+//! macro's module for the list.
+
+mod catalog;
+mod common;
+mod define_link;
+mod define_operation;
+mod define_role;
+mod define_type;
+
+use proc_macro::TokenStream;
+
+fn output(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
+    match result {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// Declares an Object type (design §3.1).
+#[proc_macro]
+pub fn define_type(input: TokenStream) -> TokenStream {
+    output(define_type::expand(input.into()))
+}
+
+/// Declares a Link (design §3.2).
+#[proc_macro]
+pub fn define_link(input: TokenStream) -> TokenStream {
+    output(define_link::expand(input.into()))
+}
+
+/// Declares an Operation (design §4).
+#[proc_macro]
+pub fn define_operation(input: TokenStream) -> TokenStream {
+    output(define_operation::expand(input.into()))
+}
+
+/// Declares a default role (design §4, §7).
+#[proc_macro]
+pub fn define_role(input: TokenStream) -> TokenStream {
+    output(define_role::expand(input.into()))
+}
+
+/// Lists everything the app declares and generates `catalog()`.
+#[proc_macro]
+pub fn catalog(input: TokenStream) -> TokenStream {
+    output(catalog::expand(input.into()))
+}

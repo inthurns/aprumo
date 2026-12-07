@@ -12,6 +12,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+aprumo-macros = { path = "../aprumo-macros", version = "0.0.1" }
 cedar-policy = "4"
 ed25519-dalek = "3"
 getrandom = "0.4"
@@ -22,6 +23,7 @@ thiserror = "2"
 
 [dev-dependencies]
 proptest = "1"
+trybuild = "1"
 
 [lints]
 workspace = true

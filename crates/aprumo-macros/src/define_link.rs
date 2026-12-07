@@ -1,0 +1,168 @@
+//! `define_link!` (design §3.2).
+//!
+//! ```text
+//! define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }
+//! define_link! { CanManage: Account -> Person, grant(accounts), requires: edit(from) }
+//! ```
+
+use proc_macro2::TokenStream;
+use quote::quote;
+use syn::parse::ParseStream;
+use syn::{Ident, LitStr, Token};
+
+use crate::common::{PRINCIPALS, parse_with, principal_kind};
+
+pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
+    parse_with(input, |input: ParseStream<'_>| {
+        let name: Ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let from: Ident = input.parse()?;
+        input.parse::<Token![->]>()?;
+        let to: Ident = input.parse()?;
+        input.parse::<Token![,]>()?;
+
+        // Kind: parent | member_of | grant(groups) | ref.
+        let mut grants: Vec<Ident> = Vec::new();
+        let kind = if input.peek(Token![ref]) {
+            input.parse::<Token![ref]>()?;
+            quote!(Ref)
+        } else {
+            let word: Ident = input.parse()?;
+            match word.to_string().as_str() {
+                "parent" => quote!(Parent),
+                "member_of" => quote!(MemberOf),
+                "grant" => {
+                    let groups;
+                    syn::parenthesized!(groups in input);
+                    grants = groups
+                        .parse_terminated(<Ident as syn::parse::Parse>::parse, Token![,])?
+                        .into_iter()
+                        .collect();
+                    if grants.is_empty() {
+                        return Err(syn::Error::new(
+                            word.span(),
+                            "a grant names its groups: grant(a, b)",
+                        ));
+                    }
+                    quote!(Grant)
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        format!(
+                            "unknown Link kind `{other}` (parent, member_of, grant(groups), ref)"
+                        ),
+                    ));
+                }
+            }
+        };
+
+        let mut requires = Vec::new();
+        let mut cedar_attr = quote!(None);
+        while input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+            if input.is_empty() {
+                break;
+            }
+            let key: Ident = input.parse()?;
+            input.parse::<Token![:]>()?;
+            match key.to_string().as_str() {
+                "requires" => {
+                    let operation: Ident = input.parse()?;
+                    let side;
+                    syn::parenthesized!(side in input);
+                    let side: Ident = side.parse()?;
+                    let side = match side.to_string().as_str() {
+                        "from" => quote!(From),
+                        "to" => quote!(To),
+                        _ => {
+                            return Err(syn::Error::new(
+                                side.span(),
+                                "requires names `from` or `to`",
+                            ));
+                        }
+                    };
+                    let operation = operation.to_string();
+                    requires.push(quote!(::aprumo::catalog::Requirement {
+                        operation: #operation,
+                        side: ::aprumo::catalog::LinkSide::#side,
+                    }));
+                }
+                "cedar_attr" => {
+                    if !PRINCIPALS.contains(&to.to_string().as_str()) {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "cedar_attr needs a principal at `to` (Person, Agent, Integration, Contact, System)",
+                        ));
+                    }
+                    let form: Ident = input.parse()?;
+                    let args;
+                    syn::parenthesized!(args in input);
+                    let attr: LitStr = args.parse()?;
+                    let variant = match form.to_string().as_str() {
+                        "owner" => quote!(Owner),
+                        "role" => quote!(Role),
+                        _ => {
+                            return Err(syn::Error::new(
+                                form.span(),
+                                "cedar_attr is owner(\"name\") or role(\"name\")",
+                            ));
+                        }
+                    };
+                    cedar_attr = quote!(Some(::aprumo::catalog::CedarAttr::#variant(#attr)));
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!(
+                            "`{other}` is not supported in define_link! (requires, cedar_attr)"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let (link_name, from_name, to_name) = (name.to_string(), from.to_string(), to.to_string());
+        let to_type = !PRINCIPALS.contains(&to_name.as_str());
+        let to_end = if to_type {
+            quote!(::aprumo::catalog::LinkEnd::Type(#to_name))
+        } else {
+            let kind = principal_kind(&to_name);
+            quote!(::aprumo::catalog::LinkEnd::Principal(#kind))
+        };
+        let grant_names: Vec<String> = grants.iter().map(ToString::to_string).collect();
+        let to_check = to_type.then(
+            || quote!(const _: ::aprumo::decl::TypeMeta = <#to as ::aprumo::decl::Type>::META;),
+        );
+
+        Ok(quote! {
+            #[doc = concat!("Link `", #link_name, "`, declared with `define_link!`.")]
+            pub struct #name;
+
+            impl ::aprumo::decl::Link for #name {
+                const META: ::aprumo::decl::LinkMeta = ::aprumo::decl::LinkMeta {
+                    name: #link_name,
+                    from: #from_name,
+                    to: #to_name,
+                    to_type: #to_type,
+                    kind: ::aprumo::catalog::LinkKind::#kind,
+                    grants: &[#(#grant_names),*],
+                };
+                fn decl() -> ::aprumo::catalog::LinkDecl {
+                    ::aprumo::catalog::LinkDecl {
+                        name: #link_name,
+                        from: #from_name,
+                        to: #to_end,
+                        kind: ::aprumo::catalog::LinkKind::#kind,
+                        grants: vec![#(#grant_names),*],
+                        requires: vec![#(#requires),*],
+                        cedar_attr: #cedar_attr,
+                    }
+                }
+            }
+
+            const _: ::aprumo::decl::TypeMeta = <#from as ::aprumo::decl::Type>::META;
+            #to_check
+        })
+    })
+}
