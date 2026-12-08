@@ -190,6 +190,7 @@ Decisões de 2026-12-08 (registradas também no desenho v18):
   - listas mantêm a ordem do input; id repetido é erro de input;
   - Operation que cria não pode ser escrita através de outra.
 - Antes do merge (2026-12-08): `cedar_attr` conferido ao criar/remover Link (`role(...)` nunca para o próprio ator, `owner(...)` pode; para outro, `may_give`); setters tipados no `self` (`set_<attr>`); a regra da Operation não implica `read` em `self`; `role.give`/`role.take` só para o grupo `role_admin` do `catalog!`; `link(L)`/`unlink(L)` exigem `reference` (ou `read`) no alvo.
+- Da segunda revisão (2026-12-08): os handles e setters ficam num módulo oculto gerado pela macro (o `apply`, no módulo do app, não alcança seus campos), e o executor confere todo efeito contra o declarado (action/Operation/Link no alvo que declara o modo; `set` só de atributo declarado do `self`, com o tipo certo; dentro de Operation aninhada, só `set` do próprio `self`): o resto é `UndeclaredEffect`. `link(L)` sem `reference`/`read` também é recusado em execução.
 - Kind do Event de cada Object escrito: `<Tipo>.created` na criação; `<Tipo>.<action ou Operation>` quando o Object passou por uma só; `<Tipo>.updated` nos demais casos (inclui `set` no `self`). O Event de cada Object leva só os atributos que mudaram (todos, na criação) e o `id`.
 
 **Entrega**
@@ -236,6 +237,8 @@ Próximo marco depois do M4b (decisão de 2026-12-08). Até ele, **permissões v
 - Mudar as policies de uma raiz depois de criada (Operation estrutural, `sensitive`, "não escalar") não entra no M4b.
 - Os Links de `cedar_attr` do alvo são lidos sem trava de Link (as travas são por Object): um Link criado/removido por execução concorrente pode não ser visto. Rever junto com o M4c.
 - O pai entra na entidade Cedar do Object no M4c (o `T.create` já é avaliado depois de resolver o pai).
+- O setter de `Money(XXX)` confere a moeda em execução (`BadSet`), não em compilação: `Money` carrega a moeda como valor.
+- Setters de atributos `access` existem sem "não escalar" (pendência abaixo).
 - Do M3: "não escalar" na escrita de `access`, Contact "só entrega e só lê".
 - Criar raiz deve virar Operation do sistema (hoje o papel do app insere em `roots`).
 

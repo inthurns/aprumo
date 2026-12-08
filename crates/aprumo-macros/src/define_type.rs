@@ -392,6 +392,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     // Typed setters for `self` (an Operation on this type writes its own
     // attributes only through them).
     let setter = format_ident!("{}Set", name);
+    let hidden = format_ident!("__aprumo_setters_{}", snake(&name.to_string()));
     let setters = attrs.iter().map(|a| {
         let method = format_ident!("set_{}", a.name);
         let attr = a.name.to_string();
@@ -420,19 +421,29 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
 
     Ok(quote! {
-        #[doc = concat!("Setters of a `", #type_name, "` (on `self` in `apply`).")]
-        pub struct #setter<'a>(&'a ::aprumo::run::Recorder);
+        // The setters live in a module of their own: `apply`, written in the
+        // app's module, cannot reach the recorder inside.
+        #[doc(hidden)]
+        #[allow(non_snake_case, unused_imports)]
+        mod #hidden {
+            use super::*;
 
-        impl<'a> #setter<'a> {
-            #(#setters)*
-        }
+            #[doc = concat!("Setters of a `", #type_name, "` (on `self` in `apply`).")]
+            pub struct #setter<'a>(&'a ::aprumo::run::Recorder);
 
-        impl ::aprumo::run::Settable for #name {
-            type Set<'a> = #setter<'a>;
-            fn setter(recorder: &::aprumo::run::Recorder) -> Self::Set<'_> {
-                #setter(recorder)
+            impl<'a> #setter<'a> {
+                #(#setters)*
+            }
+
+            impl ::aprumo::run::Settable for super::#name {
+                type Set<'a> = #setter<'a>;
+                fn setter(recorder: &::aprumo::run::Recorder) -> Self::Set<'_> {
+                    #setter(recorder)
+                }
             }
         }
+        #[allow(unused_imports)]
+        pub use #hidden::#setter;
 
         #[doc = concat!("Object type `", #type_name, "`, declared with `define_type!`.")]
         pub struct #name;

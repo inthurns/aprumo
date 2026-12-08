@@ -170,6 +170,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let marker = format_ident!("{}{}", on, camel(&short.to_string()));
     let input_struct = format_ident!("{}Input", marker);
     let self_handle = format_ident!("{}Self", marker);
+    let hidden = format_ident!("__aprumo_handles_{}", snake(&marker.to_string()));
     let on_path = quote!(<#on as ::aprumo::decl::Type>::PATH);
     let on_meta = quote!(<#on as ::aprumo::decl::Type>::META);
 
@@ -202,6 +203,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut nested = Vec::new();
     let mut target_specs = Vec::new();
     let mut handle_items = Vec::new();
+    let mut handle_names: Vec<Ident> = Vec::new();
     let mut handle_bindings = Vec::new();
     let mut handle_params = Vec::new();
     let mut handle_args = Vec::new();
@@ -512,6 +514,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         };
         let collection = is_collection(&target.path);
         let item_doc = format!("Target `{target_text}` of `{full}`.");
+        handle_names.push(handle.clone());
         handle_items.push(quote! {
             #[doc = #item_doc]
             pub struct #handle<'a> {
@@ -520,6 +523,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
 
             impl<'a> #handle<'a> {
+                #[doc(hidden)]
+                pub(super) fn __new(object: &'a ::aprumo::run::Loaded, recorder: &'a ::aprumo::run::Recorder) -> Self {
+                    Self { object, recorder }
+                }
                 /// Id of the Object.
                 pub fn id(&self) -> ::aprumo::run::Id {
                     ::aprumo::run::Id(self.object.id)
@@ -535,6 +542,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         if collection {
             let all = format_ident!("{}All", handle);
             let all_doc = format!("The Objects of target `{target_text}` of `{full}`.");
+            handle_names.push(all.clone());
             handle_items.push(quote! {
                 #[doc = #all_doc]
                 pub struct #all<'a> {
@@ -543,6 +551,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 }
 
                 impl<'a> #all<'a> {
+                    #[doc(hidden)]
+                    pub(super) fn __new(objects: &'a [::aprumo::run::Loaded], recorder: &'a ::aprumo::run::Recorder) -> Self {
+                        Self { objects, recorder }
+                    }
                     /// Number of Objects.
                     pub fn len(&self) -> usize {
                         self.objects.len()
@@ -563,7 +575,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     #missing
                     return None;
                 };
-                let #target_name = #all { objects: __aprumo_objects, recorder: __aprumo_cx.recorder };
+                let #target_name = #all::__new(__aprumo_objects, __aprumo_cx.recorder);
             });
             handle_params.push(quote!(&#all<'_>));
             handle_types.push(quote!(#all<'a>));
@@ -573,7 +585,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     #missing
                     return None;
                 };
-                let #target_name = #handle { object: __aprumo_object, recorder: __aprumo_cx.recorder };
+                let #target_name = #handle::__new(__aprumo_object, __aprumo_cx.recorder);
             });
             handle_params.push(quote!(&#handle<'_>));
             handle_types.push(quote!(#handle<'a>));
@@ -732,6 +744,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         #[doc = concat!("Operation `", #full, "`, declared with `define_operation!`.")]
         pub struct #marker;
 
+        // The handles live in a module of their own: `apply` and `check`,
+        // written in the app's module, cannot reach their fields.
+        #[doc(hidden)]
+        #[allow(non_snake_case, unused_imports)]
+        mod #hidden {
+        use super::*;
+
         #[doc = concat!("`self` of `", #full, "`.")]
         ///
         /// Its typed setters (`set_<attr>`) come from the type. Reading its
@@ -742,6 +761,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
 
         impl<'a> #self_handle<'a> {
+            #[doc(hidden)]
+            pub(super) fn __new(
+                object: &'a ::aprumo::run::Loaded,
+                set: <#on as ::aprumo::run::Settable>::Set<'a>,
+            ) -> Self {
+                Self { object, set }
+            }
             /// Id of `self`.
             pub fn id(&self) -> ::aprumo::run::Id {
                 ::aprumo::run::Id(self.object.id)
@@ -756,6 +782,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
 
         #(#handle_items)*
+        }
+        #[allow(unused_imports)]
+        pub use #hidden::{#self_handle #(, #handle_names)*};
 
         impl #marker {
             const FIELDS: [::aprumo::run::InputField; #field_count] = [#(#field_specs),*];
@@ -784,10 +813,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         return None;
                     }
                 };
-                let __aprumo_self = #self_handle {
-                    object: __aprumo_cx.this,
-                    set: <#on as ::aprumo::run::Settable>::setter(__aprumo_cx.recorder),
-                };
+                let __aprumo_self = #self_handle::__new(
+                    __aprumo_cx.this,
+                    <#on as ::aprumo::run::Settable>::setter(__aprumo_cx.recorder),
+                );
                 #(#handle_bindings)*
                 Some((__aprumo_self, __aprumo_input, #(#target_idents),*))
             }

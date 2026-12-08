@@ -27,5 +27,6 @@ namespace Aprumo {
   action "account.close" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
   action "transfer.make" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: { amount: Long } };
   action "transfer.appoint" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: {} };
+  action "transfer.dismiss" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: {} };
   action "transfer.approve" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: {} };
 }

@@ -105,6 +105,9 @@ pub enum ExecError {
     /// The paths reach more than [`MAX_READS`] Objects.
     #[error("too many reads")]
     TooManyReads,
+    /// `apply` recorded an effect its declarations do not allow.
+    #[error("undeclared effect")]
+    UndeclaredEffect,
     /// `check` tried to write (it only decides).
     #[error("check wrote")]
     CheckWrote,
@@ -509,6 +512,15 @@ impl Executor {
             nested_effects.extend(nested_recorder.finish()?.into_iter().map(|e| (*object, e)));
         }
         effects.extend(nested_effects);
+        // Every effect must be one the declarations allow, whatever the
+        // code that recorded it: an action, Operation or Link mode declared
+        // on the target it hits, or a declared attribute of the `self` it
+        // sets.
+        for (owner, effect) in &effects {
+            if !declared(run, &targets, this_loaded.id, &effects, *owner, effect) {
+                return Err(ExecError::UndeclaredEffect);
+            }
+        }
 
         // 8. Apply the effects to the locked state; check the write ceiling,
         //    invariants, uniqueness and, for a new Object, `<type>.create`
@@ -943,7 +955,11 @@ impl Executor {
             let allowed = match (mode, type_meta) {
                 // Link modes check the Link's `requires` on its two ends.
                 (Mode::Link(link) | Mode::Unlink(link), _) => {
-                    self.link_end_matches(link, row)
+                    target
+                        .modes
+                        .iter()
+                        .any(|m| matches!(m, Mode::Read | Mode::Reference))
+                        && self.link_end_matches(link, row)
                         && self
                             .link_requirements_met(
                                 scope, link.name, this, self_type, object, type_meta,
@@ -1585,6 +1601,63 @@ fn recent(step_up_at: Option<SystemTime>) -> bool {
     step_up_at
         .and_then(|at| SystemTime::now().duration_since(at).ok())
         .is_some_and(|age| age <= STEP_UP_WINDOW)
+}
+
+/// Whether `effect`, recorded for `owner`, is allowed by the declarations:
+/// on `self`, a typed write of a declared attribute; on a target, a mode it
+/// declares (`<type>.<action>`, `<type>.<operation>`, `link(L)`,
+/// `unlink(L)`); inside an Operation written through, only writes of its
+/// own `self`'s attributes.
+fn declared(
+    run: &Runnable,
+    targets: &[Vec<Loaded>],
+    this: u128,
+    effects: &[(u128, Effect)],
+    owner: u128,
+    effect: &Effect,
+) -> bool {
+    let fits_attr = |ty: &TypeMeta, attr: &str, value: &Value| {
+        ty.attrs
+            .iter()
+            .any(|a| a.name == attr && aprumo::run::fits(value, a.ty))
+    };
+    let declares = |object: u128, wanted: &dyn Fn(&Mode) -> bool| {
+        run.targets.iter().zip(targets).any(|(target, objects)| {
+            objects.iter().any(|o| o.id == object) && target.modes.iter().any(wanted)
+        })
+    };
+    if owner != this {
+        // Inside a nested Operation: it has no targets, only its `self`.
+        let Effect::Set { attr, value } = effect else {
+            return false;
+        };
+        return effects.iter().any(|(top, nested)| {
+            *top == this
+                && matches!(nested, Effect::Nested { object, run: inner, .. }
+                    if *object == owner && fits_attr(inner.self_type, attr, value))
+        });
+    }
+    match effect {
+        Effect::Set { attr, value } => fits_attr(run.self_type, attr, value),
+        Effect::Action { object, action, .. } => declares(
+            *object,
+            &|m| matches!(m, Mode::Action { action: declared, .. } if declared == action),
+        ),
+        Effect::Nested {
+            object, run: inner, ..
+        } => declares(
+            *object,
+            &|m| matches!(m, Mode::Operation(declared) if declared.meta.name == inner.meta.name),
+        ),
+        Effect::Link { link, to } => declares(
+            *to,
+            &|m| matches!(m, Mode::Link(declared) if declared.name == link.name),
+        ),
+        Effect::Unlink { link, to } => declares(
+            *to,
+            &|m| matches!(m, Mode::Unlink(declared) if declared.name == link.name),
+        ),
+    }
 }
 
 /// The human behind an actor: the person it acts for, or itself.

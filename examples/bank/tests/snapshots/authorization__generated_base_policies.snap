@@ -44,6 +44,9 @@ permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transf
 @id("rule:transfer.appoint")
 permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.appoint", resource);
 
+@id("rule:transfer.dismiss")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.dismiss", resource);
+
 @id("rule:transfer.approve")
 permit(principal in Aprumo::Group::"approving", action == Aprumo::Action::"transfer.approve", resource);
 
@@ -57,12 +60,12 @@ forbid(principal is Aprumo::Contact, action, resource)
 
 @id("base:callers")
 forbid(principal, action, resource)
-  when { (principal is Aprumo::Integration && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.approve"])
-    || (principal is Aprumo::Contact && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.approve"])
-    || (principal is Aprumo::System && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.approve"]) };
+  when { (principal is Aprumo::Integration && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve"])
+    || (principal is Aprumo::Contact && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve"])
+    || (principal is Aprumo::System && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve"]) };
 
 @id("base:agents")
-forbid(principal is Aprumo::Agent, action in [Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.approve"], resource);
+forbid(principal is Aprumo::Agent, action in [Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve"], resource);
 
 @id("base:sensitive")
 forbid(principal, action in [Aprumo::Action::"account.close"], resource)

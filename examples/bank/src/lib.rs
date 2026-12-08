@@ -24,7 +24,7 @@ define_type! { Transfer {
     attrs: { amount: Money(BRL) },
     interaction: { src: Debit -> Account, dst: Credit -> Account },
     permissions: { read: payments, reference: payments, create: payments },
-    ops: [make, appoint, approve],
+    ops: [make, appoint, dismiss, approve],
 }}
 
 define_link! { Debit: Transfer -> Account, ref }
@@ -74,6 +74,12 @@ define_operation! { appoint on Transfer, group: payments,
     apply: |_transfer, _input, who| who.link_approver(),
 }
 
+define_operation! { dismiss on Transfer, group: payments,
+    input: { approver: Id },
+    uses: { who: input.approver => reference + unlink(Approver) },
+    apply: |_transfer, _input, who| who.unlink_approver(),
+}
+
 define_operation! { approve on Transfer, group: approving }
 
 define_role! { teller: [accounts, payments] }
@@ -91,6 +97,7 @@ catalog! {
         account.close,
         transfer.make,
         transfer.appoint,
+        transfer.dismiss,
         transfer.approve,
     ],
     roles: [teller, manager, cashier, supervisor],

@@ -16,7 +16,8 @@ use aprumo_postgres::chain;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, STEP_UP_WINDOW};
 use bank::{
     AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountOpen,
-    AccountOpenInput, TransferAppoint, TransferAppointInput, TransferMake, TransferMakeInput,
+    AccountOpenInput, TransferAppoint, TransferAppointInput, TransferDismiss, TransferDismissInput,
+    TransferMake, TransferMakeInput,
 };
 use common::{ROOT_A, Role, TestDb, TestResult, run};
 use proptest::prelude::*;
@@ -481,6 +482,52 @@ fn naming_an_approver_needs_the_groups_it_unlocks() -> TestResult {
                 &TransferAppointInput {
                     approver: Id(TELLER.id),
                 },
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn removing_someone_elses_approver_needs_the_groups_it_unlocks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        let teller = TransferAppointInput {
+            approver: Id(TELLER.id),
+        };
+        executor
+            .execute::<TransferAppoint>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(transfer),
+                &teller,
+            )
+            .await?;
+        // The cashier lacks `approving`: cannot remove the teller as
+        // approver. The teller may step down.
+        let dismiss = TransferDismissInput {
+            approver: Id(TELLER.id),
+        };
+        let refused = executor
+            .execute::<TransferDismiss>(
+                &mut client,
+                ROOT_A,
+                caller(CASHIER),
+                Some(transfer),
+                &dismiss,
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .execute::<TransferDismiss>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                Some(transfer),
+                &dismiss,
             )
             .await?;
         db.drop().await

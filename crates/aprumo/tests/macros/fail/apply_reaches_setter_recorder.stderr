@@ -1,0 +1,5 @@
+error[E0616]: field `0` of struct `AccountSet` is private
+ --> tests/macros/fail/apply_reaches_setter_recorder.rs:8:25
+  |
+8 |         let _ = setters.0;
+  |                         ^ private field

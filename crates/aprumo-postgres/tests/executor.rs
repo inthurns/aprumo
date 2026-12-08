@@ -8,7 +8,7 @@ use std::error::Error;
 use aprumo::id::RootId;
 use aprumo::money::{Qty, QtyDelta};
 use aprumo::principal::{Actor, Principal, PrincipalKind};
-use aprumo::run::Id;
+use aprumo::run::{Delta, Effect, Id, Value};
 use aprumo_postgres::begin_root;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, MAX_READS, MAX_WRITES};
 use common::{ROOT_A, Role, TestDb, TestResult, run};
@@ -22,7 +22,7 @@ mod app {
         invariants: [stock >= 0],
         actions: { restock: stock += Qty+ },
         permissions: { read: stock, reference: stock, create: stock, restock: stock },
-        ops: [add, close, peek],
+        ops: [add, close, peek, drain],
     }}
     define_type! { Batch {
         attrs: { note: Text },
@@ -36,6 +36,10 @@ mod app {
     }
     define_operation! { close on Item, group: stock,
         apply: |item, _input| item.set_closed(true),
+    }
+    // Breaks `stock >= 0` on `self`, which it does not read.
+    define_operation! { drain on Item, group: stock,
+        apply: |item, _input| item.set_stock(aprumo::money::Qty(-1)),
     }
     // A check that tries to write: refused.
     define_operation! { peek on Item, group: stock,
@@ -64,7 +68,7 @@ mod app {
     catalog! {
         types: [Item, Batch],
         links: [Contains],
-        operations: [item.add, item.close, item.peek, batch.fill, batch.seal],
+        operations: [item.add, item.close, item.peek, item.drain, batch.fill, batch.seal],
         roles: [keeper],
         role_admin: stock,
     }
@@ -454,6 +458,91 @@ fn a_path_that_changes_before_the_locks_is_the_generic_conflict() -> TestResult 
         let (sealed, changed) = tokio::join!(sealing, change);
         changed?;
         assert!(matches!(sealed, Err(ExecError::Conflict)), "{sealed:?}");
+        db.drop().await
+    })
+}
+
+/// A hand-written Operation reusing `item.close`'s declarations, whose
+/// `apply` records effects those declarations do not allow.
+macro_rules! forged {
+    ($name:ident, $apply:expr) => {
+        struct $name;
+        impl aprumo::run::Operation for $name {
+            type Input = app::ItemCloseInput;
+            const RUN: aprumo::run::Runnable = aprumo::run::Runnable {
+                apply: $apply,
+                ..<app::ItemClose as aprumo::run::Operation>::RUN
+            };
+        }
+    };
+}
+
+forged!(SetsUndeclared, |cx| cx.recorder.push(Effect::Set {
+    attr: "bogus",
+    value: Value::Bool(true),
+}));
+forged!(SetsWrongType, |cx| cx.recorder.push(Effect::Set {
+    attr: "closed",
+    value: Value::Text("yes".into()),
+}));
+forged!(WritesAnother, |cx| {
+    if let Ok(one) = QtyDelta::new(1) {
+        cx.recorder.push(Effect::Action {
+            object: cx.this.id ^ 1,
+            action: "restock",
+            delta: Delta::Qty(one),
+        });
+    }
+});
+
+#[test]
+fn effects_the_declarations_do_not_allow_are_refused() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let item = add(&executor, &mut client, "A", 0).await?;
+        let before = footprint(&mut client).await?;
+        let input = app::ItemCloseInput {};
+        let results = [
+            executor
+                .execute::<SetsUndeclared>(&mut client, ROOT_A, keeper(), Some(item), &input)
+                .await,
+            executor
+                .execute::<SetsWrongType>(&mut client, ROOT_A, keeper(), Some(item), &input)
+                .await,
+            executor
+                .execute::<WritesAnother>(&mut client, ROOT_A, keeper(), Some(item), &input)
+                .await,
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(ExecError::UndeclaredEffect)),
+                "{result:?}"
+            );
+        }
+        assert_eq!(footprint(&mut client).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_invariant_of_an_unread_self_is_the_generic_conflict() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let item = add(&executor, &mut client, "A", 0).await?;
+        // `drain` does not read its `self`: the broken invariant is not
+        // named to the actor.
+        let refused = executor
+            .execute::<app::ItemDrain>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(item),
+                &app::ItemDrainInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
         db.drop().await
     })
 }

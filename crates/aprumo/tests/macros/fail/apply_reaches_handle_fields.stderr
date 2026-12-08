@@ -1,0 +1,17 @@
+error[E0616]: field `object` of struct `AccountPeekSelf` is private
+  --> tests/macros/fail/apply_reaches_handle_fields.rs:13:38
+   |
+13 |     check: |account, _input| account.object.attrs.is_empty(),
+   |                                      ^^^^^^ private field
+
+error[E0616]: field `recorder` of struct `NoteTouchA` is private
+  --> tests/macros/fail/apply_reaches_handle_fields.rs:19:19
+   |
+19 |         let _ = a.recorder;
+   |                   ^^^^^^^^ private field
+
+error[E0616]: field `set` of struct `NoteTouchSelf` is private
+  --> tests/macros/fail/apply_reaches_handle_fields.rs:20:22
+   |
+20 |         let _ = note.set;
+   |                      ^^^ private field
