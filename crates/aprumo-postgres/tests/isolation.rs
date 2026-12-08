@@ -106,7 +106,7 @@ fn root_a_cannot_insert_into_root_b() -> TestResult {
         let mut app = db.connect_as(Role::App).await?;
         let new_id = uuid(0x999);
         let attempts = [
-            "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+            "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, '')",
             "INSERT INTO aprumo.objects (root, id, type) VALUES ($1::text::uuid, $2::text::uuid, 'Account')",
             "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
              VALUES ($1::text::uuid, $2::text::uuid, 'Owner', $3::text::uuid, $4::text::uuid)",

@@ -6,5 +6,6 @@ error[E0080]: evaluation panicked: catalog!: Link `Holder` requires an Operation
  9 | |     links: [Holder],
 10 | |     operations: [account.open],
 11 | |     roles: [],
-12 | | }
+12 | |     role_admin: accounts,
+13 | | }
    | |_^ evaluation of `_` failed here

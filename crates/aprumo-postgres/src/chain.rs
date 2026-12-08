@@ -73,13 +73,18 @@ pub async fn append(tx: &Transaction<'_>, root: RootId, draft: Draft) -> Result<
         i16::try_from(header.format_version).map_err(|_| Error::Malformed { seq: seq_sql })?;
 
     // 4. Header and hash.
+    let cause_sql = header
+        .cause
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| Error::Malformed { seq: seq_sql })?;
     let on_behalf_kind = header.actor.on_behalf_of.map(Delegator::kind_str);
     let on_behalf_id = header.actor.on_behalf_of.map(|d| uuid_text(d.id()));
     tx.execute(
         "INSERT INTO aprumo.events
            (root, seq, format_version, kind, actor_kind, actor_id, on_behalf_kind, on_behalf_id,
-            origin, hash)
-         VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, $7, $8::text::uuid, $9, $10)",
+            origin, cause_seq, hash)
+         VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, $7, $8::text::uuid, $9, $10, $11)",
         &[
             &root_text,
             &seq_sql,
@@ -90,6 +95,7 @@ pub async fn append(tx: &Transaction<'_>, root: RootId, draft: Draft) -> Result<
             &on_behalf_kind,
             &on_behalf_id,
             &header.origin.as_str(),
+            &cause_sql,
             &sealed.hash.as_bytes().as_slice(),
         ],
     )
@@ -169,7 +175,7 @@ pub async fn verify(
         let headers = tx
             .query(
                 "SELECT seq, format_version, kind, actor_kind, actor_id::text,
-                        on_behalf_kind, on_behalf_id::text, origin, hash
+                        on_behalf_kind, on_behalf_id::text, origin, hash, cause_seq
                  FROM aprumo.events
                  WHERE root = $1::text::uuid AND seq > $2 AND seq <= $3
                  ORDER BY seq",
@@ -315,6 +321,11 @@ fn header(root: RootId, row: &Row) -> Result<Header, Error> {
             on_behalf_of,
         },
         origin: Origin::parse(row.try_get(7)?).ok_or_else(malformed)?,
+        cause: row
+            .try_get::<_, Option<i64>>(9)?
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| malformed())?,
     })
 }
 

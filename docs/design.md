@@ -41,6 +41,8 @@ define_type! { Account {
 ```
 - Marcadores: `display`; `personal` (dono do dado = o próprio Object; `personal(of: actor)` ou `personal(of: link L)` com L estrutural); `retain(legal, 5y)`; `access` (usável em policy da raiz; escrever é estrutural); `unique(lookup)` (buscável por igualdade); `owned_by(integração)`; `payment_data`; `sequence(by: attr | parent | root)`.
 - `invariants`, `constraints` (`unique`, `no_overlap`), `inherited`, `custom_fields`, `interaction: { ponta: Link -> T }`.
+- `init <valor>` no atributo: valor inicial na criação, quando o input não o traz. Sem padrão escondido.
+- **`permissions:`** (tudo escrito): `read`, `reference`, `create` e cada action, cada uma num grupo de permissões; viram ações Cedar `<tipo>.<permissão>` com uma regra cada. `read` implica `reference`. Até o efeito do `grant` entrar, valem na raiz inteira.
 - **`Money` e `Qty`**: `Money` = (inteiro em unidade mínima, moeda ISO 4217), com as casas decimais da tabela ISO; somar moedas diferentes é erro. O atributo fixa a moeda (`Money(BRL)`, conferido em compilação) ou aceita qualquer uma (`Money`, conferido em execução). `Qty` é inteiro. Valores guardados são i128 (no jsonb como string decimal, nunca número JSON); deltas `Money+`/`Qty+` vão até i64 por chamada e são estritamente > 0. A base só soma e subtrai: sem multiplicação, divisão, arredondamento ou ponto flutuante. Aritmética `checked_*`; um overflow (inalcançável na prática com deltas i64 sobre i128) vira o conflito genérico do §12 e não serve de oráculo.
 - **`actions`**: deltas permitidos sobre o tipo quando o ator não tem `read` (`Money+`, `Qty+`). Se uma action **pode violar alguma invariante**, o compilador exige `read` do ator **ou** `reveals: availability(max: N)` declarado na action: quantidade máxima por chamada escrita no arquivo, e reservas feitas por quem não tem `read` expiram (prazo escrito). Assim o oráculo fica limitado a "tem/não tem até N". **Pela direção:** `+=` só pode violar invariantes que limitam por cima (`attr <= k`, `attr < k`); `-=`, as que limitam por baixo (`attr >= k`, `attr > k`); invariante de outra forma conta como violável nas duas direções. Ex.: com só `balance >= 0`, `credit` (`+=`) não exige `read`; `debit` (`-=`) exige.
 - `Text` comum não é cifrado; dado pessoal precisa de `personal`. Campos personalizados de texto livre são `personal` por padrão (`personal: false` ao definir).
@@ -53,7 +55,7 @@ define_link! { Approver: Expense -> Person, ref, cedar_attr: role("approver") }
 - Kinds: `parent`, `member_of`, `grant(grupo, ...)` (estruturais), `ref`. `grant` dá uma lista fechada de grupos de permissões (nunca um cargo), válida na subárvore do `from`; é sensível se algum desses grupos tem Operation `sensitive` (conferido no `catalog!`).
 - `requires` (o `base new` escreve `edit(from)`) vale para criar e remover; remover estrutural segue "não escalar"; renunciar ao próprio grant é sempre permitido.
 - "Si mesmo" em `role(...)` é sempre o **humano** por trás do ator (o delegante, quando o ator é agente).
-- `cedar_attr: owner(nome)` (pode apontar para si; para outro, "não escalar") ou `role(nome)` (nunca para si; para outro, "não escalar"). Estrutural.
+- `cedar_attr: owner(nome)` (pode apontar para si; para outro, "não escalar") ou `role(nome)` (nunca para si; para outro, "não escalar"). Estrutural. O executor confere ao criar e ao remover o Link ("si" = o humano por trás do ator); "não escalar" = quem cria tem os grupos das Operations que as policies da raiz liberam por aquele atributo. Remover o próprio é sempre permitido.
 - Sem limite padrão em `to`; abuso tratado por rate limit (§7).
 
 ### 3.3 Campos personalizados
@@ -61,18 +63,24 @@ define_link! { Approver: Expense -> Person, ref, cedar_attr: role("approver") }
 
 ## 4. Operations (`define_operation!`)
 ```
-define_type! { Transfer { attrs:{ amount: Money+ }, interaction:{ src: Debit -> Account, dst: Credit -> Account }, ops:[make] } }
-define_operation! { make on Transfer, group: payments,
-  uses: { src: input.src => read + account.debit,
-          dst: root.Account[number == input.dst] => account.credit },
-  apply: |t, src, dst| { src.debit(t.amount); dst.credit(t.amount) },
+define_type! { Transfer { attrs:{ amount: Money(BRL) }, interaction:{ src: Debit -> Account, dst: Credit -> Account },
+  permissions:{ read: payments, reference: payments, create: payments }, ops:[make] } }
+define_operation! { make on Transfer, group: payments, creates: true,
+  input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
+  uses: { src: input.src => read + account.debit + link(Debit),
+          dst: root.Account[number == input.dst] => account.credit + link(Credit) },
+  apply: |_t, input, src, dst| { src.debit(input.amount); src.link_debit(); dst.credit(input.amount); dst.link_credit() },
 }
 ```
+- Cargos são dados e tirados por `role.give`/`role.take`, oferecidas pela base: `sensitive` (pessoa com step-up), "não escalar", e só para quem tem o grupo que o app declara em `catalog! { role_admin: <grupo> }` (obrigatório; algum cargo precisa incluí-lo). Dar cargo já dado ou tirar cargo ausente é conflito.
 - `group:` obrigatório e único: o grupo de permissões da Operation é a regra dela (§7). `define_role! { nome: [grupos] }` declara os cargos padrão que toda raiz recebe ao nascer; grupo inexistente é erro de compilação. Cargos criados por raiz em runtime também são compostos de grupos.
 - `catalog! { types: [...], links: [...], operations: [...], roles: [...] }`: lista explícita de tudo o que o app declara. Item citado e ausente da lista é erro de compilação; `define_*!` fora da lista é acusado pelo `base check`.
 - **Modelo de ameaça das macros:** as regras de compilação protegem contra **erro** do autor do app, não contra o autor burlando de propósito (ele já controla o código e o banco). Uma declaração "sombra" escrita de propósito num bloco local (mesmo nome, mesmo `module_path!`) pode enganar as conferências de compilação; não engana o que roda: a autorização vem só do catálogo do `catalog!`, e o executor recusa iniciar se alguma Operation resolve um Link diferente do listado (`DECLARATIONS.check_links()`). O `base check` acusa `define_*!` fora do nível de módulo.
+- **`input: { ... }`** explícito e tipado, com todo limite escrito (`Text max N`, `[Id] max N`), opcionais com `?`, e `personal` marcado (o Event da Operation guarda o input); é a fonte do schema da API.
+- **`creates: true`**: `self` é novo, id UUIDv7 gerado pelo servidor; atributos iniciais vêm do input ou do `init` do tipo; invariantes conferidas no Object novo. Criar um `T` exige a regra da Operation **e** `T.create`, avaliada sobre o Object novo como será gravado (posicionado sob o pai, com atributos e Links de `cedar_attr` que a Operation cria), para policies da raiz com `access`/`cedar_attr`; `T` sem `create` declarado não compila. O modo `create` no alvo pai exige `reference` (ou `read`) nele.
+- **`apply`** é fn síncrona e pura, `|self, input, alvos na ordem do uses|`; cada alvo chega como handle preso à chamada com só os métodos dos modos declarados (actions e Operations nomeadas, `link_*`/`unlink_*` dos Links declarados, leitura só com `read`, `available(n)` até N com `reveals`). O executor aplica os rascunhos, confere invariantes e grava. O `self` escreve seus atributos só por setters tipados gerados pelo `define_type!` (`set_frozen(true)`, conferidos em compilação). A regra da Operation **não** implica `read` em `self`: ler atributos de `self` exige o alvo `self => read` declarado. `check` só decide; se tentar escrever, a execução é recusada.
 - `callers` padrão `Person`. Agentes só chamam Operations com `agents: allow` (qualquer transporte). `expose` padrão `http`.
-- **`uses { nome: caminho => modos }`**, modos combináveis com `+`: `read`, `reference`, `<tipo>.<op_ou_action>` (escrita), `create`, `link(L)` e `unlink(L)` (cria ou remove o Link `L` até o alvo; o `apply` só cria e remove Links declarados assim, e a macro usa o kind, os `requires`, o "não escalar" e o `sensitive` de `L`).
+- **`uses { nome: caminho => modos }`**, modos combináveis com `+`: `read`, `reference`, `<tipo>.<op_ou_action>` (escrita), `create`, `link(L)` e `unlink(L)` (cria ou remove o Link `L` até o alvo, que precisa também de `reference` ou `read`, conferido em compilação; o `apply` só cria e remove Links declarados assim, e a macro usa o kind, os `requires`, o "não escalar" e o `sensitive` de `L`).
   - `read` sempre trava (`FOR KEY SHARE`/`FOR SHARE`, em ordem canônica): não há modo sem trava nem write skew.
   - **Escrita em alvo que não é `self`:** sempre por nome. Com `read`, o modo pode ser uma `action` do tipo ou uma **Operation** daquele tipo (ex.: `read + order.close`), que executa a lógica dela (check, apply, invariantes) sobre o alvo, autorizada como se o ator a chamasse. Sem `read`, só `actions`. Nunca há escrita livre em outro Object.
   - **A interação mora no Link:** o compilador só aceita escrita em outro alvo se a Operation for de um tipo de interação ou de Link, ou se o caminho seguir um Link do próprio tipo da Operation até o tipo escrito: existente (`self.links(L)` ou `self.links(L).to`) ou criado na mesma Operation (`link(L)` no alvo). Um tipo de interação escreve só nas pontas declaradas em `interaction:`. Escrever através de uma Operation `sensitive` torna a de fora `sensitive` (a Operation precisa declará-lo). Uma Operation de Object comum não escreve em outro Object.
@@ -144,6 +152,8 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 
 ## 7. Autorização (Cedar)
 - Uma regra por Operation via grupos de permissões; sem regra não roda. `read` implica `reference`.
+- Cargos: cada raiz nasce com um Object `aprumo.Role` (id estável) por cargo padrão; quem tem o cargo é ligado por `aprumo.MemberOf: Role -> Principal` (os principais são, por ora, Objects `aprumo.Principal` só com o id). O executor lê os cargos na mesma transação; dar ou tirar cargo é estrutural (Event, "não escalar", `sensitive`).
+- `sensitive` exige step-up humano recente (janela escrita); sem ele, nega.
 - Base como `forbid`: agentes fora de `agents: allow`; agentes/integrações sem sensitive; `Contact` só entrega e só lê o que foi ligado a ele (Links/grants para o Contact), que é também o filtro de `deliver`; actions secundárias não chamáveis; nada entre raízes.
 - Policies da raiz: só atributos `access`/`cedar_attr` e `context`; sem `action` irrestrita; editar é sensitive.
 - Delegação: `allow(agente) ∧ allow(pessoa) ∧ ação ∈ escopos do consentimento`.
@@ -185,10 +195,11 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 ```
 // Comentário com menções
 define_link!{ Mention: Comment -> Person, ref }
-define_operation!{ create on Comment, group: commenting,
+define_operation!{ post on Comment, group: commenting, creates: true,
   uses:{ post: input.post => create, who: input.mentions[] in root.Person max 20 => reference + link(Mention) },
   triggers:[notify_mention],
-  apply:|c| c.new(Comment{body}).link_all(Mention, who) }
+  input:{ body: Text max 2000 personal, post: Id, mentions: [Id] max 20 },
+  apply:|_c, _input, _post, who| for person in who.iter() { person.link_mention() } }
 define_handler!{ notify_mention, on: Mention.created, as: causer, do: deliver(to) }
 
 // Pedido com estoque

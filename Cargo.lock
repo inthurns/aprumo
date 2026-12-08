@@ -58,8 +58,11 @@ name = "aprumo-postgres"
 version = "0.0.1"
 dependencies = [
  "aprumo",
+ "getrandom",
  "insta",
+ "proptest",
  "regex",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -111,7 +114,11 @@ name = "bank"
 version = "0.0.0"
 dependencies = [
  "aprumo",
+ "aprumo-postgres",
  "insta",
+ "proptest",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
@@ -1302,6 +1309,8 @@ dependencies = [
  "bytes",
  "fallible-iterator",
  "postgres-protocol",
+ "serde_core",
+ "serde_json",
 ]
 
 [[package]]

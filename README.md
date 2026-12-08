@@ -42,15 +42,25 @@ Early development (`0.0.x`). This release ships the first building blocks:
   Operation, base forbids that root policies cannot override, root policies
   limited to `access`/`cedar_attr` attributes and context, and a
   "do not escalate" check.
+- `aprumo-macros`: `define_type!`, `define_link!`, `define_operation!`
+  (typed input, typed handles for `apply`), `define_role!` and `catalog!`,
+  with the cross-declaration rules checked at compile time.
+- `aprumo-postgres::executor`: runs an Operation in one transaction, in a
+  fixed order (authorize, resolve, lock in canonical order, check, apply,
+  invariants, write state and Events).
 
-The workspace is split into crates with one role each; `aprumo-macros`,
-`aprumo-axum` and `aprumo-cli` are placeholders for now:
+Until grants take effect (next milestone), **permissions apply to the whole
+root**: fine for a team, not for an app where each customer may only touch
+what is theirs.
+
+The workspace is split into crates with one role each; `aprumo-axum` and
+`aprumo-cli` are placeholders for now:
 
 | Crate | Role |
 |---|---|
-| `aprumo` | Core types, executor and errors. No network I/O. |
-| `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`. |
-| `aprumo-postgres` | Schema, base migrations, per-root transactions with row-level security. |
+| `aprumo` | Core types, declarations and errors. No I/O. |
+| `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`, `define_role!`, `catalog!`. |
+| `aprumo-postgres` | Schema, base migrations, per-root transactions with row-level security, the executor. |
 | `aprumo-axum` | HTTP API generated from Operations. |
 | `aprumo-cli` | The `base` command. |
 

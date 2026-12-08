@@ -1,10 +1,11 @@
 error[E0080]: evaluation panicked: catalog!: Operation `order.view` cites a type missing from `types`
-  --> tests/macros/fail/cited_type_missing_from_catalog.rs:8:1
+  --> tests/macros/fail/cited_type_missing_from_catalog.rs:9:1
    |
- 8 | / catalog! {
- 9 | |     types: [Order],
-10 | |     links: [],
-11 | |     operations: [order.view],
-12 | |     roles: [],
-13 | | }
+ 9 | / catalog! {
+10 | |     types: [Order],
+11 | |     links: [],
+12 | |     operations: [order.view],
+13 | |     roles: [],
+14 | |     role_admin: g,
+15 | | }
    | |_^ evaluation of `_` failed here

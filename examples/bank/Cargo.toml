@@ -11,7 +11,11 @@ publish = false
 aprumo.workspace = true
 
 [dev-dependencies]
+aprumo-postgres.workspace = true
 insta = { version = "1", default-features = false }
+proptest = "1"
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 
 [lints]
 workspace = true

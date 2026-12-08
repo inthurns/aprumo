@@ -52,6 +52,8 @@ pub fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>>
                 format!("`{key}` is written twice"),
             ));
         }
+        // `name?: ...` (an optional input field): the `?` leads the value.
+        let optional: Option<Token![?]> = input.parse()?;
         input.parse::<Token![:]>()?;
         // Expressions (`check`, `apply`) may hold top-level commas, as in
         // closure parameters: parse them whole.
@@ -64,6 +66,9 @@ pub fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>>
             continue;
         }
         let mut value = TokenStream::new();
+        if let Some(question) = optional {
+            value.extend(quote!(#question));
+        }
         while !input.is_empty() && !input.peek(Token![,]) {
             let tt: TokenTree = input.parse()?;
             value.extend([tt]);
@@ -146,8 +151,6 @@ pub enum Step {
     Links(Ident),
     /// `.to`
     To,
-    /// `.from`
-    From,
 }
 
 /// Where a `uses` path starts.
@@ -155,19 +158,29 @@ pub enum Step {
 pub enum Origin {
     /// `self`
     SelfObject,
-    /// `parent` or `actor`
-    Named,
+    /// `parent`
+    Parent,
+    /// `actor`
+    Actor,
     /// `input.x`
-    Input,
+    Input(Ident),
     /// `root.T[attr == input.x]`
     Lookup {
         /// Type.
         ty: Ident,
+        /// Attribute compared.
+        attr: Ident,
+        /// Input field compared with it.
+        input: Ident,
     },
-    /// `input.xs[] in root.T max N` or `input.items[].field in root.T max N`
+    /// `input.xs[] in root.T max N`
     List {
         /// Type.
         ty: Ident,
+        /// Input field.
+        input: Ident,
+        /// Written maximum.
+        max: u32,
     },
 }
 
@@ -188,14 +201,14 @@ impl UsePath {
     pub fn named(&self) -> (Vec<&Ident>, Vec<&Ident>) {
         let mut types = Vec::new();
         let mut links = Vec::new();
-        if let Origin::Lookup { ty } | Origin::List { ty } = &self.origin {
+        if let Origin::Lookup { ty, .. } | Origin::List { ty, .. } = &self.origin {
             types.push(ty);
         }
         for step in &self.steps {
             match step {
                 Step::Children(ty) => types.push(ty),
                 Step::Links(link) => links.push(link),
-                Step::Parent | Step::To | Step::From => {}
+                Step::Parent | Step::To => {}
             }
         }
         (types, links)
@@ -224,7 +237,12 @@ pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
             let step = match name.to_string().as_str() {
                 "parent" => Step::Parent,
                 "to" => Step::To,
-                "from" => Step::From,
+                "from" => {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        "path step `.from` is not supported yet (it belongs to Operations on a Link)",
+                    ));
+                }
                 "children" | "links" => {
                     let content;
                     syn::parenthesized!(content in input);
@@ -239,7 +257,7 @@ pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
                     return Err(syn::Error::new(
                         name.span(),
                         format!(
-                            "unknown path step `.{other}`: use .parent, .children(T), .links(L), .to or .from"
+                            "unknown path step `.{other}`: use .parent, .children(T), .links(L) or .to"
                         ),
                     ));
                 }
@@ -269,7 +287,8 @@ fn parse_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Result<O
     }
     let head: Ident = syn::ext::IdentExt::parse_any(input)?;
     match head.to_string().as_str() {
-        "parent" | "actor" => Ok(Origin::Named),
+        "parent" => Ok(Origin::Parent),
+        "actor" => Ok(Origin::Actor),
         "link" | "from" | "to" => Err(syn::Error::new(
             head.span(),
             format!(
@@ -282,7 +301,7 @@ fn parse_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Result<O
             let ty: Ident = input.parse()?;
             let lookup;
             syn::bracketed!(lookup in input);
-            let _attr: Ident = lookup.parse()?;
+            let attr: Ident = lookup.parse()?;
             lookup.parse::<Token![==]>()?;
             let source: Ident = lookup.parse()?;
             if source != "input" {
@@ -292,8 +311,8 @@ fn parse_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Result<O
                 ));
             }
             lookup.parse::<Token![.]>()?;
-            let _field: Ident = lookup.parse()?;
-            Ok(Origin::Lookup { ty })
+            let input: Ident = lookup.parse()?;
+            Ok(Origin::Lookup { ty, attr, input })
         }
         other => Err(syn::Error::new(
             head.span(),
@@ -308,8 +327,7 @@ fn parse_input_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Re
     input.parse::<Token![.]>()?;
     let field: Ident = input.parse()?;
     if !input.peek(syn::token::Bracket) {
-        let _ = field;
-        return Ok(Origin::Input);
+        return Ok(Origin::Input(field));
     }
     // A list: input.xs[] or input.items[].field, then `in root.T max N`.
     let empty;
@@ -318,8 +336,12 @@ fn parse_input_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Re
         return Err(empty.error("a list path is written `input.xs[]`"));
     }
     if input.peek(Token![.]) {
-        input.parse::<Token![.]>()?;
-        let _item_field: Ident = input.parse()?;
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "list path `{text}`: lists of records (`input.items[].field`) are not supported yet; use `input.xs[]` with an `[Id] max N` input"
+            ),
+        ));
     }
     input.parse::<Token![in]>()?;
     let root: Ident = input.parse()?;
@@ -336,19 +358,20 @@ fn parse_input_origin(input: ParseStream<'_>, text: &str, span: Span) -> syn::Re
     } else {
         None
     };
-    match max {
-        Some(word) if word == "max" => {
-            let limit: syn::LitInt = input.parse()?;
-            limit.base10_parse::<u32>()?;
-        }
-        _ => {
-            return Err(syn::Error::new(
-                span,
-                format!("list path `{text}` needs `max N`: the most ids one call may name"),
-            ));
-        }
-    }
-    Ok(Origin::List { ty })
+    let Some(word) = max.filter(|w| w == "max") else {
+        return Err(syn::Error::new(
+            span,
+            format!("list path `{text}` needs `max N`: the most ids one call may name"),
+        ));
+    };
+    let _ = word;
+    let limit: syn::LitInt = input.parse()?;
+    let max = limit.base10_parse::<u32>()?;
+    Ok(Origin::List {
+        ty,
+        input: field,
+        max,
+    })
 }
 
 /// Splits `tokens` at top-level occurrences of the punctuation `sep`.

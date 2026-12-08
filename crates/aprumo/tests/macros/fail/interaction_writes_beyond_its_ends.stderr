@@ -1,7 +1,8 @@
 error[E0080]: evaluation panicked: operation `transfer.make`, target `w`: `Transfer` cannot write a `Wallet`; another Object is written only as an end of an interaction type, or along a Link of `Transfer` (self.links(L).to, or link(L) on the target)
- --> tests/macros/fail/interaction_writes_beyond_its_ends.rs:7:1
-  |
-7 | / define_operation! { make on Transfer, group: payments,
-8 | |     uses: { w: input.w => wallet.credit },
-9 | | }
-  | |_^ evaluation of `_` failed here
+  --> tests/macros/fail/interaction_writes_beyond_its_ends.rs:7:1
+   |
+ 7 | / define_operation! { make on Transfer, group: payments,
+ 8 | |     input: { w: Id },
+ 9 | |     uses: { w: input.w => wallet.credit },
+10 | | }
+   | |_^ evaluation of `_` failed here

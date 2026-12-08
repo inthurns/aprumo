@@ -2,12 +2,13 @@ error[E0080]: evaluation panicked: operation `transfer.make`, target `dst`: `Tra
   --> tests/macros/fail/same_name_another_type.rs:12:5
    |
 12 | /     aprumo::define_operation! { make on Transfer, group: payments,
-13 | |         uses: { dst: input.dst => account.credit },
-14 | |     }
+13 | |     input: { dst: Id },
+14 | |         uses: { dst: input.dst => account.credit },
+15 | |     }
    | |_____^ evaluation of `ops::_` failed here
 
 error[E0080]: evaluation panicked: Link `Credit`: write `to` by its declared name, not an alias
-  --> tests/macros/fail/same_name_another_type.rs:17:1
+  --> tests/macros/fail/same_name_another_type.rs:18:1
    |
-17 | aprumo::define_link! { Credit: Transfer -> EndAccount, ref }
+18 | aprumo::define_link! { Credit: Transfer -> EndAccount, ref }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

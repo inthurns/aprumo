@@ -6,5 +6,6 @@ error[E0080]: evaluation panicked: catalog!: Operation `account.open` runs on a 
  8 | |     links: [],
  9 | |     operations: [account.open],
 10 | |     roles: [],
-11 | | }
+11 | |     role_admin: accounts,
+12 | | }
    | |_^ evaluation of `_` failed here

@@ -1,5 +1,5 @@
-error: operation `comment.create`: `apply` uses `link_all(Mention, ..)` but no `uses` target declares `link(Mention)`
- --> tests/macros/fail/apply_creates_undeclared_link.rs:7:34
+error[E0599]: no method named `link_all` found for reference `&CommentPostSelf<'_>` in the current scope
+ --> tests/macros/fail/apply_creates_undeclared_link.rs:8:33
   |
-7 |     apply: |c, who| { c.link_all(Mention, who) },
-  |                                  ^^^^^^^
+8 |     apply: |c, _input, who| { c.link_all(Mention, who) },
+  |                                 ^^^^^^^^ method not found in `&CommentPostSelf<'_>`

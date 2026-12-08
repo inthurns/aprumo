@@ -1,0 +1,846 @@
+//! The bank end to end on Postgres 17: accounts, deposits and transfers run
+//! by the executor, with roles, root policies, step-up and Events.
+
+#[path = "../../../crates/aprumo-postgres/tests/common/mod.rs"]
+mod common;
+
+use std::error::Error;
+use std::time::{Duration, SystemTime};
+
+use aprumo::id::RootId;
+use aprumo::money::{Currency, MoneyDelta};
+use aprumo::principal::{Actor, Principal, PrincipalKind};
+use aprumo::run::Id;
+use aprumo_postgres::begin_root;
+use aprumo_postgres::chain;
+use aprumo_postgres::executor::{Caller, ExecError, Executor, STEP_UP_WINDOW};
+use bank::{
+    AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountOpen,
+    AccountOpenInput, TransferAppoint, TransferAppointInput, TransferDismiss, TransferDismissInput,
+    TransferMake, TransferMakeInput,
+};
+use common::{ROOT_A, Role, TestDb, TestResult, run};
+use proptest::prelude::*;
+use proptest::test_runner::{Config as ProptestConfig, TestRunner};
+use tokio_postgres::Client;
+
+const MANAGER: Principal = person(0x100);
+const TELLER: Principal = person(0x101);
+const CASHIER: Principal = person(0x102);
+const SUPERVISOR: Principal = person(0x103);
+
+/// Only the holder opens an account: `account.create` is evaluated on the
+/// new Account, with the `holder` its `open` links. Only a transfer's
+/// approvers approve it.
+const POLICIES: &str = r#"forbid(principal, action == Aprumo::Action::"account.create", resource)
+  unless { resource has holder && resource.holder == principal };
+forbid(principal, action == Aprumo::Action::"transfer.approve", resource)
+  unless { resource has approvers && principal in resource.approvers };"#;
+
+const fn person(id: u128) -> Principal {
+    Principal {
+        kind: PrincipalKind::Person,
+        id,
+    }
+}
+
+fn caller(principal: Principal) -> Caller {
+    Caller {
+        actor: Actor {
+            principal,
+            on_behalf_of: None,
+        },
+        step_up_at: None,
+    }
+}
+
+fn stepped_up(principal: Principal) -> Caller {
+    Caller {
+        step_up_at: Some(SystemTime::now()),
+        ..caller(principal)
+    }
+}
+
+fn brl(minor: i64) -> Result<MoneyDelta, Box<dyn Error>> {
+    let currency = Currency::from_code("BRL").ok_or("BRL")?;
+    Ok(MoneyDelta::new(minor, currency)?)
+}
+
+/// A root with the manager (first), a teller and a cashier.
+async fn bank_root(db: &TestDb, root: RootId) -> Result<(Executor, Client), Box<dyn Error>> {
+    let executor = Executor::new(bank::DECLARATIONS, bank::catalog())?;
+    let mut client = db.connect_as(Role::App).await?;
+    executor
+        .create_root(&mut client, root, POLICIES, MANAGER, "manager")
+        .await?;
+    executor
+        .give_role(&mut client, root, stepped_up(MANAGER), "teller", TELLER)
+        .await?;
+    executor
+        .give_role(&mut client, root, stepped_up(MANAGER), "cashier", CASHIER)
+        .await?;
+    executor
+        .give_role(
+            &mut client,
+            root,
+            stepped_up(MANAGER),
+            "supervisor",
+            SUPERVISOR,
+        )
+        .await?;
+    Ok((executor, client))
+}
+
+/// Opens an account held by the manager, with `balance` deposited.
+async fn account(
+    executor: &Executor,
+    client: &mut Client,
+    root: RootId,
+    number: &str,
+    balance: i64,
+) -> Result<u128, Box<dyn Error>> {
+    let input = AccountOpenInput {
+        number: number.into(),
+        holder: Id(MANAGER.id),
+    };
+    let opened = executor
+        .execute::<AccountOpen>(client, root, caller(MANAGER), None, &input)
+        .await?;
+    let id = opened.created.ok_or("no account created")?;
+    if balance > 0 {
+        let input = AccountDepositInput {
+            amount: brl(balance)?,
+        };
+        executor
+            .execute::<AccountDeposit>(client, root, caller(MANAGER), Some(id), &input)
+            .await?;
+    }
+    Ok(id)
+}
+
+fn transfer(src: u128, dst: &str, amount: i64) -> Result<TransferMakeInput, Box<dyn Error>> {
+    Ok(TransferMakeInput {
+        src: Id(src),
+        dst: dst.into(),
+        amount: brl(amount)?,
+    })
+}
+
+async fn balance(client: &mut Client, root: RootId, id: u128) -> Result<i128, Box<dyn Error>> {
+    let tx = begin_root(client, root).await?;
+    let minor: String = tx
+        .query_one(
+            "SELECT attrs -> 'balance' ->> 'minor' FROM aprumo.objects WHERE id = $1::text::uuid",
+            &[&common::uuid(id)],
+        )
+        .await?
+        .try_get(0)?;
+    tx.commit().await?;
+    Ok(minor.parse()?)
+}
+
+/// Every Event of the root: (seq, kind, cause).
+async fn events(
+    client: &mut Client,
+    root: RootId,
+) -> Result<Vec<(i64, String, Option<i64>)>, Box<dyn Error>> {
+    let tx = begin_root(client, root).await?;
+    let rows = tx
+        .query(
+            "SELECT seq, kind, cause_seq FROM aprumo.events ORDER BY seq",
+            &[],
+        )
+        .await?;
+    tx.commit().await?;
+    rows.iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+        .collect()
+}
+
+#[test]
+fn transfer_moves_money_and_records_its_events() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let src = account(&executor, &mut client, ROOT_A, "001", 10_000).await?;
+        let dst = account(&executor, &mut client, ROOT_A, "002", 0).await?;
+        let before = events(&mut client, ROOT_A).await?.len();
+
+        let made = executor
+            .execute::<TransferMake>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                None,
+                &transfer(src, "002", 2_550)?,
+            )
+            .await?;
+        assert_eq!(balance(&mut client, ROOT_A, src).await?, 7_450);
+        assert_eq!(balance(&mut client, ROOT_A, dst).await?, 2_550);
+        assert!(made.created.is_some());
+
+        // The Operation's Event, then one per Object and Link written, all
+        // caused by it.
+        let all = events(&mut client, ROOT_A).await?;
+        let new: Vec<(&str, Option<i64>)> = all[before..]
+            .iter()
+            .map(|(_, kind, cause)| (kind.as_str(), *cause))
+            .collect();
+        let op = i64::try_from(made.event)?;
+        let mut kinds: Vec<&str> = new.iter().map(|(kind, _)| *kind).collect();
+        kinds[1..].sort_unstable();
+        assert_eq!(
+            kinds,
+            [
+                "transfer.make",
+                "Account.credit",
+                "Account.debit",
+                "Credit.created",
+                "Debit.created",
+                "Transfer.created"
+            ]
+        );
+        assert_eq!(new[0].1, None);
+        assert!(new[1..].iter().all(|(_, cause)| *cause == Some(op)));
+        chain::verify(&mut client, ROOT_A, &[]).await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn insufficient_balance_is_an_invariant_error_and_writes_nothing() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let src = account(&executor, &mut client, ROOT_A, "001", 100).await?;
+        let dst = account(&executor, &mut client, ROOT_A, "002", 0).await?;
+        let before = events(&mut client, ROOT_A).await?;
+
+        let refused = executor
+            .execute::<TransferMake>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                None,
+                &transfer(src, "002", 101)?,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::InvariantViolated {
+                    type_name: "Account",
+                    attr: "balance"
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(balance(&mut client, ROOT_A, src).await?, 100);
+        assert_eq!(balance(&mut client, ROOT_A, dst).await?, 0);
+        assert_eq!(events(&mut client, ROOT_A).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_repeated_unique_value_is_the_generic_conflict() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let before = events(&mut client, ROOT_A).await?;
+        let again = account(&executor, &mut client, ROOT_A, "001", 0).await;
+        let error = again.err().ok_or("a second account 001 was opened")?;
+        assert!(
+            matches!(error.downcast_ref::<ExecError>(), Some(ExecError::Conflict)),
+            "{error}"
+        );
+        assert_eq!(events(&mut client, ROOT_A).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn root_policy_on_create_sees_the_new_account_as_the_input_makes_it() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let open = |holder: Principal| AccountOpenInput {
+            number: format!("{:03}", holder.id),
+            holder: Id(holder.id),
+        };
+        let for_other = executor
+            .execute::<AccountOpen>(&mut client, ROOT_A, caller(MANAGER), None, &open(TELLER))
+            .await;
+        assert!(matches!(for_other, Err(ExecError::Denied)), "{for_other:?}");
+        executor
+            .execute::<AccountOpen>(&mut client, ROOT_A, caller(MANAGER), None, &open(MANAGER))
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn refusing_an_existing_self_looks_like_a_missing_one() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        // The cashier has no `accounts` group, so may not deposit.
+        let input = AccountDepositInput { amount: brl(1)? };
+        let existing = executor
+            .execute::<AccountDeposit>(&mut client, ROOT_A, caller(CASHIER), Some(id), &input)
+            .await
+            .err()
+            .ok_or("the cashier deposited")?;
+        let missing = executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                caller(CASHIER),
+                Some(id ^ 0xffff),
+                &input,
+            )
+            .await
+            .err()
+            .ok_or("a missing account took a deposit")?;
+        assert!(matches!(existing, ExecError::Conflict), "{existing:?}");
+        assert_eq!(format!("{existing:?}"), format!("{missing:?}"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_refused_creation_says_nothing_about_unique_values() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        // The root policy forbids the teller to open an account held by
+        // the manager: taken or free, the number gets the same answer.
+        let mut answers = Vec::new();
+        for number in ["001", "999"] {
+            let input = AccountOpenInput {
+                number: number.into(),
+                holder: Id(MANAGER.id),
+            };
+            let refused = executor
+                .execute::<AccountOpen>(&mut client, ROOT_A, caller(TELLER), None, &input)
+                .await
+                .err()
+                .ok_or("the teller opened an account for the manager")?;
+            answers.push(format!("{refused:?}"));
+        }
+        assert_eq!(answers, ["Denied", "Denied"]);
+        db.drop().await
+    })
+}
+
+#[test]
+fn only_people_give_roles_and_only_once() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        for kind in [PrincipalKind::Agent, PrincipalKind::Integration] {
+            let other = Caller {
+                actor: Actor {
+                    principal: Principal {
+                        kind,
+                        id: MANAGER.id,
+                    },
+                    on_behalf_of: None,
+                },
+                step_up_at: Some(SystemTime::now()),
+            };
+            let refused = executor
+                .give_role(&mut client, ROOT_A, other, "cashier", TELLER)
+                .await;
+            assert!(
+                matches!(refused, Err(ExecError::Denied)),
+                "{kind:?}: {refused:?}"
+            );
+        }
+        // The teller already is a teller: nothing is written twice.
+        let before = events(&mut client, ROOT_A).await?;
+        let again = executor
+            .give_role(&mut client, ROOT_A, stepped_up(MANAGER), "teller", TELLER)
+            .await;
+        assert!(matches!(again, Err(ExecError::Conflict)), "{again:?}");
+        assert_eq!(events(&mut client, ROOT_A).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_object_event_holds_only_what_changed() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let made = executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(id),
+                &AccountDepositInput { amount: brl(5)? },
+            )
+            .await?;
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let rows = tx
+            .query(
+                "SELECT v.field FROM aprumo.event_values v JOIN aprumo.events e USING (root, seq)
+                 WHERE e.cause_seq = $1 AND e.kind = 'Account.credit' ORDER BY v.field",
+                &[&i64::try_from(made.event)?],
+            )
+            .await?;
+        tx.commit().await?;
+        let fields: Vec<String> = rows
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(fields, ["balance", "id"]);
+        db.drop().await
+    })
+}
+
+/// A transfer made by the teller, for approvals.
+async fn a_transfer(executor: &Executor, client: &mut Client) -> Result<u128, Box<dyn Error>> {
+    let src = account(executor, client, ROOT_A, "001", 100).await?;
+    account(executor, client, ROOT_A, "002", 0).await?;
+    let made = executor
+        .execute::<TransferMake>(
+            client,
+            ROOT_A,
+            caller(TELLER),
+            None,
+            &transfer(src, "002", 10)?,
+        )
+        .await?;
+    Ok(made.created.ok_or("no transfer")?)
+}
+
+#[test]
+fn nobody_names_themself_approver() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        let before = events(&mut client, ROOT_A).await?;
+        // `cedar_attr: role(...)` never points at whoever acts, even one
+        // holding every group it unlocks.
+        for who in [MANAGER, TELLER] {
+            let input = TransferAppointInput {
+                approver: Id(who.id),
+            };
+            let refused = executor
+                .execute::<TransferAppoint>(
+                    &mut client,
+                    ROOT_A,
+                    caller(who),
+                    Some(transfer),
+                    &input,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(ExecError::Denied)),
+                "{who:?}: {refused:?}"
+            );
+        }
+        assert_eq!(events(&mut client, ROOT_A).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn naming_an_approver_needs_the_groups_it_unlocks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        // `approvers` unlocks `transfer.approve` (group `approving`): the
+        // teller lacks it and cannot name the manager; the manager can name
+        // the teller.
+        let refused = executor
+            .execute::<TransferAppoint>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                Some(transfer),
+                &TransferAppointInput {
+                    approver: Id(MANAGER.id),
+                },
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .execute::<TransferAppoint>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(transfer),
+                &TransferAppointInput {
+                    approver: Id(TELLER.id),
+                },
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn removing_someone_elses_approver_needs_the_groups_it_unlocks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        let teller = TransferAppointInput {
+            approver: Id(TELLER.id),
+        };
+        executor
+            .execute::<TransferAppoint>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(transfer),
+                &teller,
+            )
+            .await?;
+        // The cashier lacks `approving`: cannot remove the teller as
+        // approver. The teller may step down.
+        let dismiss = TransferDismissInput {
+            approver: Id(TELLER.id),
+        };
+        let refused = executor
+            .execute::<TransferDismiss>(
+                &mut client,
+                ROOT_A,
+                caller(CASHIER),
+                Some(transfer),
+                &dismiss,
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .execute::<TransferDismiss>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                Some(transfer),
+                &dismiss,
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn only_the_role_admin_group_gives_and_takes_roles() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        // The cashier would not escalate by giving `cashier`, but is not in
+        // `staff`, the bank's `role_admin`.
+        let gave = executor
+            .give_role(&mut client, ROOT_A, stepped_up(CASHIER), "cashier", TELLER)
+            .await;
+        assert!(matches!(gave, Err(ExecError::Denied)), "{gave:?}");
+        let took = executor
+            .take_role(&mut client, ROOT_A, stepped_up(TELLER), "teller", TELLER)
+            .await;
+        assert!(matches!(took, Err(ExecError::Denied)), "{took:?}");
+        let events = events(&mut client, ROOT_A).await?;
+        assert!(events.iter().any(|(_, kind, _)| kind == "role.give"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_link_reaches_only_the_kind_it_declares() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let other = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        // `Holder: Account -> Person`: an Account id is not a holder.
+        let input = AccountOpenInput {
+            number: "002".into(),
+            holder: Id(other),
+        };
+        let refused = executor
+            .execute::<AccountOpen>(&mut client, ROOT_A, caller(MANAGER), None, &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_target_without_read_looks_like_a_missing_one() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let src = account(&executor, &mut client, ROOT_A, "001", 1_000).await?;
+        account(&executor, &mut client, ROOT_A, "002", 0).await?;
+        let missing = src ^ 0xffff;
+
+        // The cashier may make transfers, but not read accounts: the
+        // source (`read + account.debit`) fails as if it did not exist.
+        let unreadable = executor
+            .execute::<TransferMake>(
+                &mut client,
+                ROOT_A,
+                caller(CASHIER),
+                None,
+                &transfer(src, "002", 10)?,
+            )
+            .await
+            .err()
+            .ok_or("the cashier debited without read")?;
+        let absent = executor
+            .execute::<TransferMake>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                None,
+                &transfer(missing, "002", 10)?,
+            )
+            .await
+            .err()
+            .ok_or("a missing account was debited")?;
+        assert!(matches!(unreadable, ExecError::Conflict));
+        assert_eq!(unreadable.to_string(), absent.to_string());
+        assert_eq!(format!("{unreadable:?}"), format!("{absent:?}"));
+        assert_eq!(unreadable.to_string().len(), absent.to_string().len());
+        assert_eq!(balance(&mut client, ROOT_A, src).await?, 1_000);
+        db.drop().await
+    })
+}
+
+#[test]
+fn sensitive_operations_need_a_recent_step_up() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let close = AccountCloseInput {};
+        let stale = Caller {
+            step_up_at: SystemTime::now().checked_sub(STEP_UP_WINDOW + Duration::from_secs(1)),
+            ..caller(MANAGER)
+        };
+        for who in [caller(MANAGER), stale] {
+            let refused = executor
+                .execute::<AccountClose>(&mut client, ROOT_A, who, Some(id), &close)
+                .await;
+            assert!(
+                matches!(refused, Err(ExecError::StepUpRequired)),
+                "{refused:?}"
+            );
+        }
+        executor
+            .execute::<AccountClose>(&mut client, ROOT_A, stepped_up(MANAGER), Some(id), &close)
+            .await?;
+
+        // Giving and taking roles is sensitive too.
+        let refused = executor
+            .give_role(&mut client, ROOT_A, caller(MANAGER), "teller", CASHIER)
+            .await;
+        assert!(
+            matches!(refused, Err(ExecError::StepUpRequired)),
+            "{refused:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn roles_cannot_be_given_beyond_ones_own() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        // The supervisor manages roles but lacks `closing` and `approving`,
+        // which the manager role has.
+        let refused = executor
+            .give_role(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                "manager",
+                CASHIER,
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .give_role(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                "teller",
+                CASHIER,
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+/// Waits until `count` sessions wait on a lock.
+async fn waiting(admin: &Client, count: i64) -> TestResult {
+    for _ in 0..500 {
+        let row = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await?;
+        if row.try_get::<_, i64>(0)? >= count {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(format!("{count} sessions never waited on a lock").into())
+}
+
+#[test]
+fn a_revoked_role_lets_the_running_operation_finish_and_denies_the_next() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let src = account(&executor, &mut client, ROOT_A, "001", 1_000).await?;
+        account(&executor, &mut client, ROOT_A, "002", 0).await?;
+        let mut teller_client = db.connect_as(Role::App).await?;
+        let mut manager_client = db.connect_as(Role::App).await?;
+        let watcher = db.connect_as(Role::Admin).await?;
+
+        // Hold the source account so the teller's transfer stops after it
+        // read its roles (step 2) and before it locks the rows (step 4).
+        let mut holder = db.connect_as(Role::Admin).await?;
+        let hold = holder.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE id = $1::text::uuid FOR UPDATE",
+            &[&common::uuid(src)],
+        )
+        .await?;
+
+        let input = transfer(src, "002", 100)?;
+        let running = executor.execute::<TransferMake>(
+            &mut teller_client,
+            ROOT_A,
+            caller(TELLER),
+            None,
+            &input,
+        );
+        let revoke = async {
+            waiting(&watcher, 1).await?;
+            // The revocation waits for the running transfer's shared lock;
+            // then the row is released and both finish.
+            let revoking = executor.take_role(
+                &mut manager_client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                "teller",
+                TELLER,
+            );
+            let release = async {
+                waiting(&watcher, 2).await?;
+                hold.commit().await?;
+                TestResult::Ok(())
+            };
+            let (revoked, released) = tokio::join!(revoking, release);
+            released?;
+            revoked?;
+            TestResult::Ok(())
+        };
+        let (finished, revoked) = tokio::join!(running, revoke);
+        revoked?;
+        finished?;
+        assert_eq!(balance(&mut client, ROOT_A, src).await?, 900);
+
+        let next = executor
+            .execute::<TransferMake>(&mut client, ROOT_A, caller(TELLER), None, &input)
+            .await;
+        assert!(matches!(next, Err(ExecError::Denied)), "{next:?}");
+        db.drop().await
+    })
+}
+
+/// Accounts in the concurrency property.
+const ACCOUNTS: usize = 3;
+/// Opening balance of each.
+const OPENING: i64 = 1_000;
+/// Concurrent sessions (as many as `tokio::join!` below drives).
+const SESSIONS: usize = 4;
+
+/// One session's transfers, one after the other: (src, dst, amount).
+async fn session(
+    executor: &Executor,
+    mut client: Client,
+    root: RootId,
+    ids: &[u128],
+    plan: &[(usize, usize, i64)],
+) -> TestResult {
+    for (src, dst, amount) in plan {
+        let (Some(src), Some(_)) = (ids.get(*src), ids.get(*dst)) else {
+            continue;
+        };
+        let input = transfer(*src, &format!("{dst:03}"), *amount)?;
+        let result = executor
+            .execute::<TransferMake>(&mut client, root, caller(TELLER), None, &input)
+            .await;
+        match result {
+            Ok(_) | Err(ExecError::InvariantViolated { .. }) => {}
+            Err(error) => return Err(format!("transfer failed: {error:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_transfers_never_overdraw_and_preserve_the_total() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let db = runtime.block_on(TestDb::fresh())?;
+    let next_root = std::cell::Cell::new(0x1000u128);
+    let transfer_step = (0..ACCOUNTS, 0..ACCOUNTS, 1..=OPENING);
+    let plans = prop::collection::vec(prop::collection::vec(transfer_step, 1..6), SESSIONS);
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(6));
+    let outcome = runner.run(&plans, |plans| {
+        next_root.set(next_root.get() + 1);
+        let root = RootId::from_raw(next_root.get());
+        let checked: TestResult = runtime.block_on(async {
+            let (executor, mut client) = bank_root(&db, root).await?;
+            let mut ids = Vec::new();
+            for n in 0..ACCOUNTS {
+                ids.push(account(&executor, &mut client, root, &format!("{n:03}"), OPENING).await?);
+            }
+            let [a, b, c, d] = [&plans[0], &plans[1], &plans[2], &plans[3]];
+            // Every session at once, on this thread.
+            let results = tokio::join!(
+                session(&executor, db.connect_as(Role::App).await?, root, &ids, a),
+                session(&executor, db.connect_as(Role::App).await?, root, &ids, b),
+                session(&executor, db.connect_as(Role::App).await?, root, &ids, c),
+                session(&executor, db.connect_as(Role::App).await?, root, &ids, d),
+            );
+            results.0?;
+            results.1?;
+            results.2?;
+            results.3?;
+            let mut total = 0;
+            for id in &ids {
+                let held = balance(&mut client, root, *id).await?;
+                if held < 0 {
+                    return Err(format!("account overdrawn: {held}").into());
+                }
+                total += held;
+            }
+            if total != i128::from(OPENING) * ACCOUNTS as i128 {
+                return Err(format!("total changed: {total}").into());
+            }
+            chain::verify(&mut client, root, &[]).await?;
+            Ok(())
+        });
+        checked.map_err(|error| TestCaseError::fail(error.to_string()))
+    });
+    runtime.block_on(db.drop())?;
+    outcome.map_err(|error| error.to_string().into())
+}

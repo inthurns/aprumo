@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `account.open` creates a `Account`: `Account` declares no permission `create`
+  --> tests/macros/fail/create_without_permission.rs:9:1
+   |
+ 9 | / define_operation! { open on Account, group: accounts, creates: true,
+10 | |     input: { number: Text max 20 },
+11 | | }
+   | |_^ evaluation of `_` failed here

@@ -1,5 +1,5 @@
-error: operation `order.pay`: `apply` cannot hold `use` items or raw identifiers; name Links directly
- --> tests/macros/fail/apply_hides_a_link.rs:8:23
+error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_>` in the current scope
+ --> tests/macros/fail/apply_hides_a_link.rs:9:31
   |
-8 |     apply: |o, p| { o.r#link(OrderItem, p) },
-  |                       ^^^^^^
+9 |     apply: |o, _input, p| { o.r#link(OrderItem, p) },
+  |                               ^^^^^^ method not found in `&OrderPaySelf<'_>`

@@ -2,6 +2,7 @@ error[E0080]: evaluation panicked: operation `comment.tip`, target `account`: `C
   --> tests/macros/fail/plain_object_writes_another.rs:8:1
    |
  8 | / define_operation! { tip on Comment, group: comments,
- 9 | |     uses: { account: input.account => account.credit },
-10 | | }
+ 9 | |     input: { account: Id },
+10 | |     uses: { account: input.account => account.credit },
+11 | | }
    | |_^ evaluation of `_` failed here

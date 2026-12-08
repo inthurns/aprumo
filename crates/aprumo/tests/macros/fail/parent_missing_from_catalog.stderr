@@ -1,10 +1,11 @@
 error[E0080]: evaluation panicked: catalog!: the parent of `Account` is missing from `types`
-  --> tests/macros/fail/parent_missing_from_catalog.rs:6:1
+  --> tests/macros/fail/parent_missing_from_catalog.rs:7:1
    |
- 6 | / catalog! {
- 7 | |     types: [Account],
- 8 | |     links: [],
- 9 | |     operations: [account.open],
-10 | |     roles: [],
-11 | | }
+ 7 | / catalog! {
+ 8 | |     types: [Account],
+ 9 | |     links: [],
+10 | |     operations: [account.open],
+11 | |     roles: [admin],
+12 | |     role_admin: accounts,
+13 | | }
    | |_^ evaluation of `_` failed here

@@ -35,6 +35,31 @@ pub struct Invariant {
     pub bound: i128,
 }
 
+/// Whether `value` satisfies `invariant`.
+pub const fn holds(invariant: &Invariant, value: i128) -> bool {
+    match invariant.cmp {
+        Cmp::Ge => value >= invariant.bound,
+        Cmp::Gt => value > invariant.bound,
+        Cmp::Le => value <= invariant.bound,
+        Cmp::Lt => value < invariant.bound,
+    }
+}
+
+/// Initial value of an attribute on creation (`init <value>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Init {
+    /// Text.
+    Text(&'static str),
+    /// Boolean.
+    Bool(bool),
+    /// Integer.
+    Int(i64),
+    /// Amount in the minor unit of the attribute's fixed currency.
+    Money(i128),
+    /// Quantity.
+    Qty(i128),
+}
+
 /// Value type of an attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueType {
@@ -63,6 +88,8 @@ pub struct AttrMeta {
     pub access: bool,
     /// `unique(lookup)`.
     pub lookup: bool,
+    /// `init <value>`.
+    pub init: Option<Init>,
 }
 
 /// Direction of an action's delta.
@@ -117,6 +144,19 @@ pub struct TypeMeta {
     /// Paths of the types at its `interaction:` ends: the only Objects it
     /// may write.
     pub ends: &'static [&'static str],
+    /// `permissions:`: `read`, `reference`, `create` and each action.
+    pub permissions: &'static [PermissionMeta],
+}
+
+/// A permission of a type: a Cedar action with one rule, its group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionMeta {
+    /// `read`, `reference`, `create` or an action name.
+    pub name: &'static str,
+    /// Full name, the Cedar action: `account.read`.
+    pub full: &'static str,
+    /// Its group.
+    pub group: &'static str,
 }
 
 /// A Link declared with `define_link!`.
@@ -220,6 +260,16 @@ pub trait Write<const KEY: u64> {
     const WRITE: WriteMeta;
     /// Metadata as an Operation; `None` for an action.
     const OPERATION: Option<OperationMeta>;
+    /// The Operation to run; `None` for an action.
+    const RUNNABLE: Option<&'static crate::run::Runnable>;
+    /// What a handle passes: a positive delta for an action, the input for
+    /// an Operation.
+    type Arg;
+    /// The effect of writing `arg` to Object `object`.
+    fn effect(object: u128, arg: Self::Arg) -> Result<crate::run::Effect, crate::run::ApplyError>;
+    /// The delta of an action's argument (for `available`); `None` for an
+    /// Operation.
+    fn as_delta(arg: &Self::Arg) -> Option<crate::run::Delta>;
     /// Authorization view of the Operation; `None` for an action.
     fn operation_decl() -> Option<OperationDecl>;
 }
@@ -268,16 +318,72 @@ pub const fn same_name(a: &str, b: &str) -> bool {
     str_eq(a, b)
 }
 
-/// Whether every group in `groups` has an Operation.
-pub const fn groups_exist(operations: &[OperationMeta], groups: &[&str]) -> bool {
+/// Whether every group in `groups` has an Operation or a permission.
+pub const fn groups_exist(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    groups: &[&str],
+) -> bool {
     let mut i = 0;
     while i < groups.len() {
-        if !group_exists(operations, groups[i]) {
+        if !group_exists(operations, groups[i]) && !permission_group_exists(types, groups[i]) {
             return false;
         }
         i += 1;
     }
     true
+}
+
+/// Whether every group in `groups` has an Operation or a permission, or is
+/// `role_admin` (a group that may hold only the giving of roles).
+pub const fn role_groups_exist(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    groups: &[&str],
+    role_admin: &str,
+) -> bool {
+    let mut i = 0;
+    while i < groups.len() {
+        let known =
+            group_exists(operations, groups[i]) || permission_group_exists(types, groups[i]);
+        if !known && !str_eq(groups[i], role_admin) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether some role includes `group`.
+pub const fn some_role_has(roles: &[RoleMeta], group: &str) -> bool {
+    let mut r = 0;
+    while r < roles.len() {
+        let mut g = 0;
+        while g < roles[r].groups.len() {
+            if str_eq(roles[r].groups[g], group) {
+                return true;
+            }
+            g += 1;
+        }
+        r += 1;
+    }
+    false
+}
+
+/// Whether some type gives a permission to `group`.
+const fn permission_group_exists(types: &[TypeMeta], group: &str) -> bool {
+    let mut t = 0;
+    while t < types.len() {
+        let mut p = 0;
+        while p < types[t].permissions.len() {
+            if str_eq(types[t].permissions[p].group, group) {
+                return true;
+            }
+            p += 1;
+        }
+        t += 1;
+    }
+    false
 }
 
 /// Whether `name` is in `list`.
@@ -346,6 +452,26 @@ pub const fn type_listed(types: &[TypeMeta], path: &str) -> bool {
     while i < types.len() {
         if str_eq(types[i].path, path) {
             return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the parent of `ty`, when `ty` can be created, declares
+/// `reference` or `read`: creating a child references its parent.
+pub const fn parent_referable(types: &[TypeMeta], ty: &TypeMeta) -> bool {
+    let Some(parent) = ty.parent else {
+        return true;
+    };
+    if !has_permission(ty.permissions, "create") {
+        return true;
+    }
+    let mut i = 0;
+    while i < types.len() {
+        if str_eq(types[i].path, parent) {
+            return has_permission(types[i].permissions, "reference")
+                || has_permission(types[i].permissions, "read");
         }
         i += 1;
     }
@@ -423,6 +549,31 @@ pub const fn type_ops_listed(ty: &TypeMeta, operations: &[OperationMeta]) -> boo
     true
 }
 
+/// Whether `permissions` declares `permission`.
+pub const fn has_permission(permissions: &[PermissionMeta], permission: &str) -> bool {
+    let mut i = 0;
+    while i < permissions.len() {
+        if str_eq(permissions[i].name, permission) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether every attribute of a type created from `input` gets a value:
+/// from an input field of the same name, or from its `init`.
+pub const fn creation_covers(attrs: &[AttrMeta], input: &[&str]) -> bool {
+    let mut i = 0;
+    while i < attrs.len() {
+        if attrs[i].init.is_none() && !contains(input, attrs[i].name) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether the names in `names` are all different.
 pub const fn names_unique(names: &[&str]) -> bool {
     let mut i = 0;
@@ -471,6 +622,8 @@ pub struct Declarations {
     pub links: &'static [LinkMeta],
     /// Listed Operations.
     pub operations: &'static [OperationMeta],
+    /// The group whose members may give and take roles.
+    pub role_admin: &'static str,
 }
 
 /// An Operation cites a Link that is not the one `catalog!` lists under that

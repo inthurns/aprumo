@@ -1,26 +1,34 @@
 //! `define_operation!` (design §4).
 //!
 //! ```text
-//! define_operation! { make on Transfer, group: payments,
+//! define_operation! { make on Transfer, group: payments, creates: true,
+//!   input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
 //!   uses: { src: input.src => read + account.debit,
 //!           dst: root.Account[number == input.dst] => account.credit },
-//!   apply: |t, src, dst| { src.debit(t.amount); dst.credit(t.amount) },
+//!   apply: |t, input, src, dst| { src.debit(input.amount); dst.credit(input.amount) },
 //! }
 //! ```
 //!
-//! Checked here, at compile time:
+//! Generates the typed input (`TransferMakeInput`), the Operation marker
+//! (`TransferMake`, a [`Runnable`] for the executor) and one handle per
+//! target with only the methods its modes allow; `apply` and `check` receive
+//! them. Checked here, at compile time:
 //! - every mode is `read`, `reference`, `create`, `link(L)`, `unlink(L)` or
 //!   a named write `<type>.<action_or_operation>`;
-//! - a write to another Object either runs in an interaction type or follows
-//!   a Link (existing or created here);
-//! - writing through an Operation needs `read`; an action that may violate
-//!   an invariant needs `read` or `reveals`;
-//! - paths take at most 3 steps, lists name a `max`;
-//! - `apply` creates and removes only the Links declared with `link(L)` and
-//!   `unlink(L)`.
+//! - a write to another Object is allowed only as an end of an interaction
+//!   type, or along a Link of the Operation's own type to the written type;
+//! - writing through an Operation needs `read`, and that Operation has no
+//!   targets of its own; an action that may violate an invariant needs
+//!   `read` or `reveals`; sensitivity is inherited;
+//! - the permissions the modes need are declared by the target types;
+//! - every `input.x` of a path is a declared input field of the right kind;
+//! - with `creates: true`, every attribute comes from the input or `init`;
+//! - paths take at most 3 steps, lists name a `max`.
+//!
+//! [`Runnable`]: ::aprumo::run::Runnable
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::parse::ParseStream;
 use syn::{Ident, LitBool, Token};
 
@@ -31,6 +39,9 @@ use crate::common::{
 
 /// Context attribute types an Operation may declare.
 const CONTEXT_TYPES: [(&str, &str); 3] = [("Bool", "Bool"), ("Int", "Long"), ("Text", "Text")];
+
+/// Short names reserved for permissions.
+const PERMISSION_NAMES: [&str; 3] = ["read", "reference", "create"];
 
 enum Mode {
     Read,
@@ -51,6 +62,27 @@ struct Use {
     modes: Vec<Mode>,
 }
 
+/// An input field as declared.
+struct Field {
+    name: Ident,
+    optional: bool,
+    personal: bool,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Id,
+    Ids(u32),
+    Text(u32),
+    Bool,
+    Int,
+    Money(Option<Ident>),
+    MoneyDelta(Option<Ident>),
+    Qty,
+    QtyDelta,
+}
+
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let (short, on, body) = parse_with(input, |input: ParseStream<'_>| {
         let short: Ident = input.parse()?;
@@ -66,25 +98,27 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         Ok((short, on, entries(input)?))
     })?;
 
-    let full = format!("{}.{short}", snake(&on.to_string()));
+    let on_text = on.to_string();
+    let full = format!("{}.{short}", snake(&on_text));
+    if PERMISSION_NAMES.contains(&short.to_string().as_str()) {
+        return Err(syn::Error::new(
+            short.span(),
+            format!("`{short}` names a permission; choose another Operation name"),
+        ));
+    }
     let mut group_name: Option<Ident> = None;
     let mut callers = vec![Ident::new("Person", on.span())];
     let mut agents = false;
     let mut sensitive = false;
+    let mut creates = false;
     let mut context = Vec::new();
+    let mut fields: Vec<Field> = Vec::new();
     let mut uses = Vec::new();
-    let mut apply = TokenStream::new();
+    let mut check = None;
+    let mut apply = None;
     for (key, value) in body {
         match key.to_string().as_str() {
-            "group" => {
-                if group_name.is_some() {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "an Operation is in exactly one group",
-                    ));
-                }
-                group_name = Some(syn::parse2(value)?);
-            }
+            "group" => group_name = Some(syn::parse2(value)?),
             "callers" => callers = ident_list(&value, "`callers: [Person, ...]`")?,
             "agents" => {
                 let word: Ident = syn::parse2(value)?;
@@ -94,15 +128,17 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 agents = true;
             }
             "sensitive" => sensitive = syn::parse2::<LitBool>(value)?.value,
+            "creates" => creates = syn::parse2::<LitBool>(value)?.value,
             "context" => context = parse_context(&value)?,
+            "input" => fields = parse_input(&value)?,
             "uses" => uses = parse_uses(&value)?,
-            "check" => {}
-            "apply" => apply = value,
+            "check" => check = Some(value),
+            "apply" => apply = Some(value),
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, context, uses, check, apply)"
+                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, creates, context, input, uses, check, apply)"
                     ),
                 ));
             }
@@ -125,27 +161,57 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     }
 
-    // apply creates and removes only declared Links.
-    let declared_links: Vec<String> = links_of(&uses, |m| matches!(m, Mode::Link(_)));
-    let declared_unlinks: Vec<String> = links_of(&uses, |m| matches!(m, Mode::Unlink(_)));
-    check_apply_links(&apply, &declared_links, &declared_unlinks, &full)?;
+    // Every `input.x` of a path is a declared field of the right kind.
+    for target in &uses {
+        check_input_refs(&target.path.origin, &fields)?;
+    }
 
-    // Compile-time checks per target. Types and Links are compared by
-    // identity (module path), never by name.
-    let mut checks = Vec::new();
-    let on_text = on.to_string();
+    // Names of everything generated.
+    let marker = format_ident!("{}{}", on, camel(&short.to_string()));
+    let input_struct = format_ident!("{}Input", marker);
+    let self_handle = format_ident!("{}Self", marker);
+    let hidden = format_ident!("__aprumo_handles_{}", snake(&marker.to_string()));
     let on_path = quote!(<#on as ::aprumo::decl::Type>::PATH);
+    let on_meta = quote!(<#on as ::aprumo::decl::Type>::META);
+
+    // Compile-time checks. Types and Links are compared by identity.
+    let mut checks = Vec::new();
     let alias = format!(
         "operation `{full}`: write the type by its declared name, not an alias (`{on_text}`)"
     );
     checks.push(quote! {
-        const _: () = assert!(::aprumo::decl::same_name(<#on as ::aprumo::decl::Type>::META.name, #on_text), #alias);
+        const _: () = assert!(::aprumo::decl::same_name(#on_meta.name, #on_text), #alias);
     });
+    if creates {
+        let names: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
+        let message = format!(
+            "operation `{full}` creates a `{on_text}`: every attribute needs an input field of the same name or an `init`"
+        );
+        checks.push(quote! {
+            const _: () = assert!(::aprumo::decl::creation_covers(#on_meta.attrs, &[#(#names),*]), #message);
+        });
+        let permission = format!(
+            "operation `{full}` creates a `{on_text}`: `{on_text}` declares no permission `create`"
+        );
+        checks.push(quote! {
+            const _: () = assert!(::aprumo::decl::has_permission(#on_meta.permissions, "create"), #permission);
+        });
+    }
+
     let mut cites: Vec<Ident> = Vec::new();
     let mut cited_types: Vec<Ident> = Vec::new();
     let mut nested = Vec::new();
-    for target in &uses {
+    let mut target_specs = Vec::new();
+    let mut handle_items = Vec::new();
+    let mut handle_names: Vec<Ident> = Vec::new();
+    let mut handle_bindings = Vec::new();
+    let mut handle_params = Vec::new();
+    let mut handle_args = Vec::new();
+    let mut handle_types = Vec::new();
+    let mut target_idents = Vec::new();
+    for (index, target) in uses.iter().enumerate() {
         let target_name = &target.name;
+        let target_text = target_name.to_string();
         let (types, followed) = target.path.named();
         for ty in types
             .into_iter()
@@ -155,9 +221,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
         cites.extend(followed.into_iter().cloned());
 
-        // A Link created or removed here starts from this Operation's type,
-        // and creating or removing a `member_of` is sensitive (until M4b
-        // defines what a membership gives).
+        // Links created or removed here start from this Operation's type;
+        // creating or removing a `member_of` is sensitive.
         let mut created: Vec<&Ident> = Vec::new();
         for mode in &target.modes {
             let (Mode::Link(link) | Mode::Unlink(link)) = mode else {
@@ -181,115 +246,354 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 };
             });
         }
-        // Following an existing Link counts only along this type's own
-        // Link: `self.links(L)` or `self.links(L).to`.
+        // Creating or removing a Link references its target.
+        let references = target
+            .modes
+            .iter()
+            .any(|m| matches!(m, Mode::Read | Mode::Reference));
+        if let Some(link) = created_or_removed(&target.modes)
+            && !references
+        {
+            return Err(syn::Error::new(
+                link.span(),
+                format!(
+                    "operation `{full}`, target `{target_name}`: `link({link})`/`unlink({link})` references the target; add `reference` (or `read`)"
+                ),
+            ));
+        }
+        // Following an existing Link counts only along this type's own Link.
         let own_link = match (&target.path.origin, target.path.steps.as_slice()) {
             (Origin::SelfObject, [Step::Links(link)] | [Step::Links(link), Step::To]) => Some(link),
             _ => None,
         };
         // The type the path ends on, when the path names it.
-        let path_type = match (&target.path.origin, target.path.steps.last()) {
+        let path_type: Option<&Ident> = match (&target.path.origin, target.path.steps.last()) {
             (_, Some(Step::Children(ty))) => Some(ty),
-            (Origin::Lookup { ty } | Origin::List { ty }, None) => Some(ty),
+            (Origin::Lookup { ty, .. } | Origin::List { ty, .. }, None) => Some(ty),
+            (Origin::SelfObject, None) => Some(&on),
             _ => None,
         };
-
         let has_read = target.modes.iter().any(|m| matches!(m, Mode::Read));
         let along_links: Vec<&Ident> = created.iter().copied().chain(own_link).collect();
+
+        // The type of the target's Objects, when known at compile time.
+        let mut known_type: Option<Ident> = path_type
+            .filter(|t| !PRINCIPALS.contains(&t.to_string().as_str()))
+            .cloned();
+
+        let mut mode_specs = Vec::new();
+        let mut methods = Vec::new();
         for mode in &target.modes {
-            let Mode::Write {
-                module,
-                short: write,
-            } = mode
-            else {
-                continue;
-            };
-            let ty_text = camel(&module.to_string());
-            let ty = Ident::new(&ty_text, module.span());
-            let ty_path = quote!(<#ty as ::aprumo::decl::Type>::PATH);
-            let write_text = format!("{module}.{write}");
-            let write_short = write.to_string();
-            if target.path.is_self() && ty_text != on_text {
-                return Err(syn::Error::new(
-                    module.span(),
-                    format!(
-                        "operation `{full}`, target `{target_name}` is `self`, a `{on_text}`: it cannot be written as `{ty_text}`"
-                    ),
-                ));
-            }
-            cited_types.push(ty.clone());
-            nested.push(quote! {
-                if <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE.is_action {
-                    ("", "")
-                } else {
-                    (#ty_path, #write_short)
+            match mode {
+                Mode::Read => mode_specs.push(quote!(::aprumo::run::Mode::Read)),
+                Mode::Reference => mode_specs.push(quote!(::aprumo::run::Mode::Reference)),
+                Mode::Create => mode_specs.push(quote!(::aprumo::run::Mode::Create)),
+                Mode::Link(link) => {
+                    mode_specs.push(
+                        quote!(::aprumo::run::Mode::Link(&<#link as ::aprumo::decl::Link>::META)),
+                    );
+                    let method = format_ident!("link_{}", snake(&link.to_string()));
+                    methods.push(quote! {
+                        #[doc = concat!("Creates Link `", stringify!(#link), "` from `self` to this target.")]
+                        pub fn #method(&self) {
+                            self.recorder.push(::aprumo::run::Effect::Link {
+                                link: &<#link as ::aprumo::decl::Link>::META,
+                                to: self.object.id,
+                            });
+                        }
+                    });
                 }
-            });
-            let collision =
-                format!("`{write_text}` resolved to another declaration (name collision)");
-            let inherits = format!(
-                "operation `{full}` writes through sensitive Operation `{write_text}`: it must be `sensitive: true`"
-            );
-            let through_op = format!(
-                "operation `{full}`, target `{target_name}`: writing through Operation `{write_text}` needs `read` on the target"
-            );
-            let may_violate = format!(
-                "operation `{full}`, target `{target_name}`: action `{write_text}` may violate an invariant; the target needs `read`, or the action must declare `reveals availability(max: N)`"
-            );
-            checks.push(quote! {
-                const _: () = {
-                    let w = <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE;
-                    assert!(::aprumo::decl::same_name(w.name, #write_text), #collision);
-                    assert!(w.is_action || #has_read, #through_op);
-                    assert!(!w.sensitive || #sensitive, #inherits);
-                    assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
-                };
-            });
-            if let Some(end) = path_type {
+                Mode::Unlink(link) => {
+                    mode_specs.push(
+                        quote!(::aprumo::run::Mode::Unlink(&<#link as ::aprumo::decl::Link>::META)),
+                    );
+                    let method = format_ident!("unlink_{}", snake(&link.to_string()));
+                    methods.push(quote! {
+                        #[doc = concat!("Removes Link `", stringify!(#link), "` from `self` to this target.")]
+                        pub fn #method(&self) {
+                            self.recorder.push(::aprumo::run::Effect::Unlink {
+                                link: &<#link as ::aprumo::decl::Link>::META,
+                                to: self.object.id,
+                            });
+                        }
+                    });
+                }
+                Mode::Write {
+                    module,
+                    short: write,
+                } => {
+                    let ty_text = camel(&module.to_string());
+                    let ty = Ident::new(&ty_text, module.span());
+                    let write_text = format!("{module}.{write}");
+                    let write_short = write.to_string();
+                    if target.path.is_self() && ty_text != on_text {
+                        return Err(syn::Error::new(
+                            module.span(),
+                            format!(
+                                "operation `{full}`, target `{target_name}` is `self`, a `{on_text}`: it cannot be written as `{ty_text}`"
+                            ),
+                        ));
+                    }
+                    known_type.get_or_insert_with(|| ty.clone());
+                    cited_types.push(ty.clone());
+                    let write_trait = quote!(<#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>);
+                    let ty_path = quote!(<#ty as ::aprumo::decl::Type>::PATH);
+                    nested.push(quote! {
+                        if #write_trait::WRITE.is_action { ("", "") } else { (#ty_path, #write_short) }
+                    });
+                    mode_specs.push(quote!(::aprumo::run::write_mode(#write_trait::RUNNABLE, #ty_text, #write_short)));
+                    let collision =
+                        format!("`{write_text}` resolved to another declaration (name collision)");
+                    let inherits = format!(
+                        "operation `{full}` writes through sensitive Operation `{write_text}`: it must be `sensitive: true`"
+                    );
+                    let through_op = format!(
+                        "operation `{full}`, target `{target_name}`: writing through Operation `{write_text}` needs `read` on the target"
+                    );
+                    let nested_targets = format!(
+                        "operation `{full}`: Operation `{write_text}`, written through, cannot have `uses` of its own or create an Object yet"
+                    );
+                    let may_violate = format!(
+                        "operation `{full}`, target `{target_name}`: action `{write_text}` may violate an invariant; the target needs `read`, or the action must declare `reveals availability(max: N)`"
+                    );
+                    let permission = format!(
+                        "operation `{full}`, target `{target_name}`: `{ty_text}` declares no permission `{write_short}`"
+                    );
+                    checks.push(quote! {
+                        const _: () = {
+                            let w = #write_trait::WRITE;
+                            assert!(::aprumo::decl::same_name(w.name, #write_text), #collision);
+                            assert!(w.is_action || #has_read, #through_op);
+                            assert!(!w.sensitive || #sensitive, #inherits);
+                            assert!(::aprumo::run::nestable(#write_trait::RUNNABLE), #nested_targets);
+                            assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
+                            assert!(
+                                !w.is_action
+                                    || ::aprumo::decl::has_permission(<#ty as ::aprumo::decl::Type>::META.permissions, #write_short),
+                                #permission
+                            );
+                        };
+                    });
+                    methods.push(quote! {
+                        #[doc = concat!("Writes `", #write_text, "` to this target.")]
+                        pub fn #write(&self, arg: #write_trait::Arg) {
+                            ::aprumo::run::record(self.recorder, #write_trait::effect(self.object.id, arg));
+                        }
+                    });
+                    if !has_read {
+                        let available = format_ident!("available_{}", write);
+                        methods.push(quote! {
+                            #[doc = concat!("Whether `", #write_text, "` could take `n` (only with `reveals`, up to its maximum).")]
+                            pub fn #available(&self, n: &#write_trait::Arg) -> bool {
+                                let Some(delta) = #write_trait::as_delta(n) else {
+                                    self.recorder.fail(::aprumo::run::ApplyError::NotRevealed { action: #write_short });
+                                    return false;
+                                };
+                                match ::aprumo::run::available(&<#ty as ::aprumo::decl::Type>::META, self.object, #write_short, delta) {
+                                    Ok(answer) => answer,
+                                    Err(error) => {
+                                        self.recorder.fail(error);
+                                        false
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if let Some(end) = path_type {
+                        let message = format!(
+                            "operation `{full}`, target `{target_name}`: the path reaches `{end}`, but `{write_text}` writes a `{ty_text}`"
+                        );
+                        checks.push(quote! {
+                            const _: () = assert!(
+                                ::aprumo::decl::same_name(<#end as ::aprumo::decl::Type>::PATH, #ty_path),
+                                #message
+                            );
+                        });
+                    }
+                    if target.path.is_self() {
+                        continue;
+                    }
+                    for link in &along_links {
+                        let message = format!(
+                            "operation `{full}`, target `{target_name}`: Link `{link}` does not lead from `{on_text}` to `{ty_text}`, the type `{write_text}` writes"
+                        );
+                        checks.push(quote! {
+                            const _: () = {
+                                let link = <#link as ::aprumo::decl::Link>::META;
+                                assert!(
+                                    ::aprumo::decl::same_name(link.from, #on_path)
+                                        && link.to_type
+                                        && ::aprumo::decl::same_name(link.to, #ty_path),
+                                    #message
+                                );
+                            };
+                        });
+                    }
+                    if along_links.is_empty() {
+                        let not_an_end = format!(
+                            "operation `{full}`, target `{target_name}`: `{on_text}` cannot write a `{ty_text}`; another Object is written only as an end of an interaction type, or along a Link of `{on_text}` (self.links(L).to, or link(L) on the target)"
+                        );
+                        checks.push(quote! {
+                            const _: () = assert!(::aprumo::decl::contains(#on_meta.ends, #ty_path), #not_an_end);
+                        });
+                    }
+                }
+            }
+        }
+
+        // Permissions for read/reference, when the type is known here (the
+        // executor authorizes them in any case).
+        if let Some(ty) = &known_type {
+            for (needed, alternatives) in [
+                ("read", ["read", "read"]),
+                ("reference", ["reference", "read"]),
+            ] {
+                let uses_it = target.modes.iter().any(|m| match m {
+                    Mode::Read => needed == "read",
+                    // The parent of a new Object is referenced.
+                    Mode::Reference | Mode::Create => needed == "reference",
+                    _ => false,
+                });
+                if !uses_it {
+                    continue;
+                }
+                let [first, second] = alternatives;
                 let message = format!(
-                    "operation `{full}`, target `{target_name}`: the path reaches `{end}`, but `{write_text}` writes a `{ty_text}`"
+                    "operation `{full}`, target `{target_name}`: `{ty}` declares no permission `{needed}`"
                 );
                 checks.push(quote! {
                     const _: () = assert!(
-                        ::aprumo::decl::same_name(<#end as ::aprumo::decl::Type>::PATH, #ty_path),
+                        ::aprumo::decl::has_permission(<#ty as ::aprumo::decl::Type>::META.permissions, #first)
+                            || ::aprumo::decl::has_permission(<#ty as ::aprumo::decl::Type>::META.permissions, #second),
                         #message
                     );
                 });
             }
-            if target.path.is_self() {
-                continue;
-            }
-            // Another Object: along a Link of this type to the written type,
-            // or as an end of this interaction type.
-            for link in &along_links {
-                let message = format!(
-                    "operation `{full}`, target `{target_name}`: Link `{link}` does not lead from `{on_text}` to `{ty_text}`, the type `{write_text}` writes"
-                );
-                checks.push(quote! {
-                    const _: () = {
-                        let link = <#link as ::aprumo::decl::Link>::META;
-                        assert!(
-                            ::aprumo::decl::same_name(link.from, #on_path)
-                                && link.to_type
-                                && ::aprumo::decl::same_name(link.to, #ty_path),
-                            #message
-                        );
-                    };
-                });
-            }
-            if along_links.is_empty() {
-                let not_an_end = format!(
-                    "operation `{full}`, target `{target_name}`: `{on_text}` cannot write a `{ty_text}`; another Object is written only as an end of an interaction type, or along a Link of `{on_text}` (self.links(L).to, or link(L) on the target)"
-                );
-                checks.push(quote! {
-                    const _: () = assert!(
-                        ::aprumo::decl::contains(<#on as ::aprumo::decl::Type>::META.ends, #ty_path),
-                        #not_an_end
-                    );
-                });
-            }
         }
+
+        // Runtime spec of the target.
+        let origin = origin_spec(&target.path.origin);
+        let steps = target.path.steps.iter().map(|step| match step {
+            Step::Parent => quote!(::aprumo::run::PathStep::Parent),
+            Step::Children(ty) => {
+                let name = ty.to_string();
+                quote!(::aprumo::run::PathStep::Children(#name))
+            }
+            Step::Links(link) => {
+                quote!(::aprumo::run::PathStep::Links(&<#link as ::aprumo::decl::Link>::META))
+            }
+            Step::To => quote!(::aprumo::run::PathStep::To),
+        });
+        let type_name = match &known_type {
+            Some(ty) => {
+                let name = ty.to_string();
+                quote!(Some(#name))
+            }
+            None => quote!(None),
+        };
+        target_specs.push(quote! {
+            ::aprumo::run::Target {
+                name: #target_text,
+                type_name: #type_name,
+                origin: #origin,
+                steps: &[#(#steps),*],
+                modes: &[#(#mode_specs),*],
+            }
+        });
+
+        // Typed handle.
+        let handle = format_ident!("{}{}", marker, camel(&target_text));
+        let view = match (&known_type, has_read) {
+            (Some(ty), true) => quote! {
+                /// The target's attributes (needs `read`).
+                pub fn view(&self) -> <#ty as ::aprumo::run::Viewable>::View<'a> {
+                    <#ty as ::aprumo::run::Viewable>::view(self.object)
+                }
+            },
+            _ => TokenStream::new(),
+        };
+        let collection = is_collection(&target.path);
+        let item_doc = format!("Target `{target_text}` of `{full}`.");
+        handle_names.push(handle.clone());
+        handle_items.push(quote! {
+            #[doc = #item_doc]
+            pub struct #handle<'a> {
+                object: &'a ::aprumo::run::Loaded,
+                recorder: &'a ::aprumo::run::Recorder,
+            }
+
+            impl<'a> #handle<'a> {
+                #[doc(hidden)]
+                pub(super) fn __new(object: &'a ::aprumo::run::Loaded, recorder: &'a ::aprumo::run::Recorder) -> Self {
+                    Self { object, recorder }
+                }
+                /// Id of the Object.
+                pub fn id(&self) -> ::aprumo::run::Id {
+                    ::aprumo::run::Id(self.object.id)
+                }
+                #view
+                #(#methods)*
+            }
+        });
+        let index_lit = index;
+        let missing = quote! {
+            __aprumo_cx.recorder.fail(::aprumo::run::ApplyError::MissingTarget { target: #target_text });
+        };
+        if collection {
+            let all = format_ident!("{}All", handle);
+            let all_doc = format!("The Objects of target `{target_text}` of `{full}`.");
+            handle_names.push(all.clone());
+            handle_items.push(quote! {
+                #[doc = #all_doc]
+                pub struct #all<'a> {
+                    objects: &'a [::aprumo::run::Loaded],
+                    recorder: &'a ::aprumo::run::Recorder,
+                }
+
+                impl<'a> #all<'a> {
+                    #[doc(hidden)]
+                    pub(super) fn __new(objects: &'a [::aprumo::run::Loaded], recorder: &'a ::aprumo::run::Recorder) -> Self {
+                        Self { objects, recorder }
+                    }
+                    /// Number of Objects.
+                    pub fn len(&self) -> usize {
+                        self.objects.len()
+                    }
+                    /// Whether there are none.
+                    pub fn is_empty(&self) -> bool {
+                        self.objects.is_empty()
+                    }
+                    /// Each Object, as a handle.
+                    pub fn iter(&self) -> impl Iterator<Item = #handle<'a>> + 'a {
+                        let recorder = self.recorder;
+                        self.objects.iter().map(move |object| #handle { object, recorder })
+                    }
+                }
+            });
+            handle_bindings.push(quote! {
+                let Some(__aprumo_objects) = __aprumo_cx.targets.get(#index_lit) else {
+                    #missing
+                    return None;
+                };
+                let #target_name = #all::__new(__aprumo_objects, __aprumo_cx.recorder);
+            });
+            handle_params.push(quote!(&#all<'_>));
+            handle_types.push(quote!(#all<'a>));
+        } else {
+            handle_bindings.push(quote! {
+                let Some(__aprumo_object) = __aprumo_cx.targets.get(#index_lit).and_then(|objects| objects.first()) else {
+                    #missing
+                    return None;
+                };
+                let #target_name = #handle::__new(__aprumo_object, __aprumo_cx.recorder);
+            });
+            handle_params.push(quote!(&#handle<'_>));
+            handle_types.push(quote!(#handle<'a>));
+        }
+        handle_args.push(quote!(&#target_name));
+        target_idents.push(target_name.clone());
     }
+
     let unique = |list: Vec<Ident>| {
         let mut out: Vec<Ident> = Vec::new();
         for item in list {
@@ -307,43 +611,257 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let type_paths = cited_types
         .iter()
         .map(|t| quote!(<#t as ::aprumo::decl::Type>::PATH));
+    let link_views = cites
+        .iter()
+        .map(|l| quote!(<#l as ::aprumo::decl::Link>::META));
+    let mut created_links: Vec<Ident> = Vec::new();
+    for mode in uses.iter().flat_map(|u| &u.modes) {
+        if let Mode::Link(link) | Mode::Unlink(link) = mode
+            && !created_links.contains(link)
+        {
+            created_links.push(link.clone());
+        }
+    }
+    let link_paths = created_links
+        .iter()
+        .map(|l| quote!(<#l as ::aprumo::decl::Link>::PATH));
 
     let group_text = group_name.to_string();
     let short_text = short.to_string();
     let caller_kinds = callers.iter().map(|c| principal_kind(&c.to_string()));
-    let mut all_links: Vec<Ident> = Vec::new();
-    for name in declared_links.iter().chain(&declared_unlinks) {
-        let ident = Ident::new(name, on.span());
-        if !all_links.contains(&ident) {
-            all_links.push(ident);
-        }
-    }
-    let link_paths = all_links
-        .iter()
-        .map(|l| quote!(<#l as ::aprumo::decl::Link>::PATH));
     let context_attrs = context.iter().map(|(name, ty)| {
         let (name, ty) = (name.to_string(), Ident::new(ty, on.span()));
         quote!(::aprumo::catalog::Attr { name: #name, ty: ::aprumo::catalog::AttrType::#ty })
     });
 
+    // Typed input.
+    let input_doc = format!("Input of `{full}`.");
+    let input_fields = fields.iter().map(|f| {
+        let name = &f.name;
+        let ty = rust_type(&f.kind);
+        let ty = if f.optional {
+            quote!(::core::option::Option<#ty>)
+        } else {
+            ty
+        };
+        let doc = format!("Input field `{name}`.");
+        quote!(#[doc = #doc] pub #name: #ty)
+    });
+    let field_specs = fields.iter().map(|f| {
+        let name = f.name.to_string();
+        let kind = kind_spec(&f.kind);
+        let (optional, personal) = (f.optional, f.personal);
+        quote!(::aprumo::run::InputField { name: #name, kind: #kind, optional: #optional, personal: #personal })
+    });
+    let field_count = fields.len();
+    let to_values = fields.iter().enumerate().map(|(i, f)| {
+        let name = &f.name;
+        let name_text = name.to_string();
+        let convert = to_value(&f.kind, quote!(value));
+        let value = if f.optional {
+            quote! {
+                match &self.#name {
+                    Some(value) => #convert,
+                    None => ::aprumo::run::InputValue::Absent,
+                }
+            }
+        } else {
+            quote!({ let value = &self.#name; #convert })
+        };
+        quote! {
+            let value = #value;
+            ::aprumo::run::check_field(&FIELDS[#i], &value)?;
+            values.insert(#name_text, value);
+        }
+    });
+    let from_values = fields.iter().map(|f| {
+        let name = &f.name;
+        let name_text = name.to_string();
+        let (pattern, value) = from_value(&f.kind);
+        if f.optional {
+            quote! {
+                #name: match values.get(#name_text) {
+                    None | Some(::aprumo::run::InputValue::Absent) => None,
+                    #pattern => Some(#value),
+                    _ => return Err(::aprumo::run::InputError::Shape { field: #name_text }),
+                }
+            }
+        } else {
+            quote! {
+                #name: match values.get(#name_text) {
+                    #pattern => #value,
+                    _ => return Err(::aprumo::run::InputError::Shape { field: #name_text }),
+                }
+            }
+        }
+    });
+
+    // apply and check, wrapped around the typed handles.
+    let params = quote!(&#self_handle<'_>, &#input_struct, #(#handle_params),*);
+    let args = quote!(&__aprumo_self, &__aprumo_input, #(#handle_args),*);
+    let call_apply = match &apply {
+        Some(closure) => quote! {
+            fn __aprumo_call<F: FnOnce(#params)>(f: F) -> F { f }
+            (__aprumo_call(#closure))(#args);
+        },
+        None => quote!(let _ = (&__aprumo_self, &__aprumo_input, #(&#target_idents),*);),
+    };
+    let (check_fn, check_spec) = match &check {
+        Some(closure) => (
+            quote! {
+                fn __check(__aprumo_cx: &::aprumo::run::ApplyContext<'_>) -> bool {
+                    let Some((__aprumo_self, __aprumo_input, #(#target_idents),*)) = Self::__bind(__aprumo_cx) else {
+                        return false;
+                    };
+                    fn __aprumo_call<F: FnOnce(#params) -> bool>(f: F) -> F { f }
+                    (__aprumo_call(#closure))(#args)
+                }
+            },
+            quote!(Some(#marker::__check)),
+        ),
+        None => (TokenStream::new(), quote!(None)),
+    };
+
     Ok(quote! {
+        #[doc = #input_doc]
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct #input_struct {
+            #(#input_fields,)*
+        }
+
+        impl ::aprumo::run::Input for #input_struct {
+            fn values(&self) -> ::core::result::Result<::aprumo::run::InputValues, ::aprumo::run::InputError> {
+                const FIELDS: [::aprumo::run::InputField; #field_count] = #marker::FIELDS;
+                let mut values = ::aprumo::run::InputValues::new();
+                #(#to_values)*
+                Ok(values)
+            }
+            fn from_values(values: &::aprumo::run::InputValues) -> ::core::result::Result<Self, ::aprumo::run::InputError> {
+                Ok(Self { #(#from_values,)* })
+            }
+        }
+
+        #[doc = concat!("Operation `", #full, "`, declared with `define_operation!`.")]
+        pub struct #marker;
+
+        // The handles live in a module of their own: `apply` and `check`,
+        // written in the app's module, cannot reach their fields.
+        #[doc(hidden)]
+        #[allow(non_snake_case, unused_imports)]
+        mod #hidden {
+        use super::*;
+
+        #[doc = concat!("`self` of `", #full, "`.")]
+        ///
+        /// Its typed setters (`set_<attr>`) come from the type. Reading its
+        /// attributes needs a target `self => read` in `uses`.
+        pub struct #self_handle<'a> {
+            object: &'a ::aprumo::run::Loaded,
+            set: <#on as ::aprumo::run::Settable>::Set<'a>,
+        }
+
+        impl<'a> #self_handle<'a> {
+            #[doc(hidden)]
+            pub(super) fn __new(
+                object: &'a ::aprumo::run::Loaded,
+                set: <#on as ::aprumo::run::Settable>::Set<'a>,
+            ) -> Self {
+                Self { object, set }
+            }
+            /// Id of `self`.
+            pub fn id(&self) -> ::aprumo::run::Id {
+                ::aprumo::run::Id(self.object.id)
+            }
+        }
+
+        impl<'a> ::core::ops::Deref for #self_handle<'a> {
+            type Target = <#on as ::aprumo::run::Settable>::Set<'a>;
+            fn deref(&self) -> &Self::Target {
+                &self.set
+            }
+        }
+
+        #(#handle_items)*
+        }
+        #[allow(unused_imports)]
+        pub use #hidden::{#self_handle #(, #handle_names)*};
+
+        impl #marker {
+            const FIELDS: [::aprumo::run::InputField; #field_count] = [#(#field_specs),*];
+            const META: ::aprumo::decl::OperationMeta = ::aprumo::decl::OperationMeta {
+                name: #full,
+                short: #short_text,
+                on: #on_path,
+                group: #group_text,
+                sensitive: #sensitive,
+                links: &[#(#link_paths),*],
+                cites: &[#(#cite_paths),*],
+                types: &[#(#type_paths),*],
+                nested: &[#(#nested),*],
+                link_views: &[#(#link_views),*],
+            };
+
+            /// Self, input and target handles for `apply` and `check`.
+            #[allow(clippy::type_complexity)]
+            fn __bind<'a>(
+                __aprumo_cx: &'a ::aprumo::run::ApplyContext<'a>,
+            ) -> ::core::option::Option<(#self_handle<'a>, #input_struct, #(#handle_types),*)> {
+                let __aprumo_input = match <#input_struct as ::aprumo::run::Input>::from_values(__aprumo_cx.input) {
+                    Ok(input) => input,
+                    Err(error) => {
+                        __aprumo_cx.recorder.fail(error.into());
+                        return None;
+                    }
+                };
+                let __aprumo_self = #self_handle::__new(
+                    __aprumo_cx.this,
+                    <#on as ::aprumo::run::Settable>::setter(__aprumo_cx.recorder),
+                );
+                #(#handle_bindings)*
+                Some((__aprumo_self, __aprumo_input, #(#target_idents),*))
+            }
+
+            fn __apply(__aprumo_cx: &::aprumo::run::ApplyContext<'_>) {
+                let Some((__aprumo_self, __aprumo_input, #(#target_idents),*)) = Self::__bind(__aprumo_cx) else {
+                    return;
+                };
+                #call_apply
+            }
+
+            #check_fn
+        }
+
+        impl ::aprumo::run::Operation for #marker {
+            type Input = #input_struct;
+            const RUN: ::aprumo::run::Runnable = ::aprumo::run::Runnable {
+                meta: #marker::META,
+                self_type: &#on_meta,
+                creates: #creates,
+                input: &#marker::FIELDS,
+                targets: &[#(#target_specs),*],
+                check: #check_spec,
+                apply: #marker::__apply,
+            };
+        }
+
         impl ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#short_text) }> for #on {
             const WRITE: ::aprumo::decl::WriteMeta = ::aprumo::decl::WriteMeta {
                 name: #full, is_action: false, can_violate: false, reveals: false, sensitive: #sensitive,
             };
-            const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> =
-                Some(::aprumo::decl::OperationMeta {
-                    name: #full,
-                    short: #short_text,
-                    on: #on_path,
-                    group: #group_text,
-                    sensitive: #sensitive,
-                    links: &[#(#link_paths),*],
-                    cites: &[#(#cite_paths),*],
-                    types: &[#(#type_paths),*],
-                    nested: &[#(#nested),*],
-                    link_views: &[#(<#cites as ::aprumo::decl::Link>::META),*],
-                });
+            const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> = Some(#marker::META);
+            const RUNNABLE: ::core::option::Option<&'static ::aprumo::run::Runnable> =
+                Some(&<#marker as ::aprumo::run::Operation>::RUN);
+            type Arg = #input_struct;
+            fn effect(object: u128, arg: Self::Arg) -> ::core::result::Result<::aprumo::run::Effect, ::aprumo::run::ApplyError> {
+                Ok(::aprumo::run::Effect::Nested {
+                    object,
+                    run: &<#marker as ::aprumo::run::Operation>::RUN,
+                    input: ::aprumo::run::Input::values(&arg)?,
+                })
+            }
+            fn as_delta(_: &Self::Arg) -> ::core::option::Option<::aprumo::run::Delta> {
+                None
+            }
             fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
                 Some(::aprumo::catalog::OperationDecl {
                     name: #full,
@@ -358,6 +876,253 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         #(#checks)*
     })
+}
+
+/// A target whose path can reach several Objects.
+fn is_collection(path: &crate::common::UsePath) -> bool {
+    matches!(path.origin, Origin::List { .. })
+        || path
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Children(_) | Step::Links(_)))
+}
+
+fn origin_spec(origin: &Origin) -> TokenStream {
+    match origin {
+        Origin::SelfObject => quote!(::aprumo::run::Origin::SelfObject),
+        Origin::Parent => quote!(::aprumo::run::Origin::Parent),
+        Origin::Actor => quote!(::aprumo::run::Origin::Actor),
+        Origin::Input(field) => {
+            let field = field.to_string();
+            quote!(::aprumo::run::Origin::Input(#field))
+        }
+        Origin::Lookup { ty, attr, input } => {
+            let (ty, attr, input) = (ty.to_string(), attr.to_string(), input.to_string());
+            quote!(::aprumo::run::Origin::Lookup { type_name: #ty, attr: #attr, input: #input })
+        }
+        Origin::List { ty, input, max } => {
+            let (ty, input) = (ty.to_string(), input.to_string());
+            quote!(::aprumo::run::Origin::List { type_name: #ty, input: #input, max: #max })
+        }
+    }
+}
+
+/// Every `input.x` a path names is a declared field of the right kind.
+fn check_input_refs(origin: &Origin, fields: &[Field]) -> syn::Result<()> {
+    let find = |name: &Ident| fields.iter().find(|f| f.name == *name);
+    match origin {
+        Origin::Input(name) => match find(name) {
+            Some(Field {
+                kind: Kind::Id,
+                optional: false,
+                ..
+            }) => Ok(()),
+            _ => Err(syn::Error::new(
+                name.span(),
+                format!("path `input.{name}` needs a required input field `{name}: Id`"),
+            )),
+        },
+        Origin::Lookup { input, .. } => match find(input) {
+            Some(Field {
+                kind: Kind::Text(_) | Kind::Int,
+                optional: false,
+                ..
+            }) => Ok(()),
+            _ => Err(syn::Error::new(
+                input.span(),
+                format!(
+                    "lookup by `input.{input}` needs a required input field `{input}` (Text or Int)"
+                ),
+            )),
+        },
+        Origin::List { input, max, .. } => match find(input) {
+            Some(Field {
+                kind: Kind::Ids(field_max),
+                optional: false,
+                ..
+            }) if field_max == max => Ok(()),
+            _ => Err(syn::Error::new(
+                input.span(),
+                format!(
+                    "list path `input.{input}[] ... max {max}` needs a required input field `{input}: [Id] max {max}`"
+                ),
+            )),
+        },
+        Origin::SelfObject | Origin::Parent | Origin::Actor => Ok(()),
+    }
+}
+
+fn parse_input(value: &TokenStream) -> syn::Result<Vec<Field>> {
+    let inner = group(value, Delimiter::Brace, "`input: { name: Type, ... }`")?;
+    let mut out = Vec::new();
+    for (name, spec) in parse_with(inner, entries)? {
+        let mut tokens: Vec<TokenTree> = spec.into_iter().collect();
+        let optional = matches!(tokens.first(), Some(TokenTree::Punct(p)) if p.as_char() == '?');
+        if optional {
+            tokens.remove(0);
+        }
+        let personal = matches!(tokens.last(), Some(TokenTree::Ident(i)) if i == "personal");
+        if personal {
+            tokens.pop();
+        }
+        let kind = parse_kind(&tokens, &name)?;
+        out.push(Field {
+            name,
+            optional,
+            personal,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// `Id`, `[Id] max N`, `Text max N`, `Bool`, `Int`, `Money`, `Money(XXX)`,
+/// `Money+`, `Money(XXX)+`, `Qty`, `Qty+`.
+fn parse_kind(tokens: &[TokenTree], name: &Ident) -> syn::Result<Kind> {
+    let text = tokens
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bad = || {
+        syn::Error::new(
+            name.span(),
+            format!(
+                "input field `{name}`: `{text}` is not an input type (Id, [Id] max N, Text max N, Bool, Int, Money(XXX), Money(XXX)+, Qty, Qty+)"
+            ),
+        )
+    };
+    let max_of = |rest: &[TokenTree]| -> syn::Result<u32> {
+        match rest {
+            [TokenTree::Ident(word), TokenTree::Literal(n)] if word == "max" => {
+                let n: syn::LitInt = syn::parse2(TokenTree::Literal(n.clone()).into())?;
+                n.base10_parse()
+            }
+            _ => Err(syn::Error::new(
+                name.span(),
+                format!("input field `{name}`: write its maximum (`max N`): no limit is implicit"),
+            )),
+        }
+    };
+    let plus = |rest: &[TokenTree]| matches!(rest, [TokenTree::Punct(p)] if p.as_char() == '+');
+    match tokens {
+        [TokenTree::Group(g), rest @ ..]
+            if g.delimiter() == Delimiter::Bracket && g.stream().to_string() == "Id" =>
+        {
+            Ok(Kind::Ids(max_of(rest)?))
+        }
+        [TokenTree::Ident(word), rest @ ..] => match word.to_string().as_str() {
+            "Id" if rest.is_empty() => Ok(Kind::Id),
+            "Bool" if rest.is_empty() => Ok(Kind::Bool),
+            "Int" if rest.is_empty() => Ok(Kind::Int),
+            "Text" => Ok(Kind::Text(max_of(rest)?)),
+            "Qty" if rest.is_empty() => Ok(Kind::Qty),
+            "Qty" if plus(rest) => Ok(Kind::QtyDelta),
+            "Money" => {
+                let (currency, rest) = match rest {
+                    [TokenTree::Group(g), rest @ ..] if g.delimiter() == Delimiter::Parenthesis => {
+                        (Some(syn::parse2::<Ident>(g.stream())?), rest)
+                    }
+                    _ => (None, rest),
+                };
+                if rest.is_empty() {
+                    Ok(Kind::Money(currency))
+                } else if plus(rest) {
+                    Ok(Kind::MoneyDelta(currency))
+                } else {
+                    Err(bad())
+                }
+            }
+            _ => Err(bad()),
+        },
+        _ => Err(bad()),
+    }
+}
+
+fn rust_type(kind: &Kind) -> TokenStream {
+    match kind {
+        Kind::Id => quote!(::aprumo::run::Id),
+        Kind::Ids(_) => quote!(::std::vec::Vec<::aprumo::run::Id>),
+        Kind::Text(_) => quote!(::std::string::String),
+        Kind::Bool => quote!(bool),
+        Kind::Int => quote!(i64),
+        Kind::Money(_) => quote!(::aprumo::money::Money),
+        Kind::MoneyDelta(_) => quote!(::aprumo::money::MoneyDelta),
+        Kind::Qty => quote!(::aprumo::money::Qty),
+        Kind::QtyDelta => quote!(::aprumo::money::QtyDelta),
+    }
+}
+
+fn kind_spec(kind: &Kind) -> TokenStream {
+    let currency = |c: &Option<Ident>| match c {
+        Some(code) => {
+            let code = code.to_string();
+            quote!(Some(#code))
+        }
+        None => quote!(None),
+    };
+    match kind {
+        Kind::Id => quote!(::aprumo::run::InputKind::Id),
+        Kind::Ids(max) => quote!(::aprumo::run::InputKind::Ids { max: #max }),
+        Kind::Text(max) => quote!(::aprumo::run::InputKind::Text { max: #max }),
+        Kind::Bool => quote!(::aprumo::run::InputKind::Bool),
+        Kind::Int => quote!(::aprumo::run::InputKind::Int),
+        Kind::Money(c) => {
+            let c = currency(c);
+            quote!(::aprumo::run::InputKind::Money(#c))
+        }
+        Kind::MoneyDelta(c) => {
+            let c = currency(c);
+            quote!(::aprumo::run::InputKind::MoneyDelta(#c))
+        }
+        Kind::Qty => quote!(::aprumo::run::InputKind::Qty),
+        Kind::QtyDelta => quote!(::aprumo::run::InputKind::QtyDelta),
+    }
+}
+
+/// Converts `value` (a reference to the field's Rust value) to an
+/// `InputValue`.
+fn to_value(kind: &Kind, value: TokenStream) -> TokenStream {
+    match kind {
+        Kind::Id => quote!(::aprumo::run::InputValue::Id(#value.0)),
+        Kind::Ids(_) => {
+            quote!(::aprumo::run::InputValue::Ids(#value.iter().map(|id| id.0).collect()))
+        }
+        Kind::Text(_) => {
+            quote!(::aprumo::run::InputValue::Value(::aprumo::run::Value::Text(#value.clone())))
+        }
+        Kind::Bool => quote!(::aprumo::run::InputValue::Value(::aprumo::run::Value::Bool(*#value))),
+        Kind::Int => quote!(::aprumo::run::InputValue::Value(::aprumo::run::Value::Int(*#value))),
+        Kind::Money(_) => {
+            quote!(::aprumo::run::InputValue::Value(::aprumo::run::Value::Money(*#value)))
+        }
+        Kind::MoneyDelta(_) => quote!(::aprumo::run::InputValue::MoneyDelta(*#value)),
+        Kind::Qty => quote!(::aprumo::run::InputValue::Value(::aprumo::run::Value::Qty(*#value))),
+        Kind::QtyDelta => quote!(::aprumo::run::InputValue::QtyDelta(*#value)),
+    }
+}
+
+/// A pattern over `Option<&InputValue>` and the expression it yields.
+fn from_value(kind: &Kind) -> (TokenStream, TokenStream) {
+    let v = quote!(::aprumo::run::Value);
+    let iv = quote!(::aprumo::run::InputValue);
+    match kind {
+        Kind::Id => (quote!(Some(#iv::Id(id))), quote!(::aprumo::run::Id(*id))),
+        Kind::Ids(_) => (
+            quote!(Some(#iv::Ids(ids))),
+            quote!(ids.iter().map(|id| ::aprumo::run::Id(*id)).collect()),
+        ),
+        Kind::Text(_) => (
+            quote!(Some(#iv::Value(#v::Text(text)))),
+            quote!(text.clone()),
+        ),
+        Kind::Bool => (quote!(Some(#iv::Value(#v::Bool(b)))), quote!(*b)),
+        Kind::Int => (quote!(Some(#iv::Value(#v::Int(n)))), quote!(*n)),
+        Kind::Money(_) => (quote!(Some(#iv::Value(#v::Money(m)))), quote!(*m)),
+        Kind::MoneyDelta(_) => (quote!(Some(#iv::MoneyDelta(d))), quote!(*d)),
+        Kind::Qty => (quote!(Some(#iv::Value(#v::Qty(q)))), quote!(*q)),
+        Kind::QtyDelta => (quote!(Some(#iv::QtyDelta(d))), quote!(*d)),
+    }
 }
 
 fn parse_context(value: &TokenStream) -> syn::Result<Vec<(Ident, &'static str)>> {
@@ -384,6 +1149,12 @@ fn parse_uses(value: &TokenStream) -> syn::Result<Vec<Use>> {
     )?;
     let mut out = Vec::new();
     for (name, spec) in parse_with(inner, entries)? {
+        if name.to_string().starts_with("__aprumo") {
+            return Err(syn::Error::new(
+                name.span(),
+                "names starting with `__aprumo` are reserved",
+            ));
+        }
         let (path, modes) = split_arrow(spec, &name)?;
         let path = parse_path(path)?;
         let modes = split_top(modes, '+')
@@ -456,137 +1227,10 @@ fn parse_mode(tokens: TokenStream, target: &Ident) -> syn::Result<Mode> {
     })
 }
 
-fn links_of(uses: &[Use], pick: impl Fn(&Mode) -> bool) -> Vec<String> {
-    let mut out = Vec::new();
-    for mode in uses.iter().flat_map(|u| &u.modes).filter(|m| pick(m)) {
-        if let Mode::Link(link) | Mode::Unlink(link) = mode {
-            let name = link.to_string();
-            if !out.contains(&name) {
-                out.push(name);
-            }
-        }
-    }
-    out
-}
-
-/// Finds `link(L ..)`, `link_all(L ..)` and `unlink(L ..)` calls in
-/// `apply` (as methods, `Type::link(..)`, `link::<L>(..)`, with `&L` or a
-/// path like `crate::L { .. }`) and refuses Links not declared on a target.
-/// M4b enforces the same through the types `apply` receives.
-fn check_apply_links(
-    apply: &TokenStream,
-    links: &[String],
-    unlinks: &[String],
-    full: &str,
-) -> syn::Result<()> {
-    let tokens: Vec<TokenTree> = apply.clone().into_iter().collect();
-    for (i, tt) in tokens.iter().enumerate() {
-        if let TokenTree::Group(g) = tt {
-            check_apply_links(&g.stream(), links, unlinks, full)?;
-        }
-        let TokenTree::Ident(method) = tt else {
-            continue;
-        };
-        // Macro calls could expand to anything, Link calls included.
-        if matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-            && matches!(tokens.get(i + 2), Some(TokenTree::Group(_)))
-        {
-            return Err(syn::Error::new(
-                method.span(),
-                format!("operation `{full}`: `apply` cannot call macros (`{method}!`)"),
-            ));
-        }
-        let method_name = method.to_string();
-        // Ways to hide which Link is meant: `use ... as` renames, raw identifiers.
-        if method_name == "use" || method_name.starts_with("r#") {
-            return Err(syn::Error::new(
-                method.span(),
-                format!(
-                    "operation `{full}`: `apply` cannot hold `use` items or raw identifiers; name Links directly"
-                ),
-            ));
-        }
-        let is_link = method_name == "link" || method_name == "link_all";
-        if !is_link && method_name != "unlink" {
-            continue;
-        }
-        // `link::<L>(..)`: the Link is the turbofish argument.
-        let mut rest = tokens[i + 1..].iter();
-        let mut turbofish = Vec::new();
-        let mut next = rest.next();
-        if matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == ':') {
-            for tt in rest.by_ref() {
-                if let TokenTree::Group(_) = tt {
-                    next = Some(tt);
-                    break;
-                }
-                turbofish.push(tt.clone());
-            }
-        }
-        let Some(TokenTree::Group(args)) = next else {
-            return Err(syn::Error::new(
-                method.span(),
-                format!(
-                    "operation `{full}`: `apply` must call `{method_name}(..)` directly, naming the Link"
-                ),
-            ));
-        };
-        if args.delimiter() != Delimiter::Parenthesis {
-            continue;
-        }
-        let turbofish_links = turbofish
-            .iter()
-            .filter(|tt| matches!(tt, TokenTree::Ident(_)))
-            .count();
-        if turbofish_links > 1 {
-            return Err(syn::Error::new(
-                method.span(),
-                format!("operation `{full}`: `apply` names one Link per `{method_name}` call"),
-            ));
-        }
-        let named = link_name(&turbofish).or_else(|| first_argument_link(args.stream()));
-        let Some(link) = named else {
-            return Err(syn::Error::new(
-                method.span(),
-                format!(
-                    "operation `{full}`: `apply` calls `{method_name}` without naming a declared Link"
-                ),
-            ));
-        };
-        let link_text = link.to_string();
-        let declared = if is_link { links } else { unlinks };
-        if !declared.contains(&link_text) {
-            let mode = if is_link { "link" } else { "unlink" };
-            return Err(syn::Error::new(
-                link.span(),
-                format!(
-                    "operation `{full}`: `apply` uses `{method_name}({link_text}, ..)` but no `uses` target declares `{mode}({link_text})`"
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The last identifier of the tokens before the first `,`, `{` or `(`,
-/// skipping `&`: `&L`, `crate::L { .. }`, `L`.
-fn first_argument_link(args: TokenStream) -> Option<Ident> {
-    let mut last = None;
-    for tt in args {
-        match tt {
-            TokenTree::Ident(ident) => last = Some(ident),
-            TokenTree::Punct(p) if p.as_char() == ',' => break,
-            TokenTree::Punct(_) => {}
-            TokenTree::Group(_) | TokenTree::Literal(_) => break,
-        }
-    }
-    last
-}
-
-/// The Link named in a turbofish `::<L>`.
-fn link_name(turbofish: &[TokenTree]) -> Option<Ident> {
-    turbofish.iter().rev().find_map(|tt| match tt {
-        TokenTree::Ident(ident) => Some(ident.clone()),
+/// The first Link a target's modes create or remove.
+fn created_or_removed(modes: &[Mode]) -> Option<&Ident> {
+    modes.iter().find_map(|m| match m {
+        Mode::Link(link) | Mode::Unlink(link) => Some(link),
         _ => None,
     })
 }

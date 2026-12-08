@@ -7,6 +7,7 @@ use std::env;
 use std::error::Error;
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,8 +142,12 @@ async fn connect(config: &Config) -> Result<Client, Box<dyn Error>> {
 }
 
 fn unique_name() -> Result<String, Box<dyn Error>> {
+    // The clock can repeat between threads (coarse on macOS): a counter
+    // keeps names apart inside one process.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    Ok(format!("aprumo_t_{}_{nanos}", std::process::id()))
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    Ok(format!("aprumo_t_{}_{nanos}_{n}", std::process::id()))
 }
 
 /// Text form of a uuid built from a raw 128-bit value.
@@ -181,7 +186,7 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
     let mut app = db.connect_as(Role::App).await?;
     let tx = aprumo_postgres::begin_root(&mut app, root).await?;
     tx.execute(
-        "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+        "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, '')",
         &[&seed.root],
     )
     .await?;
@@ -212,6 +217,7 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
             on_behalf_of: None,
         },
         origin: Origin::Direct,
+        cause: None,
         fields: BTreeMap::from([
             ("number".to_string(), field(b"secret")),
             ("holder".to_string(), field(b"Ana")),

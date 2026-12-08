@@ -2,6 +2,7 @@ error[E0080]: evaluation panicked: operation `transfer.make`, target `src`: acti
   --> tests/macros/fail/action_may_violate_without_read.rs:14:1
    |
 14 | / define_operation! { make on Transfer, group: payments,
-15 | |     uses: { src: input.src => account.debit },
-16 | | }
+15 | |     input: { src: Id },
+16 | |     uses: { src: input.src => account.debit },
+17 | | }
    | |_^ evaluation of `_` failed here

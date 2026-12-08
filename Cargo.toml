@@ -19,6 +19,7 @@ authors = ["Inthurn"]
 
 [workspace.dependencies]
 aprumo = { path = "crates/aprumo", version = "0.0.1" }
+aprumo-postgres = { path = "crates/aprumo-postgres", version = "0.0.1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

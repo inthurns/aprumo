@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: `Comment` can be created under its parent, which declares no permission `reference` (or `read`)
+  --> tests/macros/fail/create_parent_without_reference.rs:17:1
+   |
+17 | / catalog! {
+18 | |     types: [Order, Comment],
+19 | |     links: [],
+20 | |     operations: [comment.post],
+21 | |     roles: [writer],
+22 | |     role_admin: commenting,
+23 | | }
+   | |_^ evaluation of `_` failed here

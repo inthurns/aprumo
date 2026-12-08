@@ -9,15 +9,17 @@ use aprumo::authz::Authorizer;
 use aprumo::catalog::{CedarAttr, LinkEnd, LinkKind};
 use aprumo::decl::ShadowedLink;
 use aprumo::principal::PrincipalKind;
+use aprumo_postgres::executor::{Executor, StartError};
 
 /// A small app with a shadow `Holder` inside a `const _` block.
 mod shadowed {
-    use aprumo::{catalog, define_link, define_operation, define_type};
+    use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
     define_type! { Account {
         attrs: { balance: Money(BRL) },
         invariants: [balance >= 0],
         actions: { debit: balance -= Money+ },
+        permissions: { read: notes, debit: notes },
     }}
     define_type! { Note { attrs: { body: Text }, ops: [poke] } }
     define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }
@@ -29,11 +31,14 @@ mod shadowed {
         }
     };
 
+    define_role! { writer: [notes] }
+
     catalog! {
         types: [Account, Note],
         links: [Holder],
         operations: [note.poke],
-        roles: [],
+        roles: [writer],
+        role_admin: notes,
     }
 }
 
@@ -51,6 +56,22 @@ fn a_shadow_link_is_refused_before_anything_runs() {
             link: "Holder",
         })
     );
+}
+
+#[test]
+fn the_executor_refuses_to_start_with_a_shadow() {
+    let started = Executor::new(shadowed::DECLARATIONS, shadowed::catalog());
+    assert!(
+        matches!(
+            started,
+            Err(StartError::Shadowed(ShadowedLink {
+                operation: "note.poke",
+                link: "Holder"
+            }))
+        ),
+        "the executor started with a shadow Link"
+    );
+    assert!(Executor::new(bank::DECLARATIONS, bank::catalog()).is_ok());
 }
 
 #[test]

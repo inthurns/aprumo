@@ -1,5 +1,5 @@
-error: operation `comment.edit`: `apply` uses `unlink(Mention, ..)` but no `uses` target declares `unlink(Mention)`
- --> tests/macros/fail/apply_unlinks_undeclared_link.rs:7:33
+error[E0599]: no method named `unlink` found for reference `&CommentEditSelf<'_>` in the current scope
+ --> tests/macros/fail/apply_unlinks_undeclared_link.rs:8:33
   |
-7 |     apply: |c, who| { c.unlink(&Mention, who) },
-  |                                 ^^^^^^^
+8 |     apply: |c, _input, who| { c.unlink(&Mention, who) },
+  |                                 ^^^^^^ method not found in `&CommentEditSelf<'_>`

@@ -25,6 +25,8 @@ struct Attr {
     ty: AttrType,
     access: bool,
     lookup: bool,
+    /// `init <value>`, as an `::aprumo::decl::Init` expression.
+    init: Option<TokenStream>,
 }
 
 #[derive(Clone)]
@@ -70,6 +72,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut parent = None;
     let mut uniques = Vec::new();
     let mut interactions = Vec::new();
+    let mut permissions: Vec<(Ident, Ident)> = Vec::new();
     let mut reservation_ttl = None;
     for (key, value) in body {
         match key.to_string().as_str() {
@@ -80,6 +83,16 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "parent" => parent = Some(syn::parse2::<Ident>(value)?),
             "constraints" => uniques = parse_constraints(&value)?,
             "interaction" => interactions = parse_interaction(&value)?,
+            "permissions" => {
+                let inner = group(
+                    &value,
+                    Delimiter::Brace,
+                    "`permissions: { read: group, ... }`",
+                )?;
+                for (permission, group_name) in parse_with(inner, entries)? {
+                    permissions.push((permission, syn::parse2(group_name)?));
+                }
+            }
             other => {
                 return Err(syn::Error::new(
                     key.span(),
@@ -127,6 +140,25 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
         }
     }
+    // Permissions: read, reference, create and the actions, each once.
+    for (i, (permission, _)) in permissions.iter().enumerate() {
+        let known = ["read", "reference", "create"].contains(&permission.to_string().as_str())
+            || actions.iter().any(|a| a.name == *permission);
+        if !known {
+            return Err(syn::Error::new(
+                permission.span(),
+                format!(
+                    "unknown permission `{permission}` (read, reference, create, or an action of this type)"
+                ),
+            ));
+        }
+        if permissions[..i].iter().any(|(p, _)| p == permission) {
+            return Err(syn::Error::new(
+                permission.span(),
+                format!("permission `{permission}` is written twice"),
+            ));
+        }
+    }
     if actions.iter().any(|a| a.reveals_max.is_some()) && reservation_ttl.is_none() {
         return Err(syn::Error::new(
             name.span(),
@@ -158,7 +190,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
         };
         let (access, lookup) = (a.access, a.lookup);
-        quote!(::aprumo::decl::AttrMeta { name: #attr, ty: #ty, access: #access, lookup: #lookup })
+        let init = match &a.init {
+            Some(init) => quote!(Some(#init)),
+            None => quote!(None),
+        };
+        quote!(::aprumo::decl::AttrMeta { name: #attr, ty: #ty, access: #access, lookup: #lookup, init: #init })
     });
     let invariant_metas = invariants.iter().map(|i| {
         let attr = i.attr.to_string();
@@ -238,12 +274,29 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 }
         });
         let reveals = a.reveals_max.is_some();
+        let (arg, delta) = if a.money {
+            (quote!(::aprumo::money::MoneyDelta), quote!(Money))
+        } else {
+            (quote!(::aprumo::money::QtyDelta), quote!(Qty))
+        };
         quote! {
             impl ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#short) }> for #name {
                 const WRITE: ::aprumo::decl::WriteMeta = ::aprumo::decl::WriteMeta {
                     name: #full, is_action: true, can_violate: #can_violate, reveals: #reveals, sensitive: false,
                 };
                 const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> = None;
+                const RUNNABLE: ::core::option::Option<&'static ::aprumo::run::Runnable> = None;
+                type Arg = #arg;
+                fn effect(object: u128, arg: Self::Arg) -> ::core::result::Result<::aprumo::run::Effect, ::aprumo::run::ApplyError> {
+                    Ok(::aprumo::run::Effect::Action {
+                        object,
+                        action: #short,
+                        delta: ::aprumo::run::Delta::#delta(arg),
+                    })
+                }
+                fn as_delta(arg: &Self::Arg) -> ::core::option::Option<::aprumo::run::Delta> {
+                    Some(::aprumo::run::Delta::#delta(*arg))
+                }
                 fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
                     None
                 }
@@ -286,9 +339,132 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     });
 
+    let permission_names: Vec<String> = permissions.iter().map(|(p, _)| p.to_string()).collect();
+    let permission_groups: Vec<String> = permissions.iter().map(|(_, g)| g.to_string()).collect();
+    let permission_full: Vec<String> = permissions
+        .iter()
+        .map(|(p, _)| format!("{module}.{p}"))
+        .collect();
+
+    // A read-only view with one getter per attribute (`read` hands it out).
+    let view = format_ident!("{}Read", name);
+    let getters = attrs.iter().map(|a| {
+        let getter = &a.name;
+        let attr = a.name.to_string();
+        let (ty, pattern, value) = match a.ty {
+            AttrType::Text => (
+                quote!(&'a str),
+                quote!(::aprumo::run::Value::Text(v)),
+                quote!(v.as_str()),
+            ),
+            AttrType::Bool => (
+                quote!(bool),
+                quote!(::aprumo::run::Value::Bool(v)),
+                quote!(*v),
+            ),
+            AttrType::Int => (
+                quote!(i64),
+                quote!(::aprumo::run::Value::Int(v)),
+                quote!(*v),
+            ),
+            AttrType::Money(_) => (
+                quote!(::aprumo::money::Money),
+                quote!(::aprumo::run::Value::Money(v)),
+                quote!(*v),
+            ),
+            AttrType::Qty => (
+                quote!(::aprumo::money::Qty),
+                quote!(::aprumo::run::Value::Qty(v)),
+                quote!(*v),
+            ),
+        };
+        quote! {
+            #[doc = concat!("`", #attr, "`, if stored.")]
+            pub fn #getter(&self) -> ::core::option::Option<#ty> {
+                match self.0.attrs.get(#attr) {
+                    Some(#pattern) => Some(#value),
+                    _ => None,
+                }
+            }
+        }
+    });
+
+    // Typed setters for `self` (an Operation on this type writes its own
+    // attributes only through them).
+    let setter = format_ident!("{}Set", name);
+    let hidden = format_ident!("__aprumo_setters_{}", snake(&name.to_string()));
+    let setters = attrs.iter().map(|a| {
+        let method = format_ident!("set_{}", a.name);
+        let attr = a.name.to_string();
+        let (ty, value) = match a.ty {
+            AttrType::Text => (
+                quote!(impl ::core::convert::Into<::std::string::String>),
+                quote!(::aprumo::run::Value::Text(value.into())),
+            ),
+            AttrType::Bool => (quote!(bool), quote!(::aprumo::run::Value::Bool(value))),
+            AttrType::Int => (quote!(i64), quote!(::aprumo::run::Value::Int(value))),
+            AttrType::Money(_) => (
+                quote!(::aprumo::money::Money),
+                quote!(::aprumo::run::Value::Money(value)),
+            ),
+            AttrType::Qty => (
+                quote!(::aprumo::money::Qty),
+                quote!(::aprumo::run::Value::Qty(value)),
+            ),
+        };
+        quote! {
+            #[doc = concat!("Sets `", #attr, "` of `self`.")]
+            pub fn #method(&self, value: #ty) {
+                ::aprumo::run::set(&<#name as ::aprumo::decl::Type>::META, self.0, #attr, #value);
+            }
+        }
+    });
+
     Ok(quote! {
+        // The setters live in a module of their own: `apply`, written in the
+        // app's module, cannot reach the recorder inside.
+        #[doc(hidden)]
+        #[allow(non_snake_case, unused_imports)]
+        mod #hidden {
+            use super::*;
+
+            #[doc = concat!("Setters of a `", #type_name, "` (on `self` in `apply`).")]
+            pub struct #setter<'a>(&'a ::aprumo::run::Recorder);
+
+            impl<'a> #setter<'a> {
+                #(#setters)*
+            }
+
+            impl ::aprumo::run::Settable for super::#name {
+                type Set<'a> = #setter<'a>;
+                fn setter(recorder: &::aprumo::run::Recorder) -> Self::Set<'_> {
+                    #setter(recorder)
+                }
+            }
+        }
+        #[allow(unused_imports)]
+        pub use #hidden::#setter;
+
         #[doc = concat!("Object type `", #type_name, "`, declared with `define_type!`.")]
         pub struct #name;
+
+        #[doc = concat!("Read-only view of a `", #type_name, "`.")]
+        pub struct #view<'a>(&'a ::aprumo::run::Loaded);
+
+        impl<'a> #view<'a> {
+            /// Id of the Object.
+            pub fn id(&self) -> ::aprumo::run::Id {
+                ::aprumo::run::Id(self.0.id)
+            }
+            #(#getters)*
+        }
+
+        impl ::aprumo::run::Viewable for #name {
+            type View<'a> = #view<'a>;
+            fn view(object: &::aprumo::run::Loaded) -> Self::View<'_> {
+                #view(object)
+            }
+        }
 
         impl ::aprumo::decl::Type for #name {
             const PATH: &'static str = concat!(module_path!(), "::", #type_name);
@@ -305,6 +481,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 ops: &[#(#op_names),*],
                 links: &[#(#interaction_links),*],
                 ends: &[#(#interaction_ends),*],
+                permissions: &[#(::aprumo::decl::PermissionMeta {
+                    name: #permission_names,
+                    full: #permission_full,
+                    group: #permission_groups,
+                }),*],
             };
             fn decl() -> ::aprumo::catalog::TypeDecl {
                 ::aprumo::catalog::TypeDecl { name: #type_name, access: vec![#(#access),*] }
@@ -358,12 +539,14 @@ fn parse_attrs(value: &TokenStream) -> syn::Result<Vec<Attr>> {
             tokens.next();
         }
         let (mut access, mut lookup) = (false, false);
+        let mut init = None;
         while let Some(marker) = tokens.next() {
             let TokenTree::Ident(marker) = marker else {
                 return Err(syn::Error::new(marker.span(), "expected a marker"));
             };
             match marker.to_string().as_str() {
                 "access" => access = true,
+                "init" => init = Some(parse_init(&mut tokens, &ty, &marker)?),
                 "display" => {}
                 "unique" => {
                     let arg = tokens.next();
@@ -388,9 +571,66 @@ fn parse_attrs(value: &TokenStream) -> syn::Result<Vec<Attr>> {
             ty,
             access,
             lookup,
+            init,
         });
     }
     Ok(out)
+}
+
+/// `init <value>`: a literal of the attribute's type (minor units for Money,
+/// which must have a fixed currency).
+fn parse_init(
+    tokens: &mut std::iter::Peekable<proc_macro2::token_stream::IntoIter>,
+    ty: &AttrType,
+    marker: &Ident,
+) -> syn::Result<TokenStream> {
+    let negative = matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '-');
+    if negative {
+        tokens.next();
+    }
+    let Some(value) = tokens.next() else {
+        return Err(syn::Error::new(marker.span(), "write `init <value>`"));
+    };
+    let wrong = || {
+        syn::Error::new(
+            value.span(),
+            "`init` takes a literal of the attribute's type",
+        )
+    };
+    let integer = |sign: bool| -> syn::Result<i128> {
+        let lit: LitInt = syn::parse2(value.clone().into()).map_err(|_| wrong())?;
+        let n: i128 = lit.base10_parse()?;
+        Ok(if sign { -n } else { n })
+    };
+    Ok(match ty {
+        AttrType::Text if !negative => {
+            let lit: syn::LitStr = syn::parse2(value.clone().into()).map_err(|_| wrong())?;
+            quote!(::aprumo::decl::Init::Text(#lit))
+        }
+        AttrType::Bool if !negative => {
+            let lit: syn::LitBool = syn::parse2(value.clone().into()).map_err(|_| wrong())?;
+            quote!(::aprumo::decl::Init::Bool(#lit))
+        }
+        AttrType::Int => {
+            let n = i64::try_from(integer(negative)?).map_err(|_| wrong())?;
+            quote!(::aprumo::decl::Init::Int(#n))
+        }
+        AttrType::Qty => {
+            let n = integer(negative)?;
+            quote!(::aprumo::decl::Init::Qty(#n))
+        }
+        AttrType::Money(Some(_)) => {
+            let n = integer(negative)?;
+            quote!(::aprumo::decl::Init::Money(#n))
+        }
+        AttrType::Money(None) => {
+            return Err(syn::Error::new(
+                marker.span(),
+                "`init` on Money needs a fixed currency: Money(XXX)",
+            ));
+        }
+        _ => return Err(wrong()),
+    })
 }
 
 fn parse_invariants(value: &TokenStream) -> syn::Result<Vec<Invariant>> {
