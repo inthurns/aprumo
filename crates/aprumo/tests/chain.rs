@@ -76,6 +76,7 @@ fn draft() -> impl Strategy<Value = Draft> {
                 on_behalf_of,
             },
             origin: ORIGINS[origin],
+            cause: None,
             fields: fields
                 .into_iter()
                 .map(|(name, (value, authors))| (name, DraftField { value, authors }))
@@ -88,8 +89,14 @@ fn draft() -> impl Strategy<Value = Draft> {
 fn build(drafts: Vec<Draft>) -> Result<Vec<Recorded>, TestCaseError> {
     let mut prev = ChainHash::genesis(ROOT);
     let mut chain = Vec::new();
-    for (index, draft) in drafts.into_iter().enumerate() {
+    let mut last_operation = None;
+    for (index, mut draft) in drafts.into_iter().enumerate() {
         let seq = u64::try_from(index).map_err(|e| TestCaseError::fail(e.to_string()))? + 1;
+        // Every second Event is caused by the last Operation Event.
+        draft.cause = if index % 2 == 1 { last_operation } else { None };
+        if draft.cause.is_none() {
+            last_operation = Some(seq);
+        }
         let sealed =
             seal(draft, ROOT, seq, &prev).map_err(|e| TestCaseError::fail(e.to_string()))?;
         prev = sealed.hash;
@@ -196,6 +203,13 @@ enum Tamper {
     Splice {
         event: usize,
     },
+    SetCause {
+        event: usize,
+        cause: u64,
+    },
+    ClearCause {
+        event: usize,
+    },
 }
 
 fn index() -> impl Strategy<Value = usize> {
@@ -234,6 +248,8 @@ fn tamper() -> impl Strategy<Value = Tamper> {
         (index(), index()).prop_map(|(a, b)| Tamper::Swap { a, b }),
         index().prop_map(|event| Tamper::Remove { event }),
         index().prop_map(|event| Tamper::Splice { event }),
+        (index(), 1u64..10).prop_map(|(event, cause)| Tamper::SetCause { event, cause }),
+        index().prop_map(|event| Tamper::ClearCause { event }),
     ]
 }
 
@@ -397,6 +413,15 @@ fn apply(chain: &mut Vec<Recorded>, other: &[Recorded], tamper: &Tamper) -> bool
             chain.remove(at);
             true
         }
+        Tamper::SetCause { event, cause } => {
+            let header = &mut chain[event % n].header;
+            if header.cause == Some(cause) {
+                return false;
+            }
+            header.cause = Some(cause);
+            true
+        }
+        Tamper::ClearCause { event } => chain[event % n].header.cause.take().is_some(),
         Tamper::Splice { event } => {
             // Splicing the last Event is a truncation plus an append: only
             // the anchor (B4) can see it.
@@ -500,6 +525,7 @@ fn national_id_draft() -> Draft {
             on_behalf_of: None,
         },
         origin: Origin::Direct,
+        cause: None,
         fields: BTreeMap::from([(
             "national_id".to_string(),
             DraftField {
@@ -690,6 +716,29 @@ fn the_hash_covers_the_format_version() -> Result<(), Box<dyn std::error::Error>
     assert_ne!(
         chain_hash(&prev, &sealed.header, &sealed.fields),
         chain_hash(&prev, &other, &sealed.fields)
+    );
+    Ok(())
+}
+
+#[test]
+fn cause_must_point_to_an_earlier_operation_event() -> Result<(), Box<dyn std::error::Error>> {
+    // The third Event names the second as cause, but the second is itself
+    // caused (not an Operation Event): the hash matches, the rule does not.
+    let first = seal(national_id_draft(), ROOT, 1, &ChainHash::genesis(ROOT))?;
+    let mut caused = national_id_draft();
+    caused.cause = Some(1);
+    let second = seal(caused, ROOT, 2, &first.hash)?;
+    let mut bad = national_id_draft();
+    bad.cause = Some(2);
+    let third = seal(bad, ROOT, 3, &second.hash)?;
+    let chain: Vec<Recorded> = [&first, &second, &third]
+        .into_iter()
+        .map(recorded)
+        .collect();
+    assert_eq!(verify(&chain[..2], &[], &[]), Ok(()));
+    assert_eq!(
+        verify(&chain, &[], &[]),
+        Err(ChainError::BadCause { seq: 3 })
     );
     Ok(())
 }

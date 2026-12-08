@@ -212,6 +212,7 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
             on_behalf_of: None,
         },
         origin: Origin::Direct,
+        cause: None,
         fields: BTreeMap::from([
             ("number".to_string(), field(b"secret")),
             ("holder".to_string(), field(b"Ana")),

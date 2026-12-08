@@ -42,6 +42,7 @@ fn draft(n: u64) -> Draft {
             on_behalf_of: Some(Delegator::Person(u128::from(n) + 1_000)),
         },
         origin: Origin::ByAgent,
+        cause: None,
         fields: BTreeMap::from([
             (
                 "number".to_string(),
@@ -596,6 +597,68 @@ fn verify_holds_while_appends_and_erasures_run() -> TestResult {
         c?;
         let head = chain::verify(&mut checker, ROOT_A, &trusted).await?;
         assert_eq!(head.events, 40);
+        db.drop().await
+    })
+}
+
+#[test]
+fn tampered_cause_breaks_the_chain() -> TestResult {
+    run(async {
+        let root = uuid(ROOT_A.raw());
+        // 1: Operation; 2: caused by 1; 3: Operation; 4: caused by 3.
+        let setup = |db: TestDb| async move {
+            let mut app = db.connect_as(Role::App).await?;
+            create_root(&mut app, ROOT_A).await?;
+            for (n, cause) in [(1, None), (2, Some(1)), (3, None), (4, Some(3))] {
+                let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+                let mut event = draft(n);
+                event.cause = cause;
+                chain::append(&tx, ROOT_A, event).await?;
+                tx.commit().await?;
+            }
+            assert_eq!(chain::verify(&mut app, ROOT_A, &[]).await?.events, 4);
+            Ok::<(TestDb, Client), Box<dyn std::error::Error>>((db, app))
+        };
+        for sql in [
+            "UPDATE aprumo.events SET cause_seq = NULL WHERE seq = 2",
+            "UPDATE aprumo.events SET cause_seq = 3 WHERE seq = 4 AND false",
+            "UPDATE aprumo.events SET cause_seq = 1 WHERE seq = 4",
+        ] {
+            let (db, mut app) = setup(TestDb::fresh().await?).await?;
+            let admin = db.connect_as(Role::Admin).await?;
+            admin
+                .batch_execute(&format!(
+                    "BEGIN;
+                     ALTER TABLE aprumo.events DISABLE TRIGGER USER;
+                     {sql} AND root = '{root}';
+                     ALTER TABLE aprumo.events ENABLE TRIGGER USER;
+                     COMMIT;"
+                ))
+                .await?;
+            let result = chain::verify(&mut app, ROOT_A, &[]).await;
+            if sql.ends_with("AND false") {
+                assert!(result.is_ok(), "control case: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Chain(ChainError::HashMismatch { .. }))),
+                    "{sql}: {result:?}"
+                );
+            }
+            db.drop().await?;
+        }
+
+        // The database refuses a cause that is not earlier in the chain.
+        let (db, _) = setup(TestDb::fresh().await?).await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        let refused = admin
+            .batch_execute(&format!(
+                "BEGIN;
+                 ALTER TABLE aprumo.events DISABLE TRIGGER USER;
+                 UPDATE aprumo.events SET cause_seq = 4 WHERE seq = 2 AND root = '{root}';
+                 COMMIT;"
+            ))
+            .await;
+        assert!(refused.is_err(), "a later cause was accepted");
         db.drop().await
     })
 }

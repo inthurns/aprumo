@@ -95,6 +95,9 @@ pub struct Header {
     pub actor: Actor,
     /// How its content came to be.
     pub origin: Origin,
+    /// For an Event about one Object or Link written by an Operation: the
+    /// sequence of that Operation's Event. `None` for an Operation's Event.
+    pub cause: Option<u64>,
 }
 
 /// What the chain holds for one field: the commitment to its value and the
@@ -152,6 +155,13 @@ pub fn chain_hash(
         }
     }
     out.u8(header.origin.tag());
+    match header.cause {
+        None => out.u8(0),
+        Some(seq) => {
+            out.u8(1);
+            out.u64(seq);
+        }
+    }
     out.len(fields.len());
     for (field, entry) in fields {
         out.text(field);
@@ -188,6 +198,8 @@ pub struct Draft {
     pub actor: Actor,
     /// How its content comes to be.
     pub origin: Origin,
+    /// Sequence of the Operation's Event this one follows from, if any.
+    pub cause: Option<u64>,
     /// Field values, by field name.
     pub fields: BTreeMap<String, DraftField>,
 }
@@ -232,6 +244,7 @@ pub fn seal(
         kind: draft.kind,
         actor: draft.actor,
         origin: draft.origin,
+        cause: draft.cause,
     };
     let mut fields = BTreeMap::new();
     let mut values = Vec::with_capacity(draft.fields.len());
@@ -349,6 +362,13 @@ pub enum ChainError {
         /// Format version found.
         version: u16,
     },
+    /// `cause` does not point to an earlier Operation Event (one without
+    /// `cause`) of this chain.
+    #[error("event {seq} has an invalid cause")]
+    BadCause {
+        /// Sequence of the Event.
+        seq: u64,
+    },
     /// An Event of another root showed up in this root's chain.
     #[error("event {seq} belongs to another root")]
     WrongRoot {
@@ -431,6 +451,8 @@ pub struct Verifier {
     prev: ChainHash,
     next_seq: u64,
     missing: Vec<(u64, String, Commitment)>,
+    /// Sequences of the Operation Events seen so far (those without cause).
+    operations: BTreeSet<u64>,
 }
 
 impl Verifier {
@@ -441,6 +463,7 @@ impl Verifier {
             prev: ChainHash::genesis(root),
             next_seq: 1,
             missing: Vec::new(),
+            operations: BTreeSet::new(),
         }
     }
 
@@ -474,6 +497,13 @@ impl Verifier {
         }
         if chain_hash(&self.prev, &record.header, &record.fields) != record.hash {
             return Err(ChainError::HashMismatch { seq });
+        }
+        match record.header.cause {
+            None => {
+                self.operations.insert(seq);
+            }
+            Some(cause) if self.operations.contains(&cause) => {}
+            Some(_) => return Err(ChainError::BadCause { seq }),
         }
         for (field, entry) in &record.fields {
             if !record.present.contains(field) {
