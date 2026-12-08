@@ -6,11 +6,12 @@ namespace Aprumo {
   entity Root;
   entity Group;
   entity Role in [Group];
-  entity Person in [Role] { root: Root };
-  entity Agent in [Role] { root: Root };
-  entity Integration in [Role] { root: Root };
-  entity Contact in [Role] { root: Root };
-  entity System in [Role] { root: Root };
+  entity Grant in [Group];
+  entity Person in [Role, Grant] { root: Root };
+  entity Agent in [Role, Grant] { root: Root };
+  entity Integration in [Role, Grant] { root: Root };
+  entity Contact in [Role, Grant] { root: Root };
+  entity System in [Role, Grant] { root: Root };
   entity Account { root: Root, linked_contacts: Set<Contact>, frozen: Bool, holder?: Person };
   entity Transfer { root: Root, linked_contacts: Set<Contact>, approvers?: Set<Person> };
   action "account.read" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };

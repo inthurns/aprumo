@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: Link `Share` grants `admin`, the role_admin group: a power of the whole root cannot be granted on a subtree
+  --> tests/macros/fail/grant_of_role_admin.rs:9:1
+   |
+ 9 | / catalog! {
+10 | |     types: [Folder],
+11 | |     links: [Share],
+12 | |     operations: [folder.write],
+13 | |     roles: [owner],
+14 | |     role_admin: admin,
+15 | | }
+   | |_^ evaluation of `_` failed here

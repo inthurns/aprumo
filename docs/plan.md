@@ -223,7 +223,30 @@ Decisões de 2026-12-08 (registradas também no desenho v18):
 **Pronto quando:** o `examples/bank` (Account, Transfer) roda ponta a ponta nos testes.
 
 ### M4c — Efeito do grant na subárvore
-Próximo marco depois do M4b (decisão de 2026-12-08). Até ele, **permissões valem na raiz inteira**: adequado para uma equipe, não para um app de clientes em que cada um só mexe no que é seu. Entrega o efeito do Link `grant(grupo)` na autorização, restrito à subárvore do `from`, e o "não escalar" ao dar/tirar grant.
+Próximo marco depois do M4b (decisão de 2026-12-08). Antes dele, permissões valiam só por cargo, na raiz inteira. Entrega o efeito do Link `grant(grupo)` na autorização, restrito à subárvore do `from`, e o "não escalar" ao dar/tirar grant.
+
+Decisões sobre o grant (2026-12-08, no desenho §3.2): união (cargos na raiz inteira, grant acrescenta na subárvore pela cadeia de `parent`, nunca por `ref`); grants dos ancestrais lidos na mesma transação com os ancestrais travados `FOR SHARE`; `MAX_DEPTH` (16) escrito, criar filho mais fundo é recusado; `parent` imutável (migração 0006, AP005); `explain` diz se veio de cargo ou de grant (e em qual Object); quem dá `grant(g)` em X tem `g` em X; revogar não cascateia; `reshare: false`; grant só para Person e Contact, e para Contact só de grupos que Contact chama. A Operation que cria é autorizada no passo 5, sobre o Object novo já sob o pai (os grants vêm de lá).
+
+**Testes (grant)**
+- Propriedade do M3 com grants aleatórios: nenhum `forbid` da base é contornado.
+- Grant vale em X, abaixo de X e em filho criado sob X; não em irmão, acima nem por `ref`.
+- Revogação vale na próxima Operation; repasse dentro da subárvore ok, fora negado; `reshare: false` nega repasse; revogar Bruno não remove o grant que ele deu a Carla; renúncia ao próprio grant.
+- Filho além de `MAX_DEPTH` recusado; trocar `parent` recusado pelo banco.
+- `explain` com `Via::Grant(objeto)`; root policy não nomeia `Grant`.
+- trybuild: grant do grupo `role_admin`; grant para Agent; grant a Contact de grupo só de Person.
+
+Decisões de 2026-12-08 (também no desenho):
+- Grant de grupo que contém poder estrutural da raiz (hoje: o grupo `role_admin`; depois, policies da raiz e cargos em runtime) é erro de compilação no `catalog!`: o escopo de subárvore não se aplica a poderes da raiz.
+- Renunciar ao próprio cargo é sempre permitido (pessoa, step-up, gera Event), sem `role_admin`.
+- Tirar ou renunciar a um cargo que deixaria a raiz sem nenhum membro com o grupo `role_admin` (por qualquer cargo) é conflito, conferido sob o lock exclusivo de `member_of`.
+- Agente com `Delegator::Role` nunca cria nem remove Link com `cedar_attr` (falha fechado). Caminho legítimo: o agente gera rascunho e um humano do cargo confirma; na confirmação o "si mesmo" é quem confirma.
+- `may_give` junta as policies por nome de atributo `cedar_attr` (dois Links com o mesmo nome somam o que liberam): mais grupos exigidos, portanto conservador.
+
+**Testes**
+- `grant(...)` do grupo `role_admin` não compila (trybuild).
+- O último gerente não sai (nem renunciando); sai se outro cargo ainda dá `role_admin` a alguém; duas retiradas ou renúncias concorrentes cruzadas dos dois últimos admins: uma passa, a outra é recusada.
+- Agente com `Delegator::Role` criando ou removendo Link com `cedar_attr`: negado.
+- Remoção cruzada (um admin tira o cargo do outro ao mesmo tempo) não acontece no banco de exemplo: o supervisor não pode tirar `manager` (escalaria). A concorrência é provada com duas renúncias simultâneas sob o lock exclusivo.
 
 ### Pendências registradas
 - Operations sobre um Link (`define_operation! { x on <Link> }`, com origens `link`/`from`/`to` nos caminhos), previstas no desenho §4: entram no M4b. Até lá, essas origens são recusadas em compilação.
@@ -234,6 +257,7 @@ Próximo marco depois do M4b (decisão de 2026-12-08). Até ele, **permissões v
 - Cargos criados por raiz em runtime (compostos de grupos, Operation `sensitive`, "não escalar") fazem parte do desenho e não entram no M4. Os cargos de `define_role!` são só os padrão de cada raiz nova.
 - Operation escrita através de outra (`read + order.close`) não tem `uses` próprio no M4b (conferido em compilação): profundidade 1, grafo acíclico por construção, todas as travas conhecidas antes de travar. Aninhar com `uses` próprio fica para depois.
 - Operations sobre um Link (origens `link`/`from`/`to`) e o passo `.from` continuam recusados em compilação; listas de registros (`input.items[].product`) também.
+- Grant para equipe (via `member_of`): um grant cujo `to` é um Object de equipe, valendo para os membros.
 - Mudar as policies de uma raiz depois de criada (Operation estrutural, `sensitive`, "não escalar") não entra no M4b.
 - Os Links de `cedar_attr` do alvo são lidos sem trava de Link (as travas são por Object): um Link criado/removido por execução concorrente pode não ser visto. Rever junto com o M4c.
 - O pai entra na entidade Cedar do Object no M4c (o `T.create` já é avaliado depois de resolver o pai).

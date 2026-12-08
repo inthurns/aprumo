@@ -119,11 +119,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             format!("catalog!: Link `{link}` grants a group no Operation or permission is in");
         let requires =
             format!("catalog!: Link `{link}` requires an Operation missing from `operations`");
+        let root_power = format!(
+            "catalog!: Link `{link}` grants `{role_admin}`, the role_admin group: a power of the whole root cannot be granted on a subtree"
+        );
+        let contact = format!(
+            "catalog!: Link `{link}` grants a Contact a group with an Operation Contacts cannot call"
+        );
         checks.push(quote! {
             assert!(::aprumo::decl::type_listed(TYPES, LINKS[#i].from), #from_missing);
             assert!(!LINKS[#i].to_type || ::aprumo::decl::type_listed(TYPES, LINKS[#i].to), #to_missing);
-            assert!(::aprumo::decl::groups_exist(TYPES, OPERATIONS, LINKS[#i].grants), #no_group);
+            assert!(::aprumo::decl::role_groups_exist(TYPES, OPERATIONS, LINKS[#i].grants, #role_admin_text), #no_group);
             assert!(::aprumo::decl::operations_listed(LINKS[#i].requires, OPERATIONS), #requires);
+            assert!(!::aprumo::decl::grants_group(&LINKS[#i], #role_admin_text), #root_power);
+            assert!(::aprumo::decl::contact_grant_callable(&LINKS[#i], OPERATIONS), #contact);
         });
     }
     let no_admin_role = format!(

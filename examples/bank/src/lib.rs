@@ -68,7 +68,7 @@ define_operation! { make on Transfer, group: payments, creates: true,
 
 // An approver is named on the transfer (`cedar_attr: role("approvers")`):
 // root policies can require one to approve; naming oneself is refused.
-define_operation! { appoint on Transfer, group: payments,
+define_operation! { appoint on Transfer, group: payments, agents: allow,
     input: { approver: Id },
     uses: { who: input.approver => reference + link(Approver) },
     apply: |_transfer, _input, who| who.link_approver(),

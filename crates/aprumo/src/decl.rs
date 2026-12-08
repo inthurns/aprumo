@@ -176,6 +176,8 @@ pub struct LinkMeta {
     pub kind: LinkKind,
     /// Groups a `grant` Link gives.
     pub grants: &'static [&'static str],
+    /// Whoever holds a group through this grant may give it on.
+    pub reshare: bool,
     /// Operations creating or removing it requires: (type path, short name).
     pub requires: &'static [(&'static str, &'static str)],
 }
@@ -209,6 +211,8 @@ pub struct OperationMeta {
     pub group: &'static str,
     /// `sensitive: true`.
     pub sensitive: bool,
+    /// A Contact is among its callers.
+    pub contact: bool,
     /// Paths of the Links it creates or removes (`link(L)`, `unlink(L)`).
     pub links: &'static [&'static str],
     /// Paths of every Link it cites: created, removed or followed.
@@ -368,6 +372,35 @@ pub const fn some_role_has(roles: &[RoleMeta], group: &str) -> bool {
         r += 1;
     }
     false
+}
+
+/// Whether a grant Link gives `role_admin`: a power of the whole root,
+/// which a subtree cannot scope.
+pub const fn grants_group(link: &LinkMeta, group: &str) -> bool {
+    let mut i = 0;
+    while i < link.grants.len() {
+        if str_eq(link.grants[i], group) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a grant Link to a Contact gives only groups whose Operations a
+/// Contact may call. (Permissions of types are callable by Contacts.)
+pub const fn contact_grant_callable(link: &LinkMeta, operations: &[OperationMeta]) -> bool {
+    if link.to_type || !str_eq(link.to, "Contact") {
+        return true;
+    }
+    let mut i = 0;
+    while i < operations.len() {
+        if grants_group(link, operations[i].group) && !operations[i].contact {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Whether some type gives a permission to `group`.
@@ -598,6 +631,7 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     on: "",
     group: "",
     sensitive: false,
+    contact: false,
     links: &[],
     cites: &[],
     types: &[],

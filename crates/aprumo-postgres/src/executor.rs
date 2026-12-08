@@ -4,11 +4,13 @@
 //! (M4b):
 //!
 //! 1. Open the root's transaction (the membership lock first).
-//! 2. Authorize the Operation, with the roles read from `member_of`.
+//! 2. Authorize the Operation on an existing `self`, with the roles read
+//!    from `member_of` and the grants on its ancestors.
 //! 3. Resolve the `uses` paths.
-//! 4. Lock everything read or written, in canonical `(root, id)` order.
-//! 5. Authorize the Operation again on the locked `self`, and each mode of
-//!    each target.
+//! 4. Lock everything read or written, and the ancestors of each (whose
+//!    grants count), in canonical `(root, id)` order.
+//! 5. Authorize the Operation again on the locked `self` (or, creating, on
+//!    the new Object under its parent), and each mode of each target.
 //! 6. Run `check`.
 //! 7. Run `apply` (and the Operations written through) to get the effects.
 //! 8. Apply the effects; check invariants, uniqueness, the write ceiling
@@ -47,6 +49,10 @@ pub const MAX_WRITES: usize = 500;
 /// Most Objects one execution may reach and lock through its `uses`
 /// paths (targets and the Objects the paths go through).
 pub const MAX_READS: usize = 1_000;
+
+/// Most Objects on a chain of `parent`, the Object included. Creating a
+/// child deeper than this is refused; grants are read along the chain.
+pub const MAX_DEPTH: usize = 16;
 
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -102,6 +108,9 @@ pub enum ExecError {
     /// More than [`MAX_WRITES`] Objects and Links.
     #[error("too many writes")]
     TooManyWrites,
+    /// The new Object would sit deeper than [`MAX_DEPTH`].
+    #[error("too deep")]
+    TooDeep,
     /// The paths reach more than [`MAX_READS`] Objects.
     #[error("too many reads")]
     TooManyReads,
@@ -191,6 +200,17 @@ struct Scope<'a, 't> {
     root: RootId,
     caller: authz::Caller,
     policies: RootPolicies,
+    /// Grants the caller holds on each Object (from it or its ancestors).
+    held: BTreeMap<u128, Vec<GrantHeld>>,
+}
+
+/// A group held through a grant Link given on Object `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrantHeld {
+    group: &'static str,
+    at: u128,
+    /// The Link lets whoever holds it give the group on.
+    reshare: bool,
 }
 
 /// A Link created or removed, as an effect.
@@ -278,13 +298,13 @@ impl Executor {
         roles::lock_memberships(&tx, root, gives_membership).await?;
         let policies = self.policies(&tx, root).await?;
 
-        // 2. Authorize the Operation, with the roles read from member_of,
-        //    on `self` as it is now (or the new Object, with its initial
-        //    attributes). Step 5 repeats it on the locked `self`. On an
-        //    existing `self`, a refusal is the generic conflict, like a
-        //    missing one.
+        // 2. Authorize the Operation on an existing `self` as it is now, with
+        //    the roles read from member_of and the grants on its ancestors.
+        //    Step 5 repeats it on the locked `self`. A refusal is the generic
+        //    conflict, like a missing `self`. A new Object is authorized in
+        //    step 5, once its parent is known (grants come from there).
         let roles = roles::load(&tx, root, principal).await?;
-        let scope = Scope {
+        let mut scope = Scope {
             tx: &tx,
             root,
             caller: authz::Caller {
@@ -293,6 +313,7 @@ impl Executor {
                 roles,
             },
             policies,
+            held: BTreeMap::new(),
         };
         let draft_self = match (run.creates, this) {
             (true, None) => Loaded {
@@ -315,21 +336,23 @@ impl Executor {
             _ => return Err(ExecError::Conflict),
         };
         let context = cedar_context(&self.catalog, run.meta.name, &input);
-        if !self
-            .allows(
-                &scope,
-                run.meta.name,
-                self_type,
-                &draft_self,
-                &[],
-                context.clone(),
-            )
-            .await?
-        {
-            return Err(refused(run.creates));
-        }
-        if self.is_sensitive(run.meta.name) && !recent(caller.step_up_at) {
-            return Err(ExecError::StepUpRequired);
+        if !run.creates {
+            let ancestry = ancestors(&tx, root, draft_self.id).await?;
+            let held = self.grants_on(&tx, root, principal, &ancestry).await?;
+            scope.held.insert(draft_self.id, held);
+            if !self
+                .allows(
+                    &scope,
+                    run.meta.name,
+                    self_type,
+                    &draft_self,
+                    &[],
+                    context.clone(),
+                )
+                .await?
+            {
+                return Err(ExecError::Conflict);
+            }
         }
 
         // 3. Resolve the uses paths: the Objects each reaches, and the
@@ -363,6 +386,16 @@ impl Executor {
             requests.extend(found.ids.iter().map(|id| (*id, strength)));
             requests.extend(found.through.iter().map(|id| (*id, Strength::Share)));
         }
+        // The ancestors of every Object authorized here: their grants count,
+        // and a grant changes only under a write lock on its Object (parents
+        // never change, so the chains are stable).
+        let mut chains: BTreeMap<u128, Vec<u128>> = BTreeMap::new();
+        let authorized: BTreeSet<u128> = requests.iter().map(|(id, _)| *id).collect();
+        for id in authorized {
+            let chain = ancestors(&tx, root, id).await?;
+            requests.extend(chain.iter().skip(1).map(|a| (*a, Strength::Share)));
+            chains.insert(id, chain);
+        }
         let order = lock_order(&requests);
         if order.len() > MAX_READS {
             return Err(ExecError::TooManyReads);
@@ -390,6 +423,10 @@ impl Executor {
                 return Err(ExecError::Conflict);
             }
         }
+        for (id, chain) in &chains {
+            let held = self.grants_on(&tx, root, principal, chain).await?;
+            scope.held.insert(*id, held);
+        }
         let target_ids: Vec<Vec<u128>> = resolved.into_iter().map(|r| r.ids).collect();
         let mut targets: Vec<Vec<Loaded>> = Vec::with_capacity(run.targets.len());
         for (target, ids) in run.targets.iter().zip(&target_ids) {
@@ -414,8 +451,34 @@ impl Executor {
             None => draft_self,
         };
 
-        // 5. Authorize the Operation on the locked `self`, then each mode
-        //    of each target. A target that fails is the generic conflict.
+        // 5. Authorize the Operation on the locked `self` or, creating, on the
+        //    new Object under its parent (no deeper than MAX_DEPTH), then each
+        //    mode of each target. A target that fails is the generic conflict.
+        let parent = self.parent_of_new(run, &targets, &rows)?;
+        if run.creates {
+            let mut chain = vec![this_loaded.id];
+            if let Some(parent) = parent {
+                chain.extend(chains.get(&parent).ok_or(ExecError::Conflict)?);
+            }
+            if chain.len() > MAX_DEPTH {
+                return Err(ExecError::TooDeep);
+            }
+            let held = self.grants_on(&tx, root, principal, &chain).await?;
+            scope.held.insert(this_loaded.id, held);
+            if !self
+                .allows(
+                    &scope,
+                    run.meta.name,
+                    self_type,
+                    &this_loaded,
+                    &[],
+                    context.clone(),
+                )
+                .await?
+            {
+                return Err(ExecError::Denied);
+            }
+        }
         if !run.creates
             && !self
                 .allows(&scope, run.meta.name, self_type, &this_loaded, &[], context)
@@ -434,7 +497,9 @@ impl Executor {
                 }
             }
         }
-        let parent = self.parent_of_new(run, &targets, &rows)?;
+        if self.is_sensitive(run.meta.name) && !recent(caller.step_up_at) {
+            return Err(ExecError::StepUpRequired);
+        }
 
         // 6. Run check. It only decides: anything it records is refused.
         if let Some(check) = run.check {
@@ -607,7 +672,9 @@ impl Executor {
         // at the human behind the actor; anything else pointing at another
         // principal follows "do not escalate" (design §3.2).
         for write in &links {
-            if !self.cedar_attr_allowed(&scope, caller.actor, write) {
+            if !self.cedar_attr_allowed(&scope, caller.actor, write)
+                || !self.grant_allowed(&scope, caller.actor, write)
+            {
                 return Err(ExecError::Denied);
             }
         }
@@ -869,16 +936,20 @@ impl Executor {
         let policies = self.policies(&tx, root).await?;
         let giver_roles = roles::load(&tx, root, caller.actor.principal).await?;
         let role_admin = self.declarations.role_admin;
+        // Renouncing one's own role needs neither role_admin nor "do not
+        // escalate" (it only takes away).
+        let renouncing = !give && principal == caller.actor.principal;
         let is_admin = giver_roles
             .iter()
             .any(|r| self.catalog.groups_of_role(r).contains(&role_admin));
-        if !is_admin {
+        if !renouncing && !is_admin {
             return Err(ExecError::Denied);
         }
-        if self
-            .authorizer
-            .may_give(&giver_roles, &Gift::Role(role), &policies)
-            .is_err()
+        if !renouncing
+            && self
+                .authorizer
+                .may_give(&giver_roles, &Gift::Role(role), &policies)
+                .is_err()
         {
             return Err(ExecError::Denied);
         }
@@ -902,6 +973,19 @@ impl Executor {
             roles::unlink_member(&tx, root, caller.actor, seq, role, principal).await?
         };
         if !changed {
+            return Err(ExecError::Conflict);
+        }
+        // The root never stays without someone who manages roles: checked
+        // under the exclusive membership lock, so two crossed removals of
+        // the last two admins cannot both pass.
+        let admin_roles: Vec<&str> = self
+            .catalog
+            .roles
+            .iter()
+            .filter(|r| r.groups.contains(&role_admin))
+            .map(|r| r.name)
+            .collect();
+        if !give && roles::holders(&tx, root, &admin_roles).await? == 0 {
             return Err(ExecError::Conflict);
         }
         tx.commit().await?;
@@ -1045,6 +1129,12 @@ impl Executor {
         let (Some(cedar_attr), LinkEnd::Principal(kind)) = (decl.cedar_attr, decl.to) else {
             return true;
         };
+        // An agent acting for a role has no human behind it: it never
+        // creates or removes these Links (a human of the role confirms a
+        // draft instead).
+        if matches!(actor.on_behalf_of, Some(Delegator::Role(_))) {
+            return false;
+        }
         let target = Principal { kind, id: write.to };
         let is_self = target == human_behind(actor) || target == actor.principal;
         match (write.create, cedar_attr, is_self) {
@@ -1059,6 +1149,96 @@ impl Executor {
                 )
                 .is_ok(),
         }
+    }
+
+    /// "Do not escalate" for a grant Link on Object X: whoever creates or
+    /// removes it holds each of its groups on X, by a role or by a grant on
+    /// X or an ancestor that may be given on (`reshare`). Removing one's own
+    /// grant is always allowed. Removing does not cascade: grants given on
+    /// by the holder stay.
+    fn grant_allowed(&self, scope: &Scope<'_, '_>, actor: Actor, write: &LinkWrite) -> bool {
+        if write.link.kind != LinkKind::Grant {
+            return true;
+        }
+        let to = self
+            .catalog
+            .links
+            .iter()
+            .find(|l| l.name == write.link.name)
+            .map(|l| l.to);
+        let Some(LinkEnd::Principal(kind)) = to else {
+            return false;
+        };
+        let renouncing = !write.create && Principal { kind, id: write.to } == human_behind(actor);
+        if renouncing {
+            return true;
+        }
+        let by_role: BTreeSet<&str> = scope
+            .caller
+            .roles
+            .iter()
+            .flat_map(|r| self.catalog.groups_of_role(r))
+            .collect();
+        let on_x = scope.held.get(&write.from);
+        write.link.grants.iter().all(|group| {
+            by_role.contains(group)
+                || on_x
+                    .into_iter()
+                    .flatten()
+                    .any(|h| h.group == *group && h.reshare)
+        })
+    }
+
+    /// Groups `principal` holds through grant Links from the Objects of
+    /// `chain` (an Object and its ancestors).
+    async fn grants_on(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        principal: Principal,
+        chain: &[u128],
+    ) -> Result<Vec<GrantHeld>, ExecError> {
+        if chain.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = chain.iter().map(|id| uuid_text(*id)).collect();
+        let rows = tx
+            .query(
+                "SELECT l.type, l.from_id::text FROM aprumo.links l
+                 JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
+                 WHERE l.root = $1::text::uuid AND l.from_id = ANY($2::text[]::uuid[])
+                   AND l.to_id = $3::text::uuid AND p.type = $4 AND p.attrs ->> 'kind' = $5",
+                &[
+                    &uuid_text(root.raw()),
+                    &ids,
+                    &uuid_text(principal.id),
+                    &roles::PRINCIPAL_TYPE,
+                    &principal.kind.as_str(),
+                ],
+            )
+            .await?;
+        let mut held = Vec::new();
+        for row in &rows {
+            let link_name: String = row.try_get(0)?;
+            let from: String = row.try_get(1)?;
+            let Some(at) = parse_uuid(&from) else {
+                continue;
+            };
+            let grant = self
+                .declarations
+                .links
+                .iter()
+                .find(|l| l.name == link_name && l.kind == LinkKind::Grant);
+            let Some(grant) = grant else {
+                continue;
+            };
+            held.extend(grant.grants.iter().map(|group| GrantHeld {
+                group,
+                at,
+                reshare: grant.reshare,
+            }));
+        }
+        Ok(held)
     }
 
     /// The Object a Link points to is of the Link's declared `to`: an
@@ -1178,6 +1358,16 @@ impl Executor {
                 root: scope.root,
                 attrs,
                 contacts: BTreeSet::new(),
+                grants: scope
+                    .held
+                    .get(&object.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|h| authz::Held {
+                        group: h.group.to_owned(),
+                        at: h.at,
+                    })
+                    .collect(),
             },
             context,
         };
@@ -1671,14 +1861,25 @@ fn human_behind(actor: Actor) -> Principal {
     }
 }
 
-/// The refusal of the Operation itself: on a new Object, `Denied`; on an
-/// existing one, the generic conflict (it must not tell that it exists).
-fn refused(creates: bool) -> ExecError {
-    if creates {
-        ExecError::Denied
-    } else {
-        ExecError::Conflict
-    }
+/// The Object and its ancestors by `parent`, nearest first, at most
+/// [`MAX_DEPTH`] of them. Empty when the Object is not stored (yet).
+async fn ancestors(tx: &Transaction<'_>, root: RootId, id: u128) -> Result<Vec<u128>, ExecError> {
+    let depth = i32::try_from(MAX_DEPTH).map_err(|_| ExecError::TooDeep)?;
+    let rows = tx
+        .query(
+            "WITH RECURSIVE up (id, parent, depth) AS (
+                 SELECT id, parent, 1 FROM aprumo.objects
+                 WHERE root = $1::text::uuid AND id = $2::text::uuid
+               UNION ALL
+                 SELECT o.id, o.parent, up.depth + 1 FROM aprumo.objects o
+                 JOIN up ON o.root = $1::text::uuid AND o.id = up.parent
+                 WHERE up.depth < $3
+             )
+             SELECT id::text FROM up ORDER BY depth",
+            &[&uuid_text(root.raw()), &uuid_text(id), &depth],
+        )
+        .await?;
+    Ok(uuids(&rows))
 }
 
 fn snake(name: &str) -> String {

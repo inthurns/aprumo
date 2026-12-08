@@ -15,7 +15,8 @@
 //! `cedar_attr` attributes of the resource and the `context`.
 //!
 //! [`Authorizer::authorize`] answers a request and explains it: which group
-//! permit, root policy or base forbid decided.
+//! permit (and whether the caller holds the group by a role or by a grant on
+//! which Object), root policy or base forbid decided.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -92,6 +93,29 @@ pub struct Target {
     pub attrs: BTreeMap<String, Value>,
     /// Contacts linked to it.
     pub contacts: BTreeSet<u128>,
+    /// Groups the caller holds on it through grants: Links `grant(...)` to
+    /// the caller from it or from an ancestor (by `parent`). This is a trust
+    /// boundary: it must come from structural Links, never from request
+    /// data.
+    pub grants: Vec<Held>,
+}
+
+/// A permission group held through a grant given on Object `at`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Held {
+    /// The group.
+    pub group: String,
+    /// The Object the grant was given on (the target or an ancestor).
+    pub at: u128,
+}
+
+/// Where a group the caller holds comes from.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Via {
+    /// A role, valid in the whole root.
+    Role(String),
+    /// A grant given on this Object, valid in its subtree.
+    Grant(u128),
 }
 
 /// An authorization request.
@@ -110,8 +134,14 @@ pub struct Request {
 /// What decided a request.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Grounds {
-    /// The permit of the Operation's permission group (through a role).
-    Group(String),
+    /// The permit of the Operation's permission group, and where the caller
+    /// holds the group from.
+    Group {
+        /// The group.
+        group: String,
+        /// Roles and grants that give it.
+        via: Vec<Via>,
+    },
     /// A root policy, by its position in the root's policy text.
     RootPolicy(usize),
     /// A base forbid, by id (`base:cross_root`, `base:sensitive`, ...).
@@ -174,7 +204,7 @@ pub enum PolicyError {
         /// The attribute.
         attr: String,
     },
-    /// The policy names a role or permission group. Roles and groups are
+    /// The policy names a role, grant or permission group. Roles and groups are
     /// declared in code (one rule per Operation); root policies cannot
     /// extend them.
     #[error("policy {policy} names `{entity_type}` entities")]
@@ -357,7 +387,7 @@ impl Authorizer {
         let mut grounds: Vec<Grounds> = response
             .diagnostics()
             .reason()
-            .filter_map(|id| self.grounds(AsRef::<str>::as_ref(id)))
+            .filter_map(|id| self.grounds(AsRef::<str>::as_ref(id), request))
             .collect();
         grounds.sort();
         match response.decision() {
@@ -456,12 +486,28 @@ impl Authorizer {
         access.chain(cedar).collect()
     }
 
-    fn grounds(&self, id: &str) -> Option<Grounds> {
+    fn grounds(&self, id: &str, request: &Request) -> Option<Grounds> {
         if let Some(operation) = id.strip_prefix("rule:") {
-            return self
-                .catalog
-                .group_of(operation)
-                .map(|g| Grounds::Group(g.to_owned()));
+            let group = self.catalog.group_of(operation)?;
+            let roles = request
+                .caller
+                .roles
+                .iter()
+                .filter(|r| self.catalog.groups_of_role(r).contains(&group))
+                .map(|r| Via::Role(r.clone()));
+            let grants = request
+                .target
+                .grants
+                .iter()
+                .filter(|h| h.group == group)
+                .map(|h| Via::Grant(h.at));
+            let mut via: Vec<Via> = roles.chain(grants).collect();
+            via.sort();
+            via.dedup();
+            return Some(Grounds::Group {
+                group: group.to_owned(),
+                via,
+            });
         }
         if let Some(index) = id.strip_prefix("root:") {
             return index.parse().ok().map(Grounds::RootPolicy);
@@ -506,6 +552,22 @@ impl Authorizer {
                 .collect();
             entities.push(entity("Role", &id, json!({}), &groups));
             role_refs.push(entity_ref("Role", &id));
+        }
+        // Grants on the target (or an ancestor) put the caller in a group
+        // for this request only. An unknown group fails closed.
+        let held: BTreeSet<&Held> = target.grants.iter().collect();
+        for grant in held {
+            if !self.catalog.groups.iter().any(|g| g.name == grant.group) {
+                return None;
+            }
+            let id = format!("{}/{}", entity_id(target.root, grant.at), grant.group);
+            entities.push(entity(
+                "Grant",
+                &id,
+                json!({}),
+                &[entity_ref("Group", &grant.group)],
+            ));
+            role_refs.push(entity_ref("Grant", &id));
         }
         entities.push(entity(
             principal_kind,
@@ -556,9 +618,13 @@ impl Authorizer {
 /// The Cedar schema for a catalog.
 fn schema_text(catalog: &Catalog) -> String {
     let mut out = format!("namespace {NAMESPACE} {{\n");
-    out.push_str("  entity Root;\n  entity Group;\n  entity Role in [Group];\n");
+    out.push_str(
+        "  entity Root;\n  entity Group;\n  entity Role in [Group];\n  entity Grant in [Group];\n",
+    );
     for kind in CALLER_KINDS.iter().filter_map(|k| cedar_kind(*k)) {
-        out.push_str(&format!("  entity {kind} in [Role] {{ root: Root }};\n"));
+        out.push_str(&format!(
+            "  entity {kind} in [Role, Grant] {{ root: Root }};\n"
+        ));
     }
     for decl in &catalog.types {
         let mut attrs = vec![
@@ -753,7 +819,11 @@ fn forbidden_attr(
 /// The first role or group entity type a policy mentions, anywhere: scope
 /// constraints, literals or type tests.
 fn names_role_or_group(json: &Json) -> Option<String> {
-    let reserved = [format!("{NAMESPACE}::Role"), format!("{NAMESPACE}::Group")];
+    let reserved = [
+        format!("{NAMESPACE}::Role"),
+        format!("{NAMESPACE}::Group"),
+        format!("{NAMESPACE}::Grant"),
+    ];
     match json {
         Json::String(text) if reserved.contains(text) => Some(text.clone()),
         Json::Object(map) => map.values().find_map(names_role_or_group),
