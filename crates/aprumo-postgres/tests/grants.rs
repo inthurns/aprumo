@@ -749,7 +749,7 @@ fn an_agent_loses_what_its_person_loses_and_expires() -> TestResult {
 }
 
 #[test]
-fn an_agent_for_a_role_never_creates_structural_links() -> TestResult {
+fn an_agent_never_creates_structural_links() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let (executor, mut client, top) = folders(&db).await?;
@@ -774,6 +774,23 @@ fn an_agent_for_a_role_never_creates_structural_links() -> TestResult {
             .execute::<app::FolderEnroll>(&mut client, ROOT_A, for_role, Some(a), &input)
             .await;
         assert!(matches!(member, Err(ExecError::Denied)), "{member:?}");
+        // For a person who delegated `editing` (what `share` and its grant
+        // need): still no, until human confirmation exists (design §4.1).
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderShareInput { who: Id(BRUNO.id) };
+        let grant = executor
+            .execute::<app::FolderShare>(&mut client, ROOT_A, for_person(ANA), Some(a), &input)
+            .await;
+        assert!(matches!(grant, Err(ExecError::Denied)), "{grant:?}");
         db.drop().await
     })
 }

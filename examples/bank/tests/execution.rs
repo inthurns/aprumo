@@ -712,7 +712,7 @@ async fn roles_with_staff(client: &mut Client) -> Result<i64, Box<dyn Error>> {
 }
 
 #[test]
-fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
+fn an_agent_never_names_an_approver() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
@@ -751,8 +751,8 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
             )
             .await;
         assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
-        // For a person who delegated `payments` and `approving` to it, the
-        // same agent may (the manager holds what `approvers` unlocks).
+        // For a person who delegated `payments` and `approving` to it: no
+        // either, until human confirmation exists (design §4.1).
         executor
             .delegate(
                 &mut client,
@@ -770,9 +770,10 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
             },
             step_up_at: None,
         };
-        executor
+        let refused = executor
             .execute::<TransferAppoint>(&mut client, ROOT_A, for_person, Some(transfer), &input)
-            .await?;
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
         db.drop().await
     })
 }
@@ -833,7 +834,7 @@ fn a_root_permit_on_a_target_does_not_widen_a_delegation() -> TestResult {
 }
 
 #[test]
-fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
+fn an_agent_never_links_a_holder_nor_gives_a_role() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
@@ -859,8 +860,9 @@ fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
                 SystemTime::now() + Duration::from_secs(3600),
             )
             .await?;
-        // The root policy lets only the holder open an account: the agent
-        // acting for the manager opens one held by the manager.
+        // Opening links the holder (`cedar_attr: owner`), a structural
+        // Link: an agent acting for the manager may not, even holding it for
+        // the manager (design §4.1, until human confirmation exists).
         let for_manager = Caller {
             actor: Actor {
                 principal: agent,
@@ -872,9 +874,15 @@ fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
             number: "777".into(),
             holder: Id(MANAGER.id),
         };
-        executor
+        let refused = executor
             .execute::<AccountOpen>(&mut client, ROOT_A, for_manager, None, &input)
-            .await?;
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        // Nor give a role for it (roles are given by people only).
+        let role = executor
+            .give_role(&mut client, ROOT_A, for_manager, "teller", CASHIER)
+            .await;
+        assert!(matches!(role, Err(ExecError::Denied)), "{role:?}");
         db.drop().await
     })
 }

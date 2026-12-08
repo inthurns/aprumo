@@ -1571,11 +1571,13 @@ impl Executor {
         Ok(true)
     }
 
-    /// An agent acting for a role has no human behind it: it never creates
-    /// or removes a structural Link (`grant`, `member_of`, `cedar_attr`); a
-    /// human of the role confirms a draft instead.
+    /// An agent never creates or removes a structural Link (`grant`,
+    /// `member_of`, `cedar_attr`), for a person or for a role: design §4.1
+    /// asks for human confirmation, and until drafts and confirmation exist
+    /// the answer is no.
     fn structural_allowed(&self, actor: Actor, write: &LinkWrite) -> bool {
-        if !matches!(actor.on_behalf_of, Some(Delegator::Role(_))) {
+        let agent = actor.principal.kind == PrincipalKind::Agent || actor.on_behalf_of.is_some();
+        if !agent {
             return true;
         }
         let cedar_attr = self
