@@ -25,6 +25,169 @@ const CHAIN_LOCK: i32 = 0x6170_0001;
 /// transaction and must finish well inside the 5 s limit.
 const VERIFY_BATCH: i64 = 5_000;
 
+/// Appends several Events in a row, in order (each after the one before):
+/// one lock, one read of the head, and one insert per table for all of
+/// them, so a transaction that writes many Events stays short. The chain is
+/// the same as appending them one by one.
+pub async fn append_all(
+    tx: &Transaction<'_>,
+    root: RootId,
+    drafts: Vec<Draft>,
+) -> Result<Vec<Sealed>, Error> {
+    if drafts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_text = uuid_text(root.raw());
+    let isolation: String = tx
+        .query_one(
+            "SELECT current_setting('transaction_isolation'),
+                    pg_advisory_xact_lock($1, hashtext($2))::text",
+            &[&CHAIN_LOCK, &root_text],
+        )
+        .await?
+        .try_get(0)?;
+    if isolation != "read committed" {
+        return Err(Error::UnsupportedIsolation);
+    }
+    let head = tx
+        .query_opt(
+            "SELECT seq, hash FROM aprumo.events
+             WHERE root = $1::text::uuid ORDER BY seq DESC LIMIT 1",
+            &[&root_text],
+        )
+        .await?;
+    let (mut seq, mut prev) = match head {
+        None => (1, ChainHash::genesis(root)),
+        Some(row) => {
+            let last: i64 = row.try_get(0)?;
+            let hash = bytes32(row.try_get(1)?).ok_or(Error::Malformed { seq: last })?;
+            let next = u64::try_from(last).map_err(|_| Error::Malformed { seq: last })? + 1;
+            (next, ChainHash::from_bytes(hash))
+        }
+    };
+    let mut sealed_all = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let sealed = seal(draft, root, seq, &prev).map_err(|_| Error::Randomness)?;
+        prev = sealed.hash;
+        seq += 1;
+        sealed_all.push(sealed);
+    }
+
+    // Headers.
+    let mut seqs = Vec::new();
+    let mut versions = Vec::new();
+    let mut kinds = Vec::new();
+    let mut actor_kinds = Vec::new();
+    let mut actor_ids = Vec::new();
+    let mut behalf_kinds: Vec<Option<&str>> = Vec::new();
+    let mut behalf_ids: Vec<Option<String>> = Vec::new();
+    let mut origins = Vec::new();
+    let mut causes: Vec<Option<i64>> = Vec::new();
+    let mut hashes: Vec<&[u8]> = Vec::new();
+    for sealed in &sealed_all {
+        let header = &sealed.header;
+        let seq_sql = i64::try_from(header.seq).map_err(|_| Error::Malformed { seq: i64::MAX })?;
+        seqs.push(seq_sql);
+        versions.push(
+            i16::try_from(header.format_version).map_err(|_| Error::Malformed { seq: seq_sql })?,
+        );
+        kinds.push(header.kind.as_str());
+        actor_kinds.push(header.actor.principal.kind.as_str());
+        actor_ids.push(uuid_text(header.actor.principal.id));
+        behalf_kinds.push(header.actor.on_behalf_of.map(Delegator::kind_str));
+        behalf_ids.push(header.actor.on_behalf_of.map(|d| uuid_text(d.id())));
+        origins.push(header.origin.as_str());
+        causes.push(
+            header
+                .cause
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| Error::Malformed { seq: seq_sql })?,
+        );
+        hashes.push(sealed.hash.as_bytes().as_slice());
+    }
+    tx.execute(
+        "INSERT INTO aprumo.events
+           (root, seq, format_version, kind, actor_kind, actor_id, on_behalf_kind, on_behalf_id,
+            origin, cause_seq, hash)
+         SELECT $1::text::uuid, s, v, k, ak, ai::uuid, bk, bi::uuid, o, c, h
+         FROM unnest($2::bigint[], $3::smallint[], $4::text[], $5::text[], $6::text[], $7::text[],
+                     $8::text[], $9::text[], $10::bigint[], $11::bytea[])
+              AS t(s, v, k, ak, ai, bk, bi, o, c, h)
+         ORDER BY s",
+        &[
+            &root_text,
+            &seqs,
+            &versions,
+            &kinds,
+            &actor_kinds,
+            &actor_ids,
+            &behalf_kinds,
+            &behalf_ids,
+            &origins,
+            &causes,
+            &hashes,
+        ],
+    )
+    .await?;
+
+    // Commitments and authors (authors are arrays per row: JSON records).
+    let mut records = Vec::new();
+    for sealed in &sealed_all {
+        for (field, entry) in &sealed.fields {
+            let (author_kinds, author_ids): (Vec<&str>, Vec<String>) = entry
+                .authors
+                .iter()
+                .map(|a| (a.kind.as_str(), uuid_text(a.id)))
+                .unzip();
+            records.push(serde_json::json!({
+                "seq": sealed.header.seq,
+                "field": field,
+                "commitment": hex(entry.commitment.as_bytes()),
+                "author_kinds": author_kinds,
+                "author_ids": author_ids,
+            }));
+        }
+    }
+    tx.execute(
+        "INSERT INTO aprumo.event_commitments
+           (root, seq, field, commitment, author_kinds, author_ids)
+         SELECT $1::text::uuid, t.seq, t.field, decode(t.commitment, 'hex'), t.author_kinds,
+                t.author_ids::uuid[]
+         FROM jsonb_to_recordset($2)
+              AS t(seq bigint, field text, commitment text, author_kinds text[], author_ids text[])",
+        &[&root_text, &serde_json::Value::Array(records)],
+    )
+    .await?;
+
+    // Values and salts.
+    let mut value_seqs = Vec::new();
+    let mut fields: Vec<&str> = Vec::new();
+    let mut salts: Vec<&[u8]> = Vec::new();
+    let mut values: Vec<&[u8]> = Vec::new();
+    for (sealed, seq_sql) in sealed_all.iter().zip(&seqs) {
+        for value in &sealed.values {
+            value_seqs.push(*seq_sql);
+            fields.push(value.field.as_str());
+            salts.push(value.salt.as_bytes().as_slice());
+            values.push(value.value.as_slice());
+        }
+    }
+    tx.execute(
+        "INSERT INTO aprumo.event_values (root, seq, field, salt, value)
+         SELECT $1::text::uuid, s, f, sa, v
+         FROM unnest($2::bigint[], $3::text[], $4::bytea[], $5::bytea[]) AS t(s, f, sa, v)",
+        &[&root_text, &value_seqs, &fields, &salts, &values],
+    )
+    .await?;
+    Ok(sealed_all)
+}
+
+/// Bytes in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Appends a sealed Event to `root`'s chain inside `tx`, which must be a
 /// transaction from [`begin_root`] for the same root.
 ///

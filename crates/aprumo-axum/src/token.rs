@@ -3,7 +3,8 @@
 //! Header: `alg` exactly `EdDSA`, `typ` `at+jwt` (RFC 9068), a `kid` the
 //! issuer publishes; `jku`, `x5u`, `jwk` and `x5c` are never followed.
 //! Claims: `iss` among the configured issuers, `aud` containing the API's
-//! identifier, `exp` (and `nbf`, if any) within the configured skew, `sub`,
+//! identifier, `exp` (and `nbf`, if any) within the configured skew, `iat`
+//! not in the future with `exp − iat` within the configured lifetime, `sub`,
 //! the root (a claim or a resource indicator), and optionally `acr` with
 //! `auth_time` (a step-up) and `act` (an agent acting for `sub`, RFC 8693).
 
@@ -96,6 +97,15 @@ pub async fn verify(
     let skew = config.clock_skew.as_secs();
     let exp = claims.get("exp").and_then(Value::as_u64).ok_or(Invalid)?;
     if now_secs > exp.saturating_add(skew) {
+        return Err(Invalid);
+    }
+    // `iat` is required: not in the future, and the token lives at most
+    // the configured lifetime.
+    let iat = claims.get("iat").and_then(Value::as_u64).ok_or(Invalid)?;
+    if iat > now_secs.saturating_add(skew) || exp < iat {
+        return Err(Invalid);
+    }
+    if exp - iat > config.max_token_lifetime.as_secs() {
         return Err(Invalid);
     }
     if let Some(nbf) = claims.get("nbf") {

@@ -1,6 +1,6 @@
 [package]
 name = "aprumo-cli"
-description = "The base command for aprumo projects: new, check, explain and fix."
+description = "The base command for aprumo projects: new, check and explain."
 keywords = ["framework", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 version.workspace = true
@@ -10,9 +10,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-[[bin]]
-name = "base"
-path = "src/main.rs"
+[dependencies]
+aprumo.workspace = true
+aprumo-postgres.workspace = true
+proc-macro2 = "1"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit", "printing"] }
+thiserror = "2"
+
+[dev-dependencies]
+trybuild = "1"
 
 [lints]
 workspace = true

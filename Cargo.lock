@@ -59,6 +59,14 @@ dependencies = [
 [[package]]
 name = "aprumo-cli"
 version = "0.0.1"
+dependencies = [
+ "aprumo",
+ "aprumo-postgres",
+ "proc-macro2",
+ "syn 2.0.119",
+ "thiserror",
+ "trybuild",
+]
 
 [[package]]
 name = "aprumo-macros"
@@ -183,6 +191,7 @@ version = "0.0.0"
 dependencies = [
  "aprumo",
  "aprumo-axum",
+ "aprumo-cli",
  "aprumo-postgres",
  "axum",
  "base64 0.22.1",

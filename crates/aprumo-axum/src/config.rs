@@ -10,6 +10,9 @@ use crate::keys::{KeyCache, KeySource};
 /// Largest clock skew accepted on `exp` and `nbf`.
 pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(120);
 
+/// Longest token lifetime (`exp − iat`) an app may accept.
+pub const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Largest step-up window an app may configure (the executor's own).
 pub const MAX_STEP_UP_WINDOW: Duration = STEP_UP_WINDOW;
 
@@ -43,8 +46,11 @@ pub struct HttpSettings {
     /// How recent `auth_time` must be for a step-up (at most
     /// [`MAX_STEP_UP_WINDOW`]).
     pub step_up_window: Duration,
-    /// Clock skew accepted on `exp`/`nbf` (at most [`MAX_CLOCK_SKEW`]).
+    /// Clock skew accepted on `exp`/`nbf`/`iat` (at most
+    /// [`MAX_CLOCK_SKEW`]).
     pub clock_skew: Duration,
+    /// Longest `exp − iat` accepted (at most [`MAX_TOKEN_LIFETIME`]).
+    pub max_token_lifetime: Duration,
 }
 
 /// Why a configuration is refused at startup.
@@ -77,6 +83,9 @@ pub enum ConfigError {
     /// Clock skew above [`MAX_CLOCK_SKEW`].
     #[error("the clock skew is above its ceiling")]
     SkewTooLarge,
+    /// Token lifetime zero or above [`MAX_TOKEN_LIFETIME`].
+    #[error("the token lifetime is zero or above its ceiling")]
+    TokenLifetime,
     /// Step-up window above [`MAX_STEP_UP_WINDOW`].
     #[error("the step-up window is above its ceiling")]
     StepUpWindowTooLarge,
@@ -90,6 +99,7 @@ pub struct HttpConfig {
     pub(crate) step_up_acr: String,
     pub(crate) step_up_window: Duration,
     pub(crate) clock_skew: Duration,
+    pub(crate) max_token_lifetime: Duration,
 }
 
 impl HttpConfig {
@@ -116,6 +126,10 @@ impl HttpConfig {
         if settings.step_up_window > MAX_STEP_UP_WINDOW {
             return Err(ConfigError::StepUpWindowTooLarge);
         }
+        if settings.max_token_lifetime.is_zero() || settings.max_token_lifetime > MAX_TOKEN_LIFETIME
+        {
+            return Err(ConfigError::TokenLifetime);
+        }
         let mut issuers: Vec<(String, KeyCache)> = Vec::new();
         for issuer in settings.issuers {
             let https = issuer
@@ -137,6 +151,7 @@ impl HttpConfig {
             step_up_acr: settings.step_up_acr,
             step_up_window: settings.step_up_window,
             clock_skew: settings.clock_skew,
+            max_token_lifetime: settings.max_token_lifetime,
         })
     }
 }

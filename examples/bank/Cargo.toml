@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 aprumo.workspace = true
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.0.1" }
 
 [dev-dependencies]
 aprumo-postgres.workspace = true

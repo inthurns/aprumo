@@ -1,0 +1,231 @@
+//! The `base` command for aprumo apps (design §0).
+//!
+//! An app gets it with a two-line binary of its own:
+//!
+//! ```ignore
+//! fn main() -> std::process::ExitCode {
+//!     aprumo_cli::main(my_app::DECLARATIONS, my_app::catalog())
+//! }
+//! ```
+//!
+//! - `base new type <Name> --group <g>`, `base new link <Name> <From> <To>`,
+//!   `base new operation <type>.<op> --group <g>` (`--dir <src>`, default
+//!   `src`): writes a new file with every limit written, never overwrites,
+//!   and prints the lines to add.
+//! - `base check [--src <dir>] [--policies <file>]`: see [`check`]; exits
+//!   with an error if anything is found.
+//! - `base explain <type.op> [--policies <file>]`: see [`explain`].
+//!
+//! It never connects to a database nor serves HTTP.
+
+pub mod check;
+pub mod explain;
+pub mod new;
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use aprumo::authz::{Authorizer, RootPolicies};
+use aprumo::catalog::Catalog;
+use aprumo::decl::Declarations;
+use aprumo::id::RootId;
+
+/// Runs `base` with the process arguments.
+pub fn main(declarations: Declarations, catalog: Catalog) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (code, out, err) = run(&args, declarations, catalog);
+    if !out.is_empty() {
+        print!("{out}");
+    }
+    if !err.is_empty() {
+        eprint!("{err}");
+    }
+    code
+}
+
+/// What a usage error says.
+const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Name> <From> <To> | base new operation <type>.<op> --group <g> [--dir <src>]
+       base check [--src <dir>] [--policies <file>]
+       base explain <type.op> [--policies <file>]
+";
+
+/// A command line, split: the command, its positional arguments and its
+/// flags (`--name value`).
+struct Line<'a> {
+    command: &'a str,
+    positional: Vec<&'a str>,
+    flags: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Line<'a> {
+    /// Splits `args`; refuses a flag the command does not take, a flag
+    /// without a value, or a flag given twice.
+    fn parse(args: &'a [String]) -> Option<Self> {
+        let (command, rest) = args.split_first()?;
+        let allowed: &[&str] = match command.as_str() {
+            "check" => &["--src", "--policies"],
+            "explain" => &["--policies"],
+            "new" => &["--group", "--dir"],
+            _ => return None,
+        };
+        let mut positional = Vec::new();
+        let mut flags: Vec<(&str, &str)> = Vec::new();
+        let mut rest = rest.iter();
+        while let Some(arg) = rest.next() {
+            if !arg.starts_with("--") {
+                positional.push(arg.as_str());
+                continue;
+            }
+            let value = rest.next().filter(|v| !v.starts_with("--"))?;
+            let known = allowed.contains(&arg.as_str());
+            if !known || flags.iter().any(|(name, _)| name == arg) {
+                return None;
+            }
+            flags.push((arg.as_str(), value.as_str()));
+        }
+        Some(Self {
+            command: command.as_str(),
+            positional,
+            flags,
+        })
+    }
+
+    fn flag(&self, name: &str) -> Option<&'a str> {
+        self.flags.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+}
+
+/// Runs `base` with `args`: the exit code, standard output and standard
+/// error. Usage errors exit with 2, findings with 1.
+pub fn run(
+    args: &[String],
+    declarations: Declarations,
+    catalog: Catalog,
+) -> (ExitCode, String, String) {
+    let usage = || (ExitCode::from(2), String::new(), USAGE.to_owned());
+    let Some(line) = Line::parse(args) else {
+        return usage();
+    };
+    let policies = match line
+        .flag("--policies")
+        .map(|file| load_policies(file, &catalog))
+    {
+        None => None,
+        Some(Ok(policies)) => Some(policies),
+        Some(Err(message)) => return (ExitCode::from(2), String::new(), message),
+    };
+    match (line.command, line.positional.as_slice()) {
+        ("check", []) => {
+            let dir = line.flag("--src").unwrap_or("src");
+            let sources = match check::read_sources(Path::new(dir)) {
+                Ok(sources) => sources,
+                Err(error) => {
+                    return (
+                        ExitCode::from(2),
+                        String::new(),
+                        format!("base check: {dir}: {error}\n"),
+                    );
+                }
+            };
+            let findings =
+                check::check_sources(&sources, &declarations, &catalog, policies.as_ref());
+            if findings.is_empty() {
+                return (
+                    ExitCode::SUCCESS,
+                    "base check: ok\n".to_owned(),
+                    String::new(),
+                );
+            }
+            let text: String = findings.iter().map(|f| format!("{f}\n")).collect();
+            (ExitCode::FAILURE, String::new(), text)
+        }
+        ("explain", [operation]) => {
+            match explain::explain(operation, &declarations, &catalog, policies.as_ref()) {
+                Some(text) => (ExitCode::SUCCESS, text, String::new()),
+                None => (
+                    ExitCode::FAILURE,
+                    String::new(),
+                    format!("base explain: no operation `{operation}`\n"),
+                ),
+            }
+        }
+        ("new", positional) => {
+            let group = line.flag("--group");
+            let template = match (positional, group) {
+                (["type", name], Some(group)) => new::Template::Type {
+                    name: (*name).to_owned(),
+                    group: group.to_owned(),
+                },
+                (["link", name, from, to], None) => new::Template::Link {
+                    name: (*name).to_owned(),
+                    from: (*from).to_owned(),
+                    to: (*to).to_owned(),
+                },
+                (["operation", full], Some(group)) => match full.split_once('.') {
+                    Some((ty, short)) => new::Template::Operation {
+                        on: camel(ty),
+                        short: short.to_owned(),
+                        group: group.to_owned(),
+                    },
+                    None => return usage(),
+                },
+                _ => return usage(),
+            };
+            let generated = match new::render(&template) {
+                Ok(generated) => generated,
+                Err(error) => {
+                    return (
+                        ExitCode::from(2),
+                        String::new(),
+                        format!("base new: {error}\n"),
+                    );
+                }
+            };
+            let dir = line.flag("--dir").unwrap_or("src");
+            let path = Path::new(dir).join(&generated.file);
+            // Never overwrite: create the file only if it does not exist.
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, generated.text.as_bytes())
+                });
+            if let Err(error) = written {
+                return (
+                    ExitCode::FAILURE,
+                    String::new(),
+                    format!("base new: {}: {error}\n", path.display()),
+                );
+            }
+            let mut out = format!("created {}\nadd:\n", path.display());
+            for line in &generated.add {
+                out.push_str(&format!("  {line}\n"));
+            }
+            (ExitCode::SUCCESS, out, String::new())
+        }
+        _ => usage(),
+    }
+}
+
+fn load_policies(file: &str, catalog: &Catalog) -> Result<RootPolicies, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("base: {file}: {e}\n"))?;
+    let authorizer = Authorizer::new(catalog.clone()).map_err(|e| format!("base: {e}\n"))?;
+    // The root does not matter here: only which policies name what.
+    authorizer
+        .root_policies(RootId::from_raw(0), &text)
+        .map_err(|e| format!("base: {file}: {e}\n"))
+}
+
+/// `order_item` → `OrderItem`.
+fn camel(name: &str) -> String {
+    name.split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}

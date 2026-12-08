@@ -248,6 +248,19 @@ pub struct RootPolicies {
     /// The Operations some root `permit` names: they may be allowed without
     /// a role or a grant.
     permits: BTreeSet<String>,
+    /// For each root policy, in text order: whether it is a permit.
+    effects: Vec<bool>,
+}
+
+/// A root policy that names an Operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Naming {
+    /// Its position in the root's policy text.
+    pub index: usize,
+    /// A permit (else a forbid).
+    pub permit: bool,
+    /// The resource attributes it reads (`access` and `cedar_attr`).
+    pub reads: BTreeSet<String>,
 }
 
 impl RootPolicies {
@@ -255,6 +268,21 @@ impl RootPolicies {
     /// no role nor grant).
     pub fn may_permit(&self, operation: &str) -> bool {
         self.permits.contains(operation)
+    }
+
+    /// The root policies that name `operation`, in text order.
+    pub fn naming(&self, operation: &str) -> Vec<Naming> {
+        self.unlocks
+            .iter()
+            .zip(&self.effects)
+            .enumerate()
+            .filter(|(_, ((actions, _), _))| actions.contains(operation))
+            .map(|(index, ((_, reads), permit))| Naming {
+                index,
+                permit: *permit,
+                reads: reads.clone(),
+            })
+            .collect()
     }
 }
 
@@ -340,6 +368,7 @@ impl Authorizer {
         let mut set = self.base.clone();
         let mut unlocks = Vec::new();
         let mut permits = BTreeSet::new();
+        let mut effects = Vec::new();
         for (index, policy) in ordered.into_iter().enumerate() {
             // 1. Every policy names its actions.
             let actions: BTreeSet<String> = match policy.action_constraint() {
@@ -370,9 +399,11 @@ impl Authorizer {
                     entity_type,
                 });
             }
-            if policy.effect() == cedar_policy::Effect::Permit {
+            let permit = policy.effect() == cedar_policy::Effect::Permit;
+            if permit {
                 permits.extend(actions.iter().cloned());
             }
+            effects.push(permit);
             unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
@@ -396,6 +427,7 @@ impl Authorizer {
             set,
             unlocks,
             permits,
+            effects,
         })
     }
 

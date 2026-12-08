@@ -901,10 +901,11 @@ impl Executor {
         // never change, so the chains are stable).
         let mut chains: BTreeMap<u128, Vec<u128>> = BTreeMap::new();
         let authorized: BTreeSet<u128> = requests.iter().map(|(id, _)| *id).collect();
-        for id in authorized {
-            let chain = ancestors(&tx, root, id).await?;
+        // One query for every chain (a transaction stays short with many
+        // targets).
+        chains.extend(ancestors_of(&tx, root, &authorized).await?);
+        for chain in chains.values() {
             requests.extend(chain.iter().skip(1).map(|a| (*a, Strength::Share)));
-            chains.insert(id, chain);
         }
         let order = lock_order(&requests);
         if order.len() > MAX_READS {
@@ -925,8 +926,21 @@ impl Executor {
                 return Err(ExecError::Conflict);
             }
         }
+        // One query for the grants on every Object of every chain.
+        let everyone: Vec<u128> = chains
+            .values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<u128>>()
+            .into_iter()
+            .collect();
+        let all_held = self.grants_on(&tx, root, holder, &everyone).await?;
         for (id, chain) in &chains {
-            let held = self.grants_on(&tx, root, holder, chain).await?;
+            let held = all_held
+                .iter()
+                .filter(|h| chain.contains(&h.at))
+                .copied()
+                .collect();
             scope.held.insert(*id, held);
         }
         let target_ids: Vec<Vec<u128>> = resolved.into_iter().map(|r| r.ids).collect();
@@ -1258,6 +1272,9 @@ impl Executor {
         )
         .await?;
         let cause = Some(operation.header.seq);
+        // One per Object and Link written, appended together (a short
+        // transaction even near the write ceiling).
+        let mut drafts = Vec::with_capacity(written.len() + links.len());
         for id in &written {
             let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
             let what = match (Some(*id) == created, changed.get(id)) {
@@ -1279,18 +1296,13 @@ impl Executor {
                 .collect();
             fields.insert("id".to_owned(), field(uuid_text(*id).into_bytes()));
             let kind = format!("{type_name}.{what}");
-            chain::append(
-                &tx,
-                root,
-                Draft {
-                    kind,
-                    actor,
-                    origin,
-                    cause,
-                    fields,
-                },
-            )
-            .await?;
+            drafts.push(Draft {
+                kind,
+                actor,
+                origin,
+                cause,
+                fields,
+            });
         }
         for write in &links {
             let what = if write.create { "created" } else { "removed" };
@@ -1299,19 +1311,15 @@ impl Executor {
                 ("to".to_owned(), field(uuid_text(write.to).into_bytes())),
             ]);
             let kind = format!("{}.{what}", write.link.name);
-            chain::append(
-                &tx,
-                root,
-                Draft {
-                    kind,
-                    actor,
-                    origin,
-                    cause,
-                    fields,
-                },
-            )
-            .await?;
+            drafts.push(Draft {
+                kind,
+                actor,
+                origin,
+                cause,
+                fields,
+            });
         }
+        chain::append_all(&tx, root, drafts).await?;
         let outcome = Outcome {
             event: operation.header.seq,
             created,
@@ -2277,7 +2285,7 @@ fn uuids(rows: &[tokio_postgres::Row]) -> Vec<u128> {
 }
 
 /// The strongest lock a target's modes need.
-fn target_strength(modes: &[Mode]) -> Strength {
+pub fn target_strength(modes: &[Mode]) -> Strength {
     modes
         .iter()
         .map(|mode| match mode {
@@ -2710,6 +2718,45 @@ fn contact_link(scope: &Scope<'_, '_>, object: u128) -> BTreeSet<u128> {
         return BTreeSet::from([principal.id]);
     }
     BTreeSet::new()
+}
+
+/// For each of `ids`, the Object and its ancestors by `parent`, nearest
+/// first, at most [`MAX_DEPTH`] each: one query for all.
+async fn ancestors_of(
+    tx: &Transaction<'_>,
+    root: RootId,
+    ids: &BTreeSet<u128>,
+) -> Result<BTreeMap<u128, Vec<u128>>, ExecError> {
+    let mut chains: BTreeMap<u128, Vec<u128>> = ids.iter().map(|id| (*id, Vec::new())).collect();
+    if ids.is_empty() {
+        return Ok(chains);
+    }
+    let depth = i32::try_from(MAX_DEPTH).map_err(|_| ExecError::TooDeep)?;
+    let texts: Vec<String> = ids.iter().map(|id| uuid_text(*id)).collect();
+    let rows = tx
+        .query(
+            "WITH RECURSIVE up (origin, id, parent, depth) AS (
+                 SELECT id, id, parent, 1 FROM aprumo.objects
+                 WHERE root = $1::text::uuid AND id = ANY($2::text[]::uuid[])
+               UNION ALL
+                 SELECT up.origin, o.id, o.parent, up.depth + 1 FROM aprumo.objects o
+                 JOIN up ON o.root = $1::text::uuid AND o.id = up.parent
+                 WHERE up.depth < $3
+             )
+             SELECT origin::text, id::text FROM up ORDER BY origin, depth",
+            &[&uuid_text(root.raw()), &texts, &depth],
+        )
+        .await?;
+    for row in &rows {
+        let origin: String = row.try_get(0)?;
+        let id: String = row.try_get(1)?;
+        if let (Some(origin), Some(id)) = (parse_uuid(&origin), parse_uuid(&id))
+            && let Some(chain) = chains.get_mut(&origin)
+        {
+            chain.push(id);
+        }
+    }
+    Ok(chains)
 }
 
 /// The Object and its ancestors by `parent`, nearest first, at most

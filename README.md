@@ -60,8 +60,17 @@ groups only on the subtree of the Object it starts from (by `parent`), to a
 Person or a Contact. An app where each customer only touches what is theirs
 gives customers grants, not roles.
 
-The workspace is split into crates with one role each; `aprumo-cli` is a
-placeholder for now:
+- `aprumo-cli`: the `base` command, as a two-line binary of the app
+  (`aprumo_cli::main(DECLARATIONS, catalog())`): `base new` writes new
+  declarations with every limit written, `base check` finds what the
+  compiler cannot see, `base explain` shows what an Operation locks, needs
+  and writes. It never connects to a database.
+
+Connections to Postgres from `aprumo-axum`'s pool are plain: outside a
+local network or socket, put TLS in front of the database (or connect
+through a TLS-terminating proxy).
+
+The workspace is split into crates with one role each:
 
 | Crate | Role |
 |---|---|
