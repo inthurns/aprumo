@@ -5,9 +5,8 @@
 #   pull_request_target or workflow_run).
 # - `package` builds and checks the `.crate` files with no OIDC token.
 # - `publish` runs in the protected `release` environment (owner approval,
-#   `v*` tags only). It alone has `id-token: write`. It attests the
-#   packaged `.crate` files and repackages them to check they are the same
-#   bytes. It publishes in dependency order with Trusted Publishing (no
+#   `v*` tags only). It alone has `id-token: write`. It repackages the
+#   `.crate` files to check they are the same bytes, then attests them. It publishes in dependency order with Trusted Publishing (no
 #   stored token), and checks that the index's checksum of each published
 #   version is the attested one.
 # The GitHub setup this relies on (tag ruleset, environment) is in the
@@ -37,7 +36,39 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # to read the release environment's settings
     steps:
+      # The GitHub setup the release relies on (README, "Releasing"): a
+      # missing piece stops the release before anything is built. GitHub
+      # creates an environment named by a job, unprotected, if it is absent.
+      - name: The repository is set up for releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1 (README, Releasing)"; exit 1; }
+          repo="$GITHUB_REPOSITORY"
+          env_json="$(gh api "repos/$repo/environments/release")" \
+            || fail "no environment release"
+          jq -e '[.protection_rules[]?.type] | index("required_reviewers")' <<<"$env_json" >/dev/null \
+            || fail "environment release has no required reviewers"
+          jq -e '.deployment_branch_policy.custom_branch_policies == true' <<<"$env_json" >/dev/null \
+            || fail "environment release is not limited to selected tags"
+          gh api "repos/$repo/environments/release/deployment-branch-policies" \
+            | jq -e '[.branch_policies[] | {name, type}] == [{"name": "v*", "type": "tag"}]' >/dev/null \
+            || fail "environment release must accept only the tag rule v*"
+          tag_ruleset=no
+          for id in $(gh api "repos/$repo/rulesets" --jq '.[] | select(.target == "tag" and .enforcement == "active") | .id'); do
+            if gh api "repos/$repo/rulesets/$id" | jq -e '
+                 (.conditions.ref_name.include | index("refs/tags/v*"))
+                 and ([.rules[].type] | index("creation") and index("update") and index("deletion"))' >/dev/null; then
+              tag_ruleset=yes
+            fi
+          done
+          [ "$tag_ruleset" = yes ] || fail "no active tag ruleset restricting v* creation, update and deletion"
+          gh api "repos/$repo/rules/branches/main" \
+            | jq -e '[.[].type] | index("pull_request") and index("required_status_checks")' >/dev/null \
+            || fail "main is not protected by a ruleset requiring PRs and status checks"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -94,14 +125,16 @@ jobs:
           path: dist
       - name: The artifact matches its own checksums
         run: cd dist && sha256sum --check --strict SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*.crate
-      - name: Repackaging gives the attested bytes
+      # Repackaged here, where no third-party build code runs (no verify):
+      # only bytes this job reproduces get attested.
+      - name: Repackaging gives the same bytes
         run: |
           rustc --version && cargo --version
           cargo package --workspace --exclude bank --locked --no-verify
           cd target/package && sha256sum --check --strict ../../dist/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.crate
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish in dependency order, checking each checksum

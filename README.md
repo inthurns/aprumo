@@ -184,7 +184,14 @@ The workflow relies on this GitHub setup (Settings of the repository):
    *Required reviewers*: the maintainer; *Prevent self-review* off (a single
    maintainer approves their own tag); *Deployment branches and tags*:
    *Selected branches and tags*, with only the tag rule `v*` (no branch).
-3. **crates.io**: each crate has a Trusted Publisher for this repository,
+3. **`main` ruleset** (Rules → Rulesets → New branch ruleset): target the
+   default branch, enforcement *Active*, rules *Require a pull request
+   before merging* and *Require status checks to pass* (`test`, `cli`,
+   `vet`, `deny`). "The tag's commit is on main" means reviewed code only
+   if `main` takes nothing else.
+4. **Actions** (Settings → Actions → General): *Require actions to be
+   pinned to a full-length commit SHA*.
+5. **crates.io**: each crate has a Trusted Publisher for this repository,
    workflow `release.yml`, environment `release`, and has "Trusted
    Publishing only" on. The one-time bootstrap is in
    [`docs/release.md`](https://github.com/inthurns/aprumo/blob/main/docs/release.md).
@@ -193,7 +200,8 @@ To release: bump `version` in the workspace `Cargo.toml` (and the internal
 dependency versions), add the version to `CHANGELOG.md`, merge to `main`,
 then tag that commit `vX.Y.Z` and approve the `release` deployment.
 The workflow refuses a tag whose commit is not on `main` or whose version
-differs from the crates'.
+differs from the crates', and stops before building if the environment,
+the tag ruleset or the `main` ruleset above is missing.
 
 ## License
 

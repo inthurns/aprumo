@@ -82,6 +82,18 @@ jobs:
         with:
           tool: cargo-vet@0.10.4
       - run: cargo vet --locked
+      # The paths design B1/B5 puts under code owners stay covered.
+      - name: CODEOWNERS covers what it must
+        run: |
+          set -euo pipefail
+          for path in \
+            '/examples/bank/tests/snapshots/authorization__*' \
+            /supply-chain/ /deny.toml /.github/workflows/ \
+            /crates/aprumo-postgres/migrations/ /crates/aprumo-macros/ \
+            /.github/CODEOWNERS; do
+            grep -qE "^$(printf '%s' "$path" | sed 's/[.*]/\\&/g')[[:space:]]+@inthurns/maintainers\$" .github/CODEOWNERS \
+              || { echo "::error::CODEOWNERS does not cover $path"; exit 1; }
+          done
 
   deny:
     runs-on: ubuntu-latest
