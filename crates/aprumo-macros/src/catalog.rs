@@ -164,6 +164,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
         }
 
+        /// Everything this app declares, as `const` metadata.
+        pub const DECLARATIONS: ::aprumo::decl::Declarations = ::aprumo::decl::Declarations {
+            types: &[#(<#types as ::aprumo::decl::Type>::META),*],
+            links: &[#(<#links as ::aprumo::decl::Link>::META),*],
+            operations: &[#(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*],
+        };
+
         const _: () = {
             const TYPES: &[::aprumo::decl::TypeMeta] = &[#(<#types as ::aprumo::decl::Type>::META),*];
             const LINKS: &[::aprumo::decl::LinkMeta] = &[#(<#links as ::aprumo::decl::Link>::META),*];

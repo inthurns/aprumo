@@ -342,6 +342,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     cites: &[#(#cite_paths),*],
                     types: &[#(#type_paths),*],
                     nested: &[#(#nested),*],
+                    link_views: &[#(<#cites as ::aprumo::decl::Link>::META),*],
                 });
             fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
                 Some(::aprumo::catalog::OperationDecl {

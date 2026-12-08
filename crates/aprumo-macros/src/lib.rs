@@ -9,6 +9,17 @@
 //!
 //! Rules that cross declarations are checked when the app compiles; see each
 //! macro's module for the list.
+//!
+//! # Limits
+//!
+//! The checks guard against mistakes, not against an app author working
+//! around them on purpose. Declarations are identified by `module_path!()`
+//! and name, so a second declaration with the same name written inside a
+//! local block (a `const _` block or a function body) shares that identity
+//! and can mislead the compile-time listing checks. It cannot change what
+//! runs: authorization is built only from `catalog()`, and
+//! `DECLARATIONS.check_links()`, which the executor runs before starting,
+//! refuses an Operation that resolves a Link other than the listed one.
 
 mod catalog;
 mod common;

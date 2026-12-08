@@ -120,7 +120,7 @@ pub struct TypeMeta {
 }
 
 /// A Link declared with `define_link!`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkMeta {
     /// Name.
     pub name: &'static str,
@@ -178,6 +178,9 @@ pub struct OperationMeta {
     /// Operations it writes through, as (type path, short name); actions
     /// appear as empty pairs.
     pub nested: &'static [(&'static str, &'static str)],
+    /// The Links it cites, as it resolved them. [`Declarations::check_links`]
+    /// compares them with the ones `catalog!` lists.
+    pub link_views: &'static [LinkMeta],
 }
 
 /// A role declared with `define_role!`.
@@ -448,6 +451,7 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     cites: &[],
     types: &[],
     nested: &[],
+    link_views: &[],
 };
 
 /// The Operation metadata of a write target listed as Operation.
@@ -455,5 +459,49 @@ pub const fn operation_or_placeholder(operation: Option<OperationMeta>) -> Opera
     match operation {
         Some(meta) => meta,
         None => NOT_AN_OPERATION,
+    }
+}
+
+/// Everything `catalog!` lists, as `const` metadata (`DECLARATIONS`).
+#[derive(Clone, Copy, Debug)]
+pub struct Declarations {
+    /// Listed types.
+    pub types: &'static [TypeMeta],
+    /// Listed Links.
+    pub links: &'static [LinkMeta],
+    /// Listed Operations.
+    pub operations: &'static [OperationMeta],
+}
+
+/// An Operation cites a Link that is not the one `catalog!` lists under that
+/// identity: a shadow declaration (see the limits in the crate docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "operation `{operation}` resolves Link `{link}` to a declaration other than the one in catalog!"
+)]
+pub struct ShadowedLink {
+    /// The Operation.
+    pub operation: &'static str,
+    /// The Link.
+    pub link: &'static str,
+}
+
+impl Declarations {
+    /// Checks that every Link each Operation cites is exactly the listed one.
+    /// The executor refuses to start when this fails, so a shadow
+    /// declaration never decides what an Operation writes through.
+    pub fn check_links(&self) -> Result<(), ShadowedLink> {
+        for operation in self.operations {
+            for view in operation.link_views {
+                let listed = self.links.iter().find(|l| l.path == view.path);
+                if listed != Some(view) {
+                    return Err(ShadowedLink {
+                        operation: operation.name,
+                        link: view.name,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
