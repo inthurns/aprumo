@@ -10,5 +10,30 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["jwks-http"]
+# Fetches each issuer's JWKS over HTTPS (reqwest + rustls).
+jwks-http = ["dep:reqwest"]
+
+[dependencies]
+aprumo.workspace = true
+aprumo-postgres.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+ed25519-dalek = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "net"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+
+[dev-dependencies]
+insta = { version = "1", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time", "net"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
 [lints]
 workspace = true

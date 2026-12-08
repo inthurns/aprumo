@@ -309,11 +309,21 @@ Decisões de 2026-12-08:
 - HTTP: `NotFound` = 404; `Conflict` = 409; `Denied`/`Forbidden` = 403; `InvariantViolated` = 422 com o atributo; input = 400; step-up = 401 com `WWW-Authenticate: Bearer error="insufficient_user_authentication"` (RFC 9470); token inválido = 401; `Idempotency-Key` ausente ou fora do formato = 400; corpo diferente com a mesma chave = 422 genérico; em andamento = espera.
 - OpenAPI gerado (snapshot).
 
+Decisões de 2026-12-09:
+- **JSON:** `Id` = UUID em texto; `Money`/`Money+` = `{"minor": "1234", "currency": "BRL"}` (minor em string decimal); `Qty` = string decimal; `Int` = número JSON só com |n| ≤ 2^53−1 (fora = 400; limite no OpenAPI); `Text`/`Bool` nativos. Strings numéricas canônicas (só dígitos e `-` opcional; sem `+`, zero à esquerda, espaço ou expoente; fora = 400). Chave JSON repetida = 400; campo desconhecido = 400; campo opcional (`x?:`) pode faltar, `null` = 400; obrigatório ausente ou `null` = 400. Resposta: `{"event": "123", "id": "uuid"}` (`event` em string; `id` só na criação).
+- **JWKS:** validação estrita e cache atrás de uma trait `KeySource`; referência com `reqwest` + rustls atrás da feature `jwks-http` (ligada por padrão). URL do JWKS só por configuração (ignora `jku`/`x5u`/`jwk`/`x5c` do token); só HTTPS; sem redirect para outro host; timeout, tamanho máximo e número máximo de chaves em constantes; só chaves OKP/Ed25519 com `use`/`alg` compatíveis; falha na recarga mantém o cache até vencer; `kid` desconhecido segue recusado.
+- **Configuração:** `HttpConfig::new(...) -> Result`, sem `Default` (todos os campos obrigatórios); recusa issuers vazios, issuer não-HTTPS, audiência vazia, `clock_skew` acima do teto em constante e janela de step-up acima do teto. A base não lê arquivo nem variável de ambiente.
+
+Da revisão independente (2026-12-09): `act.iss`, se presente, tem de ser igual ao `iss` do token; NUL em `Text` e em `sub` é recusado (400/401, nunca 500); `[Id]` com id repetido é 400; JSON do token lido estritamente e `crit` recusado; o cache de chaves serve `kid` conhecido sem esperar recarga (uma recarga por vez); o pool tem teto escrito (`MAX_CONNECTIONS`); limite do corpo antes de qualquer leitura (413); esquema `Bearer` sem diferenciar maiúsculas; cliente JWKS sem proxy do ambiente, mesma porta no redirect; `too_many_reads` no HTTP é o 409 genérico (o caminho pode passar por Objects que quem chama não lê).
+
 **Testes de ataque**
 - `alg: none`, `alg` trocado, `kid` desconhecido em rajada, `iss` fora da lista, `aud` de outra API, identidade não ligada, `act` forjado sem delegação; token expirado, assinatura errada → 401.
 - Raiz do token ≠ raiz do path → 404.
 - Comparação byte a byte (status, headers, corpo, tamanho) dos pares iguais: `self` negado vs inexistente; alvo sem `read` vs inexistente; criação sob pai inacessível vs inexistente.
 - Mesma `Idempotency-Key` com corpo diferente → recusado.
+- `jku` apontando para outro servidor; JWKS com chave RSA e mesmo `kid`; JWKS gigante; redirect.
+- Corpo com chave repetida, campo desconhecido, número fora do intervalo ou não canônico → 400.
+- Cada recusa de `HttpConfig::new` na partida.
 
 **Pronto quando:** o `examples/bank` sobe como servidor e um teste HTTP faz a transferência de ponta a ponta.
 

@@ -364,6 +364,10 @@ pub struct Runnable {
     pub check: Option<fn(&ApplyContext<'_>) -> bool>,
     /// `apply`.
     pub apply: fn(&ApplyContext<'_>),
+    /// Its HTTP route under `/r/{root}` (`/account/{id}/deposit`,
+    /// `/transfer/make`, or the path written in `expose: http(path: ...)`),
+    /// or `None` with `expose: none`.
+    pub route: Option<&'static str>,
 }
 
 /// Implemented by each generated Operation marker (`TransferMake`).

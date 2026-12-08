@@ -658,6 +658,46 @@ pub struct Declarations {
     pub operations: &'static [OperationMeta],
     /// The group whose members may give and take roles.
     pub role_admin: &'static str,
+    /// What runs each listed Operation (in the order of `operations`).
+    pub runnables: &'static [Option<&'static crate::run::Runnable>],
+}
+
+/// The route the base serves itself (`grant.renounce`): no Operation takes
+/// it.
+pub const BASE_ROUTES: [&str; 1] = ["/grants/{id}/renounce"];
+
+/// Whether no two exposed Operations share a route, and none takes a route
+/// of the base.
+pub const fn routes_unique(runnables: &[Option<&crate::run::Runnable>]) -> bool {
+    let mut i = 0;
+    while i < runnables.len() {
+        let Some(Some(route)) = (match runnables[i] {
+            Some(run) => Some(run.route),
+            None => None,
+        }) else {
+            i += 1;
+            continue;
+        };
+        let mut b = 0;
+        while b < BASE_ROUTES.len() {
+            if str_eq(route, BASE_ROUTES[b]) {
+                return false;
+            }
+            b += 1;
+        }
+        let mut j = i + 1;
+        while j < runnables.len() {
+            if let Some(other) = runnables[j]
+                && let Some(other) = other.route
+                && str_eq(route, other)
+            {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// An Operation cites a Link that is not the one `catalog!` lists under that

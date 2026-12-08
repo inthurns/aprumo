@@ -15,7 +15,8 @@
 //! 5. Authorize the Operation again on the locked `self` (or, creating, on
 //!    the new Object under its parent), and each mode of each target.
 //! 6. Run `check`.
-//! 7. Run `apply` (and the Operations written through) to get the effects.
+//! 7. Run `apply` (and the Operations written through) to get the effects
+//!    (6 and 7 are pure and synchronous: [`check_and_apply`]).
 //! 8. Apply the effects; check invariants, uniqueness, the write ceiling
 //!    and, for a new Object, `<type>.create` on it.
 //! 9. Write state and Events, then commit.
@@ -252,6 +253,23 @@ pub struct Once<'a> {
     pub key: &'a str,
     /// SHA-256 of the body.
     pub body_hash: [u8; 32],
+}
+
+/// One call of an Operation, as a transport hands it over.
+#[derive(Debug)]
+pub struct Call<'a> {
+    /// The root (from the path, checked against the token).
+    pub root: RootId,
+    /// Who calls.
+    pub caller: Caller,
+    /// The existing `self` (from the path), or none when creating.
+    pub this: Option<u128>,
+    /// What runs.
+    pub run: &'static Runnable,
+    /// The decoded input.
+    pub input: InputValues,
+    /// The `Idempotency-Key`, if the transport requires it.
+    pub once: Option<Once<'a>>,
 }
 
 /// Whose authority an execution uses.
@@ -732,6 +750,25 @@ impl Executor {
             .await
     }
 
+    /// Runs a call whose input a transport already decoded and checked
+    /// (e.g. with `aprumo::wire::decode_input`).
+    pub async fn execute_call(
+        &self,
+        client: &mut Client,
+        call: Call<'_>,
+    ) -> Result<Outcome, ExecError> {
+        self.run(
+            client,
+            call.root,
+            call.caller,
+            call.this,
+            call.run,
+            call.input,
+            call.once,
+        )
+        .await
+    }
+
     // The 9 steps read top to bottom; the call's parts stay separate
     // arguments rather than a struct used only here.
     #[allow(clippy::too_many_arguments)]
@@ -973,82 +1010,9 @@ impl Executor {
             return Err(ExecError::StepUpRequired);
         }
 
-        // 6. Run check. It only decides: anything it records is refused.
-        if let Some(check) = run.check {
-            let check_recorder = Recorder::default();
-            let check_cx = ApplyContext {
-                this: &this_loaded,
-                input: &input,
-                targets: &targets,
-                recorder: &check_recorder,
-            };
-            let passed = check(&check_cx);
-            if !check_recorder.finish()?.is_empty() {
-                return Err(ExecError::CheckWrote);
-            }
-            if !passed {
-                return Err(ExecError::CheckFailed);
-            }
-        }
-        let recorder = Recorder::default();
-        let cx = ApplyContext {
-            this: &this_loaded,
-            input: &input,
-            targets: &targets,
-            recorder: &recorder,
-        };
-
-        // 7. Run apply, then each Operation written through, on its own
-        //    `self` (it has no targets of its own). Effects are kept with
-        //    the Object they belong to.
-        (run.apply)(&cx);
-        let mut effects: Vec<(u128, Effect)> = recorder
-            .finish()?
-            .into_iter()
-            .map(|e| (this_loaded.id, e))
-            .collect();
-        let mut nested_effects = Vec::new();
-        for (_, effect) in &effects {
-            let Effect::Nested {
-                object,
-                run: nested,
-                input: nested_input,
-            } = effect
-            else {
-                continue;
-            };
-            let row = rows.get(object).ok_or(ExecError::Conflict)?;
-            let nested_this = Loaded {
-                id: *object,
-                attrs: row.attrs.clone(),
-            };
-            if let Some(check) = nested.check {
-                let check_recorder = Recorder::default();
-                let check_cx = ApplyContext {
-                    this: &nested_this,
-                    input: nested_input,
-                    targets: &[],
-                    recorder: &check_recorder,
-                };
-                let passed = check(&check_cx);
-                if !check_recorder.finish()?.is_empty() {
-                    return Err(ExecError::CheckWrote);
-                }
-                if !passed {
-                    return Err(ExecError::CheckFailed);
-                }
-            }
-            let nested_recorder = Recorder::default();
-            let nested_cx = ApplyContext {
-                this: &nested_this,
-                input: nested_input,
-                targets: &[],
-                recorder: &nested_recorder,
-            };
-            (nested.apply)(&nested_cx);
-            nested_effects.extend(nested_recorder.finish()?.into_iter().map(|e| (*object, e)));
-        }
-        effects.extend(nested_effects);
+        // 6. Run check. 7. Run apply, then each Operation written through.
+        //    Both are pure and synchronous (no await while they run).
+        let effects = check_and_apply(run, &this_loaded, &input, &targets, &rows)?;
         // Every effect must be one the declarations allow, whatever the
         // code that recorded it: an action, Operation or Link mode declared
         // on the target it hits, or a declared attribute of the `self` it
@@ -2450,6 +2414,85 @@ fn recent(step_up_at: Option<SystemTime>) -> bool {
     step_up_at
         .and_then(|at| SystemTime::now().duration_since(at).ok())
         .is_some_and(|age| age <= STEP_UP_WINDOW)
+}
+
+/// Steps 6 and 7: `check` (it only decides: anything it records is
+/// refused), then `apply`, then each Operation written through, on its own
+/// `self` (it has no targets of its own). Effects come back with the Object
+/// they belong to.
+fn check_and_apply(
+    run: &Runnable,
+    this: &Loaded,
+    input: &InputValues,
+    targets: &[Vec<Loaded>],
+    rows: &BTreeMap<u128, Row>,
+) -> Result<Vec<(u128, Effect)>, ExecError> {
+    decide(run.check, this, input, targets)?;
+    let recorder = Recorder::default();
+    (run.apply)(&ApplyContext {
+        this,
+        input,
+        targets,
+        recorder: &recorder,
+    });
+    let mut effects: Vec<(u128, Effect)> = recorder
+        .finish()?
+        .into_iter()
+        .map(|e| (this.id, e))
+        .collect();
+    let mut nested_effects = Vec::new();
+    for (_, effect) in &effects {
+        let Effect::Nested {
+            object,
+            run: nested,
+            input: nested_input,
+        } = effect
+        else {
+            continue;
+        };
+        let row = rows.get(object).ok_or(ExecError::Conflict)?;
+        let nested_this = Loaded {
+            id: *object,
+            attrs: row.attrs.clone(),
+        };
+        decide(nested.check, &nested_this, nested_input, &[])?;
+        let nested_recorder = Recorder::default();
+        (nested.apply)(&ApplyContext {
+            this: &nested_this,
+            input: nested_input,
+            targets: &[],
+            recorder: &nested_recorder,
+        });
+        nested_effects.extend(nested_recorder.finish()?.into_iter().map(|e| (*object, e)));
+    }
+    effects.extend(nested_effects);
+    Ok(effects)
+}
+
+/// Runs a `check`: refused if it fails, or if it tries to write.
+fn decide(
+    check: Option<fn(&ApplyContext<'_>) -> bool>,
+    this: &Loaded,
+    input: &InputValues,
+    targets: &[Vec<Loaded>],
+) -> Result<(), ExecError> {
+    let Some(check) = check else {
+        return Ok(());
+    };
+    let recorder = Recorder::default();
+    let passed = check(&ApplyContext {
+        this,
+        input,
+        targets,
+        recorder: &recorder,
+    });
+    if !recorder.finish()?.is_empty() {
+        return Err(ExecError::CheckWrote);
+    }
+    if !passed {
+        return Err(ExecError::CheckFailed);
+    }
+    Ok(())
 }
 
 /// Whether `effect`, recorded for `owner`, is allowed by the declarations:

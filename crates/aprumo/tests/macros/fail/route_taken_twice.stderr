@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: two Operations share an HTTP route, or one takes a route of the base (`/grants/{id}/renounce`)
+  --> tests/macros/fail/route_taken_twice.rs:8:1
+   |
+ 8 | / catalog! {
+ 9 | |     types: [Account],
+10 | |     links: [],
+11 | |     operations: [account.freeze, account.lock],
+12 | |     roles: [teller],
+13 | |     role_admin: accounts,
+14 | | }
+   | |_^ evaluation of `_` failed here

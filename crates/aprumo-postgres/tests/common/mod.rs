@@ -90,6 +90,16 @@ impl TestDb {
         Ok(db)
     }
 
+    /// The connection settings of the app role on this database.
+    pub fn app_config(&self) -> Config {
+        let mut config = self.admin.clone();
+        config
+            .dbname(&self.name)
+            .user("aprumo_app")
+            .password(TEST_PASSWORD);
+        config
+    }
+
     pub async fn connect_as(&self, role: Role) -> Result<Client, Box<dyn Error>> {
         self.connect_with_options(role, "").await
     }

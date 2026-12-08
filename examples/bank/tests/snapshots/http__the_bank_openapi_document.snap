@@ -1,0 +1,893 @@
+---
+source: examples/bank/tests/http.rs
+expression: document
+---
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "bank",
+    "version": "0.0.1"
+  },
+  "paths": {
+    "/r/{root}/account/open": {
+      "post": {
+        "operationId": "account.open",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "number": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "holder": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "number",
+                  "holder"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    },
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/account/{id}/deposit": {
+      "post": {
+        "operationId": "account.deposit",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "amount": {
+                    "type": "object",
+                    "properties": {
+                      "minor": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]*$",
+                        "maxLength": 40
+                      },
+                      "currency": {
+                        "type": "string",
+                        "const": "BRL"
+                      }
+                    },
+                    "required": [
+                      "minor",
+                      "currency"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "amount"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/account/{id}/freeze": {
+      "post": {
+        "operationId": "account.freeze",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/account/{id}/close": {
+      "post": {
+        "operationId": "account.close",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/transfer/make": {
+      "post": {
+        "operationId": "transfer.make",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "src": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "dst": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "amount": {
+                    "type": "object",
+                    "properties": {
+                      "minor": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]*$",
+                        "maxLength": 40
+                      },
+                      "currency": {
+                        "type": "string",
+                        "const": "BRL"
+                      }
+                    },
+                    "required": [
+                      "minor",
+                      "currency"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "src",
+                  "dst",
+                  "amount"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    },
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/transfer/{id}/appoint": {
+      "post": {
+        "operationId": "transfer.appoint",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "approver": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "approver"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/transfer/{id}/dismiss": {
+      "post": {
+        "operationId": "transfer.dismiss",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "approver": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "approver"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/transfer/{id}/approve": {
+      "post": {
+        "operationId": "transfer.approve",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/grants/{id}/renounce": {
+      "post": {
+        "operationId": "grant.renounce",
+        "summary": "Renounce a grant given to the caller.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT (at+jwt, EdDSA)"
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ]
+}

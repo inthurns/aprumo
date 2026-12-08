@@ -1,0 +1,142 @@
+//! How the HTTP layer trusts tokens, written in code by the app (the base
+//! reads no file and no environment variable).
+
+use std::time::Duration;
+
+use aprumo_postgres::executor::STEP_UP_WINDOW;
+
+use crate::keys::{KeyCache, KeySource};
+
+/// Largest clock skew accepted on `exp` and `nbf`.
+pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(120);
+
+/// Largest step-up window an app may configure (the executor's own).
+pub const MAX_STEP_UP_WINDOW: Duration = STEP_UP_WINDOW;
+
+/// Where the root of a request comes from in its token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootSource {
+    /// A claim holding the root's id (text UUID).
+    Claim(String),
+    /// A resource indicator (RFC 8707): an `aud` entry `<prefix><root id>`.
+    Resource(String),
+}
+
+/// A token issuer the API trusts, and where its keys come from.
+pub struct Issuer {
+    /// `iss`, an HTTPS URL.
+    pub iss: String,
+    /// Its JWKS.
+    pub keys: Box<dyn KeySource>,
+}
+
+/// Every value of [`HttpConfig`], all required.
+pub struct HttpSettings {
+    /// The identifier of this API: every token's `aud` contains it.
+    pub api_audience: String,
+    /// The issuers trusted.
+    pub issuers: Vec<Issuer>,
+    /// Where the root comes from.
+    pub root: RootSource,
+    /// The `acr` a step-up yields.
+    pub step_up_acr: String,
+    /// How recent `auth_time` must be for a step-up (at most
+    /// [`MAX_STEP_UP_WINDOW`]).
+    pub step_up_window: Duration,
+    /// Clock skew accepted on `exp`/`nbf` (at most [`MAX_CLOCK_SKEW`]).
+    pub clock_skew: Duration,
+}
+
+/// Why a configuration is refused at startup.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// No issuer.
+    #[error("no issuer is trusted")]
+    NoIssuers,
+    /// An issuer that is not an HTTPS URL.
+    #[error("issuer `{iss}` is not https")]
+    IssuerNotHttps {
+        /// The issuer.
+        iss: String,
+    },
+    /// The same issuer twice.
+    #[error("issuer `{iss}` is listed twice")]
+    DuplicateIssuer {
+        /// The issuer.
+        iss: String,
+    },
+    /// No audience.
+    #[error("the API audience is empty")]
+    EmptyAudience,
+    /// No step-up `acr`.
+    #[error("the step-up acr is empty")]
+    EmptyAcr,
+    /// No root claim or resource prefix.
+    #[error("the root source is empty")]
+    EmptyRootSource,
+    /// Clock skew above [`MAX_CLOCK_SKEW`].
+    #[error("the clock skew is above its ceiling")]
+    SkewTooLarge,
+    /// Step-up window above [`MAX_STEP_UP_WINDOW`].
+    #[error("the step-up window is above its ceiling")]
+    StepUpWindowTooLarge,
+}
+
+/// A checked configuration.
+pub struct HttpConfig {
+    pub(crate) api_audience: String,
+    pub(crate) issuers: Vec<(String, KeyCache)>,
+    pub(crate) root: RootSource,
+    pub(crate) step_up_acr: String,
+    pub(crate) step_up_window: Duration,
+    pub(crate) clock_skew: Duration,
+}
+
+impl HttpConfig {
+    /// Checks `settings`; refuses anything that would weaken validation.
+    pub fn new(settings: HttpSettings) -> Result<Self, ConfigError> {
+        if settings.issuers.is_empty() {
+            return Err(ConfigError::NoIssuers);
+        }
+        if settings.api_audience.is_empty() {
+            return Err(ConfigError::EmptyAudience);
+        }
+        if settings.step_up_acr.is_empty() {
+            return Err(ConfigError::EmptyAcr);
+        }
+        let root_empty = match &settings.root {
+            RootSource::Claim(name) | RootSource::Resource(name) => name.is_empty(),
+        };
+        if root_empty {
+            return Err(ConfigError::EmptyRootSource);
+        }
+        if settings.clock_skew > MAX_CLOCK_SKEW {
+            return Err(ConfigError::SkewTooLarge);
+        }
+        if settings.step_up_window > MAX_STEP_UP_WINDOW {
+            return Err(ConfigError::StepUpWindowTooLarge);
+        }
+        let mut issuers: Vec<(String, KeyCache)> = Vec::new();
+        for issuer in settings.issuers {
+            let https = issuer
+                .iss
+                .strip_prefix("https://")
+                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+            if !https {
+                return Err(ConfigError::IssuerNotHttps { iss: issuer.iss });
+            }
+            if issuers.iter().any(|(iss, _)| *iss == issuer.iss) {
+                return Err(ConfigError::DuplicateIssuer { iss: issuer.iss });
+            }
+            issuers.push((issuer.iss, KeyCache::new(issuer.keys)));
+        }
+        Ok(Self {
+            api_audience: settings.api_audience,
+            issuers,
+            root: settings.root,
+            step_up_acr: settings.step_up_acr,
+            step_up_window: settings.step_up_window,
+            clock_skew: settings.clock_skew,
+        })
+    }
+}
