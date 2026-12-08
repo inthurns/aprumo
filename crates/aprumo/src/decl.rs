@@ -334,6 +334,42 @@ pub const fn groups_exist(
     true
 }
 
+/// Whether every group in `groups` has an Operation or a permission, or is
+/// `role_admin` (a group that may hold only the giving of roles).
+pub const fn role_groups_exist(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    groups: &[&str],
+    role_admin: &str,
+) -> bool {
+    let mut i = 0;
+    while i < groups.len() {
+        let known =
+            group_exists(operations, groups[i]) || permission_group_exists(types, groups[i]);
+        if !known && !str_eq(groups[i], role_admin) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether some role includes `group`.
+pub const fn some_role_has(roles: &[RoleMeta], group: &str) -> bool {
+    let mut r = 0;
+    while r < roles.len() {
+        let mut g = 0;
+        while g < roles[r].groups.len() {
+            if str_eq(roles[r].groups[g], group) {
+                return true;
+            }
+            g += 1;
+        }
+        r += 1;
+    }
+    false
+}
+
 /// Whether some type gives a permission to `group`.
 const fn permission_group_exists(types: &[TypeMeta], group: &str) -> bool {
     let mut t = 0;
@@ -586,6 +622,8 @@ pub struct Declarations {
     pub links: &'static [LinkMeta],
     /// Listed Operations.
     pub operations: &'static [OperationMeta],
+    /// The group whose members may give and take roles.
+    pub role_admin: &'static str,
 }
 
 /// An Operation cites a Link that is not the one `catalog!` lists under that

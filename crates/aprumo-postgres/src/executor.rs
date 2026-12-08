@@ -31,7 +31,7 @@ use aprumo::decl::{
 use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
 use aprumo::money::{Currency, Money, MoneyError, Qty};
-use aprumo::principal::{Actor, Principal, PrincipalKind};
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::{
     ApplyContext, ApplyError, Delta, Effect, Input, InputError, InputValue, InputValues, Loaded,
     Mode, Operation, Origin, PathStep, Recorder, Runnable, Target, Value,
@@ -591,6 +591,14 @@ impl Executor {
         if written.len() + links.len() > MAX_WRITES {
             return Err(ExecError::TooManyWrites);
         }
+        // A Link with `cedar_attr` gives authority: `role(...)` never points
+        // at the human behind the actor; anything else pointing at another
+        // principal follows "do not escalate" (design §3.2).
+        for write in &links {
+            if !self.cedar_attr_allowed(&scope, caller.actor, write) {
+                return Err(ExecError::Denied);
+            }
+        }
         // The new Object is authorized before anything about it (its
         // invariants, its unique values) is told to the actor.
         if let Some(id) = created {
@@ -625,7 +633,9 @@ impl Executor {
             .zip(&targets)
             .filter(|(t, _)| t.has_read())
             .flat_map(|(_, objects)| objects.iter().map(|o| o.id))
-            .chain([this_loaded.id])
+            // A new Object is the actor's own input; an existing `self` is
+            // readable only through a `self => read` target.
+            .chain(created)
             .collect();
         for id in &written {
             let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
@@ -793,10 +803,10 @@ impl Executor {
         })
     }
 
-    /// Gives `role` to `principal`: a structural, sensitive step. The giver
-    /// must hold every group of the role ("do not escalate") and have
-    /// stepped up recently.
-    pub async fn assign_role(
+    /// `role.give`: gives `role` to `principal`. A structural, sensitive
+    /// step: the giver is a person in the catalog's `role_admin` group, holds
+    /// every group of the role ("do not escalate") and stepped up recently.
+    pub async fn give_role(
         &self,
         client: &mut Client,
         root: RootId,
@@ -808,10 +818,10 @@ impl Executor {
             .await
     }
 
-    /// Takes `role` from `principal`, under the same rules as
-    /// [`Executor::assign_role`]. Executions that already read the roles
+    /// `role.take`: takes `role` from `principal`, under the same rules as
+    /// [`Executor::give_role`]. Executions that already read the roles
     /// finish; the next ones see the change.
-    pub async fn revoke_role(
+    pub async fn take_role(
         &self,
         client: &mut Client,
         root: RootId,
@@ -846,6 +856,13 @@ impl Executor {
         roles::lock_memberships(&tx, root, true).await?;
         let policies = self.policies(&tx, root).await?;
         let giver_roles = roles::load(&tx, root, caller.actor.principal).await?;
+        let role_admin = self.declarations.role_admin;
+        let is_admin = giver_roles
+            .iter()
+            .any(|r| self.catalog.groups_of_role(r).contains(&role_admin));
+        if !is_admin {
+            return Err(ExecError::Denied);
+        }
         if self
             .authorizer
             .may_give(&giver_roles, &Gift::Role(role), &policies)
@@ -856,11 +873,7 @@ impl Executor {
         if !recent(caller.step_up_at) {
             return Err(ExecError::StepUpRequired);
         }
-        let kind = if give {
-            "aprumo.role.assign"
-        } else {
-            "aprumo.role.revoke"
-        };
+        let kind = if give { "role.give" } else { "role.take" };
         let fields = BTreeMap::from([("role".to_string(), role.as_bytes().to_vec())]);
         let operation = chain::append(
             &tx,
@@ -998,6 +1011,38 @@ impl Executor {
             }
         }
         Ok(true)
+    }
+
+    /// Whether creating or removing `write` respects its `cedar_attr`:
+    /// `owner(...)` may point at oneself, `role(...)` never; pointing at
+    /// someone else needs the groups the attribute unlocks (`may_give`).
+    /// Removing one's own is always allowed.
+    fn cedar_attr_allowed(&self, scope: &Scope<'_, '_>, actor: Actor, write: &LinkWrite) -> bool {
+        let Some(decl) = self
+            .catalog
+            .links
+            .iter()
+            .find(|l| l.name == write.link.name)
+        else {
+            return false;
+        };
+        let (Some(cedar_attr), LinkEnd::Principal(kind)) = (decl.cedar_attr, decl.to) else {
+            return true;
+        };
+        let target = Principal { kind, id: write.to };
+        let is_self = target == human_behind(actor) || target == actor.principal;
+        match (write.create, cedar_attr, is_self) {
+            (true, CedarAttr::Role(_), true) => false,
+            (_, CedarAttr::Owner(_), true) | (false, _, true) => true,
+            _ => self
+                .authorizer
+                .may_give(
+                    &scope.caller.roles,
+                    &Gift::CedarAttr(cedar_attr.name()),
+                    &scope.policies,
+                )
+                .is_ok(),
+        }
     }
 
     /// The Object a Link points to is of the Link's declared `to`: an
@@ -1540,6 +1585,17 @@ fn recent(step_up_at: Option<SystemTime>) -> bool {
     step_up_at
         .and_then(|at| SystemTime::now().duration_since(at).ok())
         .is_some_and(|age| age <= STEP_UP_WINDOW)
+}
+
+/// The human behind an actor: the person it acts for, or itself.
+fn human_behind(actor: Actor) -> Principal {
+    match actor.on_behalf_of {
+        Some(Delegator::Person(id)) => Principal {
+            kind: PrincipalKind::Person,
+            id,
+        },
+        _ => actor.principal,
+    }
 }
 
 /// The refusal of the Operation itself: on a new Object, `Denied`; on an

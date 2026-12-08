@@ -11,6 +11,7 @@ catalog! {
     links: [],
     operations: [order.view],
     roles: [],
+    role_admin: g,
 }
 
 fn main() {}

@@ -17,7 +17,7 @@ define_type! {
 define_link! { Mention: Comment -> Person, ref }
 define_operation! { place on Order, group: sales,
     input: { products: [Id] max 50, qty: Qty+ },
-    uses: { ps: input.products[] in root.Product max 50 => product.reserve + link(OrderItem) },
+    uses: { ps: input.products[] in root.Product max 50 => reference + product.reserve + link(OrderItem) },
     apply: |_order, input, ps| {
         for p in ps.iter() {
             if p.available_reserve(&input.qty) {

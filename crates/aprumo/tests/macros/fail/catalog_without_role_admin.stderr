@@ -1,0 +1,12 @@
+error: catalog! needs `role_admin: <group>`: the group whose members may give and take roles
+  --> tests/macros/fail/catalog_without_role_admin.rs:7:1
+   |
+ 7 | / catalog! {
+ 8 | |     types: [Account],
+ 9 | |     links: [],
+10 | |     operations: [account.freeze],
+11 | |     roles: [teller],
+12 | | }
+   | |_^
+   |
+   = note: this error originates in the macro `catalog` (in Nightly builds, run with -Z macro-backtrace for more info)

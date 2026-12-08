@@ -6,5 +6,6 @@ error[E0080]: evaluation panicked: Operation `account.share` gives a grant of a 
 12 | |     links: [CanClose],
 13 | |     operations: [account.close, account.share],
 14 | |     roles: [],
-15 | | }
+15 | |     role_admin: closing,
+16 | | }
    | |_^ evaluation of `_` failed here

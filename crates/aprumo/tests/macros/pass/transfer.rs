@@ -29,6 +29,7 @@ catalog! {
     links: [Debit, Credit],
     operations: [transfer.make],
     roles: [teller],
+    role_admin: payments,
 }
 
 fn main() {

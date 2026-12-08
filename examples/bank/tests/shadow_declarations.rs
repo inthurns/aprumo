@@ -13,7 +13,7 @@ use aprumo_postgres::executor::{Executor, StartError};
 
 /// A small app with a shadow `Holder` inside a `const _` block.
 mod shadowed {
-    use aprumo::{catalog, define_link, define_operation, define_type};
+    use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
     define_type! { Account {
         attrs: { balance: Money(BRL) },
@@ -31,11 +31,14 @@ mod shadowed {
         }
     };
 
+    define_role! { writer: [notes] }
+
     catalog! {
         types: [Account, Note],
         links: [Holder],
         operations: [note.poke],
-        roles: [],
+        roles: [writer],
+        role_admin: notes,
     }
 }
 

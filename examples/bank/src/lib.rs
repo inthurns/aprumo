@@ -24,7 +24,7 @@ define_type! { Transfer {
     attrs: { amount: Money(BRL) },
     interaction: { src: Debit -> Account, dst: Credit -> Account },
     permissions: { read: payments, reference: payments, create: payments },
-    ops: [make],
+    ops: [make, appoint, approve],
 }}
 
 define_link! { Debit: Transfer -> Account, ref }
@@ -45,7 +45,7 @@ define_operation! { deposit on Account, group: accounts,
 }
 
 define_operation! { freeze on Account, group: accounts, callers: [Person, System],
-    apply: |account, _input| account.set("frozen", true),
+    apply: |account, _input| account.set_frozen(true),
 }
 
 define_operation! { close on Account, group: closing, sensitive: true }
@@ -56,7 +56,7 @@ define_operation! { make on Transfer, group: payments, creates: true,
     input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
     uses: {
         src: input.src => read + account.debit + link(Debit),
-        dst: root.Account[number == input.dst] => account.credit + link(Credit),
+        dst: root.Account[number == input.dst] => reference + account.credit + link(Credit),
     },
     apply: |_transfer, input, src, dst| {
         src.debit(input.amount);
@@ -66,13 +66,33 @@ define_operation! { make on Transfer, group: payments, creates: true,
     },
 }
 
+// An approver is named on the transfer (`cedar_attr: role("approvers")`):
+// root policies can require one to approve; naming oneself is refused.
+define_operation! { appoint on Transfer, group: payments,
+    input: { approver: Id },
+    uses: { who: input.approver => reference + link(Approver) },
+    apply: |_transfer, _input, who| who.link_approver(),
+}
+
+define_operation! { approve on Transfer, group: approving }
+
 define_role! { teller: [accounts, payments] }
-define_role! { manager: [accounts, closing, payments] }
+define_role! { manager: [accounts, approving, closing, payments, staff] }
 define_role! { cashier: [payments] }
+define_role! { supervisor: [accounts, payments, staff] }
 
 catalog! {
     types: [Account, Transfer],
     links: [Debit, Credit, Holder, Approver],
-    operations: [account.open, account.deposit, account.freeze, account.close, transfer.make],
-    roles: [teller, manager, cashier],
+    operations: [
+        account.open,
+        account.deposit,
+        account.freeze,
+        account.close,
+        transfer.make,
+        transfer.appoint,
+        transfer.approve,
+    ],
+    roles: [teller, manager, cashier, supervisor],
+    role_admin: staff,
 }

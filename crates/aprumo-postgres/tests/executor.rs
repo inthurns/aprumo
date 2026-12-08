@@ -35,15 +35,15 @@ mod app {
         input: { code: Text max 20, stock: Qty },
     }
     define_operation! { close on Item, group: stock,
-        apply: |item, _input| item.set("closed", true),
+        apply: |item, _input| item.set_closed(true),
     }
     // A check that tries to write: refused.
     define_operation! { peek on Item, group: stock,
-        check: |item, _input| { item.set("closed", true); true },
+        check: |item, _input| { item.set_closed(true); true },
     }
     define_operation! { fill on Batch, group: stock, creates: true,
         input: { note: Text max 100, items: [Id] max 600, qty: Qty+ },
-        uses: { items: input.items[] in root.Item max 600 => item.restock + link(Contains) },
+        uses: { items: input.items[] in root.Item max 600 => reference + item.restock + link(Contains) },
         apply: |_batch, input, items| {
             for item in items.iter() {
                 item.restock(input.qty);
@@ -66,6 +66,7 @@ mod app {
         links: [Contains],
         operations: [item.add, item.close, item.peek, batch.fill, batch.seal],
         roles: [keeper],
+        role_admin: stock,
     }
 }
 

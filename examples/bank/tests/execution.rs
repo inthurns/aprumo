@@ -16,7 +16,7 @@ use aprumo_postgres::chain;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, STEP_UP_WINDOW};
 use bank::{
     AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountOpen,
-    AccountOpenInput, TransferMake, TransferMakeInput,
+    AccountOpenInput, TransferAppoint, TransferAppointInput, TransferMake, TransferMakeInput,
 };
 use common::{ROOT_A, Role, TestDb, TestResult, run};
 use proptest::prelude::*;
@@ -26,11 +26,15 @@ use tokio_postgres::Client;
 const MANAGER: Principal = person(0x100);
 const TELLER: Principal = person(0x101);
 const CASHIER: Principal = person(0x102);
+const SUPERVISOR: Principal = person(0x103);
 
 /// Only the holder opens an account: `account.create` is evaluated on the
-/// new Account, with the `holder` its `open` links.
+/// new Account, with the `holder` its `open` links. Only a transfer's
+/// approvers approve it.
 const POLICIES: &str = r#"forbid(principal, action == Aprumo::Action::"account.create", resource)
-  unless { resource has holder && resource.holder == principal };"#;
+  unless { resource has holder && resource.holder == principal };
+forbid(principal, action == Aprumo::Action::"transfer.approve", resource)
+  unless { resource has approvers && principal in resource.approvers };"#;
 
 const fn person(id: u128) -> Principal {
     Principal {
@@ -69,10 +73,19 @@ async fn bank_root(db: &TestDb, root: RootId) -> Result<(Executor, Client), Box<
         .create_root(&mut client, root, POLICIES, MANAGER, "manager")
         .await?;
     executor
-        .assign_role(&mut client, root, stepped_up(MANAGER), "teller", TELLER)
+        .give_role(&mut client, root, stepped_up(MANAGER), "teller", TELLER)
         .await?;
     executor
-        .assign_role(&mut client, root, stepped_up(MANAGER), "cashier", CASHIER)
+        .give_role(&mut client, root, stepped_up(MANAGER), "cashier", CASHIER)
+        .await?;
+    executor
+        .give_role(
+            &mut client,
+            root,
+            stepped_up(MANAGER),
+            "supervisor",
+            SUPERVISOR,
+        )
         .await?;
     Ok((executor, client))
 }
@@ -339,7 +352,7 @@ fn only_people_give_roles_and_only_once() -> TestResult {
                 step_up_at: Some(SystemTime::now()),
             };
             let refused = executor
-                .assign_role(&mut client, ROOT_A, other, "cashier", TELLER)
+                .give_role(&mut client, ROOT_A, other, "cashier", TELLER)
                 .await;
             assert!(
                 matches!(refused, Err(ExecError::Denied)),
@@ -349,7 +362,7 @@ fn only_people_give_roles_and_only_once() -> TestResult {
         // The teller already is a teller: nothing is written twice.
         let before = events(&mut client, ROOT_A).await?;
         let again = executor
-            .assign_role(&mut client, ROOT_A, stepped_up(MANAGER), "teller", TELLER)
+            .give_role(&mut client, ROOT_A, stepped_up(MANAGER), "teller", TELLER)
             .await;
         assert!(matches!(again, Err(ExecError::Conflict)), "{again:?}");
         assert_eq!(events(&mut client, ROOT_A).await?, before);
@@ -386,6 +399,111 @@ fn an_object_event_holds_only_what_changed() -> TestResult {
             .map(|r| r.try_get(0))
             .collect::<Result<_, _>>()?;
         assert_eq!(fields, ["balance", "id"]);
+        db.drop().await
+    })
+}
+
+/// A transfer made by the teller, for approvals.
+async fn a_transfer(executor: &Executor, client: &mut Client) -> Result<u128, Box<dyn Error>> {
+    let src = account(executor, client, ROOT_A, "001", 100).await?;
+    account(executor, client, ROOT_A, "002", 0).await?;
+    let made = executor
+        .execute::<TransferMake>(
+            client,
+            ROOT_A,
+            caller(TELLER),
+            None,
+            &transfer(src, "002", 10)?,
+        )
+        .await?;
+    Ok(made.created.ok_or("no transfer")?)
+}
+
+#[test]
+fn nobody_names_themself_approver() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        let before = events(&mut client, ROOT_A).await?;
+        // `cedar_attr: role(...)` never points at whoever acts, even one
+        // holding every group it unlocks.
+        for who in [MANAGER, TELLER] {
+            let input = TransferAppointInput {
+                approver: Id(who.id),
+            };
+            let refused = executor
+                .execute::<TransferAppoint>(
+                    &mut client,
+                    ROOT_A,
+                    caller(who),
+                    Some(transfer),
+                    &input,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(ExecError::Denied)),
+                "{who:?}: {refused:?}"
+            );
+        }
+        assert_eq!(events(&mut client, ROOT_A).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn naming_an_approver_needs_the_groups_it_unlocks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        // `approvers` unlocks `transfer.approve` (group `approving`): the
+        // teller lacks it and cannot name the manager; the manager can name
+        // the teller.
+        let refused = executor
+            .execute::<TransferAppoint>(
+                &mut client,
+                ROOT_A,
+                caller(TELLER),
+                Some(transfer),
+                &TransferAppointInput {
+                    approver: Id(MANAGER.id),
+                },
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .execute::<TransferAppoint>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(transfer),
+                &TransferAppointInput {
+                    approver: Id(TELLER.id),
+                },
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn only_the_role_admin_group_gives_and_takes_roles() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        // The cashier would not escalate by giving `cashier`, but is not in
+        // `staff`, the bank's `role_admin`.
+        let gave = executor
+            .give_role(&mut client, ROOT_A, stepped_up(CASHIER), "cashier", TELLER)
+            .await;
+        assert!(matches!(gave, Err(ExecError::Denied)), "{gave:?}");
+        let took = executor
+            .take_role(&mut client, ROOT_A, stepped_up(TELLER), "teller", TELLER)
+            .await;
+        assert!(matches!(took, Err(ExecError::Denied)), "{took:?}");
+        let events = events(&mut client, ROOT_A).await?;
+        assert!(events.iter().any(|(_, kind, _)| kind == "role.give"));
         db.drop().await
     })
 }
@@ -477,7 +595,7 @@ fn sensitive_operations_need_a_recent_step_up() -> TestResult {
 
         // Giving and taking roles is sensitive too.
         let refused = executor
-            .assign_role(&mut client, ROOT_A, caller(MANAGER), "teller", CASHIER)
+            .give_role(&mut client, ROOT_A, caller(MANAGER), "teller", CASHIER)
             .await;
         assert!(
             matches!(refused, Err(ExecError::StepUpRequired)),
@@ -492,11 +610,27 @@ fn roles_cannot_be_given_beyond_ones_own() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
-        // The teller lacks `closing`, which the manager role has.
+        // The supervisor manages roles but lacks `closing` and `approving`,
+        // which the manager role has.
         let refused = executor
-            .assign_role(&mut client, ROOT_A, stepped_up(TELLER), "manager", CASHIER)
+            .give_role(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                "manager",
+                CASHIER,
+            )
             .await;
         assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .give_role(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                "teller",
+                CASHIER,
+            )
+            .await?;
         db.drop().await
     })
 }
@@ -552,7 +686,7 @@ fn a_revoked_role_lets_the_running_operation_finish_and_denies_the_next() -> Tes
             waiting(&watcher, 1).await?;
             // The revocation waits for the running transfer's shared lock;
             // then the row is released and both finish.
-            let revoking = executor.revoke_role(
+            let revoking = executor.take_role(
                 &mut manager_client,
                 ROOT_A,
                 stepped_up(MANAGER),

@@ -21,6 +21,7 @@ catalog! {
     links: [DecoyShare],
     operations: [account.close, account.share],
     roles: [],
+    role_admin: admin,
 }
 
 fn main() {}

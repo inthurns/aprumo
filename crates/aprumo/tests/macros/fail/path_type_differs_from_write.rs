@@ -6,7 +6,7 @@ define_type! { Order { permissions: { read: g, reference: g },  attrs: { note: T
 define_link! { Pays: Order -> Account, ref }
 define_operation! { place on Order, group: g,
     input: { vs: [Id] max 5 },
-    uses: { vs: input.vs[] in root.Vault max 5 => link(Pays) + account.credit },
+    uses: { vs: input.vs[] in root.Vault max 5 => reference + link(Pays) + account.credit },
 }
 
 fn main() {}

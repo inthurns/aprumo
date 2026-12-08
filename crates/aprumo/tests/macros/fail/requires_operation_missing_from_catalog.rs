@@ -9,6 +9,7 @@ catalog! {
     links: [Holder],
     operations: [account.open],
     roles: [],
+    role_admin: accounts,
 }
 
 fn main() {}

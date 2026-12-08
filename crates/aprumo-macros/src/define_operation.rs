@@ -244,6 +244,21 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 };
             });
         }
+        // Creating or removing a Link references its target.
+        let references = target
+            .modes
+            .iter()
+            .any(|m| matches!(m, Mode::Read | Mode::Reference));
+        if let Some(link) = created_or_removed(&target.modes)
+            && !references
+        {
+            return Err(syn::Error::new(
+                link.span(),
+                format!(
+                    "operation `{full}`, target `{target_name}`: `link({link})`/`unlink({link})` references the target; add `reference` (or `read`)"
+                ),
+            ));
+        }
         // Following an existing Link counts only along this type's own Link.
         let own_link = match (&target.path.origin, target.path.steps.as_slice()) {
             (Origin::SelfObject, [Step::Links(link)] | [Step::Links(link), Step::To]) => Some(link),
@@ -718,9 +733,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         pub struct #marker;
 
         #[doc = concat!("`self` of `", #full, "`.")]
+        ///
+        /// Its typed setters (`set_<attr>`) come from the type. Reading its
+        /// attributes needs a target `self => read` in `uses`.
         pub struct #self_handle<'a> {
             object: &'a ::aprumo::run::Loaded,
-            recorder: &'a ::aprumo::run::Recorder,
+            set: <#on as ::aprumo::run::Settable>::Set<'a>,
         }
 
         impl<'a> #self_handle<'a> {
@@ -728,13 +746,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             pub fn id(&self) -> ::aprumo::run::Id {
                 ::aprumo::run::Id(self.object.id)
             }
-            /// The attributes of `self`.
-            pub fn view(&self) -> <#on as ::aprumo::run::Viewable>::View<'a> {
-                <#on as ::aprumo::run::Viewable>::view(self.object)
-            }
-            /// Sets an attribute of `self` (checked against the type).
-            pub fn set(&self, attr: &'static str, value: impl Into<::aprumo::run::Value>) {
-                ::aprumo::run::set(&#on_meta, self.recorder, attr, value.into());
+        }
+
+        impl<'a> ::core::ops::Deref for #self_handle<'a> {
+            type Target = <#on as ::aprumo::run::Settable>::Set<'a>;
+            fn deref(&self) -> &Self::Target {
+                &self.set
             }
         }
 
@@ -767,7 +784,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         return None;
                     }
                 };
-                let __aprumo_self = #self_handle { object: __aprumo_cx.this, recorder: __aprumo_cx.recorder };
+                let __aprumo_self = #self_handle {
+                    object: __aprumo_cx.this,
+                    set: <#on as ::aprumo::run::Settable>::setter(__aprumo_cx.recorder),
+                };
                 #(#handle_bindings)*
                 Some((__aprumo_self, __aprumo_input, #(#target_idents),*))
             }
@@ -1175,5 +1195,13 @@ fn parse_mode(tokens: TokenStream, target: &Ident) -> syn::Result<Mode> {
             return Err(input.error(format!("unexpected tokens in mode `{text}`")));
         }
         Ok(mode)
+    })
+}
+
+/// The first Link a target's modes create or remove.
+fn created_or_removed(modes: &[Mode]) -> Option<&Ident> {
+    modes.iter().find_map(|m| match m {
+        Mode::Link(link) | Mode::Unlink(link) => Some(link),
+        _ => None,
     })
 }

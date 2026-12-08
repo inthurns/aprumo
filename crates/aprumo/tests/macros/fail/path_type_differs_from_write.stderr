@@ -3,6 +3,6 @@ error[E0080]: evaluation panicked: operation `order.place`, target `vs`: the pat
    |
  7 | / define_operation! { place on Order, group: g,
  8 | |     input: { vs: [Id] max 5 },
- 9 | |     uses: { vs: input.vs[] in root.Vault max 5 => link(Pays) + account.credit },
+ 9 | |     uses: { vs: input.vs[] in root.Vault max 5 => reference + link(Pays) + account.credit },
 10 | | }
    | |_^ evaluation of `_` failed here

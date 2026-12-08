@@ -1,0 +1,5 @@
+error[E0599]: no method named `set_closed` found for reference `&AccountFreezeSelf<'_>` in the current scope
+ --> tests/macros/fail/set_unknown_attribute.rs:7:38
+  |
+7 |     apply: |account, _input| account.set_closed(true),
+  |                                      ^^^^^^^^^^ method not found in `&AccountFreezeSelf<'_>`

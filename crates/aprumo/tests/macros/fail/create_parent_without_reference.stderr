@@ -6,5 +6,6 @@ error[E0080]: evaluation panicked: catalog!: `Comment` can be created under its 
 19 | |     links: [],
 20 | |     operations: [comment.post],
 21 | |     roles: [writer],
-22 | | }
+22 | |     role_admin: commenting,
+23 | | }
    | |_^ evaluation of `_` failed here

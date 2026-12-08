@@ -389,7 +389,51 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     });
 
+    // Typed setters for `self` (an Operation on this type writes its own
+    // attributes only through them).
+    let setter = format_ident!("{}Set", name);
+    let setters = attrs.iter().map(|a| {
+        let method = format_ident!("set_{}", a.name);
+        let attr = a.name.to_string();
+        let (ty, value) = match a.ty {
+            AttrType::Text => (
+                quote!(impl ::core::convert::Into<::std::string::String>),
+                quote!(::aprumo::run::Value::Text(value.into())),
+            ),
+            AttrType::Bool => (quote!(bool), quote!(::aprumo::run::Value::Bool(value))),
+            AttrType::Int => (quote!(i64), quote!(::aprumo::run::Value::Int(value))),
+            AttrType::Money(_) => (
+                quote!(::aprumo::money::Money),
+                quote!(::aprumo::run::Value::Money(value)),
+            ),
+            AttrType::Qty => (
+                quote!(::aprumo::money::Qty),
+                quote!(::aprumo::run::Value::Qty(value)),
+            ),
+        };
+        quote! {
+            #[doc = concat!("Sets `", #attr, "` of `self`.")]
+            pub fn #method(&self, value: #ty) {
+                ::aprumo::run::set(&<#name as ::aprumo::decl::Type>::META, self.0, #attr, #value);
+            }
+        }
+    });
+
     Ok(quote! {
+        #[doc = concat!("Setters of a `", #type_name, "` (on `self` in `apply`).")]
+        pub struct #setter<'a>(&'a ::aprumo::run::Recorder);
+
+        impl<'a> #setter<'a> {
+            #(#setters)*
+        }
+
+        impl ::aprumo::run::Settable for #name {
+            type Set<'a> = #setter<'a>;
+            fn setter(recorder: &::aprumo::run::Recorder) -> Self::Set<'_> {
+                #setter(recorder)
+            }
+        }
+
         #[doc = concat!("Object type `", #type_name, "`, declared with `define_type!`.")]
         pub struct #name;
 

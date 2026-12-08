@@ -6,5 +6,6 @@ error[E0080]: evaluation panicked: catalog!: list `DecoyShare` by its declared n
 21 | |     links: [DecoyShare],
 22 | |     operations: [account.close, account.share],
 23 | |     roles: [],
-24 | | }
+24 | |     role_admin: admin,
+25 | | }
    | |_^ evaluation of `_` failed here

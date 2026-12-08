@@ -19,6 +19,7 @@ catalog! {
     links: [],
     operations: [comment.post],
     roles: [writer],
+    role_admin: commenting,
 }
 
 fn main() {}

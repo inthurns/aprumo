@@ -6,5 +6,6 @@ error[E0080]: evaluation panicked: catalog!: Operation `order.view` cites a type
 11 | |     links: [],
 12 | |     operations: [order.view],
 13 | |     roles: [],
-14 | | }
+14 | |     role_admin: g,
+15 | | }
    | |_^ evaluation of `_` failed here

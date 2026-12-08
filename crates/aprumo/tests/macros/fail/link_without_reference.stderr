@@ -1,0 +1,5 @@
+error: operation `expense.assign`, target `who`: `link(Approver)`/`unlink(Approver)` references the target; add `reference` (or `read`)
+ --> tests/macros/fail/link_without_reference.rs:9:36
+  |
+9 |     uses: { who: input.who => link(Approver) },
+  |                                    ^^^^^^^^

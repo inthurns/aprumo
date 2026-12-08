@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: no role includes `role_admin: staff`: nobody could give or take roles
+  --> tests/macros/fail/role_admin_in_no_role.rs:7:1
+   |
+ 7 | / catalog! {
+ 8 | |     types: [Account],
+ 9 | |     links: [],
+10 | |     operations: [account.freeze],
+11 | |     roles: [teller],
+12 | |     role_admin: staff,
+13 | | }
+   | |_^ evaluation of `_` failed here

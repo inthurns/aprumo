@@ -6,7 +6,8 @@ error: catalog! lists `Account` twice
  7 | |     links: [],
  8 | |     operations: [account.open],
  9 | |     roles: [],
-10 | | }
+10 | |     role_admin: accounts,
+11 | | }
    | |_^
    |
    = note: this error originates in the macro `catalog` (in Nightly builds, run with -Z macro-backtrace for more info)

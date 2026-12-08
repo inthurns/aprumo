@@ -12,6 +12,7 @@ catalog! {
     links: [CanClose],
     operations: [account.close, account.share],
     roles: [],
+    role_admin: closing,
 }
 
 fn main() {}

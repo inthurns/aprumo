@@ -189,6 +189,7 @@ Decisões de 2026-12-08 (registradas também no desenho v18):
   - um Link por (raiz, tipo, from, to) (migração 0005, que recusa rodar se houver repetidos); criar Link existente ou remover inexistente é conflito;
   - listas mantêm a ordem do input; id repetido é erro de input;
   - Operation que cria não pode ser escrita através de outra.
+- Antes do merge (2026-12-08): `cedar_attr` conferido ao criar/remover Link (`role(...)` nunca para o próprio ator, `owner(...)` pode; para outro, `may_give`); setters tipados no `self` (`set_<attr>`); a regra da Operation não implica `read` em `self`; `role.give`/`role.take` só para o grupo `role_admin` do `catalog!`; `link(L)`/`unlink(L)` exigem `reference` (ou `read`) no alvo.
 - Kind do Event de cada Object escrito: `<Tipo>.created` na criação; `<Tipo>.<action ou Operation>` quando o Object passou por uma só; `<Tipo>.updated` nos demais casos (inclui `set` no `self`). O Event de cada Object leva só os atributos que mudaram (todos, na criação) e o `id`.
 
 **Entrega**
@@ -235,7 +236,7 @@ Próximo marco depois do M4b (decisão de 2026-12-08). Até ele, **permissões v
 - Mudar as policies de uma raiz depois de criada (Operation estrutural, `sensitive`, "não escalar") não entra no M4b.
 - Os Links de `cedar_attr` do alvo são lidos sem trava de Link (as travas são por Object): um Link criado/removido por execução concorrente pode não ser visto. Rever junto com o M4c.
 - O pai entra na entidade Cedar do Object no M4c (o `T.create` já é avaliado depois de resolver o pai).
-- Do M3: `cedar_attr` "role nunca para si"/"owner pode apontar para si", "não escalar" na escrita de `access`, Contact "só entrega e só lê".
+- Do M3: "não escalar" na escrita de `access`, Contact "só entrega e só lê".
 - Criar raiz deve virar Operation do sistema (hoje o papel do app insere em `roots`).
 
 ---
