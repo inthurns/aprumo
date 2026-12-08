@@ -10,7 +10,8 @@ use aprumo::money::{Qty, QtyDelta};
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::run::{Delta, Effect, Id, Value};
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, MAX_READS, MAX_WRITES};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, MAX_READS, MAX_WRITES, Once};
+use aprumo_postgres::roles::Identity;
 use common::{ROOT_A, Role, TestDb, TestResult, run};
 use tokio_postgres::Client;
 
@@ -74,6 +75,8 @@ mod app {
     }
 }
 
+/// The identity provider in tests.
+const ISSUER: &str = "https://idp.example";
 const KEEPER: Principal = Principal {
     kind: PrincipalKind::Person,
     id: 0x200,
@@ -93,7 +96,17 @@ async fn stock_root(db: &TestDb) -> Result<(Executor, Client), Box<dyn Error>> {
     let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
     let mut client = db.connect_as(Role::App).await?;
     executor
-        .create_root(&mut client, ROOT_A, "", KEEPER, "keeper")
+        .create_root(
+            &mut client,
+            ROOT_A,
+            "",
+            KEEPER,
+            "keeper",
+            Identity {
+                iss: ISSUER,
+                sub: "keeper",
+            },
+        )
         .await?;
     Ok((executor, client))
 }
@@ -300,7 +313,7 @@ fn an_id_of_another_type_is_the_generic_conflict() -> TestResult {
                 &app::ItemCloseInput {},
             )
             .await;
-        assert!(matches!(as_self, Err(ExecError::Conflict)), "{as_self:?}");
+        assert!(matches!(as_self, Err(ExecError::NotFound)), "{as_self:?}");
         db.drop().await
     })
 }
@@ -543,6 +556,262 @@ fn an_invariant_of_an_unread_self_is_the_generic_conflict() -> TestResult {
             )
             .await;
         assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+fn once(key: &str, body: u8) -> Once<'_> {
+    Once {
+        key,
+        body_hash: [body; 32],
+    }
+}
+
+#[test]
+fn a_call_with_a_known_key_answers_the_same_without_running_again() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let input = app::ItemAddInput {
+            code: "A".into(),
+            stock: Qty(1),
+        };
+        let first = executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &input,
+                once("k-1", 1),
+            )
+            .await?;
+        let after_first = footprint(&mut client).await?;
+        // A retry (the answer was lost after the commit): same answer, no
+        // second Item, no new Event.
+        let again = executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &input,
+                once("k-1", 1),
+            )
+            .await?;
+        assert_eq!(again, first);
+        assert_eq!(footprint(&mut client).await?, after_first);
+        // The same key with another body is refused.
+        let other_body = executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &input,
+                once("k-1", 2),
+            )
+            .await;
+        assert!(
+            matches!(other_body, Err(ExecError::IdempotencyMismatch)),
+            "{other_body:?}"
+        );
+        // Keys out of format are refused.
+        let long = "k".repeat(256);
+        for key in ["", long.as_str(), "tab\tkey", "é"] {
+            let bad = executor
+                .execute_once::<app::ItemAdd>(
+                    &mut client,
+                    ROOT_A,
+                    keeper(),
+                    None,
+                    &input,
+                    once(key, 1),
+                )
+                .await;
+            assert!(
+                matches!(bad, Err(ExecError::BadIdempotencyKey)),
+                "{key:?}: {bad:?}"
+            );
+        }
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_failed_call_is_not_remembered() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let bad = app::ItemAddInput {
+            code: "A".into(),
+            stock: Qty(-1),
+        };
+        let refused = executor
+            .execute_once::<app::ItemAdd>(&mut client, ROOT_A, keeper(), None, &bad, once("k-2", 1))
+            .await;
+        assert!(
+            matches!(refused, Err(ExecError::InvariantViolated { .. })),
+            "{refused:?}"
+        );
+        // The same key runs again (nothing was kept), now with a valid body.
+        let good = app::ItemAddInput {
+            code: "A".into(),
+            stock: Qty(0),
+        };
+        executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &good,
+                once("k-2", 3),
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn concurrent_calls_with_one_key_run_once() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let mut other = db.connect_as(Role::App).await?;
+        let input = app::ItemAddInput {
+            code: "A".into(),
+            stock: Qty(1),
+        };
+        let (a, b) = tokio::join!(
+            executor.execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &input,
+                once("k-3", 1)
+            ),
+            executor.execute_once::<app::ItemAdd>(
+                &mut other,
+                ROOT_A,
+                keeper(),
+                None,
+                &input,
+                once("k-3", 1)
+            ),
+        );
+        let (a, b) = (a?, b?);
+        assert_eq!(a, b);
+        let items = count(&mut client, ROOT_A, "objects").await?;
+        // The roles and the keeper's principal, plus one Item.
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let added: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.objects WHERE type = 'Item'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        assert_eq!(added, 1, "{items} objects");
+        db.drop().await
+    })
+}
+
+#[test]
+fn keys_of_another_actor_do_not_collide() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let other = Principal {
+            kind: PrincipalKind::Person,
+            id: 0x201,
+        };
+        executor
+            .give_role(
+                &mut client,
+                ROOT_A,
+                Caller {
+                    step_up_at: Some(std::time::SystemTime::now()),
+                    ..keeper()
+                },
+                "keeper",
+                other,
+            )
+            .await?;
+        let input = |code: &str| app::ItemAddInput {
+            code: code.into(),
+            stock: Qty(0),
+        };
+        let mine = executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &input("A"),
+                once("k-4", 1),
+            )
+            .await?;
+        let theirs = executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                Caller {
+                    actor: Actor {
+                        principal: other,
+                        on_behalf_of: None,
+                    },
+                    step_up_at: None,
+                },
+                None,
+                &input("B"),
+                once("k-4", 1),
+            )
+            .await?;
+        assert_ne!(mine.created, theirs.created);
+        db.drop().await
+    })
+}
+
+#[test]
+fn only_the_shredder_sweeps_expired_keys() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let input = app::ItemAddInput {
+            code: "A".into(),
+            stock: Qty(0),
+        };
+        executor
+            .execute_once::<app::ItemAdd>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &input,
+                once("new", 1),
+            )
+            .await?;
+        // A key from more than a window ago.
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.idempotency (root, actor_kind, actor, operation, key, body_hash, at)
+             VALUES ($1::text::uuid, 'person', $2::text::uuid, 'item.add', 'old', $3,
+                     now() - interval '25 hours')",
+            &[&common::uuid(ROOT_A.raw()), &common::uuid(KEEPER.id), &vec![1u8; 32]],
+        )
+        .await?;
+        tx.commit().await?;
+        // The app cannot delete keys.
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let refused = tx.execute("DELETE FROM aprumo.idempotency", &[]).await;
+        assert!(refused.is_err(), "the app deleted idempotency keys");
+        drop(tx);
+        let mut shredder = db.connect_as(Role::Shredder).await?;
+        let swept = aprumo_postgres::executor::sweep_idempotency(&mut shredder, ROOT_A).await?;
+        assert_eq!(swept, 1);
         db.drop().await
     })
 }

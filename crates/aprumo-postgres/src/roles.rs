@@ -9,6 +9,7 @@
 //! taking a role takes it exclusive (see `executor`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aprumo::catalog::RoleDecl;
 use aprumo::decl::name_key;
@@ -18,6 +19,28 @@ use aprumo::principal::{Actor, Principal, PrincipalKind};
 use tokio_postgres::{Client, Transaction};
 
 use crate::{Error, begin_root, chain, new_id, uuid_text};
+
+/// An identity of a provider: issuer and subject, as in a verified token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity<'a> {
+    /// Issuer (`iss`).
+    pub iss: &'a str,
+    /// Subject (`sub`).
+    pub sub: &'a str,
+}
+
+/// The delegation Link: `Principal(person) -> Principal(agent)`, with the
+/// groups and the end of validity in its attributes.
+pub const DELEGATION: &str = "aprumo.Delegation";
+
+/// What a person delegated to an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegation {
+    /// The groups the agent may use (and the person must still hold).
+    pub groups: BTreeSet<String>,
+    /// Valid until then.
+    pub until: SystemTime,
+}
 
 /// Type of the role Objects.
 pub const ROLE_TYPE: &str = "aprumo.Role";
@@ -84,8 +107,8 @@ pub async fn load(
     Ok(roles.into_iter().collect())
 }
 
-/// How many people hold any of `roles` in the root (only people give and
-/// take roles, so only they count).
+/// How many people hold any of `roles` in the root and can sign in (an
+/// identity is linked to them): only they can give and take roles.
 pub async fn holders(tx: &Transaction<'_>, root: RootId, roles: &[&str]) -> Result<i64, Error> {
     let names: Vec<String> = roles.iter().map(|r| (*r).to_owned()).collect();
     let count: i64 = tx
@@ -96,7 +119,9 @@ pub async fn holders(tx: &Transaction<'_>, root: RootId, roles: &[&str]) -> Resu
              JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
              WHERE l.root = $1::text::uuid AND l.type = $2 AND r.type = $3
                AND r.attrs ->> 'name' = ANY($4)
-               AND p.type = $5 AND p.attrs ->> 'kind' = $6",
+               AND p.type = $5 AND p.attrs ->> 'kind' = $6
+               AND EXISTS (SELECT 1 FROM aprumo.identities i
+                           WHERE i.root = l.root AND i.principal = l.to_id)",
             &[
                 &uuid_text(root.raw()),
                 &MEMBER_OF,
@@ -159,6 +184,7 @@ pub async fn create_root(
     roles: &[RoleDecl],
     first: Principal,
     first_role: &str,
+    first_identity: Identity<'_>,
 ) -> Result<(), Error> {
     if !roles.iter().any(|r| r.name == first_role) {
         return Err(Error::NoSuchRole);
@@ -198,6 +224,7 @@ pub async fn create_root(
     )
     .await?;
     link_member(&tx, root, system, created.header.seq, first_role, first).await?;
+    add_identity(&tx, root, system, created.header.seq, first_identity, first).await?;
 
     tx.commit().await?;
     Ok(())
@@ -319,4 +346,243 @@ fn membership_fields(role: &str, principal: Principal) -> BTreeMap<String, Vec<u
             format!("{}:{:032x}", principal.kind.as_str(), principal.id).into_bytes(),
         ),
     ])
+}
+
+/// The principal an identity is linked to in the root, if any.
+pub async fn identity(
+    tx: &Transaction<'_>,
+    root: RootId,
+    identity: Identity<'_>,
+) -> Result<Option<Principal>, Error> {
+    let row = tx
+        .query_opt(
+            "SELECT p.attrs ->> 'kind', p.id::text FROM aprumo.identities i
+             JOIN aprumo.objects p ON p.root = i.root AND p.id = i.principal
+             WHERE i.root = $1::text::uuid AND i.iss = $2 AND i.sub = $3 AND p.type = $4",
+            &[
+                &uuid_text(root.raw()),
+                &identity.iss,
+                &identity.sub,
+                &PRINCIPAL_TYPE,
+            ],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let kind: Option<String> = row.try_get(0)?;
+    let id: String = row.try_get(1)?;
+    let kind = kind.as_deref().and_then(PrincipalKind::parse);
+    Ok(kind
+        .zip(crate::parse_uuid(&id))
+        .map(|(kind, id)| Principal { kind, id }))
+}
+
+/// Links `identity` to `principal`. Returns false, writing nothing, when
+/// the identity is already linked (to anyone).
+pub async fn add_identity(
+    tx: &Transaction<'_>,
+    root: RootId,
+    actor: Actor,
+    cause: u64,
+    identity: Identity<'_>,
+    principal: Principal,
+) -> Result<bool, Error> {
+    ensure_principal(tx, root, principal).await?;
+    let inserted = tx
+        .execute(
+            "INSERT INTO aprumo.identities (root, iss, sub, principal)
+             VALUES ($1::text::uuid, $2, $3, $4::text::uuid)
+             ON CONFLICT (root, iss, sub) DO NOTHING",
+            &[
+                &uuid_text(root.raw()),
+                &identity.iss,
+                &identity.sub,
+                &uuid_text(principal.id),
+            ],
+        )
+        .await?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    let fields = identity_fields(identity, principal);
+    chain::append(
+        tx,
+        root,
+        structural_draft("aprumo.Identity.created", actor, Some(cause), fields),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Unlinks `identity`, returning whom it was linked to.
+pub async fn remove_identity(
+    tx: &Transaction<'_>,
+    root: RootId,
+    actor: Actor,
+    cause: u64,
+    identity: Identity<'_>,
+) -> Result<Option<Principal>, Error> {
+    let Some(principal) = self::identity(tx, root, identity).await? else {
+        return Ok(None);
+    };
+    tx.execute(
+        "DELETE FROM aprumo.identities WHERE root = $1::text::uuid AND iss = $2 AND sub = $3",
+        &[&uuid_text(root.raw()), &identity.iss, &identity.sub],
+    )
+    .await?;
+    let fields = identity_fields(identity, principal);
+    chain::append(
+        tx,
+        root,
+        structural_draft("aprumo.Identity.removed", actor, Some(cause), fields),
+    )
+    .await?;
+    Ok(Some(principal))
+}
+
+fn identity_fields(identity: Identity<'_>, principal: Principal) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([
+        ("iss".to_string(), identity.iss.as_bytes().to_vec()),
+        ("sub".to_string(), identity.sub.as_bytes().to_vec()),
+        (
+            "principal".to_string(),
+            format!("{}:{:032x}", principal.kind.as_str(), principal.id).into_bytes(),
+        ),
+    ])
+}
+
+/// What `person` delegated to `agent`, if anything (expired or not).
+pub async fn delegation(
+    tx: &Transaction<'_>,
+    root: RootId,
+    person: Principal,
+    agent: Principal,
+) -> Result<Option<Delegation>, Error> {
+    let row = tx
+        .query_opt(
+            "SELECT l.attrs FROM aprumo.links l
+             JOIN aprumo.objects f ON f.root = l.root AND f.id = l.from_id
+             JOIN aprumo.objects t ON t.root = l.root AND t.id = l.to_id
+             WHERE l.root = $1::text::uuid AND l.type = $2
+               AND l.from_id = $3::text::uuid AND l.to_id = $4::text::uuid
+               AND f.type = $5 AND f.attrs ->> 'kind' = $6
+               AND t.type = $5 AND t.attrs ->> 'kind' = $7",
+            &[
+                &uuid_text(root.raw()),
+                &DELEGATION,
+                &uuid_text(person.id),
+                &uuid_text(agent.id),
+                &PRINCIPAL_TYPE,
+                &person.kind.as_str(),
+                &agent.kind.as_str(),
+            ],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let attrs: serde_json::Value = row.try_get(0)?;
+    let groups = attrs
+        .get("groups")
+        .and_then(serde_json::Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let until = attrs
+        .get("until")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap_or(UNIX_EPOCH);
+    Ok(Some(Delegation { groups, until }))
+}
+
+/// Records (or replaces) what `person` delegates to `agent`.
+pub async fn set_delegation(
+    tx: &Transaction<'_>,
+    root: RootId,
+    actor: Actor,
+    cause: u64,
+    person: Principal,
+    agent: Principal,
+    delegation: &Delegation,
+) -> Result<(), Error> {
+    ensure_principal(tx, root, person).await?;
+    ensure_principal(tx, root, agent).await?;
+    let until = delegation
+        .until
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Randomness)?
+        .as_secs()
+        .to_string();
+    let attrs = serde_json::json!({ "groups": delegation.groups, "until": until });
+    tx.execute(
+        "INSERT INTO aprumo.links (root, id, type, from_id, to_id, attrs)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid, $6)
+         ON CONFLICT (root, type, from_id, to_id) DO UPDATE SET attrs = EXCLUDED.attrs",
+        &[
+            &uuid_text(root.raw()),
+            &uuid_text(new_id()?),
+            &DELEGATION,
+            &uuid_text(person.id),
+            &uuid_text(agent.id),
+            &attrs,
+        ],
+    )
+    .await?;
+    let groups: Vec<&str> = delegation.groups.iter().map(String::as_str).collect();
+    let fields = BTreeMap::from([
+        (
+            "agent".to_string(),
+            format!("{}:{:032x}", agent.kind.as_str(), agent.id).into_bytes(),
+        ),
+        ("groups".to_string(), groups.join(",").into_bytes()),
+        ("until".to_string(), until.into_bytes()),
+    ]);
+    chain::append(
+        tx,
+        root,
+        structural_draft("aprumo.Delegation.created", actor, Some(cause), fields),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Removes what `person` delegated to `agent`. Returns whether there was a
+/// delegation.
+pub async fn remove_delegation(
+    tx: &Transaction<'_>,
+    root: RootId,
+    actor: Actor,
+    cause: u64,
+    person: Principal,
+    agent: Principal,
+) -> Result<bool, Error> {
+    let removed = tx
+        .execute(
+            "DELETE FROM aprumo.links
+             WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid AND to_id = $4::text::uuid",
+            &[&uuid_text(root.raw()), &DELEGATION, &uuid_text(person.id), &uuid_text(agent.id)],
+        )
+        .await?;
+    if removed == 0 {
+        return Ok(false);
+    }
+    let fields = BTreeMap::from([(
+        "agent".to_string(),
+        format!("{}:{:032x}", agent.kind.as_str(), agent.id).into_bytes(),
+    )]);
+    chain::append(
+        tx,
+        root,
+        structural_draft("aprumo.Delegation.removed", actor, Some(cause), fields),
+    )
+    .await?;
+    Ok(true)
 }

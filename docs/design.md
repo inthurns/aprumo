@@ -188,9 +188,17 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 
 ## 11. Offline e idempotência
 - `Idempotency-Key` única (no create offline, o UUIDv7); escopo (raiz, ator, Operation, hash do corpo); resposta guardada só com ids/status; lote offline: create que falhou derruba as escritas que o referenciam.
+- Obrigatória (até 255 caracteres imprimíveis); registrada na mesma transação da Operation; concorrente com a mesma chave espera e devolve a mesma resposta; só sucessos são guardados; corpo diferente com a mesma chave = erro genérico; janela escrita (24h); limpeza por papel próprio do banco.
 
 ## 12. Erros
 - Principal ilegível → 404. Falha originada em alvo sem `read` → conflito genérico (tamanho/headers idênticos), salvo `reveals` declarado; rate limit por pessoa; auditoria. Bits residuais documentados.
+- **O status só depende do que quem chama já sabe:** recusa ou ausência do `self` = 404 (idênticos); falha em alvo = 409 genérico (inexistente, sem `read`, criação sob pai inacessível); 403 só quando a recusa não depende de Object (fora de `callers`, grupo da Operation em lugar nenhum, criação sem pai recusada, "não escalar"); 422 com o atributo só se quem chama tem `read` no Object da invariante; step-up = 401 com `WWW-Authenticate: Bearer error="insufficient_user_authentication"` (RFC 9470).
+
+## 12.1 Identidades e delegação
+- Identidade = `(iss, sub)` ligado a um principal na tabela da raiz (única na raiz); o tipo do principal vem da tabela, nunca de claim. `identity.add`/`identity.remove` da base: `sensitive`, só `role_admin`, com Event; a primeira identidade nasce com a raiz. Sem identidade ligada = não autenticado (sem JIT). Remover a única identidade do último admin é recusado.
+- Delegação pessoa → agente: registro estrutural com lista fechada de grupos e validade escrita, criado pela própria pessoa com step-up e "não escalar", revogável. O agente age com grupos da delegação ∩ grupos da pessoa no momento (cargo, ou grant no Object); `agents: allow`, sem `sensitive`; "si mesmo" = a pessoa. Sem delegação válida, ou `act` diferente do registrado = não autenticado.
+- **Agente delegado por cargo** (`Delegator::Role`) nunca cria nem remove Link estrutural (`grant`, `member_of`, `cedar_attr`): gera rascunho, e um humano do cargo confirma, com as regras normais na confirmação.
+- `grant.renounce` da base: remove um grant que aponta para quem chama, sem exigir grupo do app; só humanos; com Event; grant alheio ou inexistente = 404 idêntico. Não cascateia.
 
 ## 13. API e protocolos
 - API gerada; OpenAPI; MCP; OIDC, SCIM, Shared Signals, AuthZEN.

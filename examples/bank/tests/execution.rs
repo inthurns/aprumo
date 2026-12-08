@@ -14,6 +14,7 @@ use aprumo::run::Id;
 use aprumo_postgres::begin_root;
 use aprumo_postgres::chain;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, STEP_UP_WINDOW};
+use aprumo_postgres::roles::Identity;
 use bank::{
     AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountOpen,
     AccountOpenInput, TransferAppoint, TransferAppointInput, TransferDismiss, TransferDismissInput,
@@ -24,6 +25,8 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use tokio_postgres::Client;
 
+/// The identity provider in tests.
+const ISSUER: &str = "https://idp.example";
 const MANAGER: Principal = person(0x100);
 const TELLER: Principal = person(0x101);
 const CASHIER: Principal = person(0x102);
@@ -71,7 +74,17 @@ async fn bank_root(db: &TestDb, root: RootId) -> Result<(Executor, Client), Box<
     let executor = Executor::new(bank::DECLARATIONS, bank::catalog())?;
     let mut client = db.connect_as(Role::App).await?;
     executor
-        .create_root(&mut client, root, POLICIES, MANAGER, "manager")
+        .create_root(
+            &mut client,
+            root,
+            POLICIES,
+            MANAGER,
+            "manager",
+            Identity {
+                iss: ISSUER,
+                sub: "manager",
+            },
+        )
         .await?;
     executor
         .give_role(&mut client, root, stepped_up(MANAGER), "teller", TELLER)
@@ -85,6 +98,19 @@ async fn bank_root(db: &TestDb, root: RootId) -> Result<(Executor, Client), Box<
             root,
             stepped_up(MANAGER),
             "supervisor",
+            SUPERVISOR,
+        )
+        .await?;
+    // The supervisor can sign in: it counts as a role admin.
+    executor
+        .add_identity(
+            &mut client,
+            root,
+            stepped_up(MANAGER),
+            Identity {
+                iss: ISSUER,
+                sub: "supervisor",
+            },
             SUPERVISOR,
         )
         .await?;
@@ -286,7 +312,8 @@ fn refusing_an_existing_self_looks_like_a_missing_one() -> TestResult {
         let db = TestDb::fresh().await?;
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
         let id = account(&executor, &mut client, ROOT_A, "001", 0).await?;
-        // The cashier has no `accounts` group, so may not deposit.
+        // The cashier holds `accounts` nowhere: refused before any Object,
+        // the same for an account that exists and one that does not.
         let input = AccountDepositInput { amount: brl(1)? };
         let existing = executor
             .execute::<AccountDeposit>(&mut client, ROOT_A, caller(CASHIER), Some(id), &input)
@@ -304,7 +331,7 @@ fn refusing_an_existing_self_looks_like_a_missing_one() -> TestResult {
             .await
             .err()
             .ok_or("a missing account took a deposit")?;
-        assert!(matches!(existing, ExecError::Conflict), "{existing:?}");
+        assert!(matches!(existing, ExecError::Denied), "{existing:?}");
         assert_eq!(format!("{existing:?}"), format!("{missing:?}"));
         db.drop().await
     })
@@ -678,8 +705,18 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
             )
             .await;
         assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
-        // For a person, the same agent may (it holds what `approvers`
-        // unlocks).
+        // For a person who delegated `payments` and `approving` to it, the
+        // same agent may (the manager holds what `approvers` unlocks).
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["payments", "approving"],
+                SystemTime::now() + Duration::from_secs(3600),
+            )
+            .await?;
         let for_person = Caller {
             actor: Actor {
                 principal: agent,
