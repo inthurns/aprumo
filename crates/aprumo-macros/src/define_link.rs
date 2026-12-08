@@ -59,7 +59,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         let mut requires = Vec::new();
         let mut requirement_checks = Vec::new();
-        let mut required: Vec<String> = Vec::new();
+        let mut required = Vec::new();
         let mut cedar_attr = quote!(None);
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -99,10 +99,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     let message = format!(
                         "Link `{name}` requires `{operation}`, which is no Operation of `{end}`"
                     );
-                    required.push(format!(
-                        "{}.{operation}",
-                        crate::common::snake(&end.to_string())
-                    ));
+                    required.push(quote!((<#end as ::aprumo::decl::Type>::PATH, #operation)));
                     requirement_checks.push(quote! {
                         const _: () = assert!(
                             <#end as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
@@ -150,6 +147,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         let (link_name, from_name, to_name) = (name.to_string(), from.to_string(), to.to_string());
         let to_type = !PRINCIPALS.contains(&to_name.as_str());
+        let to_meta = if to_type {
+            quote!(<#to as ::aprumo::decl::Type>::PATH)
+        } else {
+            quote!(#to_name)
+        };
         let to_end = if to_type {
             quote!(::aprumo::catalog::LinkEnd::Type(#to_name))
         } else {
@@ -166,10 +168,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             pub struct #name;
 
             impl ::aprumo::decl::Link for #name {
+                const PATH: &'static str = concat!(module_path!(), "::", #link_name);
                 const META: ::aprumo::decl::LinkMeta = ::aprumo::decl::LinkMeta {
                     name: #link_name,
-                    from: #from_name,
-                    to: #to_name,
+                    path: <Self as ::aprumo::decl::Link>::PATH,
+                    from: <#from as ::aprumo::decl::Type>::PATH,
+                    to: #to_meta,
                     to_type: #to_type,
                     kind: ::aprumo::catalog::LinkKind::#kind,
                     grants: &[#(#grant_names),*],

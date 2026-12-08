@@ -20,7 +20,7 @@ use quote::quote;
 use syn::parse::ParseStream;
 use syn::{Ident, Token};
 
-use crate::common::{camel, entries, group, ident_list, parse_with, snake, split_top};
+use crate::common::{camel, entries, group, ident_list, parse_with, split_top};
 
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let body = parse_with(input, |input: ParseStream<'_>| entries(input))?;
@@ -118,7 +118,6 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         });
     }
     for ty in &types {
-        let prefix = snake(&ty.to_string());
         let message =
             format!("catalog!: type `{ty}` lists in `ops` an Operation missing from `operations`");
         let parent = format!("catalog!: the parent of `{ty}` is missing from `types`");
@@ -126,7 +125,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             format!("catalog!: an interaction Link of `{ty}` is missing from `links`");
         checks.push(quote! {
             assert!(
-                ::aprumo::decl::type_ops_listed(&<#ty as ::aprumo::decl::Type>::META, #prefix, OPERATIONS),
+                ::aprumo::decl::type_ops_listed(&<#ty as ::aprumo::decl::Type>::META, OPERATIONS),
                 #message
             );
             assert!(
@@ -171,6 +170,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
                 #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
             ];
+            assert!(
+                ::aprumo::decl::names_unique(&[#(<#types as ::aprumo::decl::Type>::META.name),*]),
+                "catalog!: two listed types share a name"
+            );
+            assert!(
+                ::aprumo::decl::names_unique(&[#(<#links as ::aprumo::decl::Link>::META.name),*]),
+                "catalog!: two listed Links share a name"
+            );
             #(#checks)*
         };
     })

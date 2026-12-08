@@ -1,0 +1,5 @@
+error: `Person` is a principal kind; choose another type name
+ --> tests/macros/fail/type_named_like_a_principal.rs:1:24
+  |
+1 | aprumo::define_type! { Person { attrs: { name: Text } } }
+  |                        ^^^^^^

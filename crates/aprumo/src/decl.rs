@@ -92,9 +92,13 @@ pub struct ActionMeta {
 pub struct TypeMeta {
     /// Name.
     pub name: &'static str,
+    /// Identity: module path and name (`bank::Account`). Every check across
+    /// declarations compares paths, so two types sharing a name never pass
+    /// for each other.
+    pub path: &'static str,
     /// Declares `interaction:` (may write to its ends).
     pub interaction: bool,
-    /// Parent type, if any.
+    /// Path of the parent type, if any.
     pub parent: Option<&'static str>,
     /// Attributes.
     pub attrs: &'static [AttrMeta],
@@ -108,9 +112,10 @@ pub struct TypeMeta {
     pub reservation_ttl_secs: Option<u64>,
     /// Operation names (`ops: [...]`).
     pub ops: &'static [&'static str],
-    /// Links its `interaction:` ends go through.
+    /// Paths of the Links its `interaction:` ends go through.
     pub links: &'static [&'static str],
-    /// Types at its `interaction:` ends: the only Objects it may write.
+    /// Paths of the types at its `interaction:` ends: the only Objects it
+    /// may write.
     pub ends: &'static [&'static str],
 }
 
@@ -119,9 +124,11 @@ pub struct TypeMeta {
 pub struct LinkMeta {
     /// Name.
     pub name: &'static str,
-    /// Type it starts from.
+    /// Identity: module path and name.
+    pub path: &'static str,
+    /// Path of the type it starts from.
     pub from: &'static str,
-    /// Type or principal kind it points to.
+    /// Path of the type it points to, or the principal kind's name.
     pub to: &'static str,
     /// `to` is an Object type (else a principal kind).
     pub to_type: bool,
@@ -129,8 +136,8 @@ pub struct LinkMeta {
     pub kind: LinkKind,
     /// Groups a `grant` Link gives.
     pub grants: &'static [&'static str],
-    /// Operations creating or removing it requires (`type.op`).
-    pub requires: &'static [&'static str],
+    /// Operations creating or removing it requires: (type path, short name).
+    pub requires: &'static [(&'static str, &'static str)],
 }
 
 /// A write target of an Operation: an action, or an Operation of that type.
@@ -154,21 +161,23 @@ pub struct WriteMeta {
 pub struct OperationMeta {
     /// Full name, `transfer.make`.
     pub name: &'static str,
-    /// Type it runs on.
+    /// Short name, `make`.
+    pub short: &'static str,
+    /// Path of the type it runs on. With `short`, its identity.
     pub on: &'static str,
     /// Its group: its only rule.
     pub group: &'static str,
     /// `sensitive: true`.
     pub sensitive: bool,
-    /// Links it creates or removes (`link(L)`, `unlink(L)` in `uses`).
+    /// Paths of the Links it creates or removes (`link(L)`, `unlink(L)`).
     pub links: &'static [&'static str],
-    /// Every Link it cites: created, removed or followed (`links(L)`).
+    /// Paths of every Link it cites: created, removed or followed.
     pub cites: &'static [&'static str],
-    /// Every Object type it cites (paths and writes).
+    /// Paths of every Object type it cites (paths and writes).
     pub types: &'static [&'static str],
-    /// Operations it writes through (`read + order.close`); empty strings
-    /// stand for actions.
-    pub nested: &'static [&'static str],
+    /// Operations it writes through, as (type path, short name); actions
+    /// appear as empty pairs.
+    pub nested: &'static [(&'static str, &'static str)],
 }
 
 /// A role declared with `define_role!`.
@@ -186,6 +195,10 @@ pub struct RoleMeta {
     note = "types are declared with `define_type! {{ {Self} {{ ... }} }}`"
 )]
 pub trait Type {
+    /// Identity: module path and name. Kept apart from `META` so that
+    /// declarations citing each other (a type and its interaction Links)
+    /// do not form a cycle of constants.
+    const PATH: &'static str;
     /// Metadata.
     const META: TypeMeta;
     /// Authorization view.
@@ -214,6 +227,8 @@ pub trait Write<const KEY: u64> {
     note = "Links are declared with `define_link! {{ {Self}: From -> To, kind }}`"
 )]
 pub trait Link {
+    /// Identity: module path and name (see [`Type::PATH`]).
+    const PATH: &'static str;
     /// Metadata.
     const META: LinkMeta;
     /// Authorization view.
@@ -308,7 +323,7 @@ pub const fn gives_sensitive_grant(
     let mut i = 0;
     while i < links.len() {
         let link = &links[i];
-        if matches!(link.kind, LinkKind::Grant) && contains(operation.links, link.name) {
+        if matches!(link.kind, LinkKind::Grant) && contains(operation.links, link.path) {
             let mut g = 0;
             while g < link.grants.len() {
                 if group_is_sensitive(operations, link.grants[g]) {
@@ -322,11 +337,23 @@ pub const fn gives_sensitive_grant(
     false
 }
 
-/// Whether every type in `names` is in `types`.
-pub const fn types_listed(names: &[&str], types: &[TypeMeta]) -> bool {
+/// Whether the type with this path is in `types`.
+pub const fn type_listed(types: &[TypeMeta], path: &str) -> bool {
     let mut i = 0;
-    while i < names.len() {
-        if !type_listed(types, names[i]) {
+    while i < types.len() {
+        if str_eq(types[i].path, path) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether every type path in `paths` is in `types`.
+pub const fn types_listed(paths: &[&str], types: &[TypeMeta]) -> bool {
+    let mut i = 0;
+    while i < paths.len() {
+        if !type_listed(types, paths[i]) {
             return false;
         }
         i += 1;
@@ -334,26 +361,14 @@ pub const fn types_listed(names: &[&str], types: &[TypeMeta]) -> bool {
     true
 }
 
-/// Whether every non-empty name in `names` is an Operation in `operations`.
-pub const fn operations_listed(names: &[&str], operations: &[OperationMeta]) -> bool {
+/// Whether every Link path in `paths` is in `links`.
+pub const fn links_listed(paths: &[&str], links: &[LinkMeta]) -> bool {
     let mut i = 0;
-    while i < names.len() {
-        if !names[i].is_empty() && !operation_listed(operations, names[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Whether every Link in `names` is in `links`.
-pub const fn links_listed(names: &[&str], links: &[LinkMeta]) -> bool {
-    let mut i = 0;
-    while i < names.len() {
+    while i < paths.len() {
         let mut found = false;
         let mut j = 0;
         while j < links.len() {
-            if str_eq(links[j].name, names[i]) {
+            if str_eq(links[j].path, paths[i]) {
                 found = true;
             }
             j += 1;
@@ -366,11 +381,12 @@ pub const fn links_listed(names: &[&str], links: &[LinkMeta]) -> bool {
     true
 }
 
-/// Whether some type in `types` is named `name`.
-pub const fn type_listed(types: &[TypeMeta], name: &str) -> bool {
+/// Whether the Operation `short` of the type at `type_path` is in
+/// `operations`.
+pub const fn operation_listed(operations: &[OperationMeta], type_path: &str, short: &str) -> bool {
     let mut i = 0;
-    while i < types.len() {
-        if str_eq(types[i].name, name) {
+    while i < operations.len() {
+        if str_eq(operations[i].on, type_path) && str_eq(operations[i].short, short) {
             return true;
         }
         i += 1;
@@ -378,23 +394,25 @@ pub const fn type_listed(types: &[TypeMeta], name: &str) -> bool {
     false
 }
 
-/// Whether an Operation named `name` is in `operations`.
-pub const fn operation_listed(operations: &[OperationMeta], name: &str) -> bool {
+/// Whether every (type path, short) pair names an Operation in
+/// `operations`; empty pairs (actions) are skipped.
+pub const fn operations_listed(pairs: &[(&str, &str)], operations: &[OperationMeta]) -> bool {
     let mut i = 0;
-    while i < operations.len() {
-        if str_eq(operations[i].name, name) {
-            return true;
+    while i < pairs.len() {
+        let (type_path, short) = pairs[i];
+        if !type_path.is_empty() && !operation_listed(operations, type_path, short) {
+            return false;
         }
         i += 1;
     }
-    false
+    true
 }
 
 /// Whether every Operation a type lists in `ops` is in `operations`.
-pub const fn type_ops_listed(ty: &TypeMeta, prefix: &str, operations: &[OperationMeta]) -> bool {
+pub const fn type_ops_listed(ty: &TypeMeta, operations: &[OperationMeta]) -> bool {
     let mut k = 0;
     while k < ty.ops.len() {
-        if !operation_named(operations, prefix, ty.ops[k]) {
+        if !operation_listed(operations, ty.path, ty.ops[k]) {
             return false;
         }
         k += 1;
@@ -402,41 +420,27 @@ pub const fn type_ops_listed(ty: &TypeMeta, prefix: &str, operations: &[Operatio
     true
 }
 
-/// Whether `operations` has one named `prefix.short`.
-const fn operation_named(operations: &[OperationMeta], prefix: &str, short: &str) -> bool {
+/// Whether the names in `names` are all different.
+pub const fn names_unique(names: &[&str]) -> bool {
     let mut i = 0;
-    while i < operations.len() {
-        let name = operations[i].name.as_bytes();
-        let (p, s) = (prefix.as_bytes(), short.as_bytes());
-        if name.len() == p.len() + 1 + s.len() && name[p.len()] == b'.' {
-            let mut same = true;
-            let mut j = 0;
-            while j < p.len() {
-                if name[j] != p[j] {
-                    same = false;
-                }
-                j += 1;
+    while i < names.len() {
+        let mut j = i + 1;
+        while j < names.len() {
+            if str_eq(names[i], names[j]) {
+                return false;
             }
-            j = 0;
-            while j < s.len() {
-                if name[p.len() + 1 + j] != s[j] {
-                    same = false;
-                }
-                j += 1;
-            }
-            if same {
-                return true;
-            }
+            j += 1;
         }
         i += 1;
     }
-    false
+    true
 }
 
 /// Placeholder for an action listed where an Operation is expected;
 /// `catalog!` asserts this never happens, with a message naming the item.
 const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     name: "",
+    short: "",
     on: "",
     group: "",
     sensitive: false,

@@ -130,11 +130,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let declared_unlinks: Vec<String> = links_of(&uses, |m| matches!(m, Mode::Unlink(_)));
     check_apply_links(&apply, &declared_links, &declared_unlinks, &full)?;
 
-    // Compile-time checks per target.
+    // Compile-time checks per target. Types and Links are compared by
+    // identity (module path), never by name.
     let mut checks = Vec::new();
     let on_text = on.to_string();
-    let mut cites: Vec<String> = Vec::new();
-    let mut cited_types: Vec<String> = Vec::new();
+    let on_path = quote!(<#on as ::aprumo::decl::Type>::PATH);
+    let mut cites: Vec<Ident> = Vec::new();
+    let mut cited_types: Vec<Ident> = Vec::new();
     let mut nested = Vec::new();
     for target in &uses {
         let target_name = &target.name;
@@ -143,17 +145,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             .into_iter()
             .filter(|t| !PRINCIPALS.contains(&t.to_string().as_str()))
         {
-            checks.push(
-                quote!(const _: ::aprumo::decl::TypeMeta = <#ty as ::aprumo::decl::Type>::META;),
-            );
-            cited_types.push(ty.to_string());
+            cited_types.push(ty.clone());
         }
-        for link in followed {
-            checks.push(
-                quote!(const _: ::aprumo::decl::LinkMeta = <#link as ::aprumo::decl::Link>::META;),
-            );
-            cites.push(link.to_string());
-        }
+        cites.extend(followed.into_iter().cloned());
 
         // A Link created or removed here starts from this Operation's type,
         // and creating or removing a `member_of` is sensitive (until M4b
@@ -166,7 +160,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             if matches!(mode, Mode::Link(_)) {
                 created.push(link);
             }
-            cites.push(link.to_string());
+            cites.push(link.clone());
             let from = format!(
                 "operation `{full}`, target `{target_name}`: Link `{link}` must start from `{on_text}`"
             );
@@ -176,7 +170,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             checks.push(quote! {
                 const _: () = {
                     let link = <#link as ::aprumo::decl::Link>::META;
-                    assert!(::aprumo::decl::same_name(link.from, #on_text), #from);
+                    assert!(::aprumo::decl::same_name(link.from, #on_path), #from);
                     assert!(!matches!(link.kind, ::aprumo::catalog::LinkKind::MemberOf) || #sensitive, #member);
                 };
             });
@@ -185,6 +179,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         // Link: `self.links(L)` or `self.links(L).to`.
         let own_link = match (&target.path.origin, target.path.steps.as_slice()) {
             (Origin::SelfObject, [Step::Links(link)] | [Step::Links(link), Step::To]) => Some(link),
+            _ => None,
+        };
+        // The type the path ends on, when the path names it.
+        let path_type = match (&target.path.origin, target.path.steps.last()) {
+            (_, Some(Step::Children(ty))) => Some(ty),
+            (Origin::Lookup { ty } | Origin::List { ty }, None) => Some(ty),
             _ => None,
         };
 
@@ -200,6 +200,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             };
             let ty_text = camel(&module.to_string());
             let ty = Ident::new(&ty_text, module.span());
+            let ty_path = quote!(<#ty as ::aprumo::decl::Type>::PATH);
             let write_text = format!("{module}.{write}");
             let write_short = write.to_string();
             if target.path.is_self() && ty_text != on_text {
@@ -210,12 +211,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     ),
                 ));
             }
-            cited_types.push(ty_text.clone());
+            cited_types.push(ty.clone());
             nested.push(quote! {
                 if <#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#write_short) }>>::WRITE.is_action {
-                    ""
+                    ("", "")
                 } else {
-                    #write_text
+                    (#ty_path, #write_short)
                 }
             });
             let collision =
@@ -238,6 +239,17 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
                 };
             });
+            if let Some(end) = path_type {
+                let message = format!(
+                    "operation `{full}`, target `{target_name}`: the path reaches `{end}`, but `{write_text}` writes a `{ty_text}`"
+                );
+                checks.push(quote! {
+                    const _: () = assert!(
+                        ::aprumo::decl::same_name(<#end as ::aprumo::decl::Type>::PATH, #ty_path),
+                        #message
+                    );
+                });
+            }
             if target.path.is_self() {
                 continue;
             }
@@ -251,9 +263,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     const _: () = {
                         let link = <#link as ::aprumo::decl::Link>::META;
                         assert!(
-                            ::aprumo::decl::same_name(link.from, #on_text)
+                            ::aprumo::decl::same_name(link.from, #on_path)
                                 && link.to_type
-                                && ::aprumo::decl::same_name(link.to, #ty_text),
+                                && ::aprumo::decl::same_name(link.to, #ty_path),
                             #message
                         );
                     };
@@ -265,25 +277,44 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 );
                 checks.push(quote! {
                     const _: () = assert!(
-                        ::aprumo::decl::contains(<#on as ::aprumo::decl::Type>::META.ends, #ty_text),
+                        ::aprumo::decl::contains(<#on as ::aprumo::decl::Type>::META.ends, #ty_path),
                         #not_an_end
                     );
                 });
             }
         }
     }
-    cites.sort();
-    cites.dedup();
+    let unique = |list: Vec<Ident>| {
+        let mut out: Vec<Ident> = Vec::new();
+        for item in list {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    };
+    let cites = unique(cites);
+    let cited_types = unique(cited_types);
+    let cite_paths = cites
+        .iter()
+        .map(|l| quote!(<#l as ::aprumo::decl::Link>::PATH));
+    let type_paths = cited_types
+        .iter()
+        .map(|t| quote!(<#t as ::aprumo::decl::Type>::PATH));
 
     let group_text = group_name.to_string();
     let short_text = short.to_string();
     let caller_kinds = callers.iter().map(|c| principal_kind(&c.to_string()));
-    let mut all_links = declared_links.clone();
-    for name in declared_unlinks {
-        if !all_links.contains(&name) {
-            all_links.push(name);
+    let mut all_links: Vec<Ident> = Vec::new();
+    for name in declared_links.iter().chain(&declared_unlinks) {
+        let ident = Ident::new(name, on.span());
+        if !all_links.contains(&ident) {
+            all_links.push(ident);
         }
     }
+    let link_paths = all_links
+        .iter()
+        .map(|l| quote!(<#l as ::aprumo::decl::Link>::PATH));
     let context_attrs = context.iter().map(|(name, ty)| {
         let (name, ty) = (name.to_string(), Ident::new(ty, on.span()));
         quote!(::aprumo::catalog::Attr { name: #name, ty: ::aprumo::catalog::AttrType::#ty })
@@ -297,12 +328,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> =
                 Some(::aprumo::decl::OperationMeta {
                     name: #full,
-                    on: #on_text,
+                    short: #short_text,
+                    on: #on_path,
                     group: #group_text,
                     sensitive: #sensitive,
-                    links: &[#(#all_links),*],
-                    cites: &[#(#cites),*],
-                    types: &[#(#cited_types),*],
+                    links: &[#(#link_paths),*],
+                    cites: &[#(#cite_paths),*],
+                    types: &[#(#type_paths),*],
                     nested: &[#(#nested),*],
                 });
             fn operation_decl() -> ::core::option::Option<::aprumo::catalog::OperationDecl> {
@@ -448,6 +480,15 @@ fn check_apply_links(
         let TokenTree::Ident(method) = tt else {
             continue;
         };
+        // Macro calls could expand to anything, Link calls included.
+        if matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+            && matches!(tokens.get(i + 2), Some(TokenTree::Group(_)))
+        {
+            return Err(syn::Error::new(
+                method.span(),
+                format!("operation `{full}`: `apply` cannot call macros (`{method}!`)"),
+            ));
+        }
         let method_name = method.to_string();
         // Ways to hide which Link is meant: `use ... as` renames, raw identifiers.
         if method_name == "use" || method_name.starts_with("r#") {
@@ -485,6 +526,16 @@ fn check_apply_links(
         };
         if args.delimiter() != Delimiter::Parenthesis {
             continue;
+        }
+        let turbofish_links = turbofish
+            .iter()
+            .filter(|tt| matches!(tt, TokenTree::Ident(_)))
+            .count();
+        if turbofish_links > 1 {
+            return Err(syn::Error::new(
+                method.span(),
+                format!("operation `{full}`: `apply` names one Link per `{method_name}` call"),
+            ));
         }
         let named = link_name(&turbofish).or_else(|| first_argument_link(args.stream()));
         let Some(link) = named else {

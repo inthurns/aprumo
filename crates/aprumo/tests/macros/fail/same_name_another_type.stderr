@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `transfer.make`, target `dst`: `Transfer` cannot write a `Account`; another Object is written only as an end of an interaction type, or along a Link of `Transfer` (self.links(L).to, or link(L) on the target)
+  --> tests/macros/fail/same_name_another_type.rs:12:5
+   |
+12 | /     aprumo::define_operation! { make on Transfer, group: payments,
+13 | |         uses: { dst: input.dst => account.credit },
+14 | |     }
+   | |_____^ evaluation of `ops::_` failed here

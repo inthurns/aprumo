@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `order.place`, target `vs`: the path reaches `Vault`, but `account.credit` writes a `Account`
+ --> tests/macros/fail/path_type_differs_from_write.rs:7:1
+  |
+7 | / define_operation! { place on Order, group: g,
+8 | |     uses: { vs: input.vs[] in root.Vault max 5 => link(Pays) + account.credit },
+9 | | }
+  | |_^ evaluation of `_` failed here

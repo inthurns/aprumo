@@ -14,7 +14,7 @@ use quote::{format_ident, quote};
 use syn::parse::ParseStream;
 use syn::{Ident, LitInt, Token};
 
-use crate::common::{duration_secs, entries, group, ident_list, parse_with, snake};
+use crate::common::{PRINCIPALS, duration_secs, entries, group, ident_list, parse_with, snake};
 
 /// Attribute types an attribute may have. Anything else that looks like a
 /// type is taken as the id of another Object, which must be a Link.
@@ -135,6 +135,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     }
 
     let type_name = name.to_string();
+    if PRINCIPALS.contains(&type_name.as_str()) || type_name == "External" {
+        return Err(syn::Error::new(
+            name.span(),
+            format!("`{type_name}` is a principal kind; choose another type name"),
+        ));
+    }
     let module = snake(&type_name);
 
     // Metadata.
@@ -181,8 +187,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let op_names = ops.iter().map(|o| o.to_string());
     let parent_meta = match &parent {
         Some(p) => {
-            let p = p.to_string();
-            quote!(Some(#p))
+            quote!(Some(<#p as ::aprumo::decl::Type>::PATH))
         }
         None => quote!(None),
     };
@@ -191,8 +196,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         None => quote!(None),
     };
     let interaction = !interactions.is_empty();
-    let interaction_links = interactions.iter().map(|i| i.link.to_string());
-    let interaction_ends = interactions.iter().map(|i| i.to.to_string());
+    let interaction_links = interactions.iter().map(|i| {
+        let link = &i.link;
+        quote!(<#link as ::aprumo::decl::Link>::PATH)
+    });
+    let interaction_ends = interactions.iter().map(|i| {
+        let to = &i.to;
+        quote!(<#to as ::aprumo::decl::Type>::PATH)
+    });
 
     // Authorization view: `access` attributes.
     let mut access = Vec::new();
@@ -260,13 +271,15 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let interaction_checks = interactions.iter().map(|i| {
         let (link, to) = (&i.link, &i.to);
         let (to_text, link_text) = (to.to_string(), link.to_string());
-        let message = format!("interaction end `{link_text}` must be a Link from `{type_name}` to `{to_text}`");
+        let message = format!(
+            "interaction end `{link_text}` must be a Link from `{type_name}` to `{to_text}`"
+        );
         quote! {
             const _: () = {
                 let link = <#link as ::aprumo::decl::Link>::META;
                 assert!(
-                    ::aprumo::decl::same_name(link.from, #type_name)
-                        && ::aprumo::decl::same_name(link.to, <#to as ::aprumo::decl::Type>::META.name),
+                    ::aprumo::decl::same_name(link.from, <#name as ::aprumo::decl::Type>::PATH)
+                        && ::aprumo::decl::same_name(link.to, <#to as ::aprumo::decl::Type>::PATH),
                     #message
                 );
             };
@@ -278,8 +291,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         pub struct #name;
 
         impl ::aprumo::decl::Type for #name {
+            const PATH: &'static str = concat!(module_path!(), "::", #type_name);
             const META: ::aprumo::decl::TypeMeta = ::aprumo::decl::TypeMeta {
                 name: #type_name,
+                path: <Self as ::aprumo::decl::Type>::PATH,
                 interaction: #interaction,
                 parent: #parent_meta,
                 attrs: &[#(#attr_metas),*],
