@@ -602,6 +602,41 @@ pub(crate) async fn set_delegation(
 
 /// Removes what `person` delegated to `agent`. Returns whether there was a
 /// delegation.
+/// The people who delegated to `agent`.
+pub(crate) async fn delegators_of(
+    tx: &Transaction<'_>,
+    root: RootId,
+    agent: Principal,
+) -> Result<Vec<Principal>, Error> {
+    let rows = tx
+        .query(
+            "SELECT l.from_id::text FROM aprumo.links l
+             JOIN aprumo.objects f ON f.root = l.root AND f.id = l.from_id
+             WHERE l.root = $1::text::uuid AND l.type = $2 AND l.to_id = $3::text::uuid
+               AND f.type = $4 AND f.attrs ->> 'kind' = $5
+             ORDER BY l.from_id",
+            &[
+                &uuid_text(root.raw()),
+                &DELEGATION,
+                &uuid_text(agent.id),
+                &PRINCIPAL_TYPE,
+                &PrincipalKind::Person.as_str(),
+            ],
+        )
+        .await?;
+    let mut people = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.try_get(0)?;
+        if let Some(id) = crate::parse_uuid(&id) {
+            people.push(Principal {
+                kind: PrincipalKind::Person,
+                id,
+            });
+        }
+    }
+    Ok(people)
+}
+
 pub(crate) async fn remove_delegation(
     tx: &Transaction<'_>,
     root: RootId,

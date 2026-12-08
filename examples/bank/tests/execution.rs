@@ -1384,3 +1384,140 @@ fn identities_never_let_an_admin_act_as_someone_else() -> TestResult {
         db.drop().await
     })
 }
+
+/// An agent with an identity of its own, made by the manager.
+async fn managers_agent(
+    executor: &Executor,
+    client: &mut Client,
+) -> Result<Principal, Box<dyn Error>> {
+    let (_, agent) = executor
+        .add_identity(
+            client,
+            ROOT_A,
+            stepped_up(MANAGER),
+            id("mgr-agent"),
+            IdentityOf::New(PrincipalKind::Agent),
+        )
+        .await?;
+    Ok(agent)
+}
+
+fn agent_for(agent: Principal, person: Principal) -> Caller {
+    Caller {
+        actor: Actor {
+            principal: agent,
+            on_behalf_of: Some(Delegator::Person(person.id)),
+        },
+        step_up_at: None,
+    }
+}
+
+#[test]
+fn nobody_takes_over_someone_elses_agent() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let agent = managers_agent(&executor, &mut client).await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["approving", "payments"],
+                soon,
+            )
+            .await?;
+        // The supervisor (a role admin) neither removes its identity nor
+        // links one of its own to it.
+        let removed = executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(SUPERVISOR), id("mgr-agent"))
+            .await;
+        assert!(denied(&removed), "{removed:?}");
+        let linked = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                id("sup-controlled"),
+                IdentityOf::Existing(agent),
+            )
+            .await;
+        assert!(denied(&linked), "{linked:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn changing_an_agents_identity_drops_the_other_peoples_delegations() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let agent = managers_agent(&executor, &mut client).await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        // The manager and the supervisor both delegate to it.
+        for person in [MANAGER, SUPERVISOR] {
+            executor
+                .delegate(
+                    &mut client,
+                    ROOT_A,
+                    stepped_up(person),
+                    agent,
+                    &["accounts", "payments"],
+                    soon,
+                )
+                .await?;
+        }
+        let deposit = AccountDepositInput { amount: brl(100)? };
+        for person in [MANAGER, SUPERVISOR] {
+            executor
+                .execute::<AccountDeposit>(
+                    &mut client,
+                    ROOT_A,
+                    agent_for(agent, person),
+                    Some(id_account),
+                    &deposit,
+                )
+                .await?;
+        }
+        // The manager swaps the agent's identity.
+        executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(MANAGER), id("mgr-agent"))
+            .await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("mgr-agent-2"),
+                IdentityOf::Existing(agent),
+            )
+            .await?;
+        // The supervisor's delegation no longer counts; the manager's does.
+        let dropped = executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, SUPERVISOR),
+                Some(id_account),
+                &deposit,
+            )
+            .await;
+        assert!(
+            matches!(dropped, Err(ExecError::Unauthenticated)),
+            "{dropped:?}"
+        );
+        executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, MANAGER),
+                Some(id_account),
+                &deposit,
+            )
+            .await?;
+        db.drop().await
+    })
+}

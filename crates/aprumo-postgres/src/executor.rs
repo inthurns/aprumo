@@ -402,6 +402,8 @@ impl Executor {
             return Err(ExecError::Denied);
         }
         let tx = self.structural(client, root, caller).await?;
+        // People whose delegation to the agent stops (design §12.1).
+        let mut others: Vec<Principal> = Vec::new();
         let principal = match of {
             IdentityOf::New(kind) => {
                 let principal = Principal {
@@ -419,6 +421,9 @@ impl Executor {
                 // §12.1): for oneself, always; for someone else, only to
                 // recover one left with no identity, and without escalating.
                 let other = principal != caller.actor.principal;
+                others = self
+                    .agent_identity_change(&tx, root, caller, principal)
+                    .await?;
                 if other && roles::has_identity(&tx, root, principal).await? {
                     return Err(ExecError::Denied);
                 }
@@ -443,6 +448,9 @@ impl Executor {
         .seq;
         if !roles::add_identity(&tx, root, caller.actor, seq, identity, principal).await? {
             return Err(ExecError::Conflict);
+        }
+        for person in others {
+            roles::remove_delegation(&tx, root, caller.actor, seq, person, principal).await?;
         }
         tx.commit().await?;
         Ok((seq, principal))
@@ -470,6 +478,7 @@ impl Executor {
         {
             return Err(ExecError::Denied);
         }
+        let others = self.agent_identity_change(&tx, root, caller, owner).await?;
         let fields = BTreeMap::from([("iss".to_string(), identity.iss.as_bytes().to_vec())]);
         let seq = chain::append(
             &tx,
@@ -487,6 +496,9 @@ impl Executor {
         }
         if roles::holders(&tx, root, &self.admin_roles()).await? == 0 {
             return Err(ExecError::Conflict);
+        }
+        for person in others {
+            roles::remove_delegation(&tx, root, caller.actor, seq, person, owner).await?;
         }
         tx.commit().await?;
         Ok(seq)
@@ -712,6 +724,34 @@ impl Executor {
 
     /// Every group `principal` holds somewhere: by its roles, or by a grant
     /// anywhere in the root.
+    /// An identity change on an Agent (design §12.1): an agent someone
+    /// delegated to changes identity only by one of those people (who keeps
+    /// its delegation); the others' delegations are returned, to be removed
+    /// (they delegate again). An agent with no delegation follows the
+    /// general rule. Anyone else: refused.
+    async fn agent_identity_change(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        caller: Caller,
+        target: Principal,
+    ) -> Result<Vec<Principal>, ExecError> {
+        if target.kind != PrincipalKind::Agent {
+            return Ok(Vec::new());
+        }
+        let delegators = roles::delegators_of(tx, root, target).await?;
+        if delegators.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !delegators.contains(&caller.actor.principal) {
+            return Err(ExecError::Denied);
+        }
+        Ok(delegators
+            .into_iter()
+            .filter(|d| *d != caller.actor.principal)
+            .collect())
+    }
+
     /// "Do not escalate" between two principals: `giver` holds every group
     /// `other` holds (by roles and grants).
     async fn holds_all_of(
