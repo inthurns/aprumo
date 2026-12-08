@@ -55,7 +55,7 @@ says how.
   takes strict EdDSA access tokens (`at+jwt`), mapped to principals by an
   identity table, and requires an `Idempotency-Key`. Bodies are strict JSON,
   answers are fixed and never tell what the caller may not know, and it
-  serves an OpenAPI document.
+  builds an OpenAPI document (`openapi::document`) for the app to serve.
 - `aprumo-cli`: the `base` command (`new`, `check`, `explain`). It never
   connects to a database.
 
@@ -155,6 +155,32 @@ catalog, shadow Links, root policies that unlock sensitive Operations).
 `explain` shows what an Operation locks, needs and writes. `new` writes new
 declarations with every limit written.
 
+## Getting started
+
+[`examples/bank/examples/server.rs`](https://github.com/inthurns/aprumo/blob/main/examples/bank/examples/server.rs)
+is a whole `main`, compiled in CI. In order:
+
+1. **Migrate** as a superuser, once per deploy:
+   `aprumo_postgres::migrate(&mut admin)`. The first migration creates the
+   roles `aprumo_app` (the app) and `aprumo_shredder` (deletes erased
+   values and expired idempotency keys); give them passwords yourself.
+2. **Build the executor** from the app's declarations:
+   `Executor::new(app::DECLARATIONS, app::catalog())`.
+3. **Create a root** with its policies and first admin, as `aprumo_app`:
+   `executor.create_root(&mut client, root, policies, first, "admin-role",
+   Identity { iss, sub })`.
+4. **Serve**: `HttpConfig::new(HttpSettings { .. })` (issuers with
+   `IssuerKeys::Https(jwks_url)`, the egress proxy),
+   `Api::new(executor, config, Pool::new(app_config))`, then
+   `axum::serve(listener, router(api, &app::DECLARATIONS))`.
+5. **Sweep** expired idempotency keys of each root, as `aprumo_shredder`,
+   on a timer: `sweep_idempotency(&mut shredder, root)`.
+
+Roles, identities and delegations are given in Rust (`give_role`,
+`add_identity`, `delegate`). The `Caller` they take must come from a
+verified token, its `step_up_at` from the token's `auth_time` and `acr`.
+Setting `step_up_at` by hand skips the step-up: tests only.
+
 ## Crates
 
 | Crate | Role |
@@ -162,7 +188,7 @@ declarations with every limit written.
 | `aprumo` | Core types, declarations and errors. No I/O. |
 | `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`, `define_role!`, `catalog!`. |
 | `aprumo-postgres` | Schema, base migrations, per-root transactions with row-level security, the executor. |
-| `aprumo-axum` | HTTP API generated from Operations: tokens, routes, OpenAPI. |
+| `aprumo-axum` | HTTP API generated from Operations: tokens, routes, an OpenAPI document. |
 | `aprumo-cli` | The `base` command. |
 
 The full design (in Portuguese) is in [`docs/design.md`](https://github.com/inthurns/aprumo/blob/main/docs/design.md).
