@@ -353,7 +353,6 @@ fn modes(modes: &[Mode]) -> String {
         .join(" + ")
 }
 
-/// The Cedar actions each mode of a target needs.
 /// What a target's path goes through (whose Links, children or parent it
 /// follows): `read` on each, other than `self` (design §12).
 fn through(target: &Target, self_type: &str) -> Vec<String> {
@@ -404,6 +403,7 @@ fn through(target: &Target, self_type: &str) -> Vec<String> {
     out
 }
 
+/// The Cedar actions each mode of a target needs.
 fn needs(target: &Target) -> Vec<String> {
     let ty = target.type_name.map(snake);
     let on = |permission: &str| match &ty {

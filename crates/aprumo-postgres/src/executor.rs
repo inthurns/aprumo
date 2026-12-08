@@ -73,11 +73,13 @@ pub const MAX_DELEGATION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-// `unique` checks are serialized by a one-integer advisory lock (its own
-// key space, apart from the two-integer locks): the root's internal
-// `lock_id` in the high 32 bits and hashtext(type/attrs/values) in the low
-// 32. Two roots never share it; a hash collision only serializes two
-// values of the same root.
+/// `unique` checks are serialized by a one-integer advisory lock (a key
+/// space apart from the two-integer locks): the root's internal `lock_id`
+/// in the high 32 bits and `hashtext(type/attrs/values)` masked to the low
+/// 32. Two roots never share it; a hash collision only serializes two
+/// values of the same root. It could meet the migration lock (also one
+/// integer) only at a `lock_id` of about 1.6e9.
+const UNIQUE_LOCK_LOW_BITS: i64 = 0xffff_ffff;
 
 /// Who calls, as the authentication layer established it.
 ///
@@ -722,8 +724,6 @@ impl Executor {
             .collect()
     }
 
-    /// Every group `principal` holds somewhere: by its roles, or by a grant
-    /// anywhere in the root.
     /// An identity change on an Agent (design §12.1): an agent someone
     /// delegated to changes identity only by one of those people (who keeps
     /// its delegation); the others' delegations are returned, to be removed
@@ -766,6 +766,8 @@ impl Executor {
         Ok(theirs.is_subset(&held))
     }
 
+    /// Every group `principal` holds somewhere: by its roles, or by a grant
+    /// anywhere in the root.
     async fn groups_held(
         &self,
         tx: &Transaction<'_>,
@@ -1242,7 +1244,7 @@ impl Executor {
             let given = self_type
                 .attrs
                 .iter()
-                .filter(|a| a.access && input.get(a.name).is_some());
+                .filter(|a| a.access && input.contains_key(a.name));
             access_writes.extend(given.map(|a| a.name));
         }
         // Writing an `access` attribute gives what root policies unlock
@@ -2268,9 +2270,9 @@ impl Executor {
         for lock_key in keys.keys() {
             tx.query_one(
                 "SELECT pg_advisory_xact_lock(
-                            (lock_id::bigint << 32) | (hashtext($2)::bigint & 4294967295))::text
+                            (lock_id::bigint << 32) | (hashtext($2)::bigint & $3))::text
                  FROM aprumo.roots WHERE id = $1::text::uuid",
-                &[&root_text, lock_key],
+                &[&root_text, lock_key, &UNIQUE_LOCK_LOW_BITS],
             )
             .await?;
         }

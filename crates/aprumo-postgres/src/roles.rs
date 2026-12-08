@@ -198,13 +198,14 @@ pub(crate) async fn create_root(
         return Err(Error::NoSuchRole);
     }
     let tx = begin_root(client, root).await?;
-    lock_memberships(&tx, root, true).await?;
     let root_text = uuid_text(root.raw());
     tx.execute(
         "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, $2)",
         &[&root_text, &policies],
     )
     .await?;
+    // After the insert: the lock is keyed by the root's `lock_id`.
+    lock_memberships(&tx, root, true).await?;
     for role in roles {
         tx.execute(
             "INSERT INTO aprumo.objects (root, id, type, attrs)

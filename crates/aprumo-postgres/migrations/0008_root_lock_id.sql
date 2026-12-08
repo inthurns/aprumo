@@ -4,7 +4,8 @@
 -- outra.
 --
 -- Raízes que já existem recebem o seu id aqui; as novas, ao serem criadas
--- (o app não escolhe nem altera o valor: GENERATED ALWAYS). Teto escrito:
+-- (GENERATED ALWAYS: o app não altera o valor, e UNIQUE impede que duas
+-- raízes dividam um, mesmo com OVERRIDING SYSTEM VALUE). Teto escrito:
 -- 2^31 - 1 raízes (integer, o tipo dos advisory locks de dois inteiros).
 ALTER TABLE aprumo.roots
     ADD COLUMN lock_id integer GENERATED ALWAYS AS IDENTITY;

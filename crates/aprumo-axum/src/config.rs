@@ -108,7 +108,8 @@ pub enum ConfigError {
     /// The egress proxy is not an `http://` or `https://` URL.
     #[error("the egress proxy `{proxy}` is not a valid http(s) URL")]
     BadProxy {
-        /// The proxy as given.
+        /// The proxy as given, with any credentials (`user:pass@`) shown as
+        /// `***@`: the error may reach a log.
         proxy: String,
     },
     /// An issuer's JWKS URL is not HTTPS.
@@ -123,7 +124,7 @@ pub enum ConfigError {
 /// to fetch JWKS, so without `jwks-http` any proxy is refused).
 fn check_proxy(proxy: &str) -> Result<(), ConfigError> {
     let bad = || ConfigError::BadProxy {
-        proxy: proxy.to_owned(),
+        proxy: without_credentials(proxy),
     };
     #[cfg(feature = "jwks-http")]
     return crate::keys::egress_proxy(proxy)
@@ -131,6 +132,20 @@ fn check_proxy(proxy: &str) -> Result<(), ConfigError> {
         .map_err(|_| bad());
     #[cfg(not(feature = "jwks-http"))]
     return Err(bad());
+}
+
+/// `proxy` with the credentials of its authority (`user:pass@`) replaced
+/// by `***@`.
+fn without_credentials(proxy: &str) -> String {
+    let Some((scheme, rest)) = proxy.split_once("://") else {
+        return proxy.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return proxy.to_owned();
+    };
+    format!("{scheme}://***@{host}{path}")
 }
 
 /// A checked configuration.
@@ -195,7 +210,7 @@ impl HttpConfig {
                         Ok(jwks) => Box::new(jwks) as Box<dyn KeySource>,
                         Err(crate::keys::KeyError::BadProxy) => {
                             return Err(ConfigError::BadProxy {
-                                proxy: proxy.unwrap_or_default().to_owned(),
+                                proxy: without_credentials(proxy.unwrap_or_default()),
                             });
                         }
                         Err(_) => return Err(ConfigError::JwksNotHttps { iss: issuer.iss }),

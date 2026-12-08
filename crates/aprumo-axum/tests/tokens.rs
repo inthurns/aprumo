@@ -398,6 +398,16 @@ fn the_reference_fetcher_and_its_proxy_are_checked_at_startup() {
             "{proxy}"
         );
     }
+    // Credentials in a refused proxy never reach the error (or a log).
+    assert_eq!(
+        with(
+            IssuerKeys::Https("https://idp.example/jwks".into()),
+            Some("socks5://user:secret@proxy:1080/x")
+        ),
+        Some(ConfigError::BadProxy {
+            proxy: "socks5://***@proxy:1080/x".into()
+        })
+    );
     // Checked even when no issuer fetches over HTTPS.
     let fixed = IssuerKeys::Source(Box::new(Fixed {
         body: Vec::new(),

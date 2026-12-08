@@ -94,6 +94,12 @@ jobs:
             grep -qE "^$(printf '%s' "$path" | sed 's/[.*]/\\&/g')[[:space:]]+@inthurns/maintainers\$" .github/CODEOWNERS \
               || { echo "::error::CODEOWNERS does not cover $path"; exit 1; }
           done
+          # The last matching line wins: no line may hand a path to anyone
+          # else, or to no one.
+          others="$(grep -vE '^[[:space:]]*(#|$)' .github/CODEOWNERS | grep -vE '[[:space:]]@inthurns/maintainers$' || true)"
+          if [ -n "$others" ]; then
+            echo "::error::every CODEOWNERS line must be owned by @inthurns/maintainers"; exit 1
+          fi
 
   deny:
     runs-on: ubuntu-latest

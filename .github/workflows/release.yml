@@ -6,7 +6,8 @@
 # - `package` builds and checks the `.crate` files with no OIDC token.
 # - `publish` runs in the protected `release` environment (owner approval,
 #   `v*` tags only). It alone has `id-token: write`. It repackages the
-#   `.crate` files to check they are the same bytes, then attests them. It publishes in dependency order with Trusted Publishing (no
+#   `.crate` files to check they are the same bytes, then attests them.
+#   It publishes in dependency order with Trusted Publishing (no
 #   stored token), and checks that the index's checksum of each published
 #   version is the attested one.
 # The GitHub setup this relies on (tag ruleset, environment) is in the
@@ -58,7 +59,11 @@ jobs:
             | jq -e '[.branch_policies[] | {name, type}] == [{"name": "v*", "type": "tag"}]' >/dev/null \
             || fail "environment release must accept only the tag rule v*"
           tag_ruleset=no
-          for id in $(gh api "repos/$repo/rulesets" --jq '.[] | select(.target == "tag" and .enforcement == "active") | .id'); do
+          # Read first, so that a failing call stops here with its own error.
+          ids="$(gh api "repos/$repo/rulesets" \
+            --jq '.[] | select(.target == "tag" and .enforcement == "active") | .id')" \
+            || fail "cannot read the rulesets"
+          for id in $ids; do
             if gh api "repos/$repo/rulesets/$id" | jq -e '
                  (.conditions.ref_name.include | index("refs/tags/v*"))
                  and ([.rules[].type] | index("creation") and index("update") and index("deletion"))' >/dev/null; then

@@ -435,6 +435,8 @@ Achados corrigidos (bloqueador = B, importante = I):
 | DX (I) | Erros de macro sem o culpado | Mensagens com o atributo, a Operation ou o grupo (`decl::Message`); typo em `requires` aponta para o nome |
 | DX (I) | README dizia que servia o OpenAPI | Corrigido: o documento é gerado para o app servir |
 | Supply (menor, regressão deste PR) | `testdata/` excluída quebrava os testes do pacote | Publicada |
+| Revisão do PR (should-fix) | `access` vindo do input numa criação pulava "não escalar" | Entra no mesmo "não escalar" (o `init` é do app) |
+| Revisão do PR (should-fix) | Admin assumia o agente de outra pessoa (a regra de identidade comparava cargos, e o poder do agente é a delegação) | Só quem delegou muda a identidade do agente; a mudança remove as delegações dos outros (decisão do dono, §12.1) |
 
 **Pendências da revisão final (menores), sem bloquear a 0.1:**
 - Segurança:
@@ -444,6 +446,7 @@ Achados corrigidos (bloqueador = B, importante = I):
   - referenciar principal revela se ele existe;
   - as checagens de efeito confiam no `LinkMeta` do próprio efeito.
   - **Pergunta ao dono:** escrever `access` que libera Operation `sensitive` (sem apontar para principal, ex.: `frozen`) deve exigir step-up? O §92 fala de `access` "apontando para outro principal". Hoje vale só "não escalar".
+  - **Pergunta ao dono:** escrever `access` conta como estrutural para agentes (§42 diz que escrever `access` é estrutural)? Hoje um agente escreve `access` dentro da delegação e com "não escalar".
 - Isolamento:
   - `Principal`/`Caller` não carregam a raiz;
   - `begin_root` não confere se o papel de login é membro de `aprumo_owner`.
