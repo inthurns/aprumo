@@ -1,0 +1,43 @@
+Declares an Operation: the only way state changes.
+
+```rust,ignore
+define_operation! { make on Transfer, group: payments, creates: true,
+    callers: [Person, Integration],       // default: [Person]
+    agents: allow,                        // an agent may call it for a person
+    sensitive: false,                     // true: step-up, never agents
+    expose: http,                         // http | http(path: "/...") | none
+    context: { amount: Int },             // values root policies may read
+    input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
+    uses: {
+        src: input.src => read + account.debit + link(Debit),
+        dst: root.Account[number == input.dst] => reference + account.credit + link(Credit),
+    },
+    check: |_transfer, input, _src, _dst| input.dst != "000", // false refuses (422)
+    apply: |transfer, input, src, dst| {
+        src.debit(input.amount);
+        src.link_debit();
+        dst.credit(input.amount);
+        dst.link_credit();
+    },
+}
+```
+
+- **`group`** (required): the permission group a role or a grant needs.
+- **`uses { name: path => modes }`**: every Object the Operation touches,
+  and how. The executor refuses any other write.
+  - *Paths* start at `self`, `parent`, `actor`, `input.x` (an `Id`),
+    `root.T[attr == input.x]` (a `unique(lookup)`) or
+    `input.xs[] in root.T max N`, then take at most 3 steps: `.parent`,
+    `.children(T)`, `.links(L)`, `.to`. Going through an Object (other than
+    `self`) needs `read` on it.
+  - *Modes*, joined by `+`: `read`, `reference`, `create`,
+    `<type>.<action_or_operation>`, `link(L)`, `unlink(L)`.
+- **`apply`** gets `self`, the input and one typed handle per target, with
+  only the methods its modes allow (`debit`, `link_debit`, ...); `self` has
+  typed setters (`set_<attr>`). **`check`** returns `false` to refuse
+  (`CheckFailed`) and never writes.
+- Generates `<Type><Op>Input` (the input) and `<Type><Op>` (the Operation,
+  run by `Executor::execute`).
+
+Listed in [`catalog!`](macro.catalog.html) under `operations`, and in its
+type's `ops`. `base explain <type.op>` shows what it locks, needs and writes.

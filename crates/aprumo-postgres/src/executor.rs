@@ -73,16 +73,26 @@ pub const MAX_DELEGATION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// Namespace of the advisory locks that serialize `unique` checks:
-/// `pg_advisory_xact_lock(UNIQUE_LOCK, hashtext(type/attrs/values))`.
-const UNIQUE_LOCK: i32 = 0x6170_0003;
+/// `unique` checks are serialized by a one-integer advisory lock (a key
+/// space apart from the two-integer locks): the root's internal `lock_id`
+/// in the high 32 bits and `hashtext(type/attrs/values)` masked to the low
+/// 32. Two roots never share it; a hash collision only serializes two
+/// values of the same root. It could meet the migration lock (also one
+/// integer) only at a `lock_id` of about 1.6e9.
+const UNIQUE_LOCK_LOW_BITS: i64 = 0xffff_ffff;
 
 /// Who calls, as the authentication layer established it.
+///
+/// Build it only from a verified token (`aprumo-axum` does, for its
+/// routes): the actor from the identity table, `step_up_at` from the
+/// token's `auth_time` when its `acr` is the step-up one. A `Caller` made by
+/// hand with `step_up_at: Some(now)` skips the step-up: tests only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
     /// The actor (and on whose behalf).
     pub actor: Actor,
-    /// When the human behind the actor last stepped up, if ever.
+    /// When the human behind the actor last stepped up, if ever (from a
+    /// verified token, never set by hand outside tests).
     pub step_up_at: Option<SystemTime>,
 }
 
@@ -394,6 +404,8 @@ impl Executor {
             return Err(ExecError::Denied);
         }
         let tx = self.structural(client, root, caller).await?;
+        // People whose delegation to the agent stops (design §12.1).
+        let mut others: Vec<Principal> = Vec::new();
         let principal = match of {
             IdentityOf::New(kind) => {
                 let principal = Principal {
@@ -406,6 +418,23 @@ impl Executor {
             IdentityOf::Existing(principal) => {
                 if !roles::principal_exists(&tx, root, principal).await? {
                     return Err(ExecError::NotFound);
+                }
+                // An identity lets its holder act as the principal (design
+                // §12.1): for oneself, always; for someone else, only to
+                // recover one left with no identity, and without escalating.
+                let other = principal != caller.actor.principal;
+                others = self
+                    .agent_identity_change(&tx, root, caller, principal)
+                    .await?;
+                if other && roles::has_identity(&tx, root, principal).await? {
+                    return Err(ExecError::Denied);
+                }
+                if other
+                    && !self
+                        .holds_all_of(&tx, root, caller.actor.principal, principal)
+                        .await?
+                {
+                    return Err(ExecError::Denied);
                 }
                 principal
             }
@@ -422,6 +451,9 @@ impl Executor {
         if !roles::add_identity(&tx, root, caller.actor, seq, identity, principal).await? {
             return Err(ExecError::Conflict);
         }
+        for person in others {
+            roles::remove_delegation(&tx, root, caller.actor, seq, person, principal).await?;
+        }
         tx.commit().await?;
         Ok((seq, principal))
     }
@@ -437,6 +469,18 @@ impl Executor {
         identity: Identity<'_>,
     ) -> Result<u64, ExecError> {
         let tx = self.structural(client, root, caller).await?;
+        // Removing someone else's identity does not escalate (design §12.1).
+        let Some(owner) = roles::identity(&tx, root, identity).await? else {
+            return Err(ExecError::NotFound);
+        };
+        if owner != caller.actor.principal
+            && !self
+                .holds_all_of(&tx, root, caller.actor.principal, owner)
+                .await?
+        {
+            return Err(ExecError::Denied);
+        }
+        let others = self.agent_identity_change(&tx, root, caller, owner).await?;
         let fields = BTreeMap::from([("iss".to_string(), identity.iss.as_bytes().to_vec())]);
         let seq = chain::append(
             &tx,
@@ -454,6 +498,9 @@ impl Executor {
         }
         if roles::holders(&tx, root, &self.admin_roles()).await? == 0 {
             return Err(ExecError::Conflict);
+        }
+        for person in others {
+            roles::remove_delegation(&tx, root, caller.actor, seq, person, owner).await?;
         }
         tx.commit().await?;
         Ok(seq)
@@ -675,6 +722,48 @@ impl Executor {
             .filter(|r| r.groups.contains(&role_admin))
             .map(|r| r.name)
             .collect()
+    }
+
+    /// An identity change on an Agent (design §12.1): an agent someone
+    /// delegated to changes identity only by one of those people (who keeps
+    /// its delegation); the others' delegations are returned, to be removed
+    /// (they delegate again). An agent with no delegation follows the
+    /// general rule. Anyone else: refused.
+    async fn agent_identity_change(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        caller: Caller,
+        target: Principal,
+    ) -> Result<Vec<Principal>, ExecError> {
+        if target.kind != PrincipalKind::Agent {
+            return Ok(Vec::new());
+        }
+        let delegators = roles::delegators_of(tx, root, target).await?;
+        if delegators.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !delegators.contains(&caller.actor.principal) {
+            return Err(ExecError::Denied);
+        }
+        Ok(delegators
+            .into_iter()
+            .filter(|d| *d != caller.actor.principal)
+            .collect())
+    }
+
+    /// "Do not escalate" between two principals: `giver` holds every group
+    /// `other` holds (by roles and grants).
+    async fn holds_all_of(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        giver: Principal,
+        other: Principal,
+    ) -> Result<bool, ExecError> {
+        let held = self.groups_held(tx, root, giver).await?;
+        let theirs = self.groups_held(tx, root, other).await?;
+        Ok(theirs.is_subset(&held))
     }
 
     /// Every group `principal` holds somewhere: by its roles, or by a grant
@@ -943,6 +1032,10 @@ impl Executor {
                 .collect();
             scope.held.insert(*id, held);
         }
+        let through: BTreeSet<u128> = resolved
+            .iter()
+            .flat_map(|r| r.through.iter().copied())
+            .collect();
         let target_ids: Vec<Vec<u128>> = resolved.into_iter().map(|r| r.ids).collect();
         let mut targets: Vec<Vec<Loaded>> = Vec::with_capacity(run.targets.len());
         for (target, ids) in run.targets.iter().zip(&target_ids) {
@@ -1009,6 +1102,26 @@ impl Executor {
         {
             return Err(ExecError::NotFound);
         }
+        // A path reads what it goes through (its Links, children or
+        // parent): `read` on each Object it passes, other than `self` (design
+        // §12). Refused looks like missing: the generic conflict.
+        for id in through.iter().filter(|id| **id != this_loaded.id) {
+            let row = rows.get(id).ok_or(ExecError::Conflict)?;
+            let Some(meta) = self.type_meta(&row.type_name) else {
+                return Err(ExecError::Conflict);
+            };
+            let object = Loaded {
+                id: *id,
+                attrs: row.attrs.clone(),
+            };
+            let read = format!("{}.read", snake(&row.type_name));
+            if !self
+                .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
+                .await?
+            {
+                return Err(ExecError::Conflict);
+            }
+        }
         for (target, objects) in run.targets.iter().zip(&targets) {
             for object in objects {
                 let row = rows.get(&object.id).ok_or(ExecError::Conflict)?;
@@ -1052,6 +1165,7 @@ impl Executor {
         // which of its attributes changed, for its Event's fields.
         let mut changed: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
         let mut changed_attrs: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
+        let mut access_writes: BTreeSet<&'static str> = BTreeSet::new();
         let mut links: Vec<LinkWrite> = Vec::new();
         for (owner, effect) in &effects {
             match effect {
@@ -1081,7 +1195,13 @@ impl Executor {
                         .insert(action_meta.attr);
                 }
                 Effect::Set { attr, value } => {
-                    let (_, attrs) = state.get_mut(owner).ok_or(ExecError::Conflict)?;
+                    let (type_name, attrs) = state.get_mut(owner).ok_or(ExecError::Conflict)?;
+                    let access = self
+                        .type_meta(type_name)
+                        .is_some_and(|m| m.attrs.iter().any(|a| a.name == *attr && a.access));
+                    if access {
+                        access_writes.insert(*attr);
+                    }
                     attrs.insert((*attr).to_owned(), value.clone());
                     changed_attrs.entry(*owner).or_default().insert(attr);
                     // A nested Operation's own writes are labeled by it.
@@ -1117,6 +1237,35 @@ impl Executor {
         written.extend(created);
         if written.len() + links.len() > MAX_WRITES {
             return Err(ExecError::TooManyWrites);
+        }
+        // A new Object's `access` attributes given by the input are written
+        // by the caller too (an `init` is the app's, not the caller's).
+        if run.creates {
+            let given = self_type
+                .attrs
+                .iter()
+                .filter(|a| a.access && input.contains_key(a.name));
+            access_writes.extend(given.map(|a| a.name));
+        }
+        // Writing an `access` attribute is structural (design §42): no agent
+        // writes one until human confirmation exists; it gives what root
+        // policies unlock through it ("do not escalate", §7, as for
+        // `cedar_attr`); and when a root permit of a sensitive Operation
+        // reads it, it needs a recent step-up.
+        let agent = caller.actor.principal.kind == PrincipalKind::Agent
+            || caller.actor.on_behalf_of.is_some();
+        for attr in &access_writes {
+            if agent || !self.may_give(&scope, &Gift::Access(attr)) {
+                return Err(ExecError::Denied);
+            }
+            let sensitive = scope
+                .policies
+                .permits_reading(attr)
+                .iter()
+                .any(|(_, action)| self.is_sensitive(action));
+            if sensitive && !recent(caller.step_up_at) {
+                return Err(ExecError::StepUpRequired);
+            }
         }
         // A Link with `cedar_attr` gives authority: `role(...)` never points
         // at the human behind the actor; anything else pointing at another
@@ -1555,11 +1704,13 @@ impl Executor {
         Ok(true)
     }
 
-    /// An agent acting for a role has no human behind it: it never creates
-    /// or removes a structural Link (`grant`, `member_of`, `cedar_attr`); a
-    /// human of the role confirms a draft instead.
+    /// An agent never creates or removes a structural Link (`grant`,
+    /// `member_of`, `cedar_attr`), for a person or for a role: design §4.1
+    /// asks for human confirmation, and until drafts and confirmation exist
+    /// the answer is no.
     fn structural_allowed(&self, actor: Actor, write: &LinkWrite) -> bool {
-        if !matches!(actor.on_behalf_of, Some(Delegator::Role(_))) {
+        let agent = actor.principal.kind == PrincipalKind::Agent || actor.on_behalf_of.is_some();
+        if !agent {
             return true;
         }
         let cedar_attr = self
@@ -1906,6 +2057,17 @@ impl Executor {
         new_links: &[(&str, u128)],
         context: BTreeMap<String, authz::Value>,
     ) -> Result<bool, ExecError> {
+        // An agent uses only the groups its person delegated (design §7),
+        // whatever would allow the action: a role, a grant or a root policy.
+        if scope.caller.delegated.is_some() {
+            let delegated = self
+                .catalog
+                .group_of(action)
+                .is_some_and(|group| scope.caller.may_use(group));
+            if !delegated {
+                return Ok(false);
+            }
+        }
         let mut attrs = BTreeMap::new();
         for attr in meta.attrs.iter().filter(|a| a.access) {
             let value = match object.attrs.get(attr.name) {
@@ -2117,14 +2279,16 @@ impl Executor {
                 }
             }
         }
+        let root_text = uuid_text(root.raw());
         for lock_key in keys.keys() {
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-                &[&UNIQUE_LOCK, lock_key],
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock(
+                            (lock_id::bigint << 32) | (hashtext($2)::bigint & $3))::text
+                 FROM aprumo.roots WHERE id = $1::text::uuid",
+                &[&root_text, lock_key, &UNIQUE_LOCK_LOW_BITS],
             )
             .await?;
         }
-        let root_text = uuid_text(root.raw());
         for (id, meta, key) in keys.values() {
             let (_, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
             let wanted: serde_json::Map<String, Json> = key

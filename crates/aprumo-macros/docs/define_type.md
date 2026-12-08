@@ -1,0 +1,34 @@
+Declares an Object type.
+
+```rust,ignore
+define_type! { Account {
+    attrs: {
+        agency: Text,
+        number: Text unique(lookup),      // looked up by `root.Account[number == ...]`
+        balance: Money(BRL) init 0,       // `init`: its value when created
+        frozen: Bool access init false,   // `access`: root policies may read it
+    },
+    parent: Branch,                       // optional: the parent's type (fixed for life)
+    invariants: [balance >= 0],           // checked after every write, in the transaction
+    constraints: [unique(agency, number)],// unique together, within the root
+    actions: { credit: balance += Money+, debit: balance -= Money+ },
+    permissions: { read: accounts, reference: payments, create: accounts,
+                   credit: payments, debit: payments },
+    ops: [open, deposit, close],          // every Operation on this type
+    interaction: { src: Debit -> Account },// an interaction type writes only these ends
+}}
+```
+
+- **Attribute types:** `Text`, `Bool`, `Int`, `Money(<currency>)`, `Qty`.
+  A `Text` input elsewhere needs a `max`; nothing is implicit.
+- **`permissions`** name the permission group of each permission
+  (`read`, `reference`, `create` and each action); an Operation that uses a
+  target with a mode needs the target type to declare that permission.
+- **`access`** attributes are the only ones root policies may read
+  (with `cedar_attr`s); writing one follows "do not escalate".
+- Every attribute of a type created by an Operation comes from the input or
+  an `init`.
+- An action that may break an invariant needs `read` on its target (or
+  `reveals availability(max: N)` with a `reservation_ttl`).
+
+Listed in [`catalog!`](macro.catalog.html) under `types`.

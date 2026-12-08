@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: type `Account` lists `close` in `ops`, but `operations` does not list it
+  --> tests/macros/fail/ops_not_in_operations.rs:15:1
+   |
+15 | / catalog! {
+16 | |     types: [Account],
+17 | |     links: [],
+18 | |     operations: [account.touch],
+19 | |     roles: [admin],
+20 | |     role_admin: staff,
+21 | | }
+   | |_^ evaluation of `_` failed here

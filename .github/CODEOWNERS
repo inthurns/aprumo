@@ -1,0 +1,9 @@
+# Changes that touch authorization or the supply chain need the maintainers
+# (design B1/B5). CI checks these paths stay covered (ci.yml, job `vet`).
+/examples/bank/tests/snapshots/authorization__*  @inthurns/maintainers
+/supply-chain/                                    @inthurns/maintainers
+/deny.toml                                        @inthurns/maintainers
+/.github/workflows/                               @inthurns/maintainers
+/crates/aprumo-postgres/migrations/               @inthurns/maintainers
+/crates/aprumo-macros/                            @inthurns/maintainers
+/.github/CODEOWNERS                               @inthurns/maintainers

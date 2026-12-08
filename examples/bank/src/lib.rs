@@ -38,13 +38,13 @@ define_operation! { open on Account, group: accounts, agents: allow, creates: tr
     apply: |_account, _input, holder| holder.link_holder(),
 }
 
-define_operation! { deposit on Account, group: accounts,
+define_operation! { deposit on Account, group: accounts, agents: allow,
     input: { amount: Money(BRL)+ },
     uses: { this: self => account.credit },
     apply: |_account, input, this| this.credit(input.amount),
 }
 
-define_operation! { freeze on Account, group: accounts, callers: [Person, System],
+define_operation! { freeze on Account, group: accounts, callers: [Person, System], agents: allow,
     apply: |account, _input| account.set_frozen(true),
 }
 

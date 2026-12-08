@@ -180,6 +180,9 @@ pub enum Gift<'a> {
     Grant(&'a str),
     /// A `cedar_attr` pointing at someone else, by attribute name.
     CedarAttr(&'a str),
+    /// A write of an `access` attribute, by name (design §7: "não escalar"
+    /// covers writing `access`).
+    Access(&'a str),
 }
 
 /// Giving would escalate: the giver lacks these groups.
@@ -271,6 +274,18 @@ impl RootPolicies {
     /// no role nor grant).
     pub fn may_permit(&self, operation: &str) -> bool {
         self.permits.contains(operation)
+    }
+
+    /// The actions root `permit`s name when their condition reads `attr`,
+    /// with each policy's position: what writing `attr` may allow.
+    pub fn permits_reading(&self, attr: &str) -> Vec<(usize, String)> {
+        self.unlocks
+            .iter()
+            .zip(&self.effects)
+            .enumerate()
+            .filter(|(_, ((_, read), (permit, _)))| *permit && read.contains(attr))
+            .flat_map(|(index, ((actions, _), _))| actions.iter().map(move |a| (index, a.clone())))
+            .collect()
     }
 
     /// The root policies that name `operation`, in text order.
@@ -494,7 +509,7 @@ impl Authorizer {
 
     /// The permission groups a gift unlocks: the role's groups, the
     /// granted group, or the groups of the Operations root policies unlock
-    /// through a `cedar_attr`. An unknown role or group is an error.
+    /// through a `cedar_attr` or an `access` attribute. An unknown role or group is an error.
     pub fn gift_groups(
         &self,
         gift: &Gift<'_>,
@@ -518,12 +533,29 @@ impl Authorizer {
                 .filter_map(|op| self.catalog.group_of(op))
                 .map(String::from)
                 .collect(),
-            Gift::Role(name) | Gift::Grant(name) | Gift::CedarAttr(name) => {
+            Gift::Access(attr) if self.access_names().contains(attr) => policies
+                .unlocks
+                .iter()
+                .filter(|(_, read)| read.contains(attr))
+                .flat_map(|(actions, _)| actions.iter())
+                .filter_map(|op| self.catalog.group_of(op))
+                .map(String::from)
+                .collect(),
+            Gift::Role(name) | Gift::Grant(name) | Gift::CedarAttr(name) | Gift::Access(name) => {
                 return Err(Escalation {
                     missing: vec![name.to_owned()],
                 });
             }
         })
+    }
+
+    /// Names of every `access` attribute.
+    fn access_names(&self) -> BTreeSet<&'static str> {
+        self.catalog
+            .types
+            .iter()
+            .flat_map(|t| t.access.iter().map(|a| a.name))
+            .collect()
     }
 
     /// Names of every `cedar_attr`.

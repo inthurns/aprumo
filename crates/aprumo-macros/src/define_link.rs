@@ -10,7 +10,7 @@
 //! whoever holds a group through this Link from giving it on.
 
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::parse::ParseStream;
 use syn::{Ident, LitStr, Token};
 
@@ -97,6 +97,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         entries.push((operation, side.parse()?));
                     }
                     for (operation, side) in entries {
+                        let op_span = operation.span();
                         let end = match side.to_string().as_str() {
                             "from" => &from,
                             "to" => &to,
@@ -123,9 +124,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                             "Link `{name}` requires `{operation}`, which is no Operation of `{end}`"
                         );
                         required.push(quote!((<#end as ::aprumo::decl::Type>::PATH, #operation)));
-                        requirement_checks.push(quote! {
+                        // Spanned at the Operation's name (the type too): a typo
+                        // points there.
+                        let end_at = Ident::new(&end.to_string(), op_span);
+                        requirement_checks.push(quote_spanned! {op_span=>
                             const _: () = assert!(
-                                <#end as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
+                                <#end_at as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
                                 #message
                             );
                         });

@@ -8,7 +8,7 @@ mod app {
     use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
     define_type! { Note {
-        attrs: { body: Text },
+        attrs: { body: Text, locked: Bool access init false },
         permissions: { read: notes },
         ops: [touch, purge, lonely, sweep],
     }}
@@ -251,7 +251,7 @@ fn bad_command_lines_are_usage_errors() {
 mod nested {
     use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
-    define_type! { Order { attrs: { open: Bool }, permissions: { read: sales }, ops: [close] } }
+    define_type! { Order { attrs: { open: Bool }, permissions: { read: sales }, ops: [close, peek] } }
     define_type! { Shop { attrs: { name: Text }, ops: [wrap] } }
     define_link! { Sells: Shop -> Order, ref }
     define_operation! { close on Order, group: sales,
@@ -265,11 +265,16 @@ mod nested {
             }
         },
     }
+    // Goes through another Shop (its Sells Links).
+    define_operation! { peek on Order, group: sales,
+        input: { shop: Id },
+        uses: { sold: input.shop.links(Sells).to => read },
+    }
     define_role! { seller: [sales] }
     catalog! {
         types: [Order, Shop],
         links: [Sells],
-        operations: [order.close, shop.wrap],
+        operations: [order.close, order.peek, shop.wrap],
         roles: [seller],
         role_admin: sales,
     }
@@ -380,5 +385,59 @@ fn an_indirect_unlock_and_an_empty_requires_are_warnings() -> Result<(), Box<dyn
     assert!(findings.contains(&indirect), "{findings:?}");
     assert!(findings.contains(&empty), "{findings:?}");
     assert!(!indirect.is_error() && !empty.is_error());
+    Ok(())
+}
+
+#[test]
+fn explain_shows_what_a_path_goes_through() {
+    let text = aprumo_cli::explain::explain(
+        "order.peek",
+        &nested::DECLARATIONS,
+        &nested::catalog(),
+        None,
+    )
+    .unwrap_or_default();
+    assert!(
+        text.contains(
+            "goes through input.shop: needs <its type>.read there (refused looks like missing: 409)"
+        ),
+        "{text}"
+    );
+    // `self` is authorized by the Operation itself: no line for it.
+    let wrap =
+        aprumo_cli::explain::explain("shop.wrap", &nested::DECLARATIONS, &nested::catalog(), None)
+            .unwrap_or_default();
+    assert!(!wrap.contains("goes through self"), "{wrap}");
+}
+
+#[test]
+fn writing_an_access_attribute_that_frees_a_sensitive_operation_is_a_warning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let catalog = app::catalog();
+    let policies = Authorizer::new(catalog.clone())?.root_policies(
+        RootId::from_raw(0),
+        r#"permit(principal, action == Aprumo::Action::"note.purge", resource) when { resource.locked };"#,
+    )?;
+    let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+    let touch = Finding::SensitiveAccessWrite {
+        policy: 0,
+        operation: "note.touch".into(),
+        attr: "locked".into(),
+        unlocks: "note.purge".into(),
+    };
+    assert!(findings.contains(&touch), "{findings:?}");
+    assert!(!touch.is_error());
+    // A permit of a non-sensitive Operation reading it: nothing.
+    let policies = Authorizer::new(catalog.clone())?.root_policies(
+        RootId::from_raw(0),
+        r#"permit(principal, action == Aprumo::Action::"note.touch", resource) when { resource.locked };"#,
+    )?;
+    let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+    assert!(
+        !findings
+            .iter()
+            .any(|f| matches!(f, Finding::SensitiveAccessWrite { .. })),
+        "{findings:?}"
+    );
     Ok(())
 }

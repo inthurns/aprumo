@@ -65,7 +65,7 @@ forbid(principal, action, resource)
     || (principal is Aprumo::System && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve"]) };
 
 @id("base:agents")
-forbid(principal is Aprumo::Agent, action in [Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.approve"], resource);
+forbid(principal is Aprumo::Agent, action in [Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.approve"], resource);
 
 @id("base:sensitive")
 forbid(principal, action in [Aprumo::Action::"account.close"], resource)

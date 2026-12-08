@@ -12,15 +12,15 @@ use aprumo::money::{Currency, MoneyDelta};
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
-use aprumo_postgres::chain;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, STEP_UP_WINDOW};
 use aprumo_postgres::roles::Identity;
+use aprumo_postgres::{chain, roles};
 use bank::{
-    AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountOpen,
-    AccountOpenInput, TransferAppoint, TransferAppointInput, TransferDismiss, TransferDismissInput,
-    TransferMake, TransferMakeInput,
+    AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountFreeze,
+    AccountFreezeInput, AccountOpen, AccountOpenInput, TransferAppoint, TransferAppointInput,
+    TransferDismiss, TransferDismissInput, TransferMake, TransferMakeInput,
 };
-use common::{ROOT_A, Role, TestDb, TestResult, run};
+use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use tokio_postgres::Client;
@@ -71,13 +71,22 @@ fn brl(minor: i64) -> Result<MoneyDelta, Box<dyn Error>> {
 
 /// A root with the manager (first), a teller and a cashier.
 async fn bank_root(db: &TestDb, root: RootId) -> Result<(Executor, Client), Box<dyn Error>> {
+    bank_root_with(db, root, POLICIES).await
+}
+
+/// `bank_root` with these root policies.
+async fn bank_root_with(
+    db: &TestDb,
+    root: RootId,
+    policies: &str,
+) -> Result<(Executor, Client), Box<dyn Error>> {
     let executor = Executor::new(bank::DECLARATIONS, bank::catalog())?;
     let mut client = db.connect_as(Role::App).await?;
     executor
         .create_root(
             &mut client,
             root,
-            POLICIES,
+            policies,
             MANAGER,
             "manager",
             Identity {
@@ -516,6 +525,51 @@ fn naming_an_approver_needs_the_groups_it_unlocks() -> TestResult {
 }
 
 #[test]
+fn writing_an_access_attribute_needs_the_groups_it_unlocks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // `frozen` (an `access` attribute) unlocks the sensitive
+        // `account.close` (group `closing`).
+        let policies = format!(
+            "{POLICIES}\npermit(principal, action == Aprumo::Action::\"account.close\", resource)\n  when {{ resource.frozen }};"
+        );
+        let (executor, mut client) = bank_root_with(&db, ROOT_A, &policies).await?;
+        let id = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let close = AccountCloseInput {};
+        let refused = executor
+            .execute::<AccountClose>(&mut client, ROOT_A, stepped_up(CASHIER), Some(id), &close)
+            .await;
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
+        // The teller lacks `closing`: writing `frozen` would give it away.
+        let freeze = AccountFreezeInput {};
+        let escalating = executor
+            .execute::<AccountFreeze>(&mut client, ROOT_A, caller(TELLER), Some(id), &freeze)
+            .await;
+        assert!(
+            matches!(escalating, Err(ExecError::Denied)),
+            "{escalating:?}"
+        );
+        let still = executor
+            .execute::<AccountClose>(&mut client, ROOT_A, stepped_up(CASHIER), Some(id), &close)
+            .await;
+        assert!(matches!(still, Err(ExecError::NotFound)), "{still:?}");
+        // The manager holds `closing`, but `frozen` frees a sensitive
+        // Operation: only with a recent step-up (401 over HTTP).
+        let no_step_up = executor
+            .execute::<AccountFreeze>(&mut client, ROOT_A, caller(MANAGER), Some(id), &freeze)
+            .await;
+        assert!(
+            matches!(no_step_up, Err(ExecError::StepUpRequired)),
+            "{no_step_up:?}"
+        );
+        executor
+            .execute::<AccountFreeze>(&mut client, ROOT_A, stepped_up(MANAGER), Some(id), &freeze)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
 fn removing_someone_elses_approver_needs_the_groups_it_unlocks() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
@@ -666,7 +720,7 @@ async fn roles_with_staff(client: &mut Client) -> Result<i64, Box<dyn Error>> {
 }
 
 #[test]
-fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
+fn an_agent_never_names_an_approver() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
@@ -705,8 +759,8 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
             )
             .await;
         assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
-        // For a person who delegated `payments` and `approving` to it, the
-        // same agent may (the manager holds what `approvers` unlocks).
+        // For a person who delegated `payments` and `approving` to it: no
+        // either, until human confirmation exists (design §4.1).
         executor
             .delegate(
                 &mut client,
@@ -724,15 +778,71 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
             },
             step_up_at: None,
         };
-        executor
+        let refused = executor
             .execute::<TransferAppoint>(&mut client, ROOT_A, for_person, Some(transfer), &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_root_permit_on_a_target_does_not_widen_a_delegation() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // A root permit on `account.credit` (group `payments`) for the
+        // holder: the manager holds the account.
+        let policies = format!(
+            "{POLICIES}\npermit(principal, action == Aprumo::Action::\"account.credit\", resource)\n  when {{ resource has holder && resource.holder == principal }};"
+        );
+        let (executor, mut client) = bank_root_with(&db, ROOT_A, &policies).await?;
+        let id = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                Identity {
+                    iss: ISSUER,
+                    sub: "agent-deposit",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        // Only `accounts` is delegated: `deposit` may be called, but its
+        // target needs `account.credit` (group `payments`).
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["accounts"],
+                SystemTime::now() + Duration::from_secs(3600),
+            )
+            .await?;
+        let for_manager = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Person(MANAGER.id)),
+            },
+            step_up_at: None,
+        };
+        let deposit = AccountDepositInput { amount: brl(100)? };
+        let refused = executor
+            .execute::<AccountDeposit>(&mut client, ROOT_A, for_manager, Some(id), &deposit)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        // The manager itself may (by the policy, as by its role).
+        executor
+            .execute::<AccountDeposit>(&mut client, ROOT_A, caller(MANAGER), Some(id), &deposit)
             .await?;
         db.drop().await
     })
 }
 
 #[test]
-fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
+fn an_agent_never_links_a_holder_nor_gives_a_role() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
@@ -758,8 +868,9 @@ fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
                 SystemTime::now() + Duration::from_secs(3600),
             )
             .await?;
-        // The root policy lets only the holder open an account: the agent
-        // acting for the manager opens one held by the manager.
+        // Opening links the holder (`cedar_attr: owner`), a structural
+        // Link: an agent acting for the manager may not, even holding it for
+        // the manager (design §4.1, until human confirmation exists).
         let for_manager = Caller {
             actor: Actor {
                 principal: agent,
@@ -771,9 +882,15 @@ fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
             number: "777".into(),
             holder: Id(MANAGER.id),
         };
-        executor
+        let refused = executor
             .execute::<AccountOpen>(&mut client, ROOT_A, for_manager, None, &input)
-            .await?;
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        // Nor give a role for it (roles are given by people only).
+        let role = executor
+            .give_role(&mut client, ROOT_A, for_manager, "teller", CASHIER)
+            .await;
+        assert!(matches!(role, Err(ExecError::Denied)), "{role:?}");
         db.drop().await
     })
 }
@@ -1066,4 +1183,394 @@ fn concurrent_transfers_never_overdraw_and_preserve_the_total() -> TestResult {
     });
     runtime.block_on(db.drop())?;
     outcome.map_err(|error| error.to_string().into())
+}
+
+/// Holds root `root`'s chain lock in a transaction of its own, as an
+/// Operation writing its Events would.
+async fn hold_chain(
+    client: &mut Client,
+    root: RootId,
+) -> Result<tokio_postgres::Transaction<'_>, Box<dyn Error>> {
+    let tx = begin_root(client, root).await?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock($1, lock_id) FROM aprumo.roots WHERE id = $2::text::uuid",
+        &[&chain::CHAIN_LOCK, &uuid(root)],
+    )
+    .await?;
+    Ok(tx)
+}
+
+fn uuid(root: RootId) -> String {
+    let hex = format!("{:032x}", root.raw());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// The wait that counts as "blocked" by another root.
+const BLOCKED: Duration = Duration::from_millis(1500);
+
+#[test]
+fn a_unique_value_being_written_in_one_root_never_holds_another() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, _a) = bank_root(&db, ROOT_A).await?;
+        let (_, _b) = bank_root(&db, ROOT_B).await?;
+        // Root A's `open("777")` takes its `unique` lock and then waits on
+        // its own chain, held here.
+        let mut holder = db.connect_as(Role::App).await?;
+        let hold = hold_chain(&mut holder, ROOT_A).await?;
+        let mut a_client = db.connect_as(Role::App).await?;
+        let open = |number: &str| AccountOpenInput {
+            number: number.into(),
+            holder: Id(MANAGER.id),
+        };
+        let open_a = open("777");
+        let in_a =
+            executor.execute::<AccountOpen>(&mut a_client, ROOT_A, caller(MANAGER), None, &open_a);
+        let probe = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut b_client = db.connect_as(Role::App).await?;
+            // The same value in root B does not wait for root A.
+            let in_b = tokio::time::timeout(
+                BLOCKED,
+                executor.execute::<AccountOpen>(
+                    &mut b_client,
+                    ROOT_B,
+                    caller(MANAGER),
+                    None,
+                    &open("777"),
+                ),
+            )
+            .await;
+            hold.commit().await?;
+            Ok::<_, Box<dyn Error>>(in_b)
+        };
+        let (a_done, probed) = tokio::join!(in_a, probe);
+        a_done?;
+        let in_b = probed?;
+        assert!(
+            matches!(in_b, Ok(Ok(_))),
+            "root B waited on root A: {in_b:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn roots_that_collide_under_a_32_bit_hash_share_no_lock() -> TestResult {
+    run(async {
+        // hashtext() maps both ids to the same 32 bits.
+        let x = RootId::from_raw(75_695);
+        let y = RootId::from_raw(107_886);
+        let db = TestDb::fresh().await?;
+        let (executor, _x) = bank_root(&db, x).await?;
+        let (_, _y) = bank_root(&db, y).await?;
+        // Root X: its memberships locked exclusively and its chain held.
+        let mut holder = db.connect_as(Role::App).await?;
+        let hold = hold_chain(&mut holder, x).await?;
+        roles::lock_memberships(&hold, x, true).await?;
+        let mut y_client = db.connect_as(Role::App).await?;
+        let input = AccountOpenInput {
+            number: "1".into(),
+            holder: Id(MANAGER.id),
+        };
+        let in_y = tokio::time::timeout(
+            BLOCKED,
+            executor.execute::<AccountOpen>(&mut y_client, y, caller(MANAGER), None, &input),
+        )
+        .await;
+        hold.commit().await?;
+        assert!(
+            matches!(in_y, Ok(Ok(_))),
+            "root Y waited on root X: {in_y:?}"
+        );
+        db.drop().await
+    })
+}
+
+fn denied<T>(result: &Result<T, ExecError>) -> bool {
+    matches!(result, Err(ExecError::Denied))
+}
+
+fn id(sub: &str) -> Identity<'_> {
+    Identity { iss: ISSUER, sub }
+}
+
+#[test]
+fn identities_never_let_an_admin_act_as_someone_else() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        // The supervisor (a role admin with fewer groups) links an identity
+        // it controls to the manager: no.
+        let up = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                id("supervisor-2"),
+                IdentityOf::Existing(MANAGER),
+            )
+            .await;
+        assert!(denied(&up), "{up:?}");
+        // Nor removes the manager's identity.
+        let removed = executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(SUPERVISOR), id("manager"))
+            .await;
+        assert!(denied(&removed), "{removed:?}");
+        // The manager holds every group, but the supervisor still signs in:
+        // linking another identity to it would impersonate it.
+        let twin = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("supervisor-twin"),
+                IdentityOf::Existing(SUPERVISOR),
+            )
+            .await;
+        assert!(denied(&twin), "{twin:?}");
+        // For oneself, always.
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("manager-phone"),
+                IdentityOf::Existing(MANAGER),
+            )
+            .await?;
+        // Recovery: the supervisor loses its only identity (removed by the
+        // manager, who holds its groups); the manager links a new one.
+        executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(MANAGER), id("supervisor"))
+            .await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("supervisor-new"),
+                IdentityOf::Existing(SUPERVISOR),
+            )
+            .await?;
+        assert_eq!(
+            executor
+                .principal_for(&mut client, ROOT_A, id("supervisor-new"))
+                .await?,
+            Some(SUPERVISOR)
+        );
+        // Recovery still does not escalate: the manager drops both of its
+        // identities; the supervisor cannot link one to it.
+        executor
+            .remove_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("manager-phone"),
+            )
+            .await?;
+        executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(MANAGER), id("manager"))
+            .await?;
+        let recover_up = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                id("manager-again"),
+                IdentityOf::Existing(MANAGER),
+            )
+            .await;
+        assert!(denied(&recover_up), "{recover_up:?}");
+        db.drop().await
+    })
+}
+
+/// An agent with an identity of its own, made by the manager.
+async fn managers_agent(
+    executor: &Executor,
+    client: &mut Client,
+) -> Result<Principal, Box<dyn Error>> {
+    let (_, agent) = executor
+        .add_identity(
+            client,
+            ROOT_A,
+            stepped_up(MANAGER),
+            id("mgr-agent"),
+            IdentityOf::New(PrincipalKind::Agent),
+        )
+        .await?;
+    Ok(agent)
+}
+
+fn agent_for(agent: Principal, person: Principal) -> Caller {
+    Caller {
+        actor: Actor {
+            principal: agent,
+            on_behalf_of: Some(Delegator::Person(person.id)),
+        },
+        step_up_at: None,
+    }
+}
+
+#[test]
+fn nobody_takes_over_someone_elses_agent() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let agent = managers_agent(&executor, &mut client).await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["approving", "payments"],
+                soon,
+            )
+            .await?;
+        // The supervisor (a role admin) neither removes its identity nor
+        // links one of its own to it.
+        let removed = executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(SUPERVISOR), id("mgr-agent"))
+            .await;
+        assert!(denied(&removed), "{removed:?}");
+        let linked = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                id("sup-controlled"),
+                IdentityOf::Existing(agent),
+            )
+            .await;
+        assert!(denied(&linked), "{linked:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn changing_an_agents_identity_drops_the_other_peoples_delegations() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let agent = managers_agent(&executor, &mut client).await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        // The manager and the supervisor both delegate to it.
+        for person in [MANAGER, SUPERVISOR] {
+            executor
+                .delegate(
+                    &mut client,
+                    ROOT_A,
+                    stepped_up(person),
+                    agent,
+                    &["accounts", "payments"],
+                    soon,
+                )
+                .await?;
+        }
+        let deposit = AccountDepositInput { amount: brl(100)? };
+        for person in [MANAGER, SUPERVISOR] {
+            executor
+                .execute::<AccountDeposit>(
+                    &mut client,
+                    ROOT_A,
+                    agent_for(agent, person),
+                    Some(id_account),
+                    &deposit,
+                )
+                .await?;
+        }
+        // The manager swaps the agent's identity.
+        executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(MANAGER), id("mgr-agent"))
+            .await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("mgr-agent-2"),
+                IdentityOf::Existing(agent),
+            )
+            .await?;
+        // The supervisor's delegation no longer counts; the manager's does.
+        let dropped = executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, SUPERVISOR),
+                Some(id_account),
+                &deposit,
+            )
+            .await;
+        assert!(
+            matches!(dropped, Err(ExecError::Unauthenticated)),
+            "{dropped:?}"
+        );
+        executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, MANAGER),
+                Some(id_account),
+                &deposit,
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_never_writes_an_access_attribute() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let agent = managers_agent(&executor, &mut client).await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["accounts", "payments"],
+                soon,
+            )
+            .await?;
+        // `frozen` is `access`: writing it is structural (design §42), even
+        // with no root policy reading it.
+        let frozen = executor
+            .execute::<AccountFreeze>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, MANAGER),
+                Some(id_account),
+                &AccountFreezeInput {},
+            )
+            .await;
+        assert!(denied(&frozen), "{frozen:?}");
+        // A common attribute (`balance`, by `credit`): fine.
+        let deposit = AccountDepositInput { amount: brl(100)? };
+        executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, MANAGER),
+                Some(id_account),
+                &deposit,
+            )
+            .await?;
+        db.drop().await
+    })
 }

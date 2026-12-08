@@ -7,6 +7,11 @@
 //! (until `define_actor!` gives actors their own type). Reading a
 //! principal's roles takes the membership lock in shared mode; giving or
 //! taking a role takes it exclusive (see `executor`).
+//!
+//! Every write here (roots, memberships, identities, delegations) is
+//! crate-private: an app goes through the [`crate::executor::Executor`],
+//! which checks step-up, `role_admin` and "do not escalate" first. What is
+//! public only reads (or takes the membership lock).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -50,7 +55,8 @@ pub const PRINCIPAL_TYPE: &str = "aprumo.Principal";
 pub const MEMBER_OF: &str = "aprumo.MemberOf";
 
 /// Namespace of the advisory lock on a root's memberships:
-/// `pg_advisory_xact_lock[_shared](MEMBERSHIP_LOCK, hashtext(root))`.
+/// `pg_advisory_xact_lock[_shared](MEMBERSHIP_LOCK, lock_id)`, with the
+/// root's internal `lock_id` (two roots never share it).
 pub const MEMBERSHIP_LOCK: i32 = 0x6170_0002;
 
 /// The id of a role's Object: the same in every root for a given name.
@@ -66,10 +72,12 @@ pub async fn lock_memberships(
     root: RootId,
     exclusive: bool,
 ) -> Result<(), Error> {
+    // A root that does not exist has nothing to lock (what follows finds
+    // no roles in it).
     let sql = if exclusive {
-        "SELECT pg_advisory_xact_lock($1, hashtext($2))"
+        "SELECT pg_advisory_xact_lock($1, lock_id) FROM aprumo.roots WHERE id = $2::text::uuid"
     } else {
-        "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))"
+        "SELECT pg_advisory_xact_lock_shared($1, lock_id) FROM aprumo.roots WHERE id = $2::text::uuid"
     };
     tx.execute(sql, &[&MEMBERSHIP_LOCK, &uuid_text(root.raw())])
         .await?;
@@ -138,7 +146,7 @@ pub async fn holders(tx: &Transaction<'_>, root: RootId, roles: &[&str]) -> Resu
 
 /// Makes sure the principal has its Object in the root. An id already
 /// standing for another kind (or for a non-principal Object) is refused.
-pub async fn ensure_principal(
+pub(crate) async fn ensure_principal(
     tx: &Transaction<'_>,
     root: RootId,
     principal: Principal,
@@ -177,7 +185,7 @@ pub async fn ensure_principal(
 /// caller), one role Object per default role, and the first principal
 /// holding `first_role`. A system step: the base runs it when an app signs
 /// a new tenant up.
-pub async fn create_root(
+pub(crate) async fn create_root(
     client: &mut Client,
     root: RootId,
     policies: &str,
@@ -190,13 +198,14 @@ pub async fn create_root(
         return Err(Error::NoSuchRole);
     }
     let tx = begin_root(client, root).await?;
-    lock_memberships(&tx, root, true).await?;
     let root_text = uuid_text(root.raw());
     tx.execute(
         "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, $2)",
         &[&root_text, &policies],
     )
     .await?;
+    // After the insert: the lock is keyed by the root's `lock_id`.
+    lock_memberships(&tx, root, true).await?;
     for role in roles {
         tx.execute(
             "INSERT INTO aprumo.objects (root, id, type, attrs)
@@ -233,7 +242,7 @@ pub async fn create_root(
 /// Links `principal` to `role` and records the Link's Event (caused by the
 /// Operation Event `cause`). Returns false, writing nothing, when the
 /// principal already holds the role.
-pub async fn link_member(
+pub(crate) async fn link_member(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -272,7 +281,7 @@ pub async fn link_member(
 
 /// Removes the Link from `principal` to `role`, if any, and records it.
 /// Returns whether there was one.
-pub async fn unlink_member(
+pub(crate) async fn unlink_member(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -311,7 +320,7 @@ pub fn origin_of(actor: Actor) -> Origin {
 
 /// An Event of the base's own structure, with the actor as author of every
 /// field.
-pub fn structural_draft(
+pub(crate) fn structural_draft(
     kind: &str,
     actor: Actor,
     cause: Option<u64>,
@@ -420,7 +429,7 @@ pub async fn identity(
 
 /// Links `identity` to `principal`. Returns false, writing nothing, when
 /// the identity is already linked (to anyone).
-pub async fn add_identity(
+pub(crate) async fn add_identity(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -455,7 +464,7 @@ pub async fn add_identity(
 }
 
 /// Unlinks `identity`, returning whom it was linked to.
-pub async fn remove_identity(
+pub(crate) async fn remove_identity(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -543,7 +552,7 @@ pub async fn delegation(
 }
 
 /// Records (or replaces) what `person` delegates to `agent`.
-pub async fn set_delegation(
+pub(crate) async fn set_delegation(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -594,7 +603,42 @@ pub async fn set_delegation(
 
 /// Removes what `person` delegated to `agent`. Returns whether there was a
 /// delegation.
-pub async fn remove_delegation(
+/// The people who delegated to `agent`.
+pub(crate) async fn delegators_of(
+    tx: &Transaction<'_>,
+    root: RootId,
+    agent: Principal,
+) -> Result<Vec<Principal>, Error> {
+    let rows = tx
+        .query(
+            "SELECT l.from_id::text FROM aprumo.links l
+             JOIN aprumo.objects f ON f.root = l.root AND f.id = l.from_id
+             WHERE l.root = $1::text::uuid AND l.type = $2 AND l.to_id = $3::text::uuid
+               AND f.type = $4 AND f.attrs ->> 'kind' = $5
+             ORDER BY l.from_id",
+            &[
+                &uuid_text(root.raw()),
+                &DELEGATION,
+                &uuid_text(agent.id),
+                &PRINCIPAL_TYPE,
+                &PrincipalKind::Person.as_str(),
+            ],
+        )
+        .await?;
+    let mut people = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.try_get(0)?;
+        if let Some(id) = crate::parse_uuid(&id) {
+            people.push(Principal {
+                kind: PrincipalKind::Person,
+                id,
+            });
+        }
+    }
+    Ok(people)
+}
+
+pub(crate) async fn remove_delegation(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,

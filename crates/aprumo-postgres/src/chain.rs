@@ -18,8 +18,9 @@ use tokio_postgres::{Client, Row, Transaction};
 use crate::{Error, begin_root, parse_uuid, uuid_text};
 
 /// Namespace of the advisory lock that serializes appends to one root's
-/// chain: `pg_advisory_xact_lock(CHAIN_LOCK, hashtext(root))`.
-const CHAIN_LOCK: i32 = 0x6170_0001;
+/// chain: `pg_advisory_xact_lock(CHAIN_LOCK, lock_id)`, with the root's
+/// internal `lock_id` (two roots never share it).
+pub const CHAIN_LOCK: i32 = 0x6170_0001;
 
 /// Events read per transaction while verifying. Each batch is its own
 /// transaction and must finish well inside the 5 s limit.
@@ -41,7 +42,8 @@ pub async fn append_all(
     let isolation: String = tx
         .query_one(
             "SELECT current_setting('transaction_isolation'),
-                    pg_advisory_xact_lock($1, hashtext($2))::text",
+                    pg_advisory_xact_lock($1, lock_id)::text
+             FROM aprumo.roots WHERE id = $2::text::uuid",
             &[&CHAIN_LOCK, &root_text],
         )
         .await?
@@ -201,7 +203,8 @@ pub async fn append(tx: &Transaction<'_>, root: RootId, draft: Draft) -> Result<
     let isolation: String = tx
         .query_one(
             "SELECT current_setting('transaction_isolation'),
-                    pg_advisory_xact_lock($1, hashtext($2))::text",
+                    pg_advisory_xact_lock($1, lock_id)::text
+             FROM aprumo.roots WHERE id = $2::text::uuid",
             &[&CHAIN_LOCK, &root_text],
         )
         .await?

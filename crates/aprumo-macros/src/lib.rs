@@ -37,31 +37,31 @@ fn output(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
     }
 }
 
-/// Declares an Object type (design §3.1).
+#[doc = include_str!("../docs/define_type.md")]
 #[proc_macro]
 pub fn define_type(input: TokenStream) -> TokenStream {
     output(define_type::expand(input.into()))
 }
 
-/// Declares a Link (design §3.2).
+#[doc = include_str!("../docs/define_link.md")]
 #[proc_macro]
 pub fn define_link(input: TokenStream) -> TokenStream {
     output(define_link::expand(input.into()))
 }
 
-/// Declares an Operation (design §4).
+#[doc = include_str!("../docs/define_operation.md")]
 #[proc_macro]
 pub fn define_operation(input: TokenStream) -> TokenStream {
     output(define_operation::expand(input.into()))
 }
 
-/// Declares a default role (design §4, §7).
+#[doc = include_str!("../docs/define_role.md")]
 #[proc_macro]
 pub fn define_role(input: TokenStream) -> TokenStream {
     output(define_role::expand(input.into()))
 }
 
-/// Lists everything the app declares and generates `catalog()`.
+#[doc = include_str!("../docs/catalog.md")]
 #[proc_macro]
 pub fn catalog(input: TokenStream) -> TokenStream {
     output(catalog::expand(input.into()))

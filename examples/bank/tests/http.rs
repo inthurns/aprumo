@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::wire::uuid_text;
-use aprumo_axum::config::{HttpConfig, HttpSettings, Issuer, RootSource};
+use aprumo_axum::config::{HttpConfig, HttpSettings, Issuer, IssuerKeys, RootSource};
 use aprumo_axum::keys::{FetchFuture, KeySource};
 use aprumo_axum::pool::Pool;
 use aprumo_axum::routes::{Api, router};
@@ -108,13 +108,14 @@ async fn serve(db: &TestDb) -> Result<String, Box<dyn Error>> {
         api_audience: AUD.into(),
         issuers: vec![Issuer {
             iss: ISS.into(),
-            keys: Box::new(Fixed(jwks.to_string().into_bytes())),
+            keys: IssuerKeys::Source(Box::new(Fixed(jwks.to_string().into_bytes()))),
         }],
         root: RootSource::Claim("root".into()),
         step_up_acr: "urn:step-up".into(),
         step_up_window: Duration::from_secs(60),
         clock_skew: Duration::from_secs(30),
         max_token_lifetime: Duration::from_secs(3600),
+        egress_proxy: None,
     })?;
     let api = Arc::new(Api::new(executor, config, Pool::new(db.app_config())));
     let app = router(api, &bank::DECLARATIONS);

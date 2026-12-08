@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::wire::uuid_text;
-use aprumo_axum::config::{HttpConfig, HttpSettings, Issuer, RootSource};
+use aprumo_axum::config::{HttpConfig, HttpSettings, Issuer, IssuerKeys, RootSource};
 use aprumo_axum::keys::{FetchFuture, KeySource};
 use aprumo_axum::pool::Pool;
 use aprumo_axum::routes::{Api, router};
@@ -116,6 +116,8 @@ struct Server {
     db: TestDb,
     top: u128,
     bruno: Principal,
+    /// What the API reported (`Api::report_to`), as `Debug` text.
+    reported: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Ana owns the root; Bruno can sign in with no role; a top folder.
@@ -185,20 +187,28 @@ async fn server() -> Result<Server, Box<dyn Error>> {
         api_audience: AUD.into(),
         issuers: vec![Issuer {
             iss: ISS.into(),
-            keys: Box::new(Fixed(jwks.to_string().into_bytes())),
+            keys: IssuerKeys::Source(Box::new(Fixed(jwks.to_string().into_bytes()))),
         }],
         root: RootSource::Claim("root".into()),
         step_up_acr: "urn:step-up".into(),
         step_up_window: Duration::from_secs(60),
         clock_skew: Duration::from_secs(30),
         max_token_lifetime: Duration::from_secs(3600),
+        egress_proxy: None,
     })?;
-    let api = Arc::new(Api::new(executor, config, Pool::new(db.app_config())));
+    let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = reported.clone();
+    let api = Api::new(executor, config, Pool::new(db.app_config())).report_to(move |failure| {
+        if let Ok(mut seen) = sink.lock() {
+            seen.push(format!("{failure:?}"));
+        }
+    });
     Ok(Server {
-        router: router(api, &app::DECLARATIONS),
+        router: router(Arc::new(api), &app::DECLARATIONS),
         db,
         top,
         bruno,
+        reported,
     })
 }
 
@@ -589,4 +599,51 @@ fn the_openapi_document_describes_the_routes() -> Result<(), Box<dyn Error>> {
     let document = aprumo_axum::openapi::document("folders", &app::DECLARATIONS);
     insta::assert_json_snapshot!(document);
     Ok(())
+}
+
+#[test]
+fn refusals_are_reported_to_the_app_and_never_to_the_client() -> TestResult {
+    run(async {
+        let s = server().await?;
+        // A token for another API: 401 with the fixed body; the app learns
+        // why.
+        let elsewhere = token(
+            "ana",
+            ROOT_A.raw(),
+            json!({ "aud": ["https://other.example"] }),
+        );
+        let refused = nest_with(&s, &elsewhere).await?;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.body, br#"{"error":"unauthenticated"}"#);
+        // A refused `self`: the fixed 404; the app sees the executor's error.
+        let missing = post(
+            &s.router,
+            &root_path(&format!("/folder/{}/write", uuid_text(0xdead_beef))),
+            Some(&token("ana", ROOT_A.raw(), json!({}))),
+            Some(&fresh_key()),
+            &json!({ "body": "x" }).to_string(),
+        )
+        .await?;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        let seen = s.reported.lock().map(|r| r.clone()).unwrap_or_default();
+        assert_eq!(
+            seen,
+            vec![
+                r#"Token(Invalid("audience"))"#.to_owned(),
+                "Executor(NotFound)".to_owned()
+            ]
+        );
+        s.db.drop().await
+    })
+}
+
+async fn nest_with(s: &Server, token: &str) -> Result<Answer, Box<dyn Error>> {
+    post(
+        &s.router,
+        &root_path("/folder/nest"),
+        Some(token),
+        Some(&fresh_key()),
+        &json!({ "name": "f", "parent": uuid_text(s.top) }).to_string(),
+    )
+    .await
 }

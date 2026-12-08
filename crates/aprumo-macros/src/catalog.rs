@@ -144,14 +144,17 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         );
     });
     for role in &roles {
-        let message = format!("role `{role}` names a group no Operation or permission is in");
+        let head = format!("role `{role}` names group `");
+        let tail = "`, which no Operation or permission is in";
         checks.push(quote! {
-            assert!(::aprumo::decl::role_groups_exist(TYPES, OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text), #message);
+            if let Some(group) = ::aprumo::decl::role_group_unknown(TYPES, OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text) {
+                panic!("{}", ::aprumo::decl::Message::new().push(#head).push(group).push(#tail).as_str());
+            }
         });
     }
     for ty in &types {
-        let message =
-            format!("catalog!: type `{ty}` lists in `ops` an Operation missing from `operations`");
+        let ops_head = format!("catalog!: type `{ty}` lists `");
+        let ops_tail = "` in `ops`, but `operations` does not list it";
         let parent = format!("catalog!: the parent of `{ty}` is missing from `types`");
         let referable = format!(
             "catalog!: `{ty}` can be created under its parent, which declares no permission `reference` (or `read`)"
@@ -159,10 +162,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let interaction =
             format!("catalog!: an interaction Link of `{ty}` is missing from `links`");
         checks.push(quote! {
-            assert!(
-                ::aprumo::decl::type_ops_listed(&<#ty as ::aprumo::decl::Type>::META, OPERATIONS),
-                #message
-            );
+            if let Some(op) = ::aprumo::decl::type_op_unlisted(&<#ty as ::aprumo::decl::Type>::META, OPERATIONS) {
+                panic!("{}", ::aprumo::decl::Message::new().push(#ops_head).push(op).push(#ops_tail).as_str());
+            }
             assert!(
                 match <#ty as ::aprumo::decl::Type>::META.parent {
                     Some(parent) => ::aprumo::decl::type_listed(TYPES, parent),
