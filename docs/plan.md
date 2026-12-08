@@ -354,7 +354,7 @@ Da revisão independente (2026-12-09): os templates usam `use super::*` (funcion
 
 Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branch do M7:
 - **Aviso** (não falha): policy da raiz que libera por atributo uma permissão de alvo usada por Operation `sensitive`, nomeando a Operation (só para alvos de tipo conhecido em compilação).
-- **Erro:** `permit` sem condição numa Operation `sensitive`.
+- **Erro:** `permit` sem condição numa Operation `sensitive`, e (achado 7 da revisão, decisão do dono) `permit` sem condição numa permissão de alvo usada por Operation `sensitive`. "Sem condição" inclui condição que não lê atributo do recurso nem do contexto (`when { true }`, `unless { false }`).
 - O template de Link escreve `requires: []` explícito (o `define_link!` aceita lista); o `check` avisa `requires` vazio em Link estrutural (`grant`, `member_of`, `cedar_attr`). O bank passou a escrever os seus.
 - O bin `base` fica atrás da feature `base` (`required-features`); `base new`, a doc da CLI e o README mostram `cargo run --features base --bin base`.
 - CI: os testes da CLI (com o trybuild) e o `base check` rodam num job paralelo (`cli`).

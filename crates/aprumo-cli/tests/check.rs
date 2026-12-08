@@ -328,6 +328,37 @@ fn an_unconditional_permit_on_a_sensitive_operation_fails() -> Result<(), Box<dy
 }
 
 #[test]
+fn an_unconditional_permit_on_a_target_permission_of_a_sensitive_operation_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let catalog = app::catalog();
+    let finding = Finding::UnconditionalTargetPermit {
+        policy: 0,
+        permission: "note.read".into(),
+        operation: "note.sweep".into(),
+    };
+    assert!(finding.is_error());
+    for text in [
+        r#"permit(principal, action == Aprumo::Action::"note.read", resource);"#,
+        r#"permit(principal, action == Aprumo::Action::"note.read", resource) when { true };"#,
+        r#"permit(principal, action == Aprumo::Action::"note.read", resource) unless { false };"#,
+    ] {
+        let policies =
+            Authorizer::new(catalog.clone())?.root_policies(RootId::from_raw(0), text)?;
+        let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+        assert!(findings.contains(&finding), "{text}: {findings:?}");
+    }
+    // Reading an attribute makes it a warning (indirect unlock), not this.
+    let policies = Authorizer::new(catalog.clone())?.root_policies(
+        RootId::from_raw(0),
+        r#"permit(principal, action == Aprumo::Action::"note.read", resource)
+             when { resource has holder && resource.holder == principal };"#,
+    )?;
+    let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+    assert!(!findings.contains(&finding), "{findings:?}");
+    Ok(())
+}
+
+#[test]
 fn an_indirect_unlock_and_an_empty_requires_are_warnings() -> Result<(), Box<dyn std::error::Error>>
 {
     let catalog = app::catalog();

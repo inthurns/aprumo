@@ -82,6 +82,16 @@ pub enum Finding {
         /// The Operation.
         operation: String,
     },
+    /// A root `permit` with no condition on a permission that a sensitive
+    /// Operation needs on its targets (an error, as on the Operation).
+    UnconditionalTargetPermit {
+        /// The policy's position.
+        policy: usize,
+        /// The permission (`account.debit`).
+        permission: String,
+        /// The sensitive Operation that needs it.
+        operation: String,
+    },
     /// A root policy lets an attribute unlock a permission that a
     /// sensitive Operation needs on its targets (a warning).
     IndirectUnlock {
@@ -154,6 +164,14 @@ impl fmt::Display for Finding {
             Self::UnconditionalPermit { policy, operation } => write!(
                 f,
                 "root policy #{policy} permits sensitive `{operation}` with no condition"
+            ),
+            Self::UnconditionalTargetPermit {
+                policy,
+                permission,
+                operation,
+            } => write!(
+                f,
+                "root policy #{policy} permits `{permission}`, which sensitive `{operation}` needs on a target, with no condition"
             ),
             Self::IndirectUnlock {
                 policy,
@@ -273,11 +291,19 @@ pub fn check_sources(
             }
             // The permissions it needs on its targets.
             for permission in crate::explain::actions(run, operation).into_iter().skip(1) {
-                for naming in policies
-                    .naming(&permission)
-                    .into_iter()
-                    .filter(|n| !n.reads.is_empty())
-                {
+                for naming in policies.naming(&permission) {
+                    // A permit that reads nothing opens it to everyone.
+                    if naming.permit && !naming.conditional {
+                        findings.push(Finding::UnconditionalTargetPermit {
+                            policy: naming.index,
+                            permission: permission.clone(),
+                            operation: operation.to_owned(),
+                        });
+                        continue;
+                    }
+                    if naming.reads.is_empty() {
+                        continue;
+                    }
                     findings.push(Finding::IndirectUnlock {
                         policy: naming.index,
                         permission: permission.clone(),
