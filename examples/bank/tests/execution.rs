@@ -666,6 +666,18 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
             .execute::<TransferAppoint>(&mut client, ROOT_A, for_role, Some(transfer), &input)
             .await;
         assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        let refused = executor
+            .execute::<TransferDismiss>(
+                &mut client,
+                ROOT_A,
+                for_role,
+                Some(transfer),
+                &TransferDismissInput {
+                    approver: Id(TELLER.id),
+                },
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
         // For a person, the same agent may (it holds what `approvers`
         // unlocks).
         let for_person = Caller {

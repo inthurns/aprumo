@@ -20,11 +20,12 @@ mod app {
         attrs: { name: Text, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
-        ops: [nest, write, share, unshare, peek],
+        ops: [nest, write, share, unshare, peek, delegate, invite, look],
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
     define_link! { Peek: Folder -> Person, grant(editing), reshare: false }
     define_link! { Tag: Folder -> Folder, ref }
+    define_link! { Guest: Folder -> Contact, grant(viewing) }
 
     define_operation! { nest on Folder, group: editing, creates: true,
         input: { name: Text max 50, parent: Id },
@@ -49,13 +50,36 @@ mod app {
         uses: { who: input.who => reference + link(Peek) },
         apply: |_folder, _input, who| who.link_peek(),
     }
-    define_role! { owner: [editing, admin] }
+    // Gives `editing` by grant, being in `sharing` only (it must hold
+    // `editing` where it gives it).
+    define_operation! { delegate on Folder, group: sharing,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Share) },
+        apply: |_folder, _input, who| who.link_share(),
+    }
+    define_operation! { invite on Folder, group: editing,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Guest) },
+        apply: |_folder, _input, who| who.link_guest(),
+    }
+    define_operation! { look on Folder, group: viewing, callers: [Person, Contact] }
+    define_role! { owner: [editing, admin, sharing, viewing] }
+    define_role! { helper: [sharing] }
 
     catalog! {
         types: [Folder],
-        links: [Share, Peek, Tag],
-        operations: [folder.nest, folder.write, folder.share, folder.unshare, folder.peek],
-        roles: [owner],
+        links: [Share, Peek, Tag, Guest],
+        operations: [
+            folder.nest,
+            folder.write,
+            folder.share,
+            folder.unshare,
+            folder.peek,
+            folder.delegate,
+            folder.invite,
+            folder.look,
+        ],
+        roles: [owner, helper],
         role_admin: admin,
     }
 }
@@ -201,8 +225,12 @@ fn a_grant_counts_in_its_subtree_only() -> TestResult {
             let refused = write(&executor, &mut client, BRUNO, outside).await;
             assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
         }
+        // Creating under a folder he cannot use looks like creating under
+        // a missing one.
         let refused = nest(&executor, &mut client, BRUNO, b).await;
-        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        let missing = nest(&executor, &mut client, BRUNO, b ^ 0xffff).await;
+        assert_eq!(format!("{refused:?}"), format!("{missing:?}"));
         db.drop().await
     })
 }
@@ -308,6 +336,9 @@ fn a_child_deeper_than_the_ceiling_is_refused() -> TestResult {
         }
         let refused = nest(&executor, &mut client, ANA, deepest).await;
         assert!(matches!(refused, Err(ExecError::TooDeep)), "{refused:?}");
+        // Whoever may not create there learns nothing about the depth.
+        let unknown = nest(&executor, &mut client, BRUNO, deepest).await;
+        assert!(matches!(unknown, Err(ExecError::Conflict)), "{unknown:?}");
         db.drop().await
     })
 }
@@ -328,6 +359,112 @@ fn a_parent_never_changes() -> TestResult {
             .await;
         let error = moved.err().ok_or("an Object moved")?;
         assert_eq!(sqlstate(&error), Some("AP005"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn objects_are_not_deleted() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM aprumo.objects WHERE id = $1::text::uuid",
+                &[&common::uuid(a)],
+            )
+            .await;
+        let error = deleted.err().ok_or("an Object was deleted")?;
+        assert_eq!(sqlstate(&error), Some("AP006"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_grant_is_given_only_by_who_holds_its_groups_there() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "helper", BRUNO)
+            .await?;
+        // Bruno may run `delegate` (group `sharing`), but the Link gives
+        // `editing`, which he does not hold on A.
+        let input = app::FolderDelegateInput { who: Id(CARLA.id) };
+        let refused = executor
+            .execute::<app::FolderDelegate>(&mut client, ROOT_A, caller(BRUNO), Some(a), &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        // Holding `editing` on A (by a grant), he may.
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        executor
+            .execute::<app::FolderDelegate>(&mut client, ROOT_A, caller(BRUNO), Some(a), &input)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_contact_uses_what_it_was_granted() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        let b = nest(&executor, &mut client, ANA, top).await?;
+        let contact = Principal {
+            kind: PrincipalKind::Contact,
+            id: 0x400,
+        };
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"contact\"}')",
+            &[&common::uuid(ROOT_A.raw()), &common::uuid(contact.id)],
+        )
+        .await?;
+        tx.commit().await?;
+        let input = app::FolderInviteInput {
+            who: Id(contact.id),
+        };
+        executor
+            .execute::<app::FolderInvite>(&mut client, ROOT_A, caller(ANA), Some(a), &input)
+            .await?;
+        let look = app::FolderLookInput {};
+        executor
+            .execute::<app::FolderLook>(&mut client, ROOT_A, caller(contact), Some(a), &look)
+            .await?;
+        let refused = executor
+            .execute::<app::FolderLook>(&mut client, ROOT_A, caller(contact), Some(b), &look)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn only_people_count_as_the_last_role_admin() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, _top) = folders(&db).await?;
+        // An agent holding `owner` cannot give or take roles: with it as
+        // the only other holder, Ana is still the last one.
+        let agent = Principal {
+            kind: PrincipalKind::Agent,
+            id: 0x500,
+        };
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "owner", agent)
+            .await?;
+        let renounced = executor
+            .take_role(&mut client, ROOT_A, caller(ANA), "owner", ANA)
+            .await;
+        assert!(
+            matches!(renounced, Err(ExecError::Conflict)),
+            "{renounced:?}"
+        );
         db.drop().await
     })
 }

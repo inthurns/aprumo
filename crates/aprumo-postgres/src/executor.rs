@@ -460,11 +460,11 @@ impl Executor {
             if let Some(parent) = parent {
                 chain.extend(chains.get(&parent).ok_or(ExecError::Conflict)?);
             }
-            if chain.len() > MAX_DEPTH {
-                return Err(ExecError::TooDeep);
-            }
             let held = self.grants_on(&tx, root, principal, &chain).await?;
             scope.held.insert(this_loaded.id, held);
+            // Under a parent, a refusal must not tell the parent exists: it
+            // is the generic conflict, like a missing parent. The depth is
+            // told only to whoever may create there.
             if !self
                 .allows(
                     &scope,
@@ -476,7 +476,14 @@ impl Executor {
                 )
                 .await?
             {
-                return Err(ExecError::Denied);
+                return Err(if parent.is_some() {
+                    ExecError::Conflict
+                } else {
+                    ExecError::Denied
+                });
+            }
+            if chain.len() > MAX_DEPTH {
+                return Err(ExecError::TooDeep);
             }
         }
         if !run.creates
@@ -1357,7 +1364,9 @@ impl Executor {
                 id: object.id,
                 root: scope.root,
                 attrs,
-                contacts: BTreeSet::new(),
+                // A Contact holding a grant here is linked to this Object
+                // (design §7: it reads what is linked to it).
+                contacts: contact_link(scope, object.id),
                 grants: scope
                     .held
                     .get(&object.id)
@@ -1859,6 +1868,17 @@ fn human_behind(actor: Actor) -> Principal {
         },
         _ => actor.principal,
     }
+}
+
+/// The caller, when it is a Contact holding a grant on `object`: the
+/// Contacts linked to it for the base forbid.
+fn contact_link(scope: &Scope<'_, '_>, object: u128) -> BTreeSet<u128> {
+    let principal = scope.caller.principal;
+    let granted = scope.held.get(&object).is_some_and(|held| !held.is_empty());
+    if principal.kind == PrincipalKind::Contact && granted {
+        return BTreeSet::from([principal.id]);
+    }
+    BTreeSet::new()
 }
 
 /// The Object and its ancestors by `parent`, nearest first, at most

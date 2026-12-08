@@ -227,6 +227,8 @@ Próximo marco depois do M4b (decisão de 2026-12-08). Antes dele, permissões v
 
 Decisões sobre o grant (2026-12-08, no desenho §3.2): união (cargos na raiz inteira, grant acrescenta na subárvore pela cadeia de `parent`, nunca por `ref`); grants dos ancestrais lidos na mesma transação com os ancestrais travados `FOR SHARE`; `MAX_DEPTH` (16) escrito, criar filho mais fundo é recusado; `parent` imutável (migração 0006, AP005); `explain` diz se veio de cargo ou de grant (e em qual Object); quem dá `grant(g)` em X tem `g` em X; revogar não cascateia; `reshare: false`; grant só para Person e Contact, e para Contact só de grupos que Contact chama. A Operation que cria é autorizada no passo 5, sobre o Object novo já sob o pai (os grants vêm de lá).
 
+Da revisão independente (2026-12-08): criar sob um pai sem permissão é o conflito genérico (igual a pai inexistente), e a profundidade só é dita a quem pode criar ali; o último `role_admin` conta só pessoas (agente com o cargo não gere cargos); Contact com grant num Object conta como ligado a ele; Objects não são apagados (AP006, para `parent` imutável valer também contra apagar e reinserir).
+
 **Testes (grant)**
 - Propriedade do M3 com grants aleatórios: nenhum `forbid` da base é contornado.
 - Grant vale em X, abaixo de X e em filho criado sob X; não em irmão, acima nem por `ref`.
@@ -258,6 +260,8 @@ Decisões de 2026-12-08 (também no desenho):
 - Operation escrita através de outra (`read + order.close`) não tem `uses` próprio no M4b (conferido em compilação): profundidade 1, grafo acíclico por construção, todas as travas conhecidas antes de travar. Aninhar com `uses` próprio fica para depois.
 - Operations sobre um Link (origens `link`/`from`/`to`) e o passo `.from` continuam recusados em compilação; listas de registros (`input.items[].product`) também.
 - Grant para equipe (via `member_of`): um grant cujo `to` é um Object de equipe, valendo para os membros.
+- Agentes não usam grants nem os cargos de quem representam (a autoridade é a do próprio agente; falha fechado). Delegação `allow(agente) ∧ allow(pessoa)` (desenho §7) fica pendente.
+- Remover o cargo do último admin "sendo removido" por outro não acontece: quem remove tem `role_admin` e continua; só a renúncia (ou cargos dados a não pessoas) chega ao último, e ambos são testados.
 - Mudar as policies de uma raiz depois de criada (Operation estrutural, `sensitive`, "não escalar") não entra no M4b.
 - Os Links de `cedar_attr` do alvo são lidos sem trava de Link (as travas são por Object): um Link criado/removido por execução concorrente pode não ser visto. Rever junto com o M4c.
 - O pai entra na entidade Cedar do Object no M4c (o `T.create` já é avaliado depois de resolver o pai).

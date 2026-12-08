@@ -74,7 +74,7 @@ define_operation! { appoint on Transfer, group: payments, agents: allow,
     apply: |_transfer, _input, who| who.link_approver(),
 }
 
-define_operation! { dismiss on Transfer, group: payments,
+define_operation! { dismiss on Transfer, group: payments, agents: allow,
     input: { approver: Id },
     uses: { who: input.approver => reference + unlink(Approver) },
     apply: |_transfer, _input, who| who.unlink_approver(),
