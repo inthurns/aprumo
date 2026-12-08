@@ -39,7 +39,7 @@ define_type! { Account {
   ops: [open],
 }}
 ```
-- Marcadores: `display`; `personal` (dono do dado = o próprio Object; `personal(of: actor)` ou `personal(of: link L)` com L estrutural); `retain(legal, 5y)`; `access` (usável em policy da raiz; escrever é estrutural); `unique(lookup)` (buscável por igualdade); `owned_by(integração)`; `payment_data`; `sequence(by: attr | parent | root)`.
+- Marcadores: `display`; `personal` (dono do dado = o próprio Object; `personal(of: actor)` ou `personal(of: link L)` com L estrutural); `retain(legal, 5y)`; `access` (usável em policy da raiz; escrever é estrutural: "não escalar", nenhum agente escreve até existir a confirmação humana, e step-up recente quando alguma policy da raiz o lê num `permit` de Operation `sensitive`, conferido no executor, sem step-up = 401 `insufficient_user_authentication`; o `base check` avisa nas Operations do tipo, que podem escrevê-lo); `unique(lookup)` (buscável por igualdade); `owned_by(integração)`; `payment_data`; `sequence(by: attr | parent | root)`.
 - `invariants`, `constraints` (`unique`, `no_overlap`), `inherited`, `custom_fields`, `interaction: { ponta: Link -> T }`.
 - `init <valor>` no atributo: valor inicial na criação, quando o input não o traz. Sem padrão escondido.
 - **`permissions:`** (tudo escrito): `read`, `reference`, `create` e cada action, cada uma num grupo de permissões; viram ações Cedar `<tipo>.<permissão>` com uma regra cada. `read` implica `reference`. Por cargo valem na raiz inteira; por `grant`, só na subárvore do `from`.

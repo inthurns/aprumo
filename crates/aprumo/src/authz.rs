@@ -276,6 +276,18 @@ impl RootPolicies {
         self.permits.contains(operation)
     }
 
+    /// The actions root `permit`s name when their condition reads `attr`,
+    /// with each policy's position: what writing `attr` may allow.
+    pub fn permits_reading(&self, attr: &str) -> Vec<(usize, String)> {
+        self.unlocks
+            .iter()
+            .zip(&self.effects)
+            .enumerate()
+            .filter(|(_, ((_, read), (permit, _)))| *permit && read.contains(attr))
+            .flat_map(|(index, ((actions, _), _))| actions.iter().map(move |a| (index, a.clone())))
+            .collect()
+    }
+
     /// The root policies that name `operation`, in text order.
     pub fn naming(&self, operation: &str) -> Vec<Naming> {
         self.unlocks

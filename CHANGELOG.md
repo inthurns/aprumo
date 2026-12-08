@@ -31,8 +31,10 @@ The first public release.
 
 ### Rules worth knowing
 
-- Writing an `access` attribute follows "do not escalate", as a
-  `cedar_attr` Link does.
+- Writing an `access` attribute is structural: it follows "do not
+  escalate" (as a `cedar_attr` Link does), no agent writes one, and when a
+  root `permit` of a sensitive Operation reads it, it needs a recent
+  step-up (401). `base check` warns on the Operations that may write it.
 - A `uses` path needs `read` on every Object it goes through (other than
   `self`); refused looks like missing (409).
 - An agent uses only its delegated groups, on every action. It never

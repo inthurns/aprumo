@@ -553,9 +553,17 @@ fn writing_an_access_attribute_needs_the_groups_it_unlocks() -> TestResult {
             .execute::<AccountClose>(&mut client, ROOT_A, stepped_up(CASHIER), Some(id), &close)
             .await;
         assert!(matches!(still, Err(ExecError::NotFound)), "{still:?}");
-        // The manager holds `closing`: it may.
-        executor
+        // The manager holds `closing`, but `frozen` frees a sensitive
+        // Operation: only with a recent step-up (401 over HTTP).
+        let no_step_up = executor
             .execute::<AccountFreeze>(&mut client, ROOT_A, caller(MANAGER), Some(id), &freeze)
+            .await;
+        assert!(
+            matches!(no_step_up, Err(ExecError::StepUpRequired)),
+            "{no_step_up:?}"
+        );
+        executor
+            .execute::<AccountFreeze>(&mut client, ROOT_A, stepped_up(MANAGER), Some(id), &freeze)
             .await?;
         db.drop().await
     })
@@ -1509,6 +1517,51 @@ fn changing_an_agents_identity_drops_the_other_peoples_delegations() -> TestResu
             matches!(dropped, Err(ExecError::Unauthenticated)),
             "{dropped:?}"
         );
+        executor
+            .execute::<AccountDeposit>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, MANAGER),
+                Some(id_account),
+                &deposit,
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_never_writes_an_access_attribute() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let agent = managers_agent(&executor, &mut client).await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["accounts", "payments"],
+                soon,
+            )
+            .await?;
+        // `frozen` is `access`: writing it is structural (design §42), even
+        // with no root policy reading it.
+        let frozen = executor
+            .execute::<AccountFreeze>(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, MANAGER),
+                Some(id_account),
+                &AccountFreezeInput {},
+            )
+            .await;
+        assert!(denied(&frozen), "{frozen:?}");
+        // A common attribute (`balance`, by `credit`): fine.
+        let deposit = AccountDepositInput { amount: brl(100)? };
         executor
             .execute::<AccountDeposit>(
                 &mut client,

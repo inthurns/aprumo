@@ -104,6 +104,19 @@ pub enum Finding {
         /// The attributes it reads.
         attrs: Vec<String>,
     },
+    /// An Operation on a type may write an `access` attribute that a root
+    /// `permit` of a sensitive Operation reads: writing it then needs a
+    /// recent step-up (a warning; the executor enforces it).
+    SensitiveAccessWrite {
+        /// The policy's position.
+        policy: usize,
+        /// The Operation that may write the attribute.
+        operation: String,
+        /// The attribute.
+        attr: String,
+        /// The sensitive Operation it frees.
+        unlocks: String,
+    },
     /// A structural Link (`grant`, `member_of`, `cedar_attr`) that requires
     /// nothing to create or remove (a warning).
     EmptyRequires {
@@ -183,6 +196,15 @@ impl fmt::Display for Finding {
                 "warning: root policy #{policy} lets {} unlock `{permission}`, which sensitive `{operation}` needs on a target",
                 attrs.join(", ")
             ),
+            Self::SensitiveAccessWrite {
+                policy,
+                operation,
+                attr,
+                unlocks,
+            } => write!(
+                f,
+                "warning: `{operation}` may write `{attr}`, which root policy #{policy} reads to permit sensitive `{unlocks}`: writing it needs a recent step-up"
+            ),
             Self::EmptyRequires { link } => write!(
                 f,
                 "warning: structural Link `{link}` requires nothing to create or remove it (write `requires: [...]`)"
@@ -197,7 +219,9 @@ impl Finding {
     pub fn is_error(&self) -> bool {
         !matches!(
             self,
-            Self::IndirectUnlock { .. } | Self::EmptyRequires { .. }
+            Self::IndirectUnlock { .. }
+                | Self::EmptyRequires { .. }
+                | Self::SensitiveAccessWrite { .. }
         )
     }
 }
@@ -274,6 +298,38 @@ pub fn check_sources(
         }
     }
     if let Some(policies) = policies {
+        // `access` attributes a root permit of a sensitive Operation reads:
+        // every Operation on their type may write them (an `apply` sets any
+        // attribute of `self`).
+        let unlocking = catalog
+            .types
+            .iter()
+            .flat_map(|ty| ty.access.iter().map(move |attr| (ty.name, attr.name)))
+            .flat_map(|(ty, attr)| {
+                policies
+                    .permits_reading(attr)
+                    .into_iter()
+                    .map(move |(policy, action)| (ty, attr, policy, action))
+            })
+            .filter(|(_, _, _, action)| {
+                catalog
+                    .operations
+                    .iter()
+                    .any(|o| o.name == action.as_str() && o.sensitive)
+            });
+        for (ty, attr, policy, unlocks) in unlocking {
+            let writers = declarations
+                .runnables
+                .iter()
+                .flatten()
+                .filter(|r| r.self_type.name == ty);
+            findings.extend(writers.map(|run| Finding::SensitiveAccessWrite {
+                policy,
+                operation: run.meta.name.to_owned(),
+                attr: attr.to_owned(),
+                unlocks: unlocks.clone(),
+            }));
+        }
         for run in declarations
             .runnables
             .iter()

@@ -445,8 +445,11 @@ Achados corrigidos (bloqueador = B, importante = I):
   - `grant.renounce` sem `Idempotency-Key`;
   - referenciar principal revela se ele existe;
   - as checagens de efeito confiam no `LinkMeta` do próprio efeito.
-  - **Pergunta ao dono:** escrever `access` que libera Operation `sensitive` (sem apontar para principal, ex.: `frozen`) deve exigir step-up? O §92 fala de `access` "apontando para outro principal". Hoje vale só "não escalar".
-  - **Pergunta ao dono:** escrever `access` conta como estrutural para agentes (§42 diz que escrever `access` é estrutural)? Hoje um agente escreve `access` dentro da delegação e com "não escalar".
+  - **Decidido pelo dono (antes era pergunta):**
+    - escrever atributo `access` que alguma policy da raiz lê num `permit` de Operation `sensitive` exige step-up recente (401), e o `base check` avisa nas Operations do tipo;
+    - escrever `access` é estrutural (§42): todo agente é recusado até existir a confirmação humana.
+
+    Os dois estão no §42 do desenho.
 - Isolamento:
   - `Principal`/`Caller` não carregam a raiz;
   - `begin_root` não confere se o papel de login é membro de `aprumo_owner`.

@@ -1247,11 +1247,24 @@ impl Executor {
                 .filter(|a| a.access && input.contains_key(a.name));
             access_writes.extend(given.map(|a| a.name));
         }
-        // Writing an `access` attribute gives what root policies unlock
-        // through it: "do not escalate" (design §7), as for `cedar_attr`.
+        // Writing an `access` attribute is structural (design §42): no agent
+        // writes one until human confirmation exists; it gives what root
+        // policies unlock through it ("do not escalate", §7, as for
+        // `cedar_attr`); and when a root permit of a sensitive Operation
+        // reads it, it needs a recent step-up.
+        let agent = caller.actor.principal.kind == PrincipalKind::Agent
+            || caller.actor.on_behalf_of.is_some();
         for attr in &access_writes {
-            if !self.may_give(&scope, &Gift::Access(attr)) {
+            if agent || !self.may_give(&scope, &Gift::Access(attr)) {
                 return Err(ExecError::Denied);
+            }
+            let sensitive = scope
+                .policies
+                .permits_reading(attr)
+                .iter()
+                .any(|(_, action)| self.is_sensitive(action));
+            if sensitive && !recent(caller.step_up_at) {
+                return Err(ExecError::StepUpRequired);
             }
         }
         // A Link with `cedar_attr` gives authority: `role(...)` never points
