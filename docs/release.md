@@ -19,7 +19,7 @@ only the workflow publishes.
 and are yanked once 0.1.0 is out. They only reserve the names.
 
 1. Create a crates.io API token (Account Settings → API Tokens) with the
-   scope `publish-new` only, restricted to the crates `aprumo-macros`,
+   scopes `publish-new` and `change-owners` only, restricted to the crates `aprumo-macros`,
    `aprumo-postgres`, `aprumo-axum` and `aprumo-cli`, with a short expiry.
    Keep it only in the shell where you run step 2.
 
@@ -59,6 +59,12 @@ and are yanked once 0.1.0 is out. They only reserve the names.
    lock files but out of new resolutions.
    Under "Trusted Publishing only", run the yank from the crates.io web
    interface (crate → Versions → Yank).
+
+## If a release stops halfway
+
+Re-run the failed `publish` job from Actions. It skips any crate whose
+version is already in the index with the attested checksum, and fails on a
+different checksum. It never publishes a crate twice.
 
 ## Every release
 

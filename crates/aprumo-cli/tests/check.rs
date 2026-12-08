@@ -306,6 +306,24 @@ fn an_unconditional_permit_on_a_sensitive_operation_fails() -> Result<(), Box<dy
     };
     assert!(findings.contains(&finding), "{findings:?}");
     assert!(finding.is_error());
+    // A condition that reads nothing is no condition.
+    for empty in [
+        r#"permit(principal, action == Aprumo::Action::"note.purge", resource) when { true };"#,
+        r#"permit(principal, action == Aprumo::Action::"note.purge", resource) unless { false };"#,
+    ] {
+        let policies =
+            Authorizer::new(catalog.clone())?.root_policies(RootId::from_raw(0), empty)?;
+        let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+        assert!(findings.contains(&finding), "{empty}: {findings:?}");
+    }
+    // One that reads an attribute is a condition.
+    let policies = Authorizer::new(catalog.clone())?.root_policies(
+        RootId::from_raw(0),
+        r#"permit(principal, action == Aprumo::Action::"note.purge", resource)
+             when { resource has holder && resource.holder == principal };"#,
+    )?;
+    let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+    assert!(!findings.contains(&finding), "{findings:?}");
     Ok(())
 }
 

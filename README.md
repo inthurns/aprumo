@@ -78,7 +78,7 @@ theirs, customers get grants, not roles.
 ### Known limits
 
 - Every ceiling is a named constant: at most 500 writes and 1000 reads per
-  Operation, 16 levels of nesting, 24h idempotency window, 90-day
+  Operation, `parent` chains of at most 16 Objects, 24h idempotency window, 90-day
   delegations, 64 KiB request bodies, 24h token lifetime.
 - Root policies are fixed when the root is created; there is no way to
   change them yet.
@@ -90,7 +90,7 @@ theirs, customers get grants, not roles.
 
 ## Example: a bank
 
-[`examples/bank`](examples/bank) is an app that grows with the framework.
+[`examples/bank`](https://github.com/inthurns/aprumo/tree/main/examples/bank) is an app that grows with the framework.
 Its whole model is one file:
 
 ```rust
@@ -130,7 +130,7 @@ define_role! { teller: [accounts, payments] }
 What each Operation may touch is in its `uses`: the executor refuses any
 other write. The invariant `balance >= 0` is checked after `apply`, inside
 the transaction. Each root narrows authorization with Cedar policies
-([`policies.cedar`](examples/bank/policies.cedar)):
+([`policies.cedar`](https://github.com/inthurns/aprumo/blob/main/examples/bank/policies.cedar)):
 
 ```cedar
 forbid(principal, action == Aprumo::Action::"transfer.approve", resource)
@@ -161,14 +161,15 @@ declarations with every limit written.
 | `aprumo-axum` | HTTP API generated from Operations: tokens, routes, OpenAPI. |
 | `aprumo-cli` | The `base` command. |
 
-The full design (in Portuguese) is in [`docs/design.md`](docs/design.md).
-Changes per version are in [`CHANGELOG.md`](CHANGELOG.md).
+The full design (in Portuguese) is in [`docs/design.md`](https://github.com/inthurns/aprumo/blob/main/docs/design.md).
+Changes per version are in [`CHANGELOG.md`](https://github.com/inthurns/aprumo/blob/main/CHANGELOG.md).
 
 ## Releasing
 
 A `v*` tag publishes the five crates through
-[`.github/workflows/release.yml`](.github/workflows/release.yml), with
-crates.io Trusted Publishing (no stored token). Nobody publishes by hand.
+[`.github/workflows/release.yml`](https://github.com/inthurns/aprumo/blob/main/.github/workflows/release.yml), with
+crates.io Trusted Publishing (no stored token). After the one-time
+bootstrap, nobody publishes by hand.
 The workflow relies on this GitHub setup (Settings of the repository):
 
 1. **Tag ruleset** (Rules → Rulesets → New tag ruleset): target `v*`,
@@ -182,7 +183,7 @@ The workflow relies on this GitHub setup (Settings of the repository):
 3. **crates.io**: each crate has a Trusted Publisher for this repository,
    workflow `release.yml`, environment `release`, and has "Trusted
    Publishing only" on. The one-time bootstrap is in
-   [`docs/release.md`](docs/release.md).
+   [`docs/release.md`](https://github.com/inthurns/aprumo/blob/main/docs/release.md).
 
 To release: bump `version` in the workspace `Cargo.toml` (and the internal
 dependency versions), add the version to `CHANGELOG.md`, merge to `main`,
@@ -192,8 +193,8 @@ differs from the crates'.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/inthurns/aprumo/blob/main/LICENSE).
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) to report vulnerabilities.
+See [SECURITY.md](https://github.com/inthurns/aprumo/blob/main/SECURITY.md) to report vulnerabilities.

@@ -87,6 +87,8 @@ jobs:
         with:
           name: crates
           path: dist
+      - name: The artifact matches its own checksums
+        run: cd dist && sha256sum --check --strict SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.crate
@@ -100,18 +102,27 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
+          set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
+          indexed() {
+            curl -sf "https://index.crates.io/$1" \
+              | jq -r --arg v "$version" 'select(.vers == $v) | .cksum' || true
+          }
           for crate in $CRATES; do
-            # Packaging is reproducible: what publish uploads is what was
-            # attested (checked above, and against the index below).
-            cargo publish -p "$crate" --locked --no-verify
             want="$(grep " $crate-$version.crate\$" dist/SHA256SUMS | cut -d' ' -f1)"
+            [ -n "$want" ] || { echo "::error::$crate: no attested checksum"; exit 1; }
             path="$(printf '%s' "$crate" | cut -c1-2)/$(printf '%s' "$crate" | cut -c3-4)/$crate"
+            # A re-run after a partial release skips what is already out
+            # (with the attested checksum; anything else fails below).
+            if [ -z "$(indexed "$path")" ]; then
+              # Packaging is reproducible: what publish uploads is what was
+              # attested (checked above, and against the index below).
+              cargo publish -p "$crate" --locked --no-verify
+            fi
             # Wait for the index (the next crate depends on this one).
             got=""
             for _ in $(seq 1 60); do
-              got="$(curl -sf "https://index.crates.io/$path" \
-                | jq -r --arg v "$version" 'select(.vers == $v) | .cksum' || true)"
+              got="$(indexed "$path")"
               [ -n "$got" ] && break
               sleep 10
             done

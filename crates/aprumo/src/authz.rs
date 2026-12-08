@@ -249,7 +249,7 @@ pub struct RootPolicies {
     /// a role or a grant.
     permits: BTreeSet<String>,
     /// For each root policy, in text order: whether it is a permit, and
-    /// whether it has a condition (`when`/`unless`).
+    /// whether its condition reads a resource or context attribute.
     effects: Vec<(bool, bool)>,
 }
 
@@ -262,7 +262,7 @@ pub struct Naming {
     pub permit: bool,
     /// The resource attributes it reads (`access` and `cedar_attr`).
     pub reads: BTreeSet<String>,
-    /// It has a condition (`when` or `unless`).
+    /// It has a condition that reads a resource or context attribute.
     pub conditional: bool,
 }
 
@@ -407,10 +407,9 @@ impl Authorizer {
             if permit {
                 permits.extend(actions.iter().cloned());
             }
-            let conditional = json
-                .get("conditions")
-                .and_then(Json::as_array)
-                .is_some_and(|c| !c.is_empty());
+            // A condition counts only if it reads something: an attribute
+            // of the resource or of the context (`when { true }` does not).
+            let conditional = !read.is_empty() || json.get("conditions").is_some_and(reads_context);
             effects.push((permit, conditional));
             unlocks.push((actions, read));
 
@@ -868,6 +867,22 @@ fn named_policies(text: &str) -> Option<PolicySet> {
 /// collecting into `read` the resource attributes it does read. Allowed:
 /// `context.*`, and `access`/`cedar_attr` attributes read directly on
 /// `resource`.
+/// Whether a condition reads a context attribute (`context.x`).
+fn reads_context(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            let here = map
+                .get(".")
+                .and_then(|dot| dot.get("left"))
+                .and_then(|left| left.get("Var"))
+                .is_some_and(|var| var == "context");
+            here || map.values().any(reads_context)
+        }
+        Json::Array(items) => items.iter().any(reads_context),
+        _ => false,
+    }
+}
+
 fn forbidden_attr(
     json: &Json,
     allowed: &BTreeSet<&str>,

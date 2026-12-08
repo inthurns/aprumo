@@ -19,6 +19,18 @@ url = "https://raw.githubusercontent.com/ZcashFoundation/zebra/main/supply-chain
 [policy.aprumo]
 audit-as-crates-io = false
 
+[policy.aprumo-axum]
+audit-as-crates-io = false
+
+[policy.aprumo-cli]
+audit-as-crates-io = false
+
+[policy.aprumo-macros]
+audit-as-crates-io = false
+
+[policy.aprumo-postgres]
+audit-as-crates-io = false
+
 [[exemptions.aho-corasick]]
 version = "1.1.5"
 criteria = "safe-to-deploy"
