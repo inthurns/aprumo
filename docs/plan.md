@@ -179,7 +179,17 @@ Decisões de 2026-12-08 (registradas também no desenho v18):
 - O executor roda `DECLARATIONS.check_links()` ao iniciar.
 - Criação (decisão de 2026-12-08): criar `T` exige a regra da Operation e `T.create`, avaliada sobre o Object novo como será gravado (sob o pai, com atributos iniciais e os Links de `cedar_attr` que a Operation cria); o modo `create` no pai exige `reference`. `T` sem `create` não compila; tipo criável sob um pai que não declara `reference`/`read` é erro no `catalog!`.
 - Policies da raiz ficam em `aprumo.roots.policies` (migração 0004), conferidas ao criar a raiz e lidas em toda execução; texto inválido nega tudo.
-- Kind do Event de cada Object escrito: `<Tipo>.created` na criação; `<Tipo>.<action ou Operation>` quando o Object passou por uma só; `<Tipo>.updated` nos demais casos (inclui `set` no `self`).
+- Da revisão independente (2026-12-08):
+  - recusa da Operation sobre um `self` existente é o conflito genérico (como "não existe"); `Denied` só na criação e em cargos;
+  - `T.create` é conferido antes de invariantes e `unique` do Object novo (não revela valores `unique`);
+  - dar/tirar cargo só por pessoa (sem `on_behalf_of`); dar cargo já dado ou tirar cargo ausente é conflito, sem Event; Event estrutural com a origem do ator; cargos lidos conferindo o tipo de principal;
+  - caminhos: os Objects por onde o caminho passa são travados `FOR SHARE`, e o caminho é resolvido de novo depois das travas (mudou = conflito genérico). Criar filho trava o pai `FOR NO KEY UPDATE` (criações sob o mesmo pai se serializam), para `children(T)` ser estável;
+  - teto de leitura escrito: `MAX_READS` (1000 Objects alcançados e travados por execução);
+  - `check` só decide: se tentar escrever, a execução é recusada (`CheckWrote`);
+  - um Link por (raiz, tipo, from, to) (migração 0005, que recusa rodar se houver repetidos); criar Link existente ou remover inexistente é conflito;
+  - listas mantêm a ordem do input; id repetido é erro de input;
+  - Operation que cria não pode ser escrita através de outra.
+- Kind do Event de cada Object escrito: `<Tipo>.created` na criação; `<Tipo>.<action ou Operation>` quando o Object passou por uma só; `<Tipo>.updated` nos demais casos (inclui `set` no `self`). O Event de cada Object leva só os atributos que mudaram (todos, na criação) e o `id`.
 
 **Entrega**
 - Caminhos resolvidos no banco.

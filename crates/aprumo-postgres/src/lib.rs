@@ -35,11 +35,12 @@ pub const APP_ROLE: &str = "aprumo_app";
 pub const SHREDDER_ROLE: &str = "aprumo_shredder";
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 4] = [
+const MIGRATIONS: [(i32, &str); 5] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
     (4, include_str!("../migrations/0004_root_policies.sql")),
+    (5, include_str!("../migrations/0005_link_unique.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.
@@ -105,6 +106,10 @@ pub enum Error {
     /// The Event chain does not verify: the alarm. Names the Event and field.
     #[error("event chain broken: {0}")]
     Chain(#[from] ChainError),
+    /// A principal id already stands for a principal of another kind in
+    /// this root.
+    #[error("principal kind mismatch")]
+    PrincipalKind,
     /// The role is not one of the catalog's roles.
     #[error("no such role")]
     NoSuchRole,

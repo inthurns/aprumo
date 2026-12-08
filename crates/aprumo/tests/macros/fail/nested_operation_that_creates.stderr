@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `shop.poke`: Operation `order.start`, written through, cannot have `uses` of its own or create an Object yet
+  --> tests/macros/fail/nested_operation_that_creates.rs:14:1
+   |
+14 | / define_operation! { poke on Shop, group: sales,
+15 | |     uses: { o: self.links(Sells).to => read + order.start },
+16 | | }
+   | |_^ evaluation of `_` failed here

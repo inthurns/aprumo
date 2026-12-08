@@ -334,7 +334,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         "operation `{full}`, target `{target_name}`: writing through Operation `{write_text}` needs `read` on the target"
                     );
                     let nested_targets = format!(
-                        "operation `{full}`: Operation `{write_text}`, written through, cannot have `uses` of its own yet"
+                        "operation `{full}`: Operation `{write_text}`, written through, cannot have `uses` of its own or create an Object yet"
                     );
                     let may_violate = format!(
                         "operation `{full}`, target `{target_name}`: action `{write_text}` may violate an invariant; the target needs `read`, or the action must declare `reveals availability(max: N)`"
@@ -348,7 +348,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                             assert!(::aprumo::decl::same_name(w.name, #write_text), #collision);
                             assert!(w.is_action || #has_read, #through_op);
                             assert!(!w.sensitive || #sensitive, #inherits);
-                            assert!(::aprumo::run::has_no_targets(#write_trait::RUNNABLE), #nested_targets);
+                            assert!(::aprumo::run::nestable(#write_trait::RUNNABLE), #nested_targets);
                             assert!(!w.can_violate || #has_read || w.reveals, #may_violate);
                             assert!(
                                 !w.is_action

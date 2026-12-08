@@ -28,7 +28,7 @@ use aprumo::catalog::{Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkS
 use aprumo::decl::{
     Declarations, Direction, Init, LinkMeta, ShadowedLink, TypeMeta, ValueType, holds,
 };
-use aprumo::event::{Draft, DraftField, Origin as EventOrigin};
+use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
 use aprumo::money::{Currency, Money, MoneyError, Qty};
 use aprumo::principal::{Actor, Principal, PrincipalKind};
@@ -43,6 +43,10 @@ use crate::{Error, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
 
 /// Most Objects and Links one execution may write (design §4).
 pub const MAX_WRITES: usize = 500;
+
+/// Most Objects one execution may reach and lock through its `uses`
+/// paths (targets and the Objects the paths go through).
+pub const MAX_READS: usize = 1_000;
 
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -72,7 +76,8 @@ pub struct Outcome {
 /// Why an execution did nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
-    /// The actor may not run this Operation (or create this Object).
+    /// The actor may not create this Object, or give or take this role. (On
+    /// an existing Object a refusal is [`ExecError::Conflict`].)
     #[error("not allowed")]
     Denied,
     /// A `sensitive` step without a recent step-up.
@@ -97,6 +102,12 @@ pub enum ExecError {
     /// More than [`MAX_WRITES`] Objects and Links.
     #[error("too many writes")]
     TooManyWrites,
+    /// The paths reach more than [`MAX_READS`] Objects.
+    #[error("too many reads")]
+    TooManyReads,
+    /// `check` tried to write (it only decides).
+    #[error("check wrote")]
+    CheckWrote,
     /// The role is not one of the catalog's roles.
     #[error("no such role")]
     NoSuchRole,
@@ -266,7 +277,9 @@ impl Executor {
 
         // 2. Authorize the Operation, with the roles read from member_of,
         //    on `self` as it is now (or the new Object, with its initial
-        //    attributes). Step 5 repeats it on the locked `self`.
+        //    attributes). Step 5 repeats it on the locked `self`. On an
+        //    existing `self`, a refusal is the generic conflict, like a
+        //    missing one.
         let roles = roles::load(&tx, root, principal).await?;
         let scope = Scope {
             tx: &tx,
@@ -310,16 +323,17 @@ impl Executor {
             )
             .await?
         {
-            return Err(ExecError::Denied);
+            return Err(refused(run.creates));
         }
         if self.is_sensitive(run.meta.name) && !recent(caller.step_up_at) {
             return Err(ExecError::StepUpRequired);
         }
 
-        // 3. Resolve the uses paths.
-        let mut target_ids: Vec<Vec<u128>> = Vec::with_capacity(run.targets.len());
+        // 3. Resolve the uses paths: the Objects each reaches, and the
+        //    Objects it goes through (whose Links or children it follows).
+        let mut resolved: Vec<Resolved> = Vec::with_capacity(run.targets.len());
         for target in run.targets {
-            target_ids.push(
+            resolved.push(
                 resolve(
                     &tx,
                     root,
@@ -333,23 +347,47 @@ impl Executor {
             );
         }
 
-        // 4. Lock everything, in canonical order.
+        // 4. Lock everything, in canonical order: what the paths go through
+        //    in share mode (a Link or child changes only under a write lock
+        //    on its Object), then resolve again; a path that changed in
+        //    between is the generic conflict.
         let mut requests = Vec::new();
         if !run.creates {
             requests.push((draft_self.id, Strength::Update));
         }
-        for (target, ids) in run.targets.iter().zip(&target_ids) {
+        for (target, found) in run.targets.iter().zip(&resolved) {
             let strength = target_strength(target.modes);
-            requests.extend(ids.iter().map(|id| (*id, strength)));
+            requests.extend(found.ids.iter().map(|id| (*id, strength)));
+            requests.extend(found.through.iter().map(|id| (*id, Strength::Share)));
+        }
+        let order = lock_order(&requests);
+        if order.len() > MAX_READS {
+            return Err(ExecError::TooManyReads);
         }
         let mut rows: BTreeMap<u128, Row> = BTreeMap::new();
-        for (id, strength) in lock_order(&requests) {
+        for (id, strength) in order {
             let row = self
                 .read_row(&tx, root, id, Some(strength))
                 .await?
                 .ok_or(ExecError::Conflict)?;
             rows.insert(id, row);
         }
+        for (target, found) in run.targets.iter().zip(&resolved) {
+            let again = resolve(
+                &tx,
+                root,
+                target,
+                &draft_self,
+                run.creates,
+                principal,
+                &input,
+            )
+            .await?;
+            if again != *found {
+                return Err(ExecError::Conflict);
+            }
+        }
+        let target_ids: Vec<Vec<u128>> = resolved.into_iter().map(|r| r.ids).collect();
         let mut targets: Vec<Vec<Loaded>> = Vec::with_capacity(run.targets.len());
         for (target, ids) in run.targets.iter().zip(&target_ids) {
             let mut loaded = Vec::with_capacity(ids.len());
@@ -380,7 +418,7 @@ impl Executor {
                 .allows(&scope, run.meta.name, self_type, &this_loaded, &[], context)
                 .await?
         {
-            return Err(ExecError::Denied);
+            return Err(ExecError::Conflict);
         }
         for (target, objects) in run.targets.iter().zip(&targets) {
             for object in objects {
@@ -395,7 +433,23 @@ impl Executor {
         }
         let parent = self.parent_of_new(run, &targets, &rows)?;
 
-        // 6. Run check.
+        // 6. Run check. It only decides: anything it records is refused.
+        if let Some(check) = run.check {
+            let check_recorder = Recorder::default();
+            let check_cx = ApplyContext {
+                this: &this_loaded,
+                input: &input,
+                targets: &targets,
+                recorder: &check_recorder,
+            };
+            let passed = check(&check_cx);
+            if !check_recorder.finish()?.is_empty() {
+                return Err(ExecError::CheckWrote);
+            }
+            if !passed {
+                return Err(ExecError::CheckFailed);
+            }
+        }
         let recorder = Recorder::default();
         let cx = ApplyContext {
             this: &this_loaded,
@@ -403,11 +457,6 @@ impl Executor {
             targets: &targets,
             recorder: &recorder,
         };
-        if let Some(check) = run.check
-            && !check(&cx)
-        {
-            return Err(ExecError::CheckFailed);
-        }
 
         // 7. Run apply, then each Operation written through, on its own
         //    `self` (it has no targets of its own). Effects are kept with
@@ -433,6 +482,22 @@ impl Executor {
                 id: *object,
                 attrs: row.attrs.clone(),
             };
+            if let Some(check) = nested.check {
+                let check_recorder = Recorder::default();
+                let check_cx = ApplyContext {
+                    this: &nested_this,
+                    input: nested_input,
+                    targets: &[],
+                    recorder: &check_recorder,
+                };
+                let passed = check(&check_cx);
+                if !check_recorder.finish()?.is_empty() {
+                    return Err(ExecError::CheckWrote);
+                }
+                if !passed {
+                    return Err(ExecError::CheckFailed);
+                }
+            }
             let nested_recorder = Recorder::default();
             let nested_cx = ApplyContext {
                 this: &nested_this,
@@ -440,11 +505,6 @@ impl Executor {
                 targets: &[],
                 recorder: &nested_recorder,
             };
-            if let Some(check) = nested.check
-                && !check(&nested_cx)
-            {
-                return Err(ExecError::Conflict);
-            }
             (nested.apply)(&nested_cx);
             nested_effects.extend(nested_recorder.finish()?.into_iter().map(|e| (*object, e)));
         }
@@ -461,8 +521,10 @@ impl Executor {
         if let Some(id) = created {
             state.insert(id, (self_type.name.to_owned(), this_loaded.attrs.clone()));
         }
-        // What each written Object went through, for its Event's kind.
+        // What each written Object went through, for its Event's kind, and
+        // which of its attributes changed, for its Event's fields.
         let mut changed: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
+        let mut changed_attrs: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
         let mut links: Vec<LinkWrite> = Vec::new();
         for (owner, effect) in &effects {
             match effect {
@@ -486,10 +548,15 @@ impl Executor {
                         .map_err(|_| ExecError::Conflict)?;
                     attrs.insert(action_meta.attr.to_owned(), next);
                     changed.entry(*object).or_default().insert(action);
+                    changed_attrs
+                        .entry(*object)
+                        .or_default()
+                        .insert(action_meta.attr);
                 }
                 Effect::Set { attr, value } => {
                     let (_, attrs) = state.get_mut(owner).ok_or(ExecError::Conflict)?;
                     attrs.insert((*attr).to_owned(), value.clone());
+                    changed_attrs.entry(*owner).or_default().insert(attr);
                     // A nested Operation's own writes are labeled by it.
                     if *owner == this_loaded.id {
                         changed.entry(*owner).or_default().insert("updated");
@@ -524,29 +591,8 @@ impl Executor {
         if written.len() + links.len() > MAX_WRITES {
             return Err(ExecError::TooManyWrites);
         }
-        let readable: BTreeSet<u128> = run
-            .targets
-            .iter()
-            .zip(&targets)
-            .filter(|(t, _)| t.has_read())
-            .flat_map(|(_, objects)| objects.iter().map(|o| o.id))
-            .chain([this_loaded.id])
-            .collect();
-        for id in &written {
-            let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
-            let meta = self.type_meta(type_name).ok_or(ExecError::Conflict)?;
-            let Some(attr) = broken_invariant(meta, attrs) else {
-                continue;
-            };
-            if !readable.contains(id) {
-                return Err(ExecError::Conflict);
-            }
-            return Err(ExecError::InvariantViolated {
-                type_name: meta.name,
-                attr,
-            });
-        }
-        self.check_unique(&tx, root, &written, &state).await?;
+        // The new Object is authorized before anything about it (its
+        // invariants, its unique values) is told to the actor.
         if let Some(id) = created {
             let (_, attrs) = state.get(&id).ok_or(ExecError::Conflict)?;
             let new_object = Loaded {
@@ -573,7 +619,29 @@ impl Executor {
                 return Err(ExecError::Denied);
             }
         }
-
+        let readable: BTreeSet<u128> = run
+            .targets
+            .iter()
+            .zip(&targets)
+            .filter(|(t, _)| t.has_read())
+            .flat_map(|(_, objects)| objects.iter().map(|o| o.id))
+            .chain([this_loaded.id])
+            .collect();
+        for id in &written {
+            let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
+            let meta = self.type_meta(type_name).ok_or(ExecError::Conflict)?;
+            let Some(attr) = broken_invariant(meta, attrs) else {
+                continue;
+            };
+            if !readable.contains(id) {
+                return Err(ExecError::Conflict);
+            }
+            return Err(ExecError::InvariantViolated {
+                type_name: meta.name,
+                attr,
+            });
+        }
+        self.check_unique(&tx, root, &written, &state).await?;
         // 9. Write state and Events, then commit.
         let root_text = uuid_text(root.raw());
         if let Some(id) = created {
@@ -599,34 +667,44 @@ impl Executor {
             )
             .await?;
         }
+        // A Link exists at most once: creating one that exists, or removing
+        // one that does not, is the generic conflict.
         for write in &links {
             if write.create {
-                tx.execute(
-                    "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
-                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)",
-                    &[
-                        &root_text,
-                        &uuid_text(new_id()?),
-                        &write.link.name,
-                        &uuid_text(write.from),
-                        &uuid_text(write.to),
-                    ],
-                )
-                .await?;
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)
+                     ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
+                        &[
+                            &root_text,
+                            &uuid_text(new_id()?),
+                            &write.link.name,
+                            &uuid_text(write.from),
+                            &uuid_text(write.to),
+                        ],
+                    )
+                    .await?;
+                if inserted == 0 {
+                    return Err(ExecError::Conflict);
+                }
                 continue;
             }
-            tx.execute(
+            let removed = tx.execute(
                 "DELETE FROM aprumo.links
                  WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid AND to_id = $4::text::uuid",
                 &[&root_text, &write.link.name, &uuid_text(write.from), &uuid_text(write.to)],
             )
             .await?;
+            if removed == 0 {
+                return Err(ExecError::Conflict);
+            }
         }
 
         // The Operation's Event (its input), then one per Object and Link
         // written, each caused by it.
         let actor = caller.actor;
-        let origin = event_origin(actor);
+        let origin = roles::origin_of(actor);
         let authors = BTreeSet::from([actor.principal]);
         let field = |value: Vec<u8>| DraftField {
             value,
@@ -665,6 +743,12 @@ impl Executor {
             };
             let mut fields: BTreeMap<String, DraftField> = attrs
                 .iter()
+                .filter(|(name, _)| {
+                    Some(*id) == created
+                        || changed_attrs
+                            .get(id)
+                            .is_some_and(|names| names.contains(name.as_str()))
+                })
                 .map(|(name, value)| (name.clone(), field(value.to_bytes())))
                 .collect();
             fields.insert("id".to_owned(), field(uuid_text(*id).into_bytes()));
@@ -751,6 +835,13 @@ impl Executor {
         if !self.catalog.roles.iter().any(|r| r.name == role) {
             return Err(ExecError::NoSuchRole);
         }
+        // Roles are given and taken by people only: agents and
+        // integrations never run sensitive steps, and step-up is human.
+        if caller.actor.principal.kind != PrincipalKind::Person
+            || caller.actor.on_behalf_of.is_some()
+        {
+            return Err(ExecError::Denied);
+        }
         let tx = begin_root(client, root).await?;
         roles::lock_memberships(&tx, root, true).await?;
         let policies = self.policies(&tx, root).await?;
@@ -778,9 +869,14 @@ impl Executor {
         )
         .await?;
         let seq = operation.header.seq;
-        if give {
-            roles::link_member(&tx, root, caller.actor, seq, role, principal).await?;
-        } else if !roles::unlink_member(&tx, root, caller.actor, seq, role, principal).await? {
+        // Giving a role already held, or taking one not held, writes
+        // nothing.
+        let changed = if give {
+            roles::link_member(&tx, root, caller.actor, seq, role, principal).await?
+        } else {
+            roles::unlink_member(&tx, root, caller.actor, seq, role, principal).await?
+        };
+        if !changed {
             return Err(ExecError::Conflict);
         }
         tx.commit().await?;
@@ -1173,7 +1269,15 @@ impl Executor {
     }
 }
 
-/// Resolves a target's path to Object ids, in the transaction's root.
+/// Where a path leads: the Objects it reaches, in order (input order for
+/// a list), and the Objects it goes through to get there.
+#[derive(Debug, PartialEq, Eq)]
+struct Resolved {
+    ids: Vec<u128>,
+    through: BTreeSet<u128>,
+}
+
+/// Resolves a target's path, in the transaction's root.
 async fn resolve(
     tx: &Transaction<'_>,
     root: RootId,
@@ -1182,7 +1286,7 @@ async fn resolve(
     creates: bool,
     principal: Principal,
     input: &InputValues,
-) -> Result<Vec<u128>, ExecError> {
+) -> Result<Resolved, ExecError> {
     let root_text = uuid_text(root.raw());
     let mut ids: Vec<u128> = match target.origin {
         Origin::SelfObject if !creates => vec![this.id],
@@ -1233,19 +1337,26 @@ async fn resolve(
             }
             found
         }
+        // A list keeps the input's order (so `apply` can pair items with
+        // targets); a repeated id is an input error.
         Origin::List {
             input: field, max, ..
         } => match input.get(field) {
-            Some(InputValue::Ids(ids)) if ids.len() <= max as usize => ids
-                .iter()
-                .copied()
-                .collect::<BTreeSet<u128>>()
-                .into_iter()
-                .collect(),
+            Some(InputValue::Ids(ids)) if ids.len() <= max as usize => {
+                let unique: BTreeSet<&u128> = ids.iter().collect();
+                if unique.len() != ids.len() {
+                    return Err(ExecError::Input(InputError::Shape { field }));
+                }
+                ids.clone()
+            }
             _ => return Err(ExecError::Conflict),
         },
     };
+    let mut through = BTreeSet::new();
     for step in target.steps {
+        if !matches!(step, PathStep::To) {
+            through.extend(ids.iter().copied());
+        }
         let current: Vec<String> = ids.iter().map(|id| uuid_text(*id)).collect();
         let rows = match step {
             // `.links(L).to` is the same set as `.links(L)`.
@@ -1281,7 +1392,7 @@ async fn resolve(
             .into_iter()
             .collect();
     }
-    Ok(ids)
+    Ok(Resolved { ids, through })
 }
 
 fn uuids(rows: &[tokio_postgres::Row]) -> Vec<u128> {
@@ -1298,7 +1409,10 @@ fn target_strength(modes: &[Mode]) -> Strength {
         .map(|mode| match mode {
             Mode::Action { .. } | Mode::Operation(_) => Strength::Update,
             Mode::Read => Strength::Share,
-            Mode::Reference | Mode::Create | Mode::Link(_) | Mode::Unlink(_) => Strength::KeyShare,
+            // A new child is created under a write lock on its parent, so
+            // a path following `children(T)` (share lock) sees a stable set.
+            Mode::Create => Strength::Update,
+            Mode::Reference | Mode::Link(_) | Mode::Unlink(_) => Strength::KeyShare,
         })
         .max()
         .unwrap_or(Strength::KeyShare)
@@ -1428,11 +1542,13 @@ fn recent(step_up_at: Option<SystemTime>) -> bool {
         .is_some_and(|age| age <= STEP_UP_WINDOW)
 }
 
-fn event_origin(actor: Actor) -> EventOrigin {
-    match actor.principal.kind {
-        PrincipalKind::Agent => EventOrigin::ByAgent,
-        PrincipalKind::System => EventOrigin::System,
-        _ => EventOrigin::Direct,
+/// The refusal of the Operation itself: on a new Object, `Denied`; on an
+/// existing one, the generic conflict (it must not tell that it exists).
+fn refused(creates: bool) -> ExecError {
+    if creates {
+        ExecError::Denied
+    } else {
+        ExecError::Conflict
     }
 }
 

@@ -10,7 +10,7 @@ use aprumo::money::{Qty, QtyDelta};
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, MAX_WRITES};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, MAX_READS, MAX_WRITES};
 use common::{ROOT_A, Role, TestDb, TestResult, run};
 use tokio_postgres::Client;
 
@@ -22,7 +22,7 @@ mod app {
         invariants: [stock >= 0],
         actions: { restock: stock += Qty+ },
         permissions: { read: stock, reference: stock, create: stock, restock: stock },
-        ops: [add, close],
+        ops: [add, close, peek],
     }}
     define_type! { Batch {
         attrs: { note: Text },
@@ -36,6 +36,10 @@ mod app {
     }
     define_operation! { close on Item, group: stock,
         apply: |item, _input| item.set("closed", true),
+    }
+    // A check that tries to write: refused.
+    define_operation! { peek on Item, group: stock,
+        check: |item, _input| { item.set("closed", true); true },
     }
     define_operation! { fill on Batch, group: stock, creates: true,
         input: { note: Text max 100, items: [Id] max 600, qty: Qty+ },
@@ -60,7 +64,7 @@ mod app {
     catalog! {
         types: [Item, Batch],
         links: [Contains],
-        operations: [item.add, item.close, batch.fill, batch.seal],
+        operations: [item.add, item.close, item.peek, batch.fill, batch.seal],
         roles: [keeper],
     }
 }
@@ -292,6 +296,163 @@ fn an_id_of_another_type_is_the_generic_conflict() -> TestResult {
             )
             .await;
         assert!(matches!(as_self, Err(ExecError::Conflict)), "{as_self:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn check_only_decides() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let item = add(&executor, &mut client, "A", 0).await?;
+        let before = footprint(&mut client).await?;
+        let refused = executor
+            .execute::<app::ItemPeek>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(item),
+                &app::ItemPeekInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::CheckWrote)), "{refused:?}");
+        assert_eq!(footprint(&mut client).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_repeated_id_in_a_list_is_an_input_error() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let a = Id(add(&executor, &mut client, "A", 0).await?);
+        let input = app::BatchFillInput {
+            note: "twice".into(),
+            items: vec![a, a],
+            qty: QtyDelta::new(1)?,
+        };
+        let refused = executor
+            .execute::<app::BatchFill>(&mut client, ROOT_A, keeper(), None, &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Input(_))), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn paths_reaching_more_than_the_read_ceiling_are_refused() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let item = Id(add(&executor, &mut client, "A", 0).await?);
+        let input = app::BatchFillInput {
+            note: "big".into(),
+            items: vec![item],
+            qty: QtyDelta::new(1)?,
+        };
+        let batch = executor
+            .execute::<app::BatchFill>(&mut client, ROOT_A, keeper(), None, &input)
+            .await?
+            .created
+            .ok_or("no batch")?;
+        // MAX_READS more items, linked straight in storage.
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "WITH items AS (
+               INSERT INTO aprumo.objects (root, id, type, attrs)
+               SELECT $1::text::uuid, gen_random_uuid(), 'Item',
+                      jsonb_build_object('code', 'B-' || n, 'stock', '0', 'closed', false)
+               FROM generate_series(1, $3::int) n
+               RETURNING id)
+             INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             SELECT $1::text::uuid, gen_random_uuid(), 'Contains', $2::text::uuid, id FROM items",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(batch),
+                &i32::try_from(MAX_READS)?,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let refused = executor
+            .execute::<app::BatchSeal>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(batch),
+                &app::BatchSealInput {},
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ExecError::TooManyReads)),
+            "{refused:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_path_that_changes_before_the_locks_is_the_generic_conflict() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let a = add(&executor, &mut client, "A", 0).await?;
+        let b = add(&executor, &mut client, "B", 0).await?;
+        let input = app::BatchFillInput {
+            note: "two".into(),
+            items: vec![Id(a), Id(b)],
+            qty: QtyDelta::new(1)?,
+        };
+        let batch = executor
+            .execute::<app::BatchFill>(&mut client, ROOT_A, keeper(), None, &input)
+            .await?
+            .created
+            .ok_or("no batch")?;
+
+        // Hold item A, so `seal` stops after resolving `self.links(Contains)`
+        // and while locking; meanwhile the Link to B goes away.
+        let watcher = db.connect_as(Role::Admin).await?;
+        let mut holder = db.connect_as(Role::App).await?;
+        let hold = begin_root(&mut holder, ROOT_A).await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE id = $1::text::uuid FOR UPDATE",
+            &[&common::uuid(a)],
+        )
+        .await?;
+        let sealing = executor.execute::<app::BatchSeal>(
+            &mut client,
+            ROOT_A,
+            keeper(),
+            Some(batch),
+            &app::BatchSealInput {},
+        );
+        let change = async {
+            for _ in 0..500 {
+                let row = watcher
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await?;
+                if row.try_get::<_, i64>(0)? >= 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            hold.execute(
+                "DELETE FROM aprumo.links WHERE type = 'Contains' AND to_id = $1::text::uuid",
+                &[&common::uuid(b)],
+            )
+            .await?;
+            hold.commit().await?;
+            TestResult::Ok(())
+        };
+        let (sealed, changed) = tokio::join!(sealing, change);
+        changed?;
+        assert!(matches!(sealed, Err(ExecError::Conflict)), "{sealed:?}");
         db.drop().await
     })
 }

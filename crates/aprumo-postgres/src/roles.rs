@@ -64,13 +64,16 @@ pub async fn load(
             "SELECT r.attrs ->> 'name'
              FROM aprumo.links l
              JOIN aprumo.objects r ON r.root = l.root AND r.id = l.from_id
+             JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
              WHERE l.root = $1::text::uuid AND l.type = $2 AND l.to_id = $3::text::uuid
-               AND r.type = $4",
+               AND r.type = $4 AND p.type = $5 AND p.attrs ->> 'kind' = $6",
             &[
                 &uuid_text(root.raw()),
                 &MEMBER_OF,
                 &uuid_text(principal.id),
                 &ROLE_TYPE,
+                &PRINCIPAL_TYPE,
+                &principal.kind.as_str(),
             ],
         )
         .await?;
@@ -81,7 +84,8 @@ pub async fn load(
     Ok(roles.into_iter().collect())
 }
 
-/// Makes sure the principal has its Object in the root.
+/// Makes sure the principal has its Object in the root. An id already
+/// standing for another kind (or for a non-principal Object) is refused.
 pub async fn ensure_principal(
     tx: &Transaction<'_>,
     root: RootId,
@@ -99,6 +103,21 @@ pub async fn ensure_principal(
         ],
     )
     .await?;
+    let stored = tx
+        .query_opt(
+            "SELECT 1 FROM aprumo.objects
+             WHERE root = $1::text::uuid AND id = $2::text::uuid AND type = $3 AND attrs ->> 'kind' = $4",
+            &[
+                &uuid_text(root.raw()),
+                &uuid_text(principal.id),
+                &PRINCIPAL_TYPE,
+                &principal.kind.as_str(),
+            ],
+        )
+        .await?;
+    if stored.is_none() {
+        return Err(Error::PrincipalKind);
+    }
     Ok(())
 }
 
@@ -152,12 +171,14 @@ pub async fn create_root(
     )
     .await?;
     link_member(&tx, root, system, created.header.seq, first_role, first).await?;
+
     tx.commit().await?;
     Ok(())
 }
 
 /// Links `principal` to `role` and records the Link's Event (caused by the
-/// Operation Event `cause`).
+/// Operation Event `cause`). Returns false, writing nothing, when the
+/// principal already holds the role.
 pub async fn link_member(
     tx: &Transaction<'_>,
     root: RootId,
@@ -165,21 +186,26 @@ pub async fn link_member(
     cause: u64,
     role: &str,
     principal: Principal,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     ensure_principal(tx, root, principal).await?;
     let link = new_id()?;
-    tx.execute(
-        "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
-         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)",
-        &[
-            &uuid_text(root.raw()),
-            &uuid_text(link),
-            &MEMBER_OF,
-            &uuid_text(role_id(role)),
-            &uuid_text(principal.id),
-        ],
-    )
-    .await?;
+    let inserted = tx
+        .execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)
+         ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
+            &[
+                &uuid_text(root.raw()),
+                &uuid_text(link),
+                &MEMBER_OF,
+                &uuid_text(role_id(role)),
+                &uuid_text(principal.id),
+            ],
+        )
+        .await?;
+    if inserted == 0 {
+        return Ok(false);
+    }
     let fields = membership_fields(role, principal);
     chain::append(
         tx,
@@ -187,7 +213,7 @@ pub async fn link_member(
         structural_draft("aprumo.MemberOf.created", actor, Some(cause), fields),
     )
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Removes the Link from `principal` to `role`, if any, and records it.
@@ -220,7 +246,17 @@ pub async fn unlink_member(
     Ok(true)
 }
 
-/// An Event of the base itself, with the actor as author of every field.
+/// The Event origin of what `actor` does.
+pub fn origin_of(actor: Actor) -> Origin {
+    match actor.principal.kind {
+        PrincipalKind::Agent => Origin::ByAgent,
+        PrincipalKind::System => Origin::System,
+        _ => Origin::Direct,
+    }
+}
+
+/// An Event of the base's own structure, with the actor as author of every
+/// field.
 pub fn structural_draft(
     kind: &str,
     actor: Actor,
@@ -231,7 +267,7 @@ pub fn structural_draft(
     Draft {
         kind: kind.to_owned(),
         actor,
-        origin: Origin::System,
+        origin: origin_of(actor),
         cause,
         fields: fields
             .into_iter()

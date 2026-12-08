@@ -315,11 +315,12 @@ pub const fn write_mode(
     }
 }
 
-/// Whether `run` (an Operation written through another) has no targets of
-/// its own: nested Operations act on their `self` only (see the plan).
-pub const fn has_no_targets(run: Option<&'static Runnable>) -> bool {
+/// Whether `run` can be written through another Operation: it acts on an
+/// existing `self` only, with no targets of its own and no creation (see
+/// the plan).
+pub const fn nestable(run: Option<&'static Runnable>) -> bool {
     match run {
-        Some(run) => run.targets.is_empty(),
+        Some(run) => run.targets.is_empty() && !run.creates,
         None => true,
     }
 }
