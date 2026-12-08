@@ -75,46 +75,65 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             input.parse::<Token![:]>()?;
             match key.to_string().as_str() {
                 "requires" => {
-                    let operation: Ident = input.parse()?;
-                    let side;
-                    syn::parenthesized!(side in input);
-                    let side: Ident = side.parse()?;
-                    let end = match side.to_string().as_str() {
-                        "from" => &from,
-                        "to" => &to,
-                        _ => {
+                    // `requires: op(side)` or a list, `requires: [op(side), ...]`
+                    // (`[]` writes that the Link requires nothing).
+                    let mut entries: Vec<(Ident, Ident)> = Vec::new();
+                    if input.peek(syn::token::Bracket) {
+                        let list;
+                        syn::bracketed!(list in input);
+                        while !list.is_empty() {
+                            let operation: Ident = list.parse()?;
+                            let side;
+                            syn::parenthesized!(side in list);
+                            entries.push((operation, side.parse()?));
+                            if !list.is_empty() {
+                                list.parse::<Token![,]>()?;
+                            }
+                        }
+                    } else {
+                        let operation: Ident = input.parse()?;
+                        let side;
+                        syn::parenthesized!(side in input);
+                        entries.push((operation, side.parse()?));
+                    }
+                    for (operation, side) in entries {
+                        let end = match side.to_string().as_str() {
+                            "from" => &from,
+                            "to" => &to,
+                            _ => {
+                                return Err(syn::Error::new(
+                                    side.span(),
+                                    "requires names `from` or `to`",
+                                ));
+                            }
+                        };
+                        if PRINCIPALS.contains(&end.to_string().as_str()) {
                             return Err(syn::Error::new(
                                 side.span(),
-                                "requires names `from` or `to`",
+                                "requires names an Operation of an Object type, not of a principal",
                             ));
                         }
-                    };
-                    if PRINCIPALS.contains(&end.to_string().as_str()) {
-                        return Err(syn::Error::new(
-                            side.span(),
-                            "requires names an Operation of an Object type, not of a principal",
-                        ));
-                    }
-                    let side = if side == "from" {
-                        quote!(From)
-                    } else {
-                        quote!(To)
-                    };
-                    let operation = operation.to_string();
-                    let message = format!(
-                        "Link `{name}` requires `{operation}`, which is no Operation of `{end}`"
-                    );
-                    required.push(quote!((<#end as ::aprumo::decl::Type>::PATH, #operation)));
-                    requirement_checks.push(quote! {
-                        const _: () = assert!(
-                            <#end as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
-                            #message
+                        let side = if side == "from" {
+                            quote!(From)
+                        } else {
+                            quote!(To)
+                        };
+                        let operation = operation.to_string();
+                        let message = format!(
+                            "Link `{name}` requires `{operation}`, which is no Operation of `{end}`"
                         );
-                    });
-                    requires.push(quote!(::aprumo::catalog::Requirement {
-                        operation: #operation,
-                        side: ::aprumo::catalog::LinkSide::#side,
-                    }));
+                        required.push(quote!((<#end as ::aprumo::decl::Type>::PATH, #operation)));
+                        requirement_checks.push(quote! {
+                            const _: () = assert!(
+                                <#end as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#operation) }>>::OPERATION.is_some(),
+                                #message
+                            );
+                        });
+                        requires.push(quote!(::aprumo::catalog::Requirement {
+                            operation: #operation,
+                            side: ::aprumo::catalog::LinkSide::#side,
+                        }));
+                    }
                 }
                 "cedar_attr" => {
                     if !PRINCIPALS.contains(&to.to_string().as_str()) {

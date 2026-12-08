@@ -10,11 +10,15 @@ mod app {
     define_type! { Note {
         attrs: { body: Text },
         permissions: { read: notes },
-        ops: [touch, purge, lonely],
+        ops: [touch, purge, lonely, sweep],
     }}
     define_link! { Holder: Note -> Person, ref, cedar_attr: owner("holder") }
     define_operation! { touch on Note, group: notes }
     define_operation! { purge on Note, group: admin, sensitive: true }
+    // Sensitive, and reads a Note: a policy on `note.read` reaches it.
+    define_operation! { sweep on Note, group: admin, sensitive: true,
+        uses: { me: self => read },
+    }
     // Its group is in no role: a catalog warning.
     define_operation! { lonely on Note, group: orphans }
     define_role! { writer: [notes, admin] }
@@ -22,7 +26,7 @@ mod app {
     catalog! {
         types: [Note],
         links: [Holder],
-        operations: [note.touch, note.purge, note.lonely],
+        operations: [note.touch, note.purge, note.lonely, note.sweep],
         roles: [writer],
         role_admin: admin,
     }
@@ -285,4 +289,47 @@ fn explain_shows_what_runs_through_another_operation() {
         "{text}"
     );
     assert!(text.contains("refused before any Object (403)"), "{text}");
+}
+
+#[test]
+fn an_unconditional_permit_on_a_sensitive_operation_fails() -> Result<(), Box<dyn std::error::Error>>
+{
+    let catalog = app::catalog();
+    let policies = Authorizer::new(catalog.clone())?.root_policies(
+        RootId::from_raw(0),
+        r#"permit(principal, action == Aprumo::Action::"note.purge", resource);"#,
+    )?;
+    let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+    let finding = Finding::UnconditionalPermit {
+        policy: 0,
+        operation: "note.purge".into(),
+    };
+    assert!(findings.contains(&finding), "{findings:?}");
+    assert!(finding.is_error());
+    Ok(())
+}
+
+#[test]
+fn an_indirect_unlock_and_an_empty_requires_are_warnings() -> Result<(), Box<dyn std::error::Error>>
+{
+    let catalog = app::catalog();
+    let policies = Authorizer::new(catalog.clone())?.root_policies(
+        RootId::from_raw(0),
+        r#"permit(principal, action == Aprumo::Action::"note.read", resource)
+             when { resource has holder && resource.holder == principal };"#,
+    )?;
+    let findings = check_sources(&[], &app::DECLARATIONS, &catalog, Some(&policies));
+    let indirect = Finding::IndirectUnlock {
+        policy: 0,
+        permission: "note.read".into(),
+        operation: "note.sweep".into(),
+        attrs: vec!["holder".into()],
+    };
+    let empty = Finding::EmptyRequires {
+        link: "Holder".into(),
+    };
+    assert!(findings.contains(&indirect), "{findings:?}");
+    assert!(findings.contains(&empty), "{findings:?}");
+    assert!(!indirect.is_error() && !empty.is_error());
+    Ok(())
 }

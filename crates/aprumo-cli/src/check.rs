@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use aprumo::authz::{Authorizer, RootPolicies};
-use aprumo::catalog::{Catalog, CatalogWarning};
+use aprumo::catalog::{Catalog, CatalogWarning, LinkKind};
 use aprumo::decl::Declarations;
 use proc_macro2::{TokenStream, TokenTree};
 use syn::visit::Visit;
@@ -74,6 +74,32 @@ pub enum Finding {
         /// The macro.
         macro_name: String,
     },
+    /// A root `permit` with no condition on a sensitive Operation (an
+    /// error: anyone in the root would pass its rule).
+    UnconditionalPermit {
+        /// The policy's position.
+        policy: usize,
+        /// The Operation.
+        operation: String,
+    },
+    /// A root policy lets an attribute unlock a permission that a
+    /// sensitive Operation needs on its targets (a warning).
+    IndirectUnlock {
+        /// The policy's position.
+        policy: usize,
+        /// The permission (`account.debit`).
+        permission: String,
+        /// The sensitive Operation that needs it.
+        operation: String,
+        /// The attributes it reads.
+        attrs: Vec<String>,
+    },
+    /// A structural Link (`grant`, `member_of`, `cedar_attr`) that requires
+    /// nothing to create or remove (a warning).
+    EmptyRequires {
+        /// The Link.
+        link: String,
+    },
     /// A source file that is not Rust.
     Unreadable {
         /// The file.
@@ -125,8 +151,36 @@ impl fmt::Display for Finding {
             Self::Unrecognized { file, macro_name } => {
                 write!(f, "{file}: a {macro_name}! whose name cannot be read")
             }
+            Self::UnconditionalPermit { policy, operation } => write!(
+                f,
+                "root policy #{policy} permits sensitive `{operation}` with no condition"
+            ),
+            Self::IndirectUnlock {
+                policy,
+                permission,
+                operation,
+                attrs,
+            } => write!(
+                f,
+                "warning: root policy #{policy} lets {} unlock `{permission}`, which sensitive `{operation}` needs on a target",
+                attrs.join(", ")
+            ),
+            Self::EmptyRequires { link } => write!(
+                f,
+                "warning: structural Link `{link}` requires nothing to create or remove it (write `requires: [...]`)"
+            ),
             Self::Unreadable { file } => write!(f, "{file}: not valid Rust"),
         }
+    }
+}
+
+impl Finding {
+    /// Whether it fails the check (a warning is only reported).
+    pub fn is_error(&self) -> bool {
+        !matches!(
+            self,
+            Self::IndirectUnlock { .. } | Self::EmptyRequires { .. }
+        )
     }
 }
 
@@ -192,7 +246,47 @@ pub fn check_sources(
         ),
         Err(error) => findings.push(Finding::Catalog(error.to_string())),
     }
+    for link in &catalog.links {
+        let structural =
+            link.cedar_attr.is_some() || matches!(link.kind, LinkKind::Grant | LinkKind::MemberOf);
+        if structural && link.requires.is_empty() {
+            findings.push(Finding::EmptyRequires {
+                link: link.name.to_owned(),
+            });
+        }
+    }
     if let Some(policies) = policies {
+        for run in declarations
+            .runnables
+            .iter()
+            .flatten()
+            .filter(|r| r.meta.sensitive)
+        {
+            let operation = run.meta.name;
+            for naming in policies.naming(operation) {
+                if naming.permit && !naming.conditional {
+                    findings.push(Finding::UnconditionalPermit {
+                        policy: naming.index,
+                        operation: operation.to_owned(),
+                    });
+                }
+            }
+            // The permissions it needs on its targets.
+            for permission in crate::explain::actions(run, operation).into_iter().skip(1) {
+                for naming in policies
+                    .naming(&permission)
+                    .into_iter()
+                    .filter(|n| !n.reads.is_empty())
+                {
+                    findings.push(Finding::IndirectUnlock {
+                        policy: naming.index,
+                        permission: permission.clone(),
+                        operation: operation.to_owned(),
+                        attrs: naming.reads.into_iter().collect(),
+                    });
+                }
+            }
+        }
         for op in catalog.operations.iter().filter(|o| o.sensitive) {
             for naming in policies
                 .naming(op.name)

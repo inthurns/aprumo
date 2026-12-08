@@ -7,11 +7,22 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# The `base` command (a development tool: `cargo run --features base --bin
+# base -- check`); the app itself does not depend on it.
+base = ["dep:aprumo-cli"]
+
+[[bin]]
+name = "base"
+path = "src/bin/base.rs"
+required-features = ["base"]
+
 [dependencies]
 aprumo.workspace = true
-aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.0.1" }
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.0.1", optional = true }
 
 [dev-dependencies]
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.0.1" }
 aprumo-postgres.workspace = true
 aprumo-axum = { path = "../../crates/aprumo-axum", version = "0.0.1" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

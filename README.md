@@ -61,7 +61,8 @@ Person or a Contact. An app where each customer only touches what is theirs
 gives customers grants, not roles.
 
 - `aprumo-cli`: the `base` command, as a two-line binary of the app
-  (`aprumo_cli::main(DECLARATIONS, catalog())`): `base new` writes new
+  (`aprumo_cli::main(DECLARATIONS, catalog())`) behind a `base` feature, run
+  with `cargo run --features base --bin base -- check`: `base new` writes new
   declarations with every limit written, `base check` finds what the
   compiler cannot see, `base explain` shows what an Operation locks, needs
   and writes. It never connects to a database.

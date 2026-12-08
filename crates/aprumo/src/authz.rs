@@ -248,8 +248,9 @@ pub struct RootPolicies {
     /// The Operations some root `permit` names: they may be allowed without
     /// a role or a grant.
     permits: BTreeSet<String>,
-    /// For each root policy, in text order: whether it is a permit.
-    effects: Vec<bool>,
+    /// For each root policy, in text order: whether it is a permit, and
+    /// whether it has a condition (`when`/`unless`).
+    effects: Vec<(bool, bool)>,
 }
 
 /// A root policy that names an Operation.
@@ -261,6 +262,8 @@ pub struct Naming {
     pub permit: bool,
     /// The resource attributes it reads (`access` and `cedar_attr`).
     pub reads: BTreeSet<String>,
+    /// It has a condition (`when` or `unless`).
+    pub conditional: bool,
 }
 
 impl RootPolicies {
@@ -277,10 +280,11 @@ impl RootPolicies {
             .zip(&self.effects)
             .enumerate()
             .filter(|(_, ((actions, _), _))| actions.contains(operation))
-            .map(|(index, ((_, reads), permit))| Naming {
+            .map(|(index, ((_, reads), (permit, conditional)))| Naming {
                 index,
                 permit: *permit,
                 reads: reads.clone(),
+                conditional: *conditional,
             })
             .collect()
     }
@@ -403,7 +407,11 @@ impl Authorizer {
             if permit {
                 permits.extend(actions.iter().cloned());
             }
-            effects.push(permit);
+            let conditional = json
+                .get("conditions")
+                .and_then(Json::as_array)
+                .is_some_and(|c| !c.is_empty());
+            effects.push((permit, conditional));
             unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));

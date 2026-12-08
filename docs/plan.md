@@ -31,7 +31,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
-cargo run -p bank --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar   # desde o M6
+cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar   # desde o M6
 ```
 Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 real (container), nunca mock de banco.
 
@@ -351,7 +351,14 @@ Decisões de 2026-12-09:
 
 Da revisão independente (2026-12-09): os templates usam `use super::*` (funcionam com os tipos num submódulo; o teste usa esse layout e as linhas impressas); `base new` recusa palavras reservadas do Rust e `read`/`reference`/`create`; o `check` compara tipos e Links pela identidade (módulo + nome; a sombra de mesmo nome noutro módulo é acusada), acusa `define_*!` renomeado (`use ... as`) ou escrito dentro de outra macro, ignora `#[cfg(test)] mod`, não segue symlinks e acusa declaração ilegível; argumentos estritos (flag desconhecida, sem valor ou repetida, posicional a mais = uso, código 2); o `explain` mostra a trava de vínculos, os Objects por onde o caminho passa, a recusa antes de qualquer Object, as regras de Link, o agente delegado, as policies da raiz sobre cada permissão que a execução pede, e os efeitos de Operation aninhada pelo tipo dela; o CI roda o `check` com as policies do bank (`examples/bank/policies.cedar`).
 
-**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando. Perguntas abertas ao dono: acusar também policies que liberam por atributo uma permissão de alvo de Operation sensível (desbloqueio indireto) e `permit` sem atributo em Operation sensível; o que o template de Link escreve em `requires`; peso de dependências do bin `base` (o app passa a depender de `aprumo-cli`, com `syn` e `aprumo-postgres`).
+Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branch do M7:
+- **Aviso** (não falha): policy da raiz que libera por atributo uma permissão de alvo usada por Operation `sensitive`, nomeando a Operation (só para alvos de tipo conhecido em compilação).
+- **Erro:** `permit` sem condição numa Operation `sensitive`.
+- O template de Link escreve `requires: []` explícito (o `define_link!` aceita lista); o `check` avisa `requires` vazio em Link estrutural (`grant`, `member_of`, `cedar_attr`). O bank passou a escrever os seus.
+- O bin `base` fica atrás da feature `base` (`required-features`); `base new`, a doc da CLI e o README mostram `cargo run --features base --bin base`.
+- CI: os testes da CLI (com o trybuild) e o `base check` rodam num job paralelo (`cli`).
+
+**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando.
 
 ---
 

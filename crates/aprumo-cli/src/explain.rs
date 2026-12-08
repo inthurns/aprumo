@@ -414,7 +414,7 @@ fn effects(run: &Runnable) -> Vec<String> {
 
 /// The Cedar actions an execution asks for: the Operation, `<type>.create`
 /// when it creates, and each permission its targets need.
-fn actions(run: &Runnable, operation: &str) -> Vec<String> {
+pub(crate) fn actions(run: &Runnable, operation: &str) -> Vec<String> {
     let mut out = vec![operation.to_owned()];
     if run.creates {
         out.push(format!("{}.create", snake(run.self_type.name)));

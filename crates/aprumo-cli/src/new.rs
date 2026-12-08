@@ -95,7 +95,7 @@ use aprumo::define_link;
 #[allow(unused_imports)]
 use super::*;
 
-define_link! {{ {name}: {from} -> {to}, ref }}
+define_link! {{ {name}: {from} -> {to}, ref, requires: [] }}
 "#
                 ),
                 add: vec![

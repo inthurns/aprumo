@@ -29,8 +29,8 @@ define_type! { Transfer {
 
 define_link! { Debit: Transfer -> Account, ref }
 define_link! { Credit: Transfer -> Account, ref }
-define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }
-define_link! { Approver: Transfer -> Person, ref, cedar_attr: role("approvers") }
+define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder"), requires: [open(from)] }
+define_link! { Approver: Transfer -> Person, ref, cedar_attr: role("approvers"), requires: [appoint(from)] }
 
 define_operation! { open on Account, group: accounts, agents: allow, creates: true,
     input: { number: Text max 20, holder: Id },

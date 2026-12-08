@@ -23,7 +23,7 @@ operation account.open on Account
   targets:
     holder: input.holder => reference + link(Holder)
       needs <its type>.reference (a principal is always referable) (or read)
-      needs Link Holder: its end type, requires none
+      needs Link Holder: its end type, requires open
   authorization:
     refused before any Object (403) unless a role, a grant or a root permit can give group accounts
     account.open: the rule of group accounts
@@ -176,7 +176,7 @@ operation transfer.appoint on Transfer
   targets:
     who: input.approver => reference + link(Approver)
       needs <its type>.reference (a principal is always referable) (or read)
-      needs Link Approver: its end type, requires none
+      needs Link Approver: its end type, requires appoint
   authorization:
     refused before any Object (403) unless a role, a grant or a root permit can give group payments
     transfer.appoint: the rule of group payments
@@ -207,7 +207,7 @@ operation transfer.dismiss on Transfer
   targets:
     who: input.approver => reference + unlink(Approver)
       needs <its type>.reference (a principal is always referable) (or read)
-      needs Link Approver: its end type, requires none
+      needs Link Approver: its end type, requires appoint
   authorization:
     refused before any Object (403) unless a role, a grant or a root permit can give group payments
     transfer.dismiss: the rule of group payments
