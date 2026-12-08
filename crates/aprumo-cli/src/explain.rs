@@ -166,6 +166,9 @@ pub fn explain(
         for need in needs(target) {
             line(&mut out, format!("      needs {need}"));
         }
+        for passed in through(target, run.self_type.name) {
+            line(&mut out, format!("      {passed}"));
+        }
     }
 
     line(&mut out, "  authorization:".to_owned());
@@ -351,6 +354,56 @@ fn modes(modes: &[Mode]) -> String {
 }
 
 /// The Cedar actions each mode of a target needs.
+/// What a target's path goes through (whose Links, children or parent it
+/// follows): `read` on each, other than `self` (design §12).
+fn through(target: &Target, self_type: &str) -> Vec<String> {
+    let (mut prefix, mut ty) = match target.origin {
+        Origin::SelfObject => ("self".to_owned(), Some(self_type)),
+        Origin::Parent => ("parent".to_owned(), None),
+        Origin::Actor => ("actor".to_owned(), None),
+        Origin::Input(field) => (format!("input.{field}"), None),
+        Origin::Lookup {
+            type_name,
+            attr,
+            input,
+        } => (
+            format!("root.{type_name}[{attr} == input.{input}]"),
+            Some(type_name),
+        ),
+        Origin::List {
+            type_name, input, ..
+        } => (format!("input.{input}[]"), Some(type_name)),
+    };
+    let mut out = Vec::new();
+    for step in target.steps {
+        let passes = !matches!(step, PathStep::To) && prefix != "self";
+        if passes {
+            let read = ty.map_or("<its type>.read".to_owned(), |t| {
+                format!("{}.read", snake(t))
+            });
+            out.push(format!(
+                "goes through {prefix}: needs {read} there (refused looks like missing: 409)"
+            ));
+        }
+        match step {
+            PathStep::Parent => {
+                prefix.push_str(".parent");
+                ty = None;
+            }
+            PathStep::Children(child) => {
+                let _ = write!(prefix, ".children({child})");
+                ty = Some(child);
+            }
+            PathStep::Links(link) => {
+                let _ = write!(prefix, ".links({})", link.name);
+                ty = None;
+            }
+            PathStep::To => prefix.push_str(".to"),
+        }
+    }
+    out
+}
+
 fn needs(target: &Target) -> Vec<String> {
     let ty = target.type_name.map(snake);
     let on = |permission: &str| match &ty {

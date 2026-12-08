@@ -984,6 +984,10 @@ impl Executor {
                 .collect();
             scope.held.insert(*id, held);
         }
+        let through: BTreeSet<u128> = resolved
+            .iter()
+            .flat_map(|r| r.through.iter().copied())
+            .collect();
         let target_ids: Vec<Vec<u128>> = resolved.into_iter().map(|r| r.ids).collect();
         let mut targets: Vec<Vec<Loaded>> = Vec::with_capacity(run.targets.len());
         for (target, ids) in run.targets.iter().zip(&target_ids) {
@@ -1049,6 +1053,26 @@ impl Executor {
                 .await?
         {
             return Err(ExecError::NotFound);
+        }
+        // A path reads what it goes through (its Links, children or
+        // parent): `read` on each Object it passes, other than `self` (design
+        // §12). Refused looks like missing: the generic conflict.
+        for id in through.iter().filter(|id| **id != this_loaded.id) {
+            let row = rows.get(id).ok_or(ExecError::Conflict)?;
+            let Some(meta) = self.type_meta(&row.type_name) else {
+                return Err(ExecError::Conflict);
+            };
+            let object = Loaded {
+                id: *id,
+                attrs: row.attrs.clone(),
+            };
+            let read = format!("{}.read", snake(&row.type_name));
+            if !self
+                .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
+                .await?
+            {
+                return Err(ExecError::Conflict);
+            }
         }
         for (target, objects) in run.targets.iter().zip(&targets) {
             for object in objects {

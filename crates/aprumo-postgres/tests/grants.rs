@@ -21,7 +21,7 @@ mod app {
         attrs: { name: Text, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
-        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping],
+        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace],
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
     define_link! { Peek: Folder -> Person, grant(editing), reshare: false }
@@ -79,7 +79,14 @@ mod app {
         uses: { who: input.who => reference + link(Member) },
         apply: |_folder, _input, who| who.link_member(),
     }
-    define_role! { owner: [editing, admin, sharing, viewing, teams, tidying] }
+    // Goes through `other` (its children): `other` must be readable.
+    define_operation! { trace on Folder, group: watching,
+        input: { other: Id },
+        uses: { kids: input.other.children(Folder) => reference },
+    }
+    define_role! { owner: [editing, admin, sharing, viewing, teams, tidying, watching] }
+    // Calls `trace` anywhere; reads no Folder.
+    define_role! { watcher: [watching] }
     define_role! { tidier: [tidying] }
     define_role! { helper: [sharing] }
 
@@ -98,8 +105,9 @@ mod app {
             folder.enroll,
             folder.tidy,
             folder.ping,
+            folder.trace,
         ],
-        roles: [owner, helper, tidier],
+        roles: [owner, helper, tidier, watcher],
         role_admin: admin,
     }
 }
@@ -1199,6 +1207,42 @@ fn a_delegation_lasts_at_most_the_written_ceiling() -> TestResult {
             )
             .await;
         assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_path_never_tells_what_it_goes_through() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let here = nest(&executor, &mut client, ANA, top).await?;
+        let empty = nest(&executor, &mut client, ANA, top).await?;
+        let full = nest(&executor, &mut client, ANA, top).await?;
+        nest(&executor, &mut client, ANA, full).await?;
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "watcher", CARLA)
+            .await?;
+        // Carla reads no Folder: a missing one, one with no children and one
+        // with children all look the same.
+        let mut answers = Vec::new();
+        for other in [0xdead_beef, empty, full] {
+            let input = app::FolderTraceInput { other: Id(other) };
+            let answer = executor
+                .execute::<app::FolderTrace>(&mut client, ROOT_A, caller(CARLA), Some(here), &input)
+                .await;
+            answers.push(format!("{answer:?}"));
+        }
+        assert_eq!(
+            answers[0],
+            format!("{:?}", Err::<(), _>(ExecError::Conflict))
+        );
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        // Ana reads them: her path goes through.
+        let input = app::FolderTraceInput { other: Id(empty) };
+        executor
+            .execute::<app::FolderTrace>(&mut client, ROOT_A, caller(ANA), Some(here), &input)
+            .await?;
         db.drop().await
     })
 }
