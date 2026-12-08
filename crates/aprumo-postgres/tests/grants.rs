@@ -579,6 +579,19 @@ fn identities_sign_in_once_and_can_be_removed() -> TestResult {
             iss: ISSUER,
             sub: "bruno",
         };
+        // Bruno loses his only identity; Ana (holding his groups) links a
+        // new one to him (recovery).
+        executor
+            .remove_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno-0",
+                },
+            )
+            .await?;
         executor
             .add_identity(
                 &mut client,
@@ -592,14 +605,14 @@ fn identities_sign_in_once_and_can_be_removed() -> TestResult {
             executor.principal_for(&mut client, ROOT_A, bruno).await?,
             Some(BRUNO)
         );
-        // The same identity for Carla: a conflict.
+        // The same identity again (for Ana herself): a conflict.
         let taken = executor
             .add_identity(
                 &mut client,
                 ROOT_A,
                 caller(ANA),
                 bruno,
-                IdentityOf::Existing(CARLA),
+                IdentityOf::Existing(ANA),
             )
             .await;
         assert!(matches!(taken, Err(ExecError::Conflict)), "{taken:?}");

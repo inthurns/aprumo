@@ -1285,3 +1285,102 @@ fn roots_that_collide_under_a_32_bit_hash_share_no_lock() -> TestResult {
         db.drop().await
     })
 }
+
+fn denied<T>(result: &Result<T, ExecError>) -> bool {
+    matches!(result, Err(ExecError::Denied))
+}
+
+fn id(sub: &str) -> Identity<'_> {
+    Identity { iss: ISSUER, sub }
+}
+
+#[test]
+fn identities_never_let_an_admin_act_as_someone_else() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        // The supervisor (a role admin with fewer groups) links an identity
+        // it controls to the manager: no.
+        let up = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                id("supervisor-2"),
+                IdentityOf::Existing(MANAGER),
+            )
+            .await;
+        assert!(denied(&up), "{up:?}");
+        // Nor removes the manager's identity.
+        let removed = executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(SUPERVISOR), id("manager"))
+            .await;
+        assert!(denied(&removed), "{removed:?}");
+        // The manager holds every group, but the supervisor still signs in:
+        // linking another identity to it would impersonate it.
+        let twin = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("supervisor-twin"),
+                IdentityOf::Existing(SUPERVISOR),
+            )
+            .await;
+        assert!(denied(&twin), "{twin:?}");
+        // For oneself, always.
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("manager-phone"),
+                IdentityOf::Existing(MANAGER),
+            )
+            .await?;
+        // Recovery: the supervisor loses its only identity (removed by the
+        // manager, who holds its groups); the manager links a new one.
+        executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(MANAGER), id("supervisor"))
+            .await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("supervisor-new"),
+                IdentityOf::Existing(SUPERVISOR),
+            )
+            .await?;
+        assert_eq!(
+            executor
+                .principal_for(&mut client, ROOT_A, id("supervisor-new"))
+                .await?,
+            Some(SUPERVISOR)
+        );
+        // Recovery still does not escalate: the manager drops both of its
+        // identities; the supervisor cannot link one to it.
+        executor
+            .remove_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("manager-phone"),
+            )
+            .await?;
+        executor
+            .remove_identity(&mut client, ROOT_A, stepped_up(MANAGER), id("manager"))
+            .await?;
+        let recover_up = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                id("manager-again"),
+                IdentityOf::Existing(MANAGER),
+            )
+            .await;
+        assert!(denied(&recover_up), "{recover_up:?}");
+        db.drop().await
+    })
+}

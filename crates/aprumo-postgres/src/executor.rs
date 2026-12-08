@@ -409,6 +409,20 @@ impl Executor {
                 if !roles::principal_exists(&tx, root, principal).await? {
                     return Err(ExecError::NotFound);
                 }
+                // An identity lets its holder act as the principal (design
+                // §12.1): for oneself, always; for someone else, only to
+                // recover one left with no identity, and without escalating.
+                let other = principal != caller.actor.principal;
+                if other && roles::has_identity(&tx, root, principal).await? {
+                    return Err(ExecError::Denied);
+                }
+                if other
+                    && !self
+                        .holds_all_of(&tx, root, caller.actor.principal, principal)
+                        .await?
+                {
+                    return Err(ExecError::Denied);
+                }
                 principal
             }
         };
@@ -439,6 +453,17 @@ impl Executor {
         identity: Identity<'_>,
     ) -> Result<u64, ExecError> {
         let tx = self.structural(client, root, caller).await?;
+        // Removing someone else's identity does not escalate (design §12.1).
+        let Some(owner) = roles::identity(&tx, root, identity).await? else {
+            return Err(ExecError::NotFound);
+        };
+        if owner != caller.actor.principal
+            && !self
+                .holds_all_of(&tx, root, caller.actor.principal, owner)
+                .await?
+        {
+            return Err(ExecError::Denied);
+        }
         let fields = BTreeMap::from([("iss".to_string(), identity.iss.as_bytes().to_vec())]);
         let seq = chain::append(
             &tx,
@@ -681,6 +706,20 @@ impl Executor {
 
     /// Every group `principal` holds somewhere: by its roles, or by a grant
     /// anywhere in the root.
+    /// "Do not escalate" between two principals: `giver` holds every group
+    /// `other` holds (by roles and grants).
+    async fn holds_all_of(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        giver: Principal,
+        other: Principal,
+    ) -> Result<bool, ExecError> {
+        let held = self.groups_held(tx, root, giver).await?;
+        let theirs = self.groups_held(tx, root, other).await?;
+        Ok(theirs.is_subset(&held))
+    }
+
     async fn groups_held(
         &self,
         tx: &Transaction<'_>,
