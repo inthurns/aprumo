@@ -382,10 +382,31 @@ fn tokens_and_identities_are_checked_before_anything() -> TestResult {
         assert!(unauthenticated(
             &post(&s.router, &path, Some(&forged), Some("k"), body).await?
         ));
-        // A token for another root: not found.
+        // A token for another root: the same 404 as a missing Object.
         let elsewhere = token("ana", ROOT_B.raw(), json!({}));
         let other_root = post(&s.router, &path, Some(&elsewhere), Some("k"), body).await?;
+        let missing = post(
+            &s.router,
+            &root_path(&format!("/folder/{}/write", uuid_text(s.top ^ 0xffff))),
+            Some(&token("ana", ROOT_A.raw(), json!({}))),
+            Some("k-missing"),
+            body,
+        )
+        .await?;
         assert_eq!(other_root.status, StatusCode::NOT_FOUND);
+        assert_eq!(other_root, missing);
+        // The scheme is case-insensitive.
+        let request = Request::post(&path)
+            .header(
+                "authorization",
+                format!("bearer {}", token("ana", ROOT_A.raw(), json!({}))),
+            )
+            .header("idempotency-key", "k-lower")
+            .body(Body::from(body))?;
+        assert_eq!(
+            s.router.clone().oneshot(request).await?.status(),
+            StatusCode::OK
+        );
         s.db.drop().await
     })
 }
@@ -418,6 +439,7 @@ fn bodies_and_keys_are_read_strictly() -> TestResult {
             r#"{"body": "x", "body": "y"}"#,
             r#"{"body": "x", "other": 1}"#,
             r#"{"body": null}"#,
+            r#"{"body": "a\u0000b"}"#,
             "not json",
         ] {
             assert_eq!(
@@ -463,6 +485,13 @@ fn bodies_and_keys_are_read_strictly() -> TestResult {
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default();
         assert_eq!(keys, ["event"]);
+        // A body above the limit is refused before anything is read.
+        let huge = format!(
+            r#"{{"body": "{}"}}"#,
+            "x".repeat(aprumo_axum::routes::MAX_BODY_BYTES)
+        );
+        let too_big = post(&s.router, &path, Some(&ana), Some(&fresh_key()), &huge).await?;
+        assert_eq!(too_big.status, StatusCode::PAYLOAD_TOO_LARGE);
         s.db.drop().await
     })
 }
@@ -537,6 +566,17 @@ fn a_grant_is_renounced_over_http() -> TestResult {
         };
         let missing = renounce(uuid_text(ROOT_A.raw())).await?;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        // Someone else's grant (Ana renouncing Bruno's) looks like none.
+        let ana = token("ana", ROOT_A.raw(), json!({}));
+        let others = post(
+            &s.router,
+            &root_path(&format!("/grants/{link}/renounce")),
+            Some(&ana),
+            None,
+            "",
+        )
+        .await?;
+        assert_eq!(others, missing);
         assert_eq!(renounce(link.clone()).await?.status, StatusCode::OK);
         assert_eq!(renounce(link).await?, missing);
         s.db.drop().await

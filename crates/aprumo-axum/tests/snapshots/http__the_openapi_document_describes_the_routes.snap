@@ -75,7 +75,10 @@ expression: document
                       "type": "string",
                       "format": "uuid"
                     }
-                  }
+                  },
+                  "required": [
+                    "event"
+                  ]
                 }
               }
             }
@@ -97,6 +100,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
           }
         }
       }
@@ -167,7 +173,10 @@ expression: document
                       "type": "string",
                       "pattern": "^[1-9][0-9]*$"
                     }
-                  }
+                  },
+                  "required": [
+                    "event"
+                  ]
                 }
               }
             }
@@ -189,6 +198,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
           }
         }
       }
@@ -259,7 +271,10 @@ expression: document
                       "type": "string",
                       "pattern": "^[1-9][0-9]*$"
                     }
-                  }
+                  },
+                  "required": [
+                    "event"
+                  ]
                 }
               }
             }
@@ -281,6 +296,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
           }
         }
       }
@@ -351,7 +369,10 @@ expression: document
                       "type": "string",
                       "pattern": "^[1-9][0-9]*$"
                     }
-                  }
+                  },
+                  "required": [
+                    "event"
+                  ]
                 }
               }
             }
@@ -373,6 +394,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
           }
         }
       }
@@ -436,7 +460,10 @@ expression: document
                       "type": "string",
                       "pattern": "^[1-9][0-9]*$"
                     }
-                  }
+                  },
+                  "required": [
+                    "event"
+                  ]
                 }
               }
             }
@@ -458,6 +485,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
           }
         }
       }
@@ -498,7 +528,10 @@ expression: document
                       "type": "string",
                       "pattern": "^[1-9][0-9]*$"
                     }
-                  }
+                  },
+                  "required": [
+                    "event"
+                  ]
                 }
               }
             }
@@ -520,6 +553,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
           }
         }
       }

@@ -91,7 +91,7 @@ fn money(pattern: &str, currency: Option<&str>) -> Value {
     };
     json!({
         "type": "object",
-        "properties": { "minor": { "type": "string", "pattern": pattern }, "currency": currency },
+        "properties": { "minor": { "type": "string", "pattern": pattern, "maxLength": 40 }, "currency": currency },
         "required": ["minor", "currency"],
         "additionalProperties": false,
     })
@@ -105,9 +105,12 @@ fn schema(field: &InputField) -> Value {
         }
         InputKind::Text { max } => json!({ "type": "string", "maxLength": max }),
         InputKind::Bool => json!({ "type": "boolean" }),
-        InputKind::Int => {
-            json!({ "type": "integer", "minimum": -MAX_JSON_INT, "maximum": MAX_JSON_INT })
-        }
+        InputKind::Int => json!({
+            "type": "integer",
+            "minimum": -MAX_JSON_INT,
+            "maximum": MAX_JSON_INT,
+            "description": "A JSON integer literal: no fraction (`1.0`) and no exponent (`1e2`).",
+        }),
         InputKind::Money(currency) => money(DECIMAL, currency),
         InputKind::MoneyDelta(currency) => money(POSITIVE, currency),
         InputKind::Qty => json!({ "type": "string", "pattern": DECIMAL }),
@@ -122,12 +125,13 @@ fn responses(creates: bool) -> Value {
     }
     let error = |description: &str| json!({ "description": description });
     json!({
-        "200": { "description": "Done: the Event's sequence (and the created Object's id).", "content": { "application/json": { "schema": { "type": "object", "properties": ok } } } },
+        "200": { "description": "Done: the Event's sequence (and the created Object's id).", "content": { "application/json": { "schema": { "type": "object", "properties": ok, "required": ["event"] } } } },
         "400": error("Malformed body or Idempotency-Key."),
         "401": error("Not authenticated, or a step-up is required (WWW-Authenticate)."),
         "403": error("Not allowed, whatever the Object."),
         "404": error("No such Object, or not allowed on it (the same answer)."),
         "409": error("A target is missing, not readable, or in conflict (the same answer)."),
         "422": error("An invariant or a limit, or an Idempotency-Key reused for another call."),
+        "500": error("An internal error (nothing was written)."),
     })
 }

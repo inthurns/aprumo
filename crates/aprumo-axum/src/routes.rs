@@ -73,6 +73,8 @@ pub fn router(api: Arc<Api>, declarations: &Declarations) -> Router {
     }
     router
         .route("/r/{root}/grants/{id}/renounce", post(renounce))
+        // Bodies above the limit are refused before anything is read.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(api)
 }
 
@@ -102,12 +104,12 @@ async fn call(
     if token.root != root {
         return answer(Answer::NotFound);
     }
-    let Ok(mut client) = api.pool.get().await else {
+    let Ok(mut leased) = api.pool.get().await else {
         return answer(Answer::Internal);
     };
     let response = run_call(
         &api,
-        &mut client,
+        &mut leased.client,
         root,
         &token,
         run,
@@ -116,7 +118,7 @@ async fn call(
         &body,
     )
     .await;
-    api.pool.put(client);
+    api.pool.put(leased);
     response
 }
 
@@ -197,14 +199,15 @@ async fn renounce(
     let Some(link) = parse_uuid(&link) else {
         return answer(Answer::NotFound);
     };
-    let Ok(mut client) = api.pool.get().await else {
+    let Ok(mut leased) = api.pool.get().await else {
         return answer(Answer::Internal);
     };
-    let response = match caller(&api.executor, &mut client, root, &token).await {
+    let client = &mut leased.client;
+    let response = match caller(&api.executor, client, root, &token).await {
         Err(refusal) => answer(refusal),
         Ok(caller) => match api
             .executor
-            .renounce_grant(&mut client, root, caller, link)
+            .renounce_grant(client, root, caller, link)
             .await
         {
             Ok(event) => success(
@@ -217,7 +220,7 @@ async fn renounce(
             Err(error) => answer(refusal(error)),
         },
     };
-    api.pool.put(client);
+    api.pool.put(leased);
     response
 }
 
@@ -279,12 +282,11 @@ fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// The token of `Authorization: Bearer <token>` (the scheme in any case).
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
 /// The fixed answers.
@@ -311,7 +313,9 @@ fn refusal(error: ExecError) -> Answer {
         ExecError::InvariantViolated { attr, .. } => Answer::Invariant(attr),
         ExecError::CheckFailed => Answer::Unprocessable("check_failed"),
         ExecError::TooManyWrites => Answer::Unprocessable("too_many_writes"),
-        ExecError::TooManyReads => Answer::Unprocessable("too_many_reads"),
+        // The paths may go through Objects the caller cannot read: how many
+        // there are is not its to know.
+        ExecError::TooManyReads => Answer::Conflict,
         ExecError::TooDeep => Answer::Unprocessable("too_deep"),
         ExecError::IdempotencyMismatch => Answer::Unprocessable("idempotency_key_reused"),
         ExecError::BadIdempotencyKey | ExecError::Input(_) => Answer::BadRequest,

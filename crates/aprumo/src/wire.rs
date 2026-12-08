@@ -125,6 +125,38 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
+/// Reads `bytes` as one JSON object, strictly (a repeated key anywhere is
+/// refused), for other strict readers (e.g. the parts of a token).
+pub fn parse_object(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, WireError> {
+    let parsed: Strict = serde_json::from_slice(bytes).map_err(|_| WireError::Malformed)?;
+    match to_json(parsed)? {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(WireError::Malformed),
+    }
+}
+
+fn to_json(value: Strict) -> Result<serde_json::Value, WireError> {
+    Ok(match value {
+        Strict::Null => serde_json::Value::Null,
+        Strict::Bool(b) => serde_json::Value::Bool(b),
+        Strict::Int(n) => match i64::try_from(n) {
+            Ok(n) => serde_json::Value::from(n),
+            Err(_) => serde_json::Value::from(u64::try_from(n).map_err(|_| WireError::Malformed)?),
+        },
+        Strict::Float => return Err(WireError::Malformed),
+        Strict::Text(text) => serde_json::Value::String(text),
+        Strict::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(to_json).collect::<Result<_, _>>()?)
+        }
+        Strict::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| Ok((k, to_json(v)?)))
+                .collect::<Result<_, WireError>>()?,
+        ),
+        Strict::Repeated(key) => return Err(WireError::Duplicate { key }),
+    })
+}
+
 /// Reads `body` as the input of an Operation with `fields`, strictly, and
 /// checks every field against its declaration.
 pub fn decode_input(body: &[u8], fields: &[InputField]) -> Result<InputValues, WireError> {
@@ -166,9 +198,17 @@ fn decode_field(field: &InputField, raw: Strict) -> Result<InputValue, WireError
                 })
                 .collect::<Option<Vec<u128>>>()
                 .ok_or_else(shape)?;
+            // Each id once.
+            let unique: std::collections::BTreeSet<&u128> = ids.iter().collect();
+            if unique.len() != ids.len() {
+                return Err(shape());
+            }
             Ok(InputValue::Ids(ids))
         }
-        (InputKind::Text { .. }, Strict::Text(text)) => Ok(InputValue::Value(Value::Text(text))),
+        // NUL is no text (the database refuses it too).
+        (InputKind::Text { .. }, Strict::Text(text)) if !text.contains('\0') => {
+            Ok(InputValue::Value(Value::Text(text)))
+        }
         (InputKind::Bool, Strict::Bool(b)) => Ok(InputValue::Value(Value::Bool(b))),
         (InputKind::Int, Strict::Int(n))
             if n.unsigned_abs() <= MAX_JSON_INT.unsigned_abs() as u128 =>
@@ -336,6 +376,9 @@ mod tests {
             format!(r#"{{"src": "{SRC}", "amount": {{"minor": "1", "currency": "USD"}}}}"#),
             format!(r#"{{"src": "{SRC}", "amount": {{"minor": "1", "currency": "BRL", "x": 1}}}}"#),
             format!(r#"{{"src": "{SRC}", "amount": {{"minor": "0", "currency": "BRL"}}}}"#),
+            // NUL in text; an id twice.
+            body(r#", "note": "a\u0000b""#),
+            body(&format!(r#", "ids": ["{SRC}", "{SRC}"]"#)),
             // Above the maximum.
             body(r#", "note": "abcdef""#),
             body(&format!(r#", "ids": ["{SRC}", "{SRC}", "{SRC}"]"#)),

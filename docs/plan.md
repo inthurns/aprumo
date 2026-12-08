@@ -314,6 +314,8 @@ Decisões de 2026-12-09:
 - **JWKS:** validação estrita e cache atrás de uma trait `KeySource`; referência com `reqwest` + rustls atrás da feature `jwks-http` (ligada por padrão). URL do JWKS só por configuração (ignora `jku`/`x5u`/`jwk`/`x5c` do token); só HTTPS; sem redirect para outro host; timeout, tamanho máximo e número máximo de chaves em constantes; só chaves OKP/Ed25519 com `use`/`alg` compatíveis; falha na recarga mantém o cache até vencer; `kid` desconhecido segue recusado.
 - **Configuração:** `HttpConfig::new(...) -> Result`, sem `Default` (todos os campos obrigatórios); recusa issuers vazios, issuer não-HTTPS, audiência vazia, `clock_skew` acima do teto em constante e janela de step-up acima do teto. A base não lê arquivo nem variável de ambiente.
 
+Da revisão independente (2026-12-09): `act.iss`, se presente, tem de ser igual ao `iss` do token; NUL em `Text` e em `sub` é recusado (400/401, nunca 500); `[Id]` com id repetido é 400; JSON do token lido estritamente e `crit` recusado; o cache de chaves serve `kid` conhecido sem esperar recarga (uma recarga por vez); o pool tem teto escrito (`MAX_CONNECTIONS`); limite do corpo antes de qualquer leitura (413); esquema `Bearer` sem diferenciar maiúsculas; cliente JWKS sem proxy do ambiente, mesma porta no redirect; `too_many_reads` no HTTP é o 409 genérico (o caminho pode passar por Objects que quem chama não lê).
+
 **Testes de ataque**
 - `alg: none`, `alg` trocado, `kid` desconhecido em rajada, `iss` fora da lista, `aud` de outra API, identidade não ligada, `act` forjado sem delegação; token expirado, assinatura errada → 401.
 - Raiz do token ≠ raiz do path → 404.

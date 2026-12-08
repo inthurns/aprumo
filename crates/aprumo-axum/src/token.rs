@@ -69,6 +69,10 @@ pub async fn verify(
         return Err(Invalid);
     }
     let kid = text(&header, "kid").ok_or(Invalid)?;
+    // No extension is understood: a `crit` header is refused (RFC 7515).
+    if header.get("crit").is_some() {
+        return Err(Invalid);
+    }
 
     // The issuer's key, then the signature, before trusting any claim.
     let iss = text(&claims, "iss").ok_or(Invalid)?;
@@ -112,9 +116,7 @@ pub async fn verify(
     if !audiences.contains(&config.api_audience) {
         return Err(Invalid);
     }
-    let sub = text(&claims, "sub")
-        .filter(|s| !s.is_empty())
-        .ok_or(Invalid)?;
+    let sub = text(&claims, "sub").filter(|s| usable(s)).ok_or(Invalid)?;
     let root = match &config.root {
         RootSource::Claim(name) => text(&claims, name).as_deref().and_then(parse_uuid),
         RootSource::Resource(prefix) => {
@@ -150,9 +152,13 @@ pub async fn verify(
     let act = match claims.get("act") {
         None => None,
         Some(act) => {
-            let act_sub = text(act, "sub").filter(|s| !s.is_empty()).ok_or(Invalid)?;
-            let act_iss = text(act, "iss").unwrap_or_else(|| iss.clone());
-            Some((act_iss, act_sub))
+            let act_sub = text(act, "sub").filter(|s| usable(s)).ok_or(Invalid)?;
+            // The agent is the token issuer's: an `act` naming another
+            // issuer is refused.
+            if text(act, "iss").is_some_and(|act_iss| act_iss != iss) {
+                return Err(Invalid);
+            }
+            Some((iss.clone(), act_sub))
         }
     };
     Ok(Verified {
@@ -164,11 +170,15 @@ pub async fn verify(
     })
 }
 
+/// A token part: one JSON object, read strictly (a repeated key is
+/// refused, as in a body).
 fn json_part(part: &str) -> Result<Value, Invalid> {
     let bytes = URL_SAFE_NO_PAD.decode(part).map_err(|_| Invalid)?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
-    if !value.is_object() {
-        return Err(Invalid);
-    }
-    Ok(value)
+    let object = aprumo::wire::parse_object(&bytes).map_err(|_| Invalid)?;
+    Ok(Value::Object(object))
+}
+
+/// A subject: not empty, no NUL, at most the identity table's length.
+fn usable(subject: &str) -> bool {
+    !subject.is_empty() && subject.len() <= 255 && !subject.contains('\0')
 }

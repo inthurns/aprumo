@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::VerifyingKey;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 /// Largest JWKS document read, in bytes.
 pub const MAX_JWKS_BYTES: usize = 64 * 1024;
@@ -117,10 +117,12 @@ struct Cached {
 
 /// An issuer's keys, fetched when unknown (no more often than
 /// [`MIN_RELOAD`]) and used for [`KEYS_TTL`]. A failed fetch keeps the keys
-/// it had until they expire.
+/// it had until they expire. A known key is served from the cache without
+/// waiting on any fetch; one fetch runs at a time.
 pub struct KeyCache {
     source: Box<dyn KeySource>,
-    state: Mutex<Cached>,
+    state: RwLock<Cached>,
+    fetching: Mutex<()>,
 }
 
 impl KeyCache {
@@ -128,41 +130,56 @@ impl KeyCache {
     pub fn new(source: Box<dyn KeySource>) -> Self {
         Self {
             source,
-            state: Mutex::new(Cached {
+            state: RwLock::new(Cached {
                 keys: BTreeMap::new(),
                 fetched_at: None,
                 tried_at: None,
             }),
+            fetching: Mutex::new(()),
         }
     }
 
     /// The key `kid` names, if the issuer publishes it.
     pub async fn key(&self, kid: &str) -> Option<VerifyingKey> {
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
+        self.key_at(kid, Instant::now()).await
+    }
+
+    /// [`KeyCache::key`] as of `now` (the clock is a parameter so that expiry
+    /// and reloading can be checked).
+    pub async fn key_at(&self, kid: &str, now: Instant) -> Option<VerifyingKey> {
         let fresh = |state: &Cached| {
             state
                 .fetched_at
-                .is_some_and(|at| now.duration_since(at) < KEYS_TTL)
+                .is_some_and(|at| now.saturating_duration_since(at) < KEYS_TTL)
         };
-        if fresh(&state)
-            && let Some(key) = state.keys.get(kid)
         {
-            return Some(*key);
+            let state = self.state.read().await;
+            if fresh(&state)
+                && let Some(key) = state.keys.get(kid)
+            {
+                return Some(*key);
+            }
         }
-        let may_try = state
-            .tried_at
-            .is_none_or(|at| now.duration_since(at) >= MIN_RELOAD);
+        // One fetch at a time; others with an unknown kid wait for it.
+        let _fetching = self.fetching.lock().await;
+        let may_try = {
+            let state = self.state.read().await;
+            state
+                .tried_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= MIN_RELOAD)
+        };
         if may_try {
-            state.tried_at = Some(now);
+            self.state.write().await.tried_at = Some(now);
             let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.source.fetch()).await;
             if let Ok(Ok(bytes)) = fetched
                 && let Ok(keys) = parse_jwks(&bytes)
             {
+                let mut state = self.state.write().await;
                 state.keys = keys;
                 state.fetched_at = Some(now);
             }
         }
+        let state = self.state.read().await;
         if !fresh(&state) {
             return None;
         }
@@ -187,11 +204,16 @@ impl HttpJwks {
             return Err(KeyError::NotHttps);
         }
         let host = url.host_str().map(str::to_owned);
+        let port = url.port_or_known_default();
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .https_only(true)
+            // The base reads no environment variable (no proxy from it).
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if same_host_redirect(host.as_deref(), attempt.url(), attempt.previous().len()) {
+                // `previous` holds the original URL and the redirects so far.
+                let followed = attempt.previous().len().saturating_sub(1);
+                if same_host_redirect(host.as_deref(), port, attempt.url(), followed) {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -206,11 +228,19 @@ impl HttpJwks {
 /// Most redirects followed (all to the same host, over HTTPS).
 pub const MAX_REDIRECTS: usize = 3;
 
-/// Whether a redirect to `next` may be followed: HTTPS, the same host, and
-/// not too many.
+/// Whether a redirect to `next` may be followed: HTTPS, the same host and
+/// port, and not too many.
 #[cfg(feature = "jwks-http")]
-pub fn same_host_redirect(host: Option<&str>, next: &reqwest::Url, followed: usize) -> bool {
-    next.scheme() == "https" && next.host_str() == host && followed < MAX_REDIRECTS
+pub fn same_host_redirect(
+    host: Option<&str>,
+    port: Option<u16>,
+    next: &reqwest::Url,
+    followed: usize,
+) -> bool {
+    next.scheme() == "https"
+        && next.host_str() == host
+        && next.port_or_known_default() == port
+        && followed < MAX_REDIRECTS
 }
 
 #[cfg(feature = "jwks-http")]

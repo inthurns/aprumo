@@ -177,13 +177,33 @@ async fn tokens_are_refused_for_each_broken_rule() -> Result<(), Box<dyn std::er
         ("no root", token(&header(), &with("root", json!("x")), &key)),
         ("wrong signature", token(&header(), &claims(), &signing(2))),
         (
-            // jku is never followed: the configured JWKS decides.
+            // jku is never followed: the configured key of `k1` decides, so a
+            // token signed by the key the jku would serve fails.
             "jku elsewhere",
             token(
-                &json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "evil", "jku": "https://evil.example/jwks" }),
+                &json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "k1", "jku": "https://evil.example/jwks" }),
                 &claims(),
                 &signing(3),
             ),
+        ),
+        (
+            "crit",
+            token(&header_with("crit", json!(["b64"])), &claims(), &key),
+        ),
+        (
+            "act of another issuer",
+            token(
+                &header(),
+                &with(
+                    "act",
+                    json!({ "sub": "bot", "iss": "https://other.example" }),
+                ),
+                &key,
+            ),
+        ),
+        (
+            "NUL in sub",
+            token(&header(), &with("sub", json!("a\u{0}b")), &key),
         ),
     ];
     for (name, token) in cases {
@@ -343,9 +363,105 @@ fn the_reference_fetcher_stays_on_https_and_its_host() -> Result<(), Box<dyn std
     let same = reqwest::Url::parse("https://idp.example/other")?;
     let elsewhere = reqwest::Url::parse("https://evil.example/jwks")?;
     let plain = reqwest::Url::parse("http://idp.example/jwks")?;
-    assert!(same_host_redirect(host, &same, 0));
-    assert!(!same_host_redirect(host, &elsewhere, 0));
-    assert!(!same_host_redirect(host, &plain, 0));
-    assert!(!same_host_redirect(host, &same, MAX_REDIRECTS));
+    let other_port = reqwest::Url::parse("https://idp.example:8443/jwks")?;
+    let port = Some(443);
+    assert!(same_host_redirect(host, port, &same, 0));
+    assert!(!same_host_redirect(host, port, &elsewhere, 0));
+    assert!(!same_host_redirect(host, port, &plain, 0));
+    assert!(!same_host_redirect(host, port, &other_port, 0));
+    assert!(!same_host_redirect(host, port, &same, MAX_REDIRECTS));
     Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_key_in_a_token_part_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let (config, _) = config()?;
+    let head = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","alg":"EdDSA","typ":"at+jwt","kid":"k1"}"#);
+    let body = URL_SAFE_NO_PAD.encode(claims().to_string());
+    let signed = format!("{head}.{body}");
+    let signature = signing(1).sign(signed.as_bytes());
+    let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+    assert_eq!(check(&config, &token).await, Err(Invalid));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_act_of_the_same_issuer_names_the_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let (config, _) = config()?;
+    let mut c = claims();
+    c["act"] = json!({ "sub": "bot", "iss": ISS });
+    let verified = check(&config, &token(&header(), &c, &signing(1))).await?;
+    assert_eq!(verified.act, Some((ISS.to_owned(), "bot".to_owned())));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_root_can_come_from_a_resource_indicator() -> Result<(), Box<dyn std::error::Error>> {
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let mut s = settings(json!({ "keys": [jwk("k1", &signing(1))] }), fetches);
+    s.root = RootSource::Resource("https://api.example/r/".into());
+    let config = HttpConfig::new(s)?;
+    let resource = |root: u128| format!("https://api.example/r/{}", uuid_text(root));
+    let mut c = claims();
+    c["aud"] = json!([AUD, resource(ROOT)]);
+    let verified = check(&config, &token(&header(), &c, &signing(1))).await?;
+    assert_eq!(verified.root.raw(), ROOT);
+    // Two roots in one token: refused.
+    c["aud"] = json!([AUD, resource(ROOT), resource(ROOT + 1)]);
+    assert_eq!(
+        check(&config, &token(&header(), &c, &signing(1))).await,
+        Err(Invalid)
+    );
+    Ok(())
+}
+
+/// A source that answers once, then fails.
+struct AnswersOnce {
+    body: Vec<u8>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl KeySource for AnswersOnce {
+    fn fetch(&self) -> FetchFuture<'_> {
+        let n = self.fetches.fetch_add(1, Ordering::SeqCst);
+        let body = self.body.clone();
+        Box::pin(async move {
+            if n == 0 {
+                Ok(body)
+            } else {
+                Err(KeyError::Fetch)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn cached_keys_outlive_a_failed_reload_until_they_expire() {
+    use aprumo_axum::keys::{KEYS_TTL, KeyCache, MIN_RELOAD};
+    use std::time::Instant;
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let cache = KeyCache::new(Box::new(AnswersOnce {
+        body: json!({ "keys": [jwk("k1", &signing(1))] })
+            .to_string()
+            .into_bytes(),
+        fetches: fetches.clone(),
+    }));
+    let start = Instant::now();
+    assert!(cache.key_at("k1", start).await.is_some());
+    // An unknown kid before MIN_RELOAD does not fetch again.
+    assert!(
+        cache
+            .key_at("k9", start + Duration::from_secs(1))
+            .await
+            .is_none()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    // After MIN_RELOAD it does; the fetch fails, k1 stays.
+    let later = start + MIN_RELOAD + Duration::from_secs(1);
+    assert!(cache.key_at("k9", later).await.is_none());
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    assert!(cache.key_at("k1", later).await.is_some());
+    // Past their lifetime, with no successful reload, keys are gone.
+    let expired = start + KEYS_TTL + Duration::from_secs(1);
+    assert!(cache.key_at("k1", expired).await.is_none());
 }
