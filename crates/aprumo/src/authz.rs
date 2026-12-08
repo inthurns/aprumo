@@ -78,6 +78,19 @@ pub struct Caller {
     /// from the caller's structural `member_of` Links, never from request
     /// data.
     pub roles: Vec<String>,
+    /// For an agent acting for a person: the groups its delegation lets it
+    /// use. Roles and grants (the person's) count only for these groups.
+    pub delegated: Option<BTreeSet<String>>,
+}
+
+impl Caller {
+    /// Whether the caller may use `group` (always, unless it acts on a
+    /// delegation that leaves the group out).
+    pub fn may_use(&self, group: &str) -> bool {
+        self.delegated
+            .as_ref()
+            .is_none_or(|groups| groups.contains(group))
+    }
 }
 
 /// What the Operation runs on.
@@ -232,6 +245,17 @@ pub struct RootPolicies {
     /// unlock those Operations (a permit that starts to hold, or a forbid
     /// that stops holding).
     unlocks: Vec<(BTreeSet<String>, BTreeSet<String>)>,
+    /// The Operations some root `permit` names: they may be allowed without
+    /// a role or a grant.
+    permits: BTreeSet<String>,
+}
+
+impl RootPolicies {
+    /// Whether some root `permit` names `operation` (it may allow it with
+    /// no role nor grant).
+    pub fn may_permit(&self, operation: &str) -> bool {
+        self.permits.contains(operation)
+    }
 }
 
 /// The authorizer of an app: schema and base policies built from its catalog.
@@ -315,6 +339,7 @@ impl Authorizer {
         let allowed = self.root_readable_attrs();
         let mut set = self.base.clone();
         let mut unlocks = Vec::new();
+        let mut permits = BTreeSet::new();
         for (index, policy) in ordered.into_iter().enumerate() {
             // 1. Every policy names its actions.
             let actions: BTreeSet<String> = match policy.action_constraint() {
@@ -345,6 +370,9 @@ impl Authorizer {
                     entity_type,
                 });
             }
+            if policy.effect() == cedar_policy::Effect::Permit {
+                permits.extend(actions.iter().cloned());
+            }
             unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
@@ -363,7 +391,12 @@ impl Authorizer {
                     .collect(),
             });
         }
-        Ok(RootPolicies { root, set, unlocks })
+        Ok(RootPolicies {
+            root,
+            set,
+            unlocks,
+            permits,
+        })
     }
 
     /// Decides a request against the base and the target root's policies.
@@ -409,7 +442,26 @@ impl Authorizer {
             .iter()
             .flat_map(|r| self.catalog.groups_of_role(r))
             .collect();
-        let needed: BTreeSet<String> = match *gift {
+        let missing: Vec<String> = self
+            .gift_groups(gift, policies)?
+            .into_iter()
+            .filter(|g| !held.contains(g.as_str()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Escalation { missing })
+    }
+
+    /// The permission groups a gift unlocks: the role's groups, the
+    /// granted group, or the groups of the Operations root policies unlock
+    /// through a `cedar_attr`. An unknown role or group is an error.
+    pub fn gift_groups(
+        &self,
+        gift: &Gift<'_>,
+        policies: &RootPolicies,
+    ) -> Result<BTreeSet<String>, Escalation> {
+        Ok(match *gift {
             Gift::Role(role) if self.catalog.roles.iter().any(|r| r.name == role) => self
                 .catalog
                 .groups_of_role(role)
@@ -432,15 +484,7 @@ impl Authorizer {
                     missing: vec![name.to_owned()],
                 });
             }
-        };
-        let missing: Vec<String> = needed
-            .into_iter()
-            .filter(|g| !held.contains(g.as_str()))
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(Escalation { missing })
+        })
     }
 
     /// Names of every `cedar_attr`.
@@ -493,13 +537,14 @@ impl Authorizer {
                 .caller
                 .roles
                 .iter()
+                .filter(|_| request.caller.may_use(group))
                 .filter(|r| self.catalog.groups_of_role(r).contains(&group))
                 .map(|r| Via::Role(r.clone()));
             let grants = request
                 .target
                 .grants
                 .iter()
-                .filter(|h| h.group == group)
+                .filter(|h| h.group == group && request.caller.may_use(group))
                 .map(|h| Via::Grant(h.at));
             let mut via: Vec<Via> = roles.chain(grants).collect();
             via.sort();
@@ -548,6 +593,7 @@ impl Authorizer {
                 .catalog
                 .groups_of_role(role)
                 .into_iter()
+                .filter(|g| caller.may_use(g))
                 .map(|g| entity_ref("Group", g))
                 .collect();
             entities.push(entity("Role", &id, json!({}), &groups));
@@ -559,6 +605,9 @@ impl Authorizer {
         for grant in held {
             if !self.catalog.groups.iter().any(|g| g.name == grant.group) {
                 return None;
+            }
+            if !caller.may_use(&grant.group) {
+                continue;
             }
             let id = format!("{}/{}", entity_id(target.root, grant.at), grant.group);
             entities.push(entity(

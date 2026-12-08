@@ -6,10 +6,11 @@ mod common;
 
 use std::error::Error;
 
-use aprumo::principal::{Actor, Principal, PrincipalKind};
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, MAX_DEPTH};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, MAX_DEPTH};
+use aprumo_postgres::roles::Identity;
 use common::{ROOT_A, Role, TestDb, TestResult, run, sqlstate};
 use tokio_postgres::Client;
 
@@ -20,14 +21,15 @@ mod app {
         attrs: { name: Text, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
-        ops: [nest, write, share, unshare, peek, delegate, invite, look],
+        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping],
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
     define_link! { Peek: Folder -> Person, grant(editing), reshare: false }
     define_link! { Tag: Folder -> Folder, ref }
     define_link! { Guest: Folder -> Contact, grant(viewing) }
+    define_link! { Member: Folder -> Person, member_of }
 
-    define_operation! { nest on Folder, group: editing, creates: true,
+    define_operation! { nest on Folder, group: editing, creates: true, agents: allow,
         input: { name: Text max 50, parent: Id },
         uses: { parent: input.parent => create },
     }
@@ -35,7 +37,7 @@ mod app {
         input: { body: Text max 200 },
         apply: |folder, input| folder.set_body(input.body.clone()),
     }
-    define_operation! { share on Folder, group: editing,
+    define_operation! { share on Folder, group: editing, agents: allow,
         input: { who: Id },
         uses: { who: input.who => reference + link(Share) },
         apply: |_folder, _input, who| who.link_share(),
@@ -63,12 +65,27 @@ mod app {
         apply: |_folder, _input, who| who.link_guest(),
     }
     define_operation! { look on Folder, group: viewing, callers: [Person, Contact] }
-    define_role! { owner: [editing, admin, sharing, viewing] }
+    // Only Contacts call it (and agents): an agent acting for a person may
+    // not.
+    define_operation! { ping on Folder, group: viewing, callers: [Contact], agents: allow }
+    // Removes a Share grant, in a group of its own (for agents).
+    define_operation! { tidy on Folder, group: tidying, agents: allow,
+        input: { who: Id },
+        uses: { who: input.who => reference + unlink(Share) },
+        apply: |_folder, _input, who| who.unlink_share(),
+    }
+    define_operation! { enroll on Folder, group: teams, sensitive: true,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Member) },
+        apply: |_folder, _input, who| who.link_member(),
+    }
+    define_role! { owner: [editing, admin, sharing, viewing, teams, tidying] }
+    define_role! { tidier: [tidying] }
     define_role! { helper: [sharing] }
 
     catalog! {
         types: [Folder],
-        links: [Share, Peek, Tag, Guest],
+        links: [Share, Peek, Tag, Guest, Member],
         operations: [
             folder.nest,
             folder.write,
@@ -78,12 +95,17 @@ mod app {
             folder.delegate,
             folder.invite,
             folder.look,
+            folder.enroll,
+            folder.tidy,
+            folder.ping,
         ],
-        roles: [owner, helper],
+        roles: [owner, helper, tidier],
         role_admin: admin,
     }
 }
 
+/// The identity provider in tests.
+const ISSUER: &str = "https://idp.example";
 const ANA: Principal = person(0x300);
 const BRUNO: Principal = person(0x301);
 const CARLA: Principal = person(0x302);
@@ -108,22 +130,57 @@ fn caller(principal: Principal) -> Caller {
 /// Ana owns the root; Bruno and Carla are people of it with no role.
 /// Returns the executor, a client and a top folder.
 async fn folders(db: &TestDb) -> Result<(Executor, Client, u128), Box<dyn Error>> {
+    folders_with(db, "").await
+}
+
+/// Like [`folders`], with root policies.
+async fn folders_with(
+    db: &TestDb,
+    policies: &str,
+) -> Result<(Executor, Client, u128), Box<dyn Error>> {
     let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
     let mut client = db.connect_as(Role::App).await?;
     executor
-        .create_root(&mut client, ROOT_A, "", ANA, "owner")
+        .create_root(
+            &mut client,
+            ROOT_A,
+            policies,
+            ANA,
+            "owner",
+            Identity {
+                iss: ISSUER,
+                sub: "ana",
+            },
+        )
         .await?;
     // Bruno and Carla are people of the root, with no role.
     let tx = begin_root(&mut client, ROOT_A).await?;
-    for who in [BRUNO, CARLA] {
+    for who in [BRUNO, CARLA, AGENT] {
         tx.execute(
             "INSERT INTO aprumo.objects (root, id, type, attrs)
-             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
-            &[&common::uuid(ROOT_A.raw()), &common::uuid(who.id)],
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal',
+                     jsonb_build_object('kind', $3::text))",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(who.id),
+                &who.kind.as_str(),
+            ],
         )
         .await?;
     }
     tx.commit().await?;
+    // Bruno and Carla can sign in (their agents need it).
+    for (who, sub) in [(BRUNO, "bruno-0"), (CARLA, "carla-0")] {
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity { iss: ISSUER, sub },
+                IdentityOf::Existing(who),
+            )
+            .await?;
+    }
     let top = seed_folder(&mut client, None).await?;
     Ok((executor, client, top))
 }
@@ -221,9 +278,13 @@ fn a_grant_counts_in_its_subtree_only() -> TestResult {
         let mine = nest(&executor, &mut client, BRUNO, a1).await?;
         write(&executor, &mut client, BRUNO, mine).await?;
         // Not on a sibling, not above, not creating outside.
+        // Outside his subtree, a folder he may not use is answered like a
+        // missing one.
         for outside in [b, top] {
             let refused = write(&executor, &mut client, BRUNO, outside).await;
-            assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+            let missing = write(&executor, &mut client, BRUNO, outside ^ 0xffff).await;
+            assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
+            assert_eq!(format!("{refused:?}"), format!("{missing:?}"));
         }
         // Creating under a folder he cannot use looks like creating under
         // a missing one.
@@ -256,7 +317,7 @@ fn a_ref_link_does_not_carry_a_grant() -> TestResult {
         .await?;
         tx.commit().await?;
         let refused = write(&executor, &mut client, BRUNO, b).await;
-        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
         db.drop().await
     })
 }
@@ -270,8 +331,9 @@ fn a_revoked_grant_stops_at_the_next_operation() -> TestResult {
         share(&executor, &mut client, ANA, a, BRUNO).await?;
         write(&executor, &mut client, BRUNO, a).await?;
         unshare(&executor, &mut client, ANA, a, BRUNO).await?;
+        // With no grant left anywhere, Bruno holds `editing` nowhere.
         let refused = write(&executor, &mut client, BRUNO, a).await;
-        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
         db.drop().await
     })
 }
@@ -290,7 +352,7 @@ fn grants_are_given_on_only_where_held() -> TestResult {
         share(&executor, &mut client, BRUNO, a1, CARLA).await?;
         write(&executor, &mut client, CARLA, a1).await?;
         let refused = share(&executor, &mut client, BRUNO, b, CARLA).await;
-        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
 
         // Revoking Bruno does not cascade: Carla keeps what he gave her.
         unshare(&executor, &mut client, ANA, a, BRUNO).await?;
@@ -299,7 +361,7 @@ fn grants_are_given_on_only_where_held() -> TestResult {
         // Carla may renounce her own grant.
         unshare(&executor, &mut client, CARLA, a1, CARLA).await?;
         let refused = write(&executor, &mut client, CARLA, a1).await;
-        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
         db.drop().await
     })
 }
@@ -338,7 +400,7 @@ fn a_child_deeper_than_the_ceiling_is_refused() -> TestResult {
         assert!(matches!(refused, Err(ExecError::TooDeep)), "{refused:?}");
         // Whoever may not create there learns nothing about the depth.
         let unknown = nest(&executor, &mut client, BRUNO, deepest).await;
-        assert!(matches!(unknown, Err(ExecError::Conflict)), "{unknown:?}");
+        assert!(matches!(unknown, Err(ExecError::Denied)), "{unknown:?}");
         db.drop().await
     })
 }
@@ -439,7 +501,7 @@ fn a_contact_uses_what_it_was_granted() -> TestResult {
         let refused = executor
             .execute::<app::FolderLook>(&mut client, ROOT_A, caller(contact), Some(b), &look)
             .await;
-        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
         db.drop().await
     })
 }
@@ -465,6 +527,648 @@ fn only_people_count_as_the_last_role_admin() -> TestResult {
             matches!(renounced, Err(ExecError::Conflict)),
             "{renounced:?}"
         );
+        db.drop().await
+    })
+}
+
+/// An agent of the root.
+const AGENT: Principal = Principal {
+    kind: PrincipalKind::Agent,
+    id: 0x600,
+};
+
+fn for_person(person: Principal) -> Caller {
+    Caller {
+        actor: Actor {
+            principal: AGENT,
+            on_behalf_of: Some(Delegator::Person(person.id)),
+        },
+        step_up_at: None,
+    }
+}
+
+fn soon() -> std::time::SystemTime {
+    std::time::SystemTime::now() + std::time::Duration::from_secs(3600)
+}
+
+/// The id of the grant Link `link` from `from` to `to`.
+async fn grant_id(
+    client: &mut Client,
+    link: &str,
+    from: u128,
+    to: Principal,
+) -> Result<u128, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let id: String = tx
+        .query_one(
+            "SELECT id::text FROM aprumo.links WHERE type = $1 AND from_id = $2::text::uuid AND to_id = $3::text::uuid",
+            &[&link, &common::uuid(from), &common::uuid(to.id)],
+        )
+        .await?
+        .try_get(0)?;
+    tx.commit().await?;
+    Ok(u128::from_str_radix(&id.replace('-', ""), 16)?)
+}
+
+#[test]
+fn identities_sign_in_once_and_can_be_removed() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, _top) = folders(&db).await?;
+        let bruno = Identity {
+            iss: ISSUER,
+            sub: "bruno",
+        };
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                bruno,
+                IdentityOf::Existing(BRUNO),
+            )
+            .await?;
+        assert_eq!(
+            executor.principal_for(&mut client, ROOT_A, bruno).await?,
+            Some(BRUNO)
+        );
+        // The same identity for Carla: a conflict.
+        let taken = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                bruno,
+                IdentityOf::Existing(CARLA),
+            )
+            .await;
+        assert!(matches!(taken, Err(ExecError::Conflict)), "{taken:?}");
+        // Only role_admin, stepped up.
+        let not_admin = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                Identity {
+                    iss: ISSUER,
+                    sub: "x",
+                },
+                IdentityOf::Existing(CARLA),
+            )
+            .await;
+        assert!(matches!(not_admin, Err(ExecError::Denied)), "{not_admin:?}");
+        // Removing it: the next request does not sign in.
+        executor
+            .remove_identity(&mut client, ROOT_A, caller(ANA), bruno)
+            .await?;
+        assert_eq!(
+            executor.principal_for(&mut client, ROOT_A, bruno).await?,
+            None
+        );
+        // Ana is the last admin: her only identity stays.
+        let ana = Identity {
+            iss: ISSUER,
+            sub: "ana",
+        };
+        let last = executor
+            .remove_identity(&mut client, ROOT_A, caller(ANA), ana)
+            .await;
+        assert!(matches!(last, Err(ExecError::Conflict)), "{last:?}");
+        assert_eq!(
+            executor.principal_for(&mut client, ROOT_A, ana).await?,
+            Some(ANA)
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_acts_with_the_delegated_part_of_its_persons_authority() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        let body = app::FolderWriteInput {
+            body: "by agent".into(),
+        };
+
+        // Without a delegation, acting for Bruno is not authenticated.
+        let unknown = executor
+            .execute::<app::FolderWrite>(&mut client, ROOT_A, for_person(BRUNO), Some(a), &body)
+            .await;
+        assert!(
+            matches!(unknown, Err(ExecError::Unauthenticated)),
+            "{unknown:?}"
+        );
+
+        // Bruno cannot delegate a group he holds nowhere.
+        let escalating = executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["sharing"],
+                soon(),
+            )
+            .await;
+        assert!(
+            matches!(escalating, Err(ExecError::Denied)),
+            "{escalating:?}"
+        );
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        // `write` has no `agents: allow`: refused for any agent.
+        let not_for_agents = executor
+            .execute::<app::FolderWrite>(&mut client, ROOT_A, for_person(BRUNO), Some(a), &body)
+            .await;
+        assert!(
+            matches!(not_for_agents, Err(ExecError::Denied)),
+            "{not_for_agents:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_loses_what_its_person_loses_and_expires() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderNestInput {
+            name: "x".into(),
+            parent: Id(a),
+        };
+        // With Bruno's grant on A, the agent creates under A for him.
+        executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(BRUNO), None, &input)
+            .await?;
+        // Once Ana revokes Bruno, the agent's next call is refused.
+        unshare(&executor, &mut client, ANA, a, BRUNO).await?;
+        let gone = executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(BRUNO), None, &input)
+            .await;
+        assert!(matches!(gone, Err(ExecError::Denied)), "{gone:?}");
+
+        // An expired delegation does not authenticate.
+        let brief = std::time::SystemTime::now() + std::time::Duration::from_millis(50);
+        executor
+            .delegate(&mut client, ROOT_A, caller(ANA), AGENT, &["editing"], brief)
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let expired = executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(ANA), None, &input)
+            .await;
+        assert!(
+            matches!(expired, Err(ExecError::Unauthenticated)),
+            "{expired:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_for_a_role_never_creates_structural_links() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "owner", AGENT)
+            .await?;
+        let for_role = Caller {
+            actor: Actor {
+                principal: AGENT,
+                on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("owner"))),
+            },
+            step_up_at: Some(std::time::SystemTime::now()),
+        };
+        let input = app::FolderShareInput { who: Id(BRUNO.id) };
+        let grant = executor
+            .execute::<app::FolderShare>(&mut client, ROOT_A, for_role, Some(a), &input)
+            .await;
+        assert!(matches!(grant, Err(ExecError::Denied)), "{grant:?}");
+        let input = app::FolderEnrollInput { who: Id(BRUNO.id) };
+        let member = executor
+            .execute::<app::FolderEnroll>(&mut client, ROOT_A, for_role, Some(a), &input)
+            .await;
+        assert!(matches!(member, Err(ExecError::Denied)), "{member:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_grant_is_renounced_without_the_apps_operation() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        share(&executor, &mut client, ANA, a, CARLA).await?;
+        let bruno_grant = grant_id(&mut client, "Share", a, BRUNO).await?;
+        let carla_grant = grant_id(&mut client, "Share", a, CARLA).await?;
+
+        // Not by an agent, for anyone.
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let by_agent = executor
+            .renounce_grant(&mut client, ROOT_A, for_person(BRUNO), bruno_grant)
+            .await;
+        assert!(matches!(by_agent, Err(ExecError::Denied)), "{by_agent:?}");
+        // Someone else's grant looks like none.
+        let others = executor
+            .renounce_grant(&mut client, ROOT_A, caller(BRUNO), carla_grant)
+            .await;
+        let none = executor
+            .renounce_grant(&mut client, ROOT_A, caller(BRUNO), bruno_grant ^ 0xffff)
+            .await;
+        assert!(matches!(others, Err(ExecError::NotFound)), "{others:?}");
+        assert_eq!(format!("{others:?}"), format!("{none:?}"));
+
+        // Bruno renounces his own, then holds `editing` nowhere.
+        executor
+            .renounce_grant(&mut client, ROOT_A, caller(BRUNO), bruno_grant)
+            .await?;
+        let refused = write(&executor, &mut client, BRUNO, a).await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        write(&executor, &mut client, CARLA, a).await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn identities_sign_in_as_existing_principals_or_new_ones_never_the_system() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let identity = Identity {
+            iss: ISSUER,
+            sub: "who",
+        };
+        let system = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                identity,
+                IdentityOf::New(PrincipalKind::System),
+            )
+            .await;
+        assert!(matches!(system, Err(ExecError::Denied)), "{system:?}");
+        // A folder's id, or an id that is nothing: the same answer.
+        let folder = Principal {
+            kind: PrincipalKind::Person,
+            id: top,
+        };
+        let nothing = Principal {
+            kind: PrincipalKind::Person,
+            id: top ^ 0xffff,
+        };
+        let as_folder = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                identity,
+                IdentityOf::Existing(folder),
+            )
+            .await;
+        let as_nothing = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                identity,
+                IdentityOf::Existing(nothing),
+            )
+            .await;
+        assert!(
+            matches!(as_folder, Err(ExecError::NotFound)),
+            "{as_folder:?}"
+        );
+        assert_eq!(format!("{as_folder:?}"), format!("{as_nothing:?}"));
+        // A new person gets an id from the server.
+        let (_, person) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                identity,
+                IdentityOf::New(PrincipalKind::Person),
+            )
+            .await?;
+        assert_eq!(
+            executor
+                .principal_for(&mut client, ROOT_A, identity)
+                .await?,
+            Some(person)
+        );
+        // Delegating to an agent that does not sign in: not found.
+        let ghost = Principal {
+            kind: PrincipalKind::Agent,
+            id: 0x777,
+        };
+        let delegated = executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                ghost,
+                &["editing"],
+                soon(),
+            )
+            .await;
+        assert!(
+            matches!(delegated, Err(ExecError::NotFound)),
+            "{delegated:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_uses_only_the_delegated_groups() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        // Ana holds `editing` (her role) but delegates only `viewing`.
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["viewing"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderNestInput {
+            name: "x".into(),
+            parent: Id(top),
+        };
+        let refused = executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(ANA), None, &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(ANA), None, &input)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_does_not_renounce_for_its_person() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "tidier", BRUNO)
+            .await?;
+        // Bruno delegates `tidying` only: his agent may not take away his
+        // `editing` grant (it would act beyond the delegation).
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["tidying"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderTidyInput { who: Id(BRUNO.id) };
+        let refused = executor
+            .execute::<app::FolderTidy>(&mut client, ROOT_A, for_person(BRUNO), Some(a), &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        write(&executor, &mut client, BRUNO, a).await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agents_key_is_its_persons_key() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        for who in [ANA, BRUNO] {
+            executor
+                .delegate(
+                    &mut client,
+                    ROOT_A,
+                    caller(who),
+                    AGENT,
+                    &["editing"],
+                    soon(),
+                )
+                .await?;
+        }
+        let input = app::FolderNestInput {
+            name: "x".into(),
+            parent: Id(a),
+        };
+        let once = aprumo_postgres::executor::Once {
+            key: "same",
+            body_hash: [7; 32],
+        };
+        let for_bruno = executor
+            .execute_once::<app::FolderNest>(
+                &mut client,
+                ROOT_A,
+                for_person(BRUNO),
+                None,
+                &input,
+                once,
+            )
+            .await?;
+        let for_ana = executor
+            .execute_once::<app::FolderNest>(
+                &mut client,
+                ROOT_A,
+                for_person(ANA),
+                None,
+                &input,
+                once,
+            )
+            .await?;
+        assert_ne!(for_bruno.created, for_ana.created);
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_root_permit_alone_can_allow() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let policy = r#"permit(principal, action == Aprumo::Action::"folder.look", resource);"#;
+        let (executor, mut client, top) = folders_with(&db, policy).await?;
+        // Carla has no role and no grant: only the root permit allows her.
+        executor
+            .execute::<app::FolderLook>(
+                &mut client,
+                ROOT_A,
+                caller(CARLA),
+                Some(top),
+                &app::FolderLookInput {},
+            )
+            .await?;
+        // Without such a permit, she holds `editing` nowhere: refused before
+        // any Object.
+        let input = app::FolderWriteInput { body: "x".into() };
+        let refused = executor
+            .execute::<app::FolderWrite>(&mut client, ROOT_A, caller(CARLA), Some(top), &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_needs_its_person_among_the_callers() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["viewing"],
+                soon(),
+            )
+            .await?;
+        // `ping` allows agents, but only Contacts: not an agent for Ana.
+        let refused = executor
+            .execute::<app::FolderPing>(
+                &mut client,
+                ROOT_A,
+                for_person(ANA),
+                Some(top),
+                &app::FolderPingInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_signs_in_only_while_its_person_can() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderNestInput {
+            name: "x".into(),
+            parent: Id(a),
+        };
+        executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(BRUNO), None, &input)
+            .await?;
+        // Bruno's only identity is removed: his agent does not sign in.
+        let bruno = Identity {
+            iss: ISSUER,
+            sub: "bruno-0",
+        };
+        executor
+            .remove_identity(&mut client, ROOT_A, caller(ANA), bruno)
+            .await?;
+        let gone = executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(BRUNO), None, &input)
+            .await;
+        assert!(matches!(gone, Err(ExecError::Unauthenticated)), "{gone:?}");
+        // Linked again, the same delegation counts again.
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                bruno,
+                IdentityOf::Existing(BRUNO),
+            )
+            .await?;
+        executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(BRUNO), None, &input)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_delegation_lasts_at_most_the_written_ceiling() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, _top) = folders(&db).await?;
+        let too_long = std::time::SystemTime::now()
+            + aprumo_postgres::executor::MAX_DELEGATION
+            + std::time::Duration::from_secs(60);
+        let refused = executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing"],
+                too_long,
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
         db.drop().await
     })
 }

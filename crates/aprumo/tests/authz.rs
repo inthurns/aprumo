@@ -139,6 +139,7 @@ fn caller(kind: PrincipalKind, root: RootId, roles: &[&str]) -> Caller {
         principal: Principal { kind, id: 1 },
         root,
         roles: roles.iter().map(|r| r.to_string()).collect(),
+        delegated: None,
     }
 }
 
@@ -636,6 +637,28 @@ fn a_grant_on_the_target_allows_and_the_explain_names_the_object()
         &none,
     );
     assert_eq!(decision, Decision::Deny(vec![]));
+    Ok(())
+}
+
+#[test]
+fn a_delegation_limits_the_groups_an_agent_uses() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let none = authz.root_policies(ROOT_A, "")?;
+    // An agent with the manager's roles: delegated only `payments`, it
+    // cannot `transfer.view` (group `viewing`); delegated `viewing`, it can.
+    let mut agent = caller(PrincipalKind::Agent, ROOT_A, &["manager"]);
+    agent.delegated = Some(BTreeSet::from(["payments".to_string()]));
+    let decision = authz.authorize(
+        &request(agent.clone(), "transfer.view", target("Transfer", ROOT_A)),
+        &none,
+    );
+    assert_eq!(decision, Decision::Deny(vec![]));
+    agent.delegated = Some(BTreeSet::from(["viewing".to_string()]));
+    let decision = authz.authorize(
+        &request(agent, "transfer.view", target("Transfer", ROOT_A)),
+        &none,
+    );
+    assert!(matches!(decision, Decision::Allow(_)), "{decision:?}");
     Ok(())
 }
 

@@ -202,6 +202,18 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         &[&seed.root, &seed.link, &seed.object, &seed.other_object],
     )
     .await?;
+    tx.execute(
+        "INSERT INTO aprumo.identities (root, iss, sub, principal)
+         VALUES ($1::text::uuid, 'https://idp.example', $2, $3::text::uuid)",
+        &[&seed.root, &format!("user-{base}"), &seed.object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.idempotency (root, actor_kind, actor, on_behalf_of, operation, key, body_hash)
+         VALUES ($1::text::uuid, 'person', $2::text::uuid, '', 'account.open', 'k1', $3)",
+        &[&seed.root, &seed.object, &vec![0u8; 32]],
+    )
+    .await?;
     let person = Principal {
         kind: PrincipalKind::Person,
         id: base,
@@ -237,7 +249,7 @@ pub fn seed_signer() -> SigningKey {
 }
 
 /// Every table that holds root data.
-pub const ROOT_TABLES: [&str; 7] = [
+pub const ROOT_TABLES: [&str; 9] = [
     "roots",
     "objects",
     "links",
@@ -245,6 +257,8 @@ pub const ROOT_TABLES: [&str; 7] = [
     "event_commitments",
     "event_values",
     "erasures",
+    "identities",
+    "idempotency",
 ];
 
 /// The SQLSTATE of a database error, if it is one.

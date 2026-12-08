@@ -3,9 +3,12 @@
 //! Read [`Executor::run`] top to bottom; each numbered step is the plan's
 //! (M4b):
 //!
-//! 1. Open the root's transaction (the membership lock first).
-//! 2. Authorize the Operation on an existing `self`, with the roles read
-//!    from `member_of` and the grants on its ancestors.
+//! 1. Open the root's transaction (the membership lock first), establish
+//!    whose authority the caller uses (an agent: its delegation), and claim
+//!    the call's `Idempotency-Key`.
+//! 2. Refuse what depends on no Object (outside `callers`, the group held
+//!    nowhere); authorize the Operation on an existing `self`, with the
+//!    roles read from `member_of` and the grants on its ancestors.
 //! 3. Resolve the `uses` paths.
 //! 4. Lock everything read or written, and the ancestors of each (whose
 //!    grants count), in canonical `(root, id)` order.
@@ -17,10 +20,11 @@
 //!    and, for a new Object, `<type>.create` on it.
 //! 9. Write state and Events, then commit.
 //!
-//! Failures on a target (missing, of another type, not authorized, breaking
-//! an invariant the actor cannot read) all come out as the same
-//! [`ExecError::Conflict`], so they cannot be told apart from "does not
-//! exist" (design §12).
+//! What the caller learns depends only on what it already knows (design
+//! §12): a refused or missing `self` is [`ExecError::NotFound`]; a failure
+//! on a target (missing, of another type, not authorized, breaking an
+//! invariant the actor cannot read) is [`ExecError::Conflict`];
+//! [`ExecError::Denied`] only when no Object is involved.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
@@ -41,6 +45,7 @@ use aprumo::run::{
 use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
+use crate::roles::Identity;
 use crate::{Error, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
 
 /// Most Objects and Links one execution may write (design §4).
@@ -53,6 +58,16 @@ pub const MAX_READS: usize = 1_000;
 /// Most Objects on a chain of `parent`, the Object included. Creating a
 /// child deeper than this is refused; grants are read along the chain.
 pub const MAX_DEPTH: usize = 16;
+
+/// How long a successful call is remembered under its `Idempotency-Key`.
+pub const IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Longest `Idempotency-Key`, in characters (printable ASCII).
+pub const IDEMPOTENCY_KEY_MAX: usize = 255;
+
+/// Longest validity of a delegation to an agent. Renewing is delegating
+/// again (with step-up); an app may ask for less.
+pub const MAX_DELEGATION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -82,10 +97,26 @@ pub struct Outcome {
 /// Why an execution did nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
-    /// The actor may not create this Object, or give or take this role. (On
-    /// an existing Object a refusal is [`ExecError::Conflict`].)
+    /// A refusal that does not depend on any Object: the caller is outside
+    /// the Operation's callers or holds its group nowhere, a creation
+    /// without a parent is refused, or a gift would escalate.
     #[error("not allowed")]
     Denied,
+    /// `self` does not exist, is of another type, or the caller may not run
+    /// the Operation on it: the same answer for all three.
+    #[error("not found")]
+    NotFound,
+    /// The caller is not who it claims: an agent without a valid
+    /// delegation from the person it acts for, or not a member of the role
+    /// it acts for.
+    #[error("not authenticated")]
+    Unauthenticated,
+    /// The `Idempotency-Key` is empty, too long or not printable ASCII.
+    #[error("bad idempotency key")]
+    BadIdempotencyKey,
+    /// The `Idempotency-Key` was used for another call (another body).
+    #[error("idempotency key reused")]
+    IdempotencyMismatch,
     /// A `sensitive` step without a recent step-up.
     #[error("step-up required")]
     StepUpRequired,
@@ -194,11 +225,56 @@ struct Row {
     attrs: BTreeMap<String, Value>,
 }
 
+/// Whom an identity signs in as: a new principal (its id made by the
+/// server) or an existing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityOf {
+    /// A new principal of this kind.
+    New(PrincipalKind),
+    /// A principal already in the root.
+    Existing(Principal),
+}
+
+/// Principal kinds an identity may sign in as. The system and external
+/// authors never sign in.
+const SIGN_IN_KINDS: [PrincipalKind; 4] = [
+    PrincipalKind::Person,
+    PrincipalKind::Contact,
+    PrincipalKind::Agent,
+    PrincipalKind::Integration,
+];
+
+/// A call to run at most once: its `Idempotency-Key` and the hash of its
+/// body (as the transport received it).
+#[derive(Clone, Copy, Debug)]
+pub struct Once<'a> {
+    /// The key.
+    pub key: &'a str,
+    /// SHA-256 of the body.
+    pub body_hash: [u8; 32],
+}
+
+/// Whose authority an execution uses.
+struct Authority {
+    /// Whose roles and grants count: the caller, or the person an agent
+    /// acts for.
+    holder: Principal,
+    /// The holder's roles (or the role an agent acts for).
+    roles: Vec<String>,
+    /// For an agent acting for a person: its delegation's groups.
+    delegated: Option<BTreeSet<String>>,
+    /// For an agent acting for a person: the agent, checked against the
+    /// base forbids (the person is the principal of the policies).
+    agent: Option<Principal>,
+}
+
 /// What authorization needs inside one execution.
 struct Scope<'a, 't> {
     tx: &'a Transaction<'t>,
     root: RootId,
     caller: authz::Caller,
+    /// An agent acting for the caller's person (see [`Authority`]).
+    agent: Option<Principal>,
     policies: RootPolicies,
     /// Grants the caller holds on each Object (from it or its ancestors).
     held: BTreeMap<u128, Vec<GrantHeld>>,
@@ -240,7 +316,7 @@ impl Executor {
     }
 
     /// Creates a root with its policies, its default roles, and `first`
-    /// holding `first_role` (a system step).
+    /// holding `first_role`, signing in as `first_identity` (a system step).
     pub async fn create_root(
         &self,
         client: &mut Client,
@@ -248,6 +324,7 @@ impl Executor {
         policies: &str,
         first: Principal,
         first_role: &str,
+        first_identity: Identity<'_>,
     ) -> Result<(), StartError> {
         self.authorizer.root_policies(root, policies)?;
         roles::create_root(
@@ -257,9 +334,370 @@ impl Executor {
             &self.catalog.roles,
             first,
             first_role,
+            first_identity,
         )
         .await?;
         Ok(())
+    }
+
+    /// The principal `identity` signs in as, in `root` (none: not
+    /// authenticated). Read on every request: removing an identity takes
+    /// effect on the next one.
+    pub async fn principal_for(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        identity: Identity<'_>,
+    ) -> Result<Option<Principal>, ExecError> {
+        let tx = begin_root(client, root).await?;
+        let principal = roles::identity(&tx, root, identity).await?;
+        tx.commit().await?;
+        Ok(principal)
+    }
+
+    /// `identity.add`: links `identity` to a principal, new or existing,
+    /// of a kind that signs in (never the system). Sensitive: a person in
+    /// the `role_admin` group, stepped up. An identity linked already (to
+    /// anyone) is a conflict; an existing principal that is not there (or
+    /// any other Object) is `NotFound`. Returns the Event and the principal.
+    pub async fn add_identity(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        identity: Identity<'_>,
+        of: IdentityOf,
+    ) -> Result<(u64, Principal), ExecError> {
+        let kind = match of {
+            IdentityOf::New(kind) => kind,
+            IdentityOf::Existing(principal) => principal.kind,
+        };
+        if !SIGN_IN_KINDS.contains(&kind) {
+            return Err(ExecError::Denied);
+        }
+        let tx = self.structural(client, root, caller).await?;
+        let principal = match of {
+            IdentityOf::New(kind) => {
+                let principal = Principal {
+                    kind,
+                    id: new_id()?,
+                };
+                roles::ensure_principal(&tx, root, principal).await?;
+                principal
+            }
+            IdentityOf::Existing(principal) => {
+                if !roles::principal_exists(&tx, root, principal).await? {
+                    return Err(ExecError::NotFound);
+                }
+                principal
+            }
+        };
+        let fields = BTreeMap::from([("iss".to_string(), identity.iss.as_bytes().to_vec())]);
+        let seq = chain::append(
+            &tx,
+            root,
+            roles::structural_draft("identity.add", caller.actor, None, fields),
+        )
+        .await?
+        .header
+        .seq;
+        if !roles::add_identity(&tx, root, caller.actor, seq, identity, principal).await? {
+            return Err(ExecError::Conflict);
+        }
+        tx.commit().await?;
+        Ok((seq, principal))
+    }
+
+    /// `identity.remove`: unlinks `identity`. Sensitive, like
+    /// [`Executor::add_identity`]. The root never stays without a person in
+    /// `role_admin` who can sign in.
+    pub async fn remove_identity(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        identity: Identity<'_>,
+    ) -> Result<u64, ExecError> {
+        let tx = self.structural(client, root, caller).await?;
+        let fields = BTreeMap::from([("iss".to_string(), identity.iss.as_bytes().to_vec())]);
+        let seq = chain::append(
+            &tx,
+            root,
+            roles::structural_draft("identity.remove", caller.actor, None, fields),
+        )
+        .await?
+        .header
+        .seq;
+        if roles::remove_identity(&tx, root, caller.actor, seq, identity)
+            .await?
+            .is_none()
+        {
+            return Err(ExecError::NotFound);
+        }
+        if roles::holders(&tx, root, &self.admin_roles()).await? == 0 {
+            return Err(ExecError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// Delegates `groups` to `agent` until `until`: the person calling (a
+    /// stepped-up person, acting for itself) must hold each group, by a role
+    /// or by some grant ("do not escalate"). Replaces an earlier delegation
+    /// to the same agent.
+    pub async fn delegate(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        agent: Principal,
+        groups: &[&str],
+        until: SystemTime,
+    ) -> Result<u64, ExecError> {
+        let person = caller.actor.principal;
+        if person.kind != PrincipalKind::Person
+            || caller.actor.on_behalf_of.is_some()
+            || agent.kind != PrincipalKind::Agent
+            || groups.is_empty()
+            || until <= SystemTime::now()
+            || until > SystemTime::now() + MAX_DELEGATION
+        {
+            return Err(ExecError::Denied);
+        }
+        if !recent(caller.step_up_at) {
+            return Err(ExecError::StepUpRequired);
+        }
+        let tx = begin_root(client, root).await?;
+        roles::lock_memberships(&tx, root, true).await?;
+        let held = self.groups_held(&tx, root, person).await?;
+        if !groups.iter().all(|g| held.contains(*g)) {
+            return Err(ExecError::Denied);
+        }
+        // The agent signs in already: delegating never creates it.
+        if !roles::principal_exists(&tx, root, agent).await? {
+            return Err(ExecError::NotFound);
+        }
+        let fields = BTreeMap::from([("groups".to_string(), groups.join(",").into_bytes())]);
+        let seq = chain::append(
+            &tx,
+            root,
+            roles::structural_draft("delegation.give", caller.actor, None, fields),
+        )
+        .await?
+        .header
+        .seq;
+        let delegation = roles::Delegation {
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            until,
+        };
+        roles::set_delegation(&tx, root, caller.actor, seq, person, agent, &delegation).await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// Takes back what the calling person delegated to `agent`.
+    pub async fn revoke_delegation(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        agent: Principal,
+    ) -> Result<u64, ExecError> {
+        let person = caller.actor.principal;
+        if person.kind != PrincipalKind::Person || caller.actor.on_behalf_of.is_some() {
+            return Err(ExecError::Denied);
+        }
+        let tx = begin_root(client, root).await?;
+        roles::lock_memberships(&tx, root, true).await?;
+        let seq = chain::append(
+            &tx,
+            root,
+            roles::structural_draft("delegation.take", caller.actor, None, BTreeMap::new()),
+        )
+        .await?
+        .header
+        .seq;
+        if !roles::remove_delegation(&tx, root, caller.actor, seq, person, agent).await? {
+            return Err(ExecError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// `grant.renounce`: removes grant Link `link` that points to the
+    /// caller, with no group of the app needed. Humans only (a Person or a
+    /// Contact, acting for itself). A grant of someone else, or none, is
+    /// the same `NotFound`. Does not cascade.
+    pub async fn renounce_grant(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        link: u128,
+    ) -> Result<u64, ExecError> {
+        let me = caller.actor.principal;
+        let human = matches!(me.kind, PrincipalKind::Person | PrincipalKind::Contact);
+        if !human || caller.actor.on_behalf_of.is_some() {
+            return Err(ExecError::Denied);
+        }
+        let tx = begin_root(client, root).await?;
+        roles::lock_memberships(&tx, root, false).await?;
+        let root_text = uuid_text(root.raw());
+        let found = tx
+            .query_opt(
+                "SELECT l.type, l.from_id::text FROM aprumo.links l
+                 JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
+                 WHERE l.root = $1::text::uuid AND l.id = $2::text::uuid AND l.to_id = $3::text::uuid
+                   AND p.type = $4 AND p.attrs ->> 'kind' = $5",
+                &[
+                    &root_text,
+                    &uuid_text(link),
+                    &uuid_text(me.id),
+                    &roles::PRINCIPAL_TYPE,
+                    &me.kind.as_str(),
+                ],
+            )
+            .await?
+            .ok_or(ExecError::NotFound)?;
+        let link_type: String = found.try_get(0)?;
+        let from: String = found.try_get(1)?;
+        let grant = self
+            .declarations
+            .links
+            .iter()
+            .find(|l| l.name == link_type && l.kind == LinkKind::Grant)
+            .ok_or(ExecError::NotFound)?;
+        let from = parse_uuid(&from).ok_or(ExecError::NotFound)?;
+        // A grant changes only under a write lock on its Object.
+        self.read_row(&tx, root, from, Some(Strength::Update))
+            .await?
+            .ok_or(ExecError::NotFound)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM aprumo.links WHERE root = $1::text::uuid AND id = $2::text::uuid",
+                &[&root_text, &uuid_text(link)],
+            )
+            .await?;
+        if removed == 0 {
+            return Err(ExecError::NotFound);
+        }
+        let authors = BTreeSet::from([me]);
+        let field = |value: Vec<u8>| DraftField {
+            value,
+            authors: authors.clone(),
+        };
+        let origin = roles::origin_of(caller.actor);
+        let renounce = chain::append(
+            &tx,
+            root,
+            Draft {
+                kind: "grant.renounce".to_owned(),
+                actor: caller.actor,
+                origin,
+                cause: None,
+                fields: BTreeMap::from([("link".to_owned(), field(uuid_text(link).into_bytes()))]),
+            },
+        )
+        .await?;
+        let fields = BTreeMap::from([
+            ("from".to_owned(), field(uuid_text(from).into_bytes())),
+            ("to".to_owned(), field(uuid_text(me.id).into_bytes())),
+        ]);
+        chain::append(
+            &tx,
+            root,
+            Draft {
+                kind: format!("{}.removed", grant.name),
+                actor: caller.actor,
+                origin,
+                cause: Some(renounce.header.seq),
+                fields,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(renounce.header.seq)
+    }
+
+    /// Opens a structural step: a person acting for itself, in the
+    /// `role_admin` group, stepped up; the membership lock taken exclusive.
+    async fn structural<'c>(
+        &self,
+        client: &'c mut Client,
+        root: RootId,
+        caller: Caller,
+    ) -> Result<Transaction<'c>, ExecError> {
+        if caller.actor.principal.kind != PrincipalKind::Person
+            || caller.actor.on_behalf_of.is_some()
+        {
+            return Err(ExecError::Denied);
+        }
+        let tx = begin_root(client, root).await?;
+        roles::lock_memberships(&tx, root, true).await?;
+        let roles = roles::load(&tx, root, caller.actor.principal).await?;
+        let role_admin = self.declarations.role_admin;
+        let is_admin = roles
+            .iter()
+            .any(|r| self.catalog.groups_of_role(r).contains(&role_admin));
+        if !is_admin {
+            return Err(ExecError::Denied);
+        }
+        if !recent(caller.step_up_at) {
+            return Err(ExecError::StepUpRequired);
+        }
+        Ok(tx)
+    }
+
+    /// Roles that include the `role_admin` group.
+    fn admin_roles(&self) -> Vec<&'static str> {
+        let role_admin = self.declarations.role_admin;
+        self.catalog
+            .roles
+            .iter()
+            .filter(|r| r.groups.contains(&role_admin))
+            .map(|r| r.name)
+            .collect()
+    }
+
+    /// Every group `principal` holds somewhere: by its roles, or by a grant
+    /// anywhere in the root.
+    async fn groups_held(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        principal: Principal,
+    ) -> Result<BTreeSet<&'static str>, ExecError> {
+        let mut held: BTreeSet<&'static str> = roles::load(tx, root, principal)
+            .await?
+            .iter()
+            .flat_map(|r| self.catalog.groups_of_role(r))
+            .collect();
+        let rows = tx
+            .query(
+                "SELECT DISTINCT l.type FROM aprumo.links l
+                 JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
+                 WHERE l.root = $1::text::uuid AND l.to_id = $2::text::uuid
+                   AND p.type = $3 AND p.attrs ->> 'kind' = $4",
+                &[
+                    &uuid_text(root.raw()),
+                    &uuid_text(principal.id),
+                    &roles::PRINCIPAL_TYPE,
+                    &principal.kind.as_str(),
+                ],
+            )
+            .await?;
+        for row in &rows {
+            let name: String = row.try_get(0)?;
+            for link in self
+                .declarations
+                .links
+                .iter()
+                .filter(|l| l.name == name && l.kind == LinkKind::Grant)
+            {
+                held.extend(link.grants.iter().copied());
+            }
+        }
+        Ok(held)
     }
 
     /// Runs Operation `O` in `root` for `caller`, on `this` (an existing
@@ -273,9 +711,30 @@ impl Executor {
         input: &O::Input,
     ) -> Result<Outcome, ExecError> {
         let values = input.values()?;
-        self.run(client, root, caller, this, &O::RUN, values).await
+        self.run(client, root, caller, this, &O::RUN, values, None)
+            .await
     }
 
+    /// Like [`Executor::execute`], at most once per `once.key` (for the
+    /// same actor and Operation): a repeated call with the same body gets
+    /// the first answer, without running again.
+    pub async fn execute_once<O: Operation>(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        this: Option<u128>,
+        input: &O::Input,
+        once: Once<'_>,
+    ) -> Result<Outcome, ExecError> {
+        let values = input.values()?;
+        self.run(client, root, caller, this, &O::RUN, values, Some(once))
+            .await
+    }
+
+    // The 9 steps read top to bottom; the call's parts stay separate
+    // arguments rather than a struct used only here.
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         client: &mut Client,
@@ -284,6 +743,7 @@ impl Executor {
         this: Option<u128>,
         run: &'static Runnable,
         input: InputValues,
+        once: Option<Once<'_>>,
     ) -> Result<Outcome, ExecError> {
         let principal = caller.actor.principal;
         let self_type = run.self_type;
@@ -297,21 +757,44 @@ impl Executor {
         let tx = begin_root(client, root).await?;
         roles::lock_memberships(&tx, root, gives_membership).await?;
         let policies = self.policies(&tx, root).await?;
+        let authority = self.authority(&tx, root, caller).await?;
+        if let Some(once) = once
+            && let Some(done) = claim(&tx, root, caller.actor, run.meta.name, this, once).await?
+        {
+            return Ok(done);
+        }
 
         // 2. Authorize the Operation on an existing `self` as it is now, with
         //    the roles read from member_of and the grants on its ancestors.
-        //    Step 5 repeats it on the locked `self`. A refusal is the generic
-        //    conflict, like a missing `self`. A new Object is authorized in
-        //    step 5, once its parent is known (grants come from there).
-        let roles = roles::load(&tx, root, principal).await?;
+        //    Step 5 repeats it on the locked `self`. A refusal that depends on
+        //    no Object (outside `callers`, the group held nowhere) is
+        //    `Denied`; on `self` it is `NotFound`, like a missing `self`. A
+        //    new Object is authorized in step 5, once its parent is known
+        //    (grants come from there).
+        let holder = authority.holder;
+        if !self
+            .callable(&tx, root, &authority, &policies, caller, run.meta.name)
+            .await?
+        {
+            return Err(ExecError::Denied);
+        }
         let mut scope = Scope {
             tx: &tx,
             root,
+            // The principal of the policies is whom the caller acts for: an
+            // agent acting for a person is checked as the person, and again,
+            // as itself, against the base forbids.
             caller: authz::Caller {
-                principal,
+                principal: if authority.agent.is_some() {
+                    holder
+                } else {
+                    principal
+                },
                 root,
-                roles,
+                roles: authority.roles,
+                delegated: authority.delegated,
             },
+            agent: authority.agent,
             policies,
             held: BTreeMap::new(),
         };
@@ -324,21 +807,21 @@ impl Executor {
                 let row = self
                     .read_row(&tx, root, id, None)
                     .await?
-                    .ok_or(ExecError::Conflict)?;
+                    .ok_or(ExecError::NotFound)?;
                 if row.type_name != self_type.name {
-                    return Err(ExecError::Conflict);
+                    return Err(ExecError::NotFound);
                 }
                 Loaded {
                     id,
                     attrs: row.attrs,
                 }
             }
-            _ => return Err(ExecError::Conflict),
+            _ => return Err(ExecError::NotFound),
         };
         let context = cedar_context(&self.catalog, run.meta.name, &input);
         if !run.creates {
             let ancestry = ancestors(&tx, root, draft_self.id).await?;
-            let held = self.grants_on(&tx, root, principal, &ancestry).await?;
+            let held = self.grants_on(&tx, root, holder, &ancestry).await?;
             scope.held.insert(draft_self.id, held);
             if !self
                 .allows(
@@ -351,7 +834,7 @@ impl Executor {
                 )
                 .await?
             {
-                return Err(ExecError::Conflict);
+                return Err(ExecError::NotFound);
             }
         }
 
@@ -359,18 +842,8 @@ impl Executor {
         //    Objects it goes through (whose Links or children it follows).
         let mut resolved: Vec<Resolved> = Vec::with_capacity(run.targets.len());
         for target in run.targets {
-            resolved.push(
-                resolve(
-                    &tx,
-                    root,
-                    target,
-                    &draft_self,
-                    run.creates,
-                    principal,
-                    &input,
-                )
-                .await?,
-            );
+            resolved
+                .push(resolve(&tx, root, target, &draft_self, run.creates, holder, &input).await?);
         }
 
         // 4. Lock everything, in canonical order: what the paths go through
@@ -409,22 +882,14 @@ impl Executor {
             rows.insert(id, row);
         }
         for (target, found) in run.targets.iter().zip(&resolved) {
-            let again = resolve(
-                &tx,
-                root,
-                target,
-                &draft_self,
-                run.creates,
-                principal,
-                &input,
-            )
-            .await?;
+            let again =
+                resolve(&tx, root, target, &draft_self, run.creates, holder, &input).await?;
             if again != *found {
                 return Err(ExecError::Conflict);
             }
         }
         for (id, chain) in &chains {
-            let held = self.grants_on(&tx, root, principal, chain).await?;
+            let held = self.grants_on(&tx, root, holder, chain).await?;
             scope.held.insert(*id, held);
         }
         let target_ids: Vec<Vec<u128>> = resolved.into_iter().map(|r| r.ids).collect();
@@ -460,7 +925,7 @@ impl Executor {
             if let Some(parent) = parent {
                 chain.extend(chains.get(&parent).ok_or(ExecError::Conflict)?);
             }
-            let held = self.grants_on(&tx, root, principal, &chain).await?;
+            let held = self.grants_on(&tx, root, holder, &chain).await?;
             scope.held.insert(this_loaded.id, held);
             // Under a parent, a refusal must not tell the parent exists: it
             // is the generic conflict, like a missing parent. The depth is
@@ -491,7 +956,7 @@ impl Executor {
                 .allows(&scope, run.meta.name, self_type, &this_loaded, &[], context)
                 .await?
         {
-            return Err(ExecError::Conflict);
+            return Err(ExecError::NotFound);
         }
         for (target, objects) in run.targets.iter().zip(&targets) {
             for object in objects {
@@ -679,7 +1144,8 @@ impl Executor {
         // at the human behind the actor; anything else pointing at another
         // principal follows "do not escalate" (design §3.2).
         for write in &links {
-            if !self.cedar_attr_allowed(&scope, caller.actor, write)
+            if !self.structural_allowed(caller.actor, write)
+                || !self.cedar_attr_allowed(&scope, caller.actor, write)
                 || !self.grant_allowed(&scope, caller.actor, write)
             {
                 return Err(ExecError::Denied);
@@ -882,11 +1348,15 @@ impl Executor {
             )
             .await?;
         }
-        tx.commit().await?;
-        Ok(Outcome {
+        let outcome = Outcome {
             event: operation.header.seq,
             created,
-        })
+        };
+        if let Some(once) = once {
+            remember(&tx, root, caller.actor, run.meta.name, once, outcome).await?;
+        }
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// `role.give`: gives `role` to `principal`. A structural, sensitive
@@ -985,14 +1455,7 @@ impl Executor {
         // The root never stays without someone who manages roles: checked
         // under the exclusive membership lock, so two crossed removals of
         // the last two admins cannot both pass.
-        let admin_roles: Vec<&str> = self
-            .catalog
-            .roles
-            .iter()
-            .filter(|r| r.groups.contains(&role_admin))
-            .map(|r| r.name)
-            .collect();
-        if !give && roles::holders(&tx, root, &admin_roles).await? == 0 {
+        if !give && roles::holders(&tx, root, &self.admin_roles()).await? == 0 {
             return Err(ExecError::Conflict);
         }
         tx.commit().await?;
@@ -1120,6 +1583,174 @@ impl Executor {
         Ok(true)
     }
 
+    /// An agent acting for a role has no human behind it: it never creates
+    /// or removes a structural Link (`grant`, `member_of`, `cedar_attr`); a
+    /// human of the role confirms a draft instead.
+    fn structural_allowed(&self, actor: Actor, write: &LinkWrite) -> bool {
+        if !matches!(actor.on_behalf_of, Some(Delegator::Role(_))) {
+            return true;
+        }
+        let cedar_attr = self
+            .catalog
+            .links
+            .iter()
+            .find(|l| l.name == write.link.name)
+            .is_some_and(|l| l.cedar_attr.is_some());
+        !cedar_attr && !matches!(write.link.kind, LinkKind::Grant | LinkKind::MemberOf)
+    }
+
+    /// "Do not escalate" for a gift: the holder's roles hold every group it
+    /// unlocks, and an agent's delegation covers them all.
+    fn may_give(&self, scope: &Scope<'_, '_>, gift: &Gift<'_>) -> bool {
+        if self
+            .authorizer
+            .may_give(&scope.caller.roles, gift, &scope.policies)
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(groups) = self.authorizer.gift_groups(gift, &scope.policies) else {
+            return false;
+        };
+        groups.iter().all(|g| scope.caller.may_use(g))
+    }
+
+    /// Whose authority the caller uses. An agent acts for a person (with a
+    /// valid delegation: the person's roles and grants, limited to its
+    /// groups) or for a role it is a member of (that role's groups). Anyone
+    /// else acts for itself.
+    async fn authority(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        caller: Caller,
+    ) -> Result<Authority, ExecError> {
+        let actor = caller.actor;
+        let agent = actor.principal.kind == PrincipalKind::Agent;
+        match (agent, actor.on_behalf_of) {
+            (false, None) => Ok(Authority {
+                holder: actor.principal,
+                roles: roles::load(tx, root, actor.principal).await?,
+                delegated: None,
+                agent: None,
+            }),
+            (true, Some(Delegator::Person(id))) => {
+                let person = Principal {
+                    kind: PrincipalKind::Person,
+                    id,
+                };
+                let delegation = roles::delegation(tx, root, person, actor.principal)
+                    .await?
+                    .filter(|d| SystemTime::now() < d.until)
+                    .ok_or(ExecError::Unauthenticated)?;
+                // A person who cannot sign in has no agents: the delegation
+                // stays, but counts again only once an identity is linked.
+                if !roles::has_identity(tx, root, person).await? {
+                    return Err(ExecError::Unauthenticated);
+                }
+                Ok(Authority {
+                    holder: person,
+                    roles: roles::load(tx, root, person).await?,
+                    delegated: Some(delegation.groups),
+                    agent: Some(actor.principal),
+                })
+            }
+            (true, Some(Delegator::Role(id))) => {
+                let role = self
+                    .catalog
+                    .roles
+                    .iter()
+                    .find(|r| roles::role_id(r.name) == id)
+                    .ok_or(ExecError::Unauthenticated)?;
+                let member = roles::load(tx, root, actor.principal)
+                    .await?
+                    .iter()
+                    .any(|r| r == role.name);
+                if !member {
+                    return Err(ExecError::Unauthenticated);
+                }
+                Ok(Authority {
+                    holder: actor.principal,
+                    roles: vec![role.name.to_owned()],
+                    delegated: None,
+                    agent: None,
+                })
+            }
+            _ => Err(ExecError::Unauthenticated),
+        }
+    }
+
+    /// Whether the caller could run `operation` anywhere: its kind is among
+    /// the callers (an agent: `agents: allow`, and the kind of whom it acts
+    /// for among the callers), and it holds the Operation's group by a role
+    /// or by some grant in the root (within its delegation), or a root
+    /// `permit` names the Operation. A refusal here tells nothing about any
+    /// Object.
+    async fn callable(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        authority: &Authority,
+        policies: &RootPolicies,
+        caller: Caller,
+        operation: &str,
+    ) -> Result<bool, ExecError> {
+        let Some(decl) = self.catalog.operations.iter().find(|o| o.name == operation) else {
+            return Ok(false);
+        };
+        let kind = caller.actor.principal.kind;
+        let admitted = match (kind, authority.agent) {
+            (PrincipalKind::Agent, Some(_)) => {
+                decl.agents && decl.callers.contains(&authority.holder.kind)
+            }
+            (PrincipalKind::Agent, None) => decl.agents,
+            _ => decl.callers.contains(&kind),
+        };
+        let Some(group) = self.catalog.group_of(operation) else {
+            return Ok(false);
+        };
+        let delegated = authority
+            .delegated
+            .as_ref()
+            .is_none_or(|groups| groups.contains(group));
+        if !admitted || !delegated {
+            return Ok(false);
+        }
+        if policies.may_permit(operation) {
+            return Ok(true);
+        }
+        let by_role = authority
+            .roles
+            .iter()
+            .any(|r| self.catalog.groups_of_role(r).contains(&group));
+        if by_role {
+            return Ok(true);
+        }
+        let rows = tx
+            .query(
+                "SELECT DISTINCT l.type FROM aprumo.links l
+                 JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
+                 WHERE l.root = $1::text::uuid AND l.to_id = $2::text::uuid
+                   AND p.type = $3 AND p.attrs ->> 'kind' = $4",
+                &[
+                    &uuid_text(root.raw()),
+                    &uuid_text(authority.holder.id),
+                    &roles::PRINCIPAL_TYPE,
+                    &authority.holder.kind.as_str(),
+                ],
+            )
+            .await?;
+        let granted = rows
+            .iter()
+            .filter_map(|row| row.try_get::<_, String>(0).ok())
+            .any(|name| {
+                self.declarations.links.iter().any(|l| {
+                    l.name == name && l.kind == LinkKind::Grant && l.grants.contains(&group)
+                })
+            });
+        Ok(granted)
+    }
+
     /// Whether creating or removing `write` respects its `cedar_attr`:
     /// `owner(...)` may point at oneself, `role(...)` never; pointing at
     /// someone else needs the groups the attribute unlocks (`may_give`).
@@ -1136,25 +1767,17 @@ impl Executor {
         let (Some(cedar_attr), LinkEnd::Principal(kind)) = (decl.cedar_attr, decl.to) else {
             return true;
         };
-        // An agent acting for a role has no human behind it: it never
-        // creates or removes these Links (a human of the role confirms a
-        // draft instead).
-        if matches!(actor.on_behalf_of, Some(Delegator::Role(_))) {
-            return false;
-        }
         let target = Principal { kind, id: write.to };
-        let is_self = target == human_behind(actor) || target == actor.principal;
+        // "Self" is the human behind the actor; only a human acting for
+        // itself removes its own Link freely (an agent never renounces for
+        // anyone).
+        let is_self = target == human_behind(actor);
+        let by_itself = actor.on_behalf_of.is_none();
         match (write.create, cedar_attr, is_self) {
             (true, CedarAttr::Role(_), true) => false,
-            (_, CedarAttr::Owner(_), true) | (false, _, true) => true,
-            _ => self
-                .authorizer
-                .may_give(
-                    &scope.caller.roles,
-                    &Gift::CedarAttr(cedar_attr.name()),
-                    &scope.policies,
-                )
-                .is_ok(),
+            (true, CedarAttr::Owner(_), true) => true,
+            (false, _, true) if by_itself => true,
+            _ => self.may_give(scope, &Gift::CedarAttr(cedar_attr.name())),
         }
     }
 
@@ -1176,7 +1799,11 @@ impl Executor {
         let Some(LinkEnd::Principal(kind)) = to else {
             return false;
         };
-        let renouncing = !write.create && Principal { kind, id: write.to } == human_behind(actor);
+        // Only a human acting for itself renounces freely; an agent removing
+        // its person's grant needs the grant's groups, like anyone else.
+        let renouncing = !write.create
+            && actor.on_behalf_of.is_none()
+            && Principal { kind, id: write.to } == actor.principal;
         if renouncing {
             return true;
         }
@@ -1188,11 +1815,12 @@ impl Executor {
             .collect();
         let on_x = scope.held.get(&write.from);
         write.link.grants.iter().all(|group| {
-            by_role.contains(group)
+            let held = by_role.contains(group)
                 || on_x
                     .into_iter()
                     .flatten()
-                    .any(|h| h.group == *group && h.reshare)
+                    .any(|h| h.group == *group && h.reshare);
+            held && scope.caller.may_use(group)
         })
     }
 
@@ -1380,10 +2008,32 @@ impl Executor {
             },
             context,
         };
-        Ok(matches!(
+        if !matches!(
             self.authorizer.authorize(&request, &scope.policies),
             Decision::Allow(_)
-        ))
+        ) {
+            return Ok(false);
+        }
+        // An agent acting for a person: the same request as the agent, only
+        // for the base forbids (agents outside `agents: allow`, sensitive
+        // Operations, across roots). The decision is the intersection.
+        let Some(agent) = scope.agent else {
+            return Ok(true);
+        };
+        let as_agent = Request {
+            caller: authz::Caller {
+                principal: agent,
+                root: scope.root,
+                roles: Vec::new(),
+                delegated: None,
+            },
+            ..request
+        };
+        let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
+            Decision::Deny(grounds) => grounds.iter().any(|g| matches!(g, authz::Grounds::Base(_))),
+            Decision::Allow(_) => false,
+        };
+        Ok(!forbidden)
     }
 
     /// A Link's `requires`: the actor holds each required Operation on the
@@ -1856,6 +2506,144 @@ fn declared(
             *to,
             &|m| matches!(m, Mode::Unlink(declared) if declared.name == link.name),
         ),
+    }
+}
+
+/// Deletes the idempotency keys of `root` older than
+/// [`IDEMPOTENCY_WINDOW`]. Runs as `aprumo_shredder`: the app role cannot
+/// delete them. Returns how many were deleted.
+pub async fn sweep_idempotency(shredder: &mut Client, root: RootId) -> Result<u64, Error> {
+    let window = f64::from(u32::try_from(IDEMPOTENCY_WINDOW.as_secs()).unwrap_or(u32::MAX));
+    let tx = begin_root(shredder, root).await?;
+    let deleted = tx
+        .execute(
+            "DELETE FROM aprumo.idempotency
+             WHERE root = $1::text::uuid AND at < now() - make_interval(secs => $2)",
+            &[&uuid_text(root.raw()), &window],
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// Claims `once.key` for this call in the transaction. Returns the first
+/// answer when the key was already used for the same call (same body, same
+/// `self`); a repeated key for another call is refused. The key belongs to
+/// the actor and to whom it acts for. A key still being used by a
+/// concurrent call makes this one wait for it (the unique index), then
+/// answer the same. Expired keys (older than [`IDEMPOTENCY_WINDOW`]) are
+/// reused.
+async fn claim(
+    tx: &Transaction<'_>,
+    root: RootId,
+    actor: Actor,
+    operation: &str,
+    target: Option<u128>,
+    once: Once<'_>,
+) -> Result<Option<Outcome>, ExecError> {
+    let printable = once.key.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    if once.key.is_empty() || once.key.len() > IDEMPOTENCY_KEY_MAX || !printable {
+        return Err(ExecError::BadIdempotencyKey);
+    }
+    let window = f64::from(
+        u32::try_from(IDEMPOTENCY_WINDOW.as_secs()).map_err(|_| ExecError::BadIdempotencyKey)?,
+    );
+    let root_text = uuid_text(root.raw());
+    let actor_id = uuid_text(actor.principal.id);
+    let behalf = on_behalf_text(actor);
+    let hash = once.body_hash.as_slice();
+    let target = target.map(uuid_text);
+    let claimed = tx
+        .query_opt(
+            "INSERT INTO aprumo.idempotency
+                 (root, actor_kind, actor, on_behalf_of, operation, key, body_hash, target)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7, $8::text::uuid)
+             ON CONFLICT (root, actor_kind, actor, on_behalf_of, operation, key) DO UPDATE
+                 SET body_hash = EXCLUDED.body_hash, target = EXCLUDED.target,
+                     event = NULL, created = NULL, at = now()
+                 WHERE aprumo.idempotency.at < now() - make_interval(secs => $9)
+             RETURNING 1",
+            &[
+                &root_text,
+                &actor.principal.kind.as_str(),
+                &actor_id,
+                &behalf,
+                &operation,
+                &once.key,
+                &hash,
+                &target,
+                &window,
+            ],
+        )
+        .await?;
+    if claimed.is_some() {
+        return Ok(None);
+    }
+    let row = tx
+        .query_one(
+            "SELECT body_hash, target::text, event, created::text FROM aprumo.idempotency
+             WHERE root = $1::text::uuid AND actor_kind = $2 AND actor = $3::text::uuid
+               AND on_behalf_of = $4 AND operation = $5 AND key = $6",
+            &[
+                &root_text,
+                &actor.principal.kind.as_str(),
+                &actor_id,
+                &behalf,
+                &operation,
+                &once.key,
+            ],
+        )
+        .await?;
+    let stored: Vec<u8> = row.try_get(0)?;
+    let stored_target: Option<String> = row.try_get(1)?;
+    if stored != once.body_hash || stored_target != target {
+        return Err(ExecError::IdempotencyMismatch);
+    }
+    let event: Option<i64> = row.try_get(2)?;
+    let created: Option<String> = row.try_get(3)?;
+    let event = event
+        .and_then(|e| u64::try_from(e).ok())
+        .ok_or(ExecError::IdempotencyMismatch)?;
+    Ok(Some(Outcome {
+        event,
+        created: created.as_deref().and_then(parse_uuid),
+    }))
+}
+
+/// Stores the answer of a call claimed with `once` (ids and status only).
+async fn remember(
+    tx: &Transaction<'_>,
+    root: RootId,
+    actor: Actor,
+    operation: &str,
+    once: Once<'_>,
+    outcome: Outcome,
+) -> Result<(), ExecError> {
+    let event = i64::try_from(outcome.event).map_err(|_| ExecError::IdempotencyMismatch)?;
+    tx.execute(
+        "UPDATE aprumo.idempotency SET event = $7, created = $8::text::uuid
+         WHERE root = $1::text::uuid AND actor_kind = $2 AND actor = $3::text::uuid
+           AND on_behalf_of = $4 AND operation = $5 AND key = $6",
+        &[
+            &uuid_text(root.raw()),
+            &actor.principal.kind.as_str(),
+            &uuid_text(actor.principal.id),
+            &on_behalf_text(actor),
+            &operation,
+            &once.key,
+            &event,
+            &outcome.created.map(uuid_text),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Whom an actor acts for, as stored with its idempotency keys.
+fn on_behalf_text(actor: Actor) -> String {
+    match actor.on_behalf_of {
+        None => String::new(),
+        Some(delegator) => format!("{}:{:032x}", delegator.kind_str(), delegator.id()),
     }
 }
 

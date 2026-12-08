@@ -274,18 +274,46 @@ Decisões de 2026-12-08 (também no desenho):
 
 ## M5 — API gerada (desenho §11, §12, §13)
 
-**Entrega**
-- `aprumo-axum`: rotas `/r/<raiz>/<tipo>/...` geradas das Operations com `expose: http`.
-- Autenticação plugável por trait (o app conecta o próprio OIDC); a base só recebe um principal verificado. Implementação de referência que valida JWT EdDSA por JWKS.
-- `Idempotency-Key` com escopo (raiz, ator, Operation, hash do corpo); resposta guardada só com ids e status.
-- Erros: principal ilegível → 404; falha em alvo sem `read` → conflito genérico.
+Dividido em dois PRs (decisão de 2026-12-08), cada um com revisão independente e CI verde: **M5a** (base, sem rede) e **M5b** (`aprumo-axum`).
+
+### M5a — Identidades, delegação e erros (sem rede)
+
+Decisões de 2026-12-08 (também no desenho):
+- **Identidades:** tabela por raiz `(iss, sub) → principal`, única na raiz (ligar identidade de outro = conflito). `identity.add`/`identity.remove` da base: `sensitive` (pessoa com step-up), só `role_admin`, com Event; a primeira identidade entra no `create_root`. Sem rota HTTP no M5. Remover identidade revoga na próxima requisição. Remover a única identidade do último membro com `role_admin` é recusado (mesma trava do último admin: admin = pessoa com cargo de `role_admin` **e** identidade ligada). Pendência do marco SCIM: provisionamento por integração exigirá exceção desenhada ao `sensitive`, sem afrouxá-lo de forma geral.
+- **Delegação pessoa → agente:** registro estrutural na raiz com lista fechada de grupos e validade escrita, criado pela própria pessoa com step-up, "não escalar" (só grupos que ela tem), revogável. Autoridade do agente = grupos da delegação ∩ grupos da pessoa no momento (cargo, ou grant no Object). Mantém `agents: allow`, `sensitive` proibido, "si mesmo" = a pessoa. Sem delegação válida, ou `act` diferente do registrado = não autenticado (401 no M5b). Os cargos e grants do próprio agente não contam (grant não aponta para Agent).
+- **Agente com `Delegator::Role`** nunca cria nem remove Link estrutural (`grant`, `member_of`, `cedar_attr`): regra única; caminho legítimo = rascunho + confirmação de um humano do cargo.
+- **`grant.renounce`** da base: remove um Link de grant que aponta para quem chama, sem exigir grupo do app; só humanos (Person/Contact; nenhum agente renuncia por ninguém), sem step-up, com Event e trava de escrita no Object do grant; grant de outro ou inexistente = o mesmo "não existe". Não cascateia.
+- **Erros** ("o status só depende do que quem chama já sabe"): recusa ou ausência do `self` = `NotFound` (idênticos); falha em alvo (inexistente, sem `read`, criação sob pai inacessível) = `Conflict` (idênticos); `Forbidden`/`Denied` só quando a recusa não depende de Object (principal fora de `callers`, grupo da Operation em lugar nenhum, criação sem pai recusada, "não escalar"); invariante legível = `InvariantViolated`, senão `Conflict`; step-up = `StepUpRequired`.
+- **Idempotência:** `Idempotency-Key` obrigatória (até 255 caracteres imprimíveis), registrada na **mesma transação** da Operation, única por (raiz, ator, Operation, chave), com hash do corpo e só ids/status; concorrente com a mesma chave espera e devolve a mesma resposta; só sucessos são guardados; corpo diferente = erro genérico; janela em constante (24h); limpeza por papel próprio do banco, não pelo app.
+
+Da revisão independente (2026-12-08):
+- Um agente nunca remove um Link estrutural da sua pessoa sem os grupos (renúncia livre só para humano agindo por si); "si mesmo" de um agente é só a pessoa.
+- A chave de idempotência pertence ao ator **e** a quem ele representa; a linha guarda o `self` da chamada (mesma chave e corpo sobre outro Object = reuso recusado).
+- `identity.add` liga a um principal existente do mesmo tipo (senão `NotFound`, igual para qualquer outro id) ou a um novo, com id gerado pelo servidor; tipos que entram: Person, Contact, Agent, Integration (nunca System). Delegar exige o agente já existente (senão `NotFound`): nenhum dos dois cria principal a partir de um id dado.
+
+Respostas do dono depois da revisão (2026-12-08): recusa antes do Cedar só se nem cargo, nem grant, nem policy da raiz que nomeie a Operation pode liberá-la; agente por pessoa = duas avaliações (pessoa como principal; agente só para os `forbid` da base), decisão = interseção; agente só autentica com a pessoa tendo identidade ligada; tipo da pessoa em `callers` e `agents: allow`; delegação de no máximo 90 dias (`MAX_DELEGATION`); repetir a chave depois de perder o acesso devolve só status e ids (aceitável; documentado no desenho §11).
+
+**Testes**
+- No executor, as variantes que o HTTP vai igualar já são indistinguíveis: `self` negado vs inexistente; alvo sem `read` vs inexistente; criação sob pai inacessível vs inexistente.
+- Identidade: ligar a de outro = conflito; remover revoga; não remove a única do último admin.
+- Delegação: pessoa perde cargo → agente perde na próxima Operation; expirada = não autenticado; `act` sem delegação = não autenticado; delegar grupo que não tem = negado; agente não faz `sensitive`.
+- Agente com `Delegator::Role` criando ou removendo grant e `member_of`: negado.
+- `grant.renounce`: funciona sem a Operation do app; agente não renuncia; grant alheio igual a inexistente.
+- Idempotência: duas chamadas simultâneas com a mesma chave executam uma vez; repetir depois do commit não duplica; chave de outro ator não colide; corpo diferente recusado; chave fora do formato recusada.
+
+### M5b — API HTTP (`aprumo-axum`)
+
+Decisões de 2026-12-08:
+- Rotas: `POST /r/{raiz}/{tipo}/{id}/{op}` e `POST /r/{raiz}/{tipo}/{op}` na criação, só Operations com `expose: http`; path explícito opcional em `expose: http(path: "...")`, sempre sob `/r/{raiz}`; rota duplicada = erro de compilação. Corpo = input tipado. Resposta só com status e ids (id criado, seq do Event), nunca atributos. GET fica para os read models. Rota da base `POST /r/{raiz}/grants/{link}/renounce`.
+- Autenticação por trait; referência JWT: `(iss, sub)` → principal pela tabela de identidades (sem identidade = 401, sem JIT; o tipo vem da tabela, não de claim); `aud` contém o identificador configurado da API; a raiz vem de claim configurável ou resource indicator (RFC 8707), raiz do token ≠ raiz do path = 404; step-up por `acr` (exigido em configuração) + `auth_time`; agente por `act` (RFC 8693). Validação estrita: só EdDSA, `typ` `at+jwt`, `iss` em allowlist, `exp`/`nbf` com folga escrita, JWKS em cache com recarga por `kid` desconhecido limitada por tempo.
+- HTTP: `NotFound` = 404; `Conflict` = 409; `Denied`/`Forbidden` = 403; `InvariantViolated` = 422 com o atributo; input = 400; step-up = 401 com `WWW-Authenticate: Bearer error="insufficient_user_authentication"` (RFC 9470); token inválido = 401; `Idempotency-Key` ausente ou fora do formato = 400; corpo diferente com a mesma chave = 422 genérico; em andamento = espera.
 - OpenAPI gerado (snapshot).
 
 **Testes de ataque**
-- Raiz do path diferente da audience do token → 404.
+- `alg: none`, `alg` trocado, `kid` desconhecido em rajada, `iss` fora da lista, `aud` de outra API, identidade não ligada, `act` forjado sem delegação; token expirado, assinatura errada → 401.
+- Raiz do token ≠ raiz do path → 404.
+- Comparação byte a byte (status, headers, corpo, tamanho) dos pares iguais: `self` negado vs inexistente; alvo sem `read` vs inexistente; criação sob pai inacessível vs inexistente.
 - Mesma `Idempotency-Key` com corpo diferente → recusado.
-- Respostas de "não existe" e "existe mas sem permissão" são **idênticas em status, headers e tamanho** (comparação byte a byte).
-- Token expirado, assinatura errada, `alg: none` → 401.
 
 **Pronto quando:** o `examples/bank` sobe como servidor e um teste HTTP faz a transferência de ponta a ponta.
 
