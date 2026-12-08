@@ -489,8 +489,9 @@ async fn iat_is_required_and_bounds_the_lifetime() -> Result<(), Box<dyn std::er
     let mut future = claims();
     future["iat"] = json!(now() + 120);
     let mut too_long = claims();
-    too_long["iat"] = json!(now());
-    too_long["exp"] = json!(now() + 3601);
+    let at = now();
+    too_long["iat"] = json!(at);
+    too_long["exp"] = json!(at + 3601);
     for (name, c) in [
         ("no iat", no_iat),
         ("iat in the future", future),
@@ -503,7 +504,9 @@ async fn iat_is_required_and_bounds_the_lifetime() -> Result<(), Box<dyn std::er
         );
     }
     let mut within = claims();
-    within["exp"] = json!(now() + 3600);
+    let at = now();
+    within["iat"] = json!(at);
+    within["exp"] = json!(at + 3600);
     assert!(
         check(&config, &token(&header(), &within, &key))
             .await

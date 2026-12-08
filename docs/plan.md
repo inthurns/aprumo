@@ -31,7 +31,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
-cargo run -p bank --bin base --locked -- check --src examples/bank/src   # desde o M6
+cargo run -p bank --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar   # desde o M6
 ```
 Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 real (container), nunca mock de banco.
 
@@ -349,7 +349,9 @@ Decisões de 2026-12-09:
 
 **Pronto quando:** um arquivo criado pelo `base new` compila e passa no `base check` sem edição.
 
-**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando.
+Da revisão independente (2026-12-09): os templates usam `use super::*` (funcionam com os tipos num submódulo; o teste usa esse layout e as linhas impressas); `base new` recusa palavras reservadas do Rust e `read`/`reference`/`create`; o `check` compara tipos e Links pela identidade (módulo + nome; a sombra de mesmo nome noutro módulo é acusada), acusa `define_*!` renomeado (`use ... as`) ou escrito dentro de outra macro, ignora `#[cfg(test)] mod`, não segue symlinks e acusa declaração ilegível; argumentos estritos (flag desconhecida, sem valor ou repetida, posicional a mais = uso, código 2); o `explain` mostra a trava de vínculos, os Objects por onde o caminho passa, a recusa antes de qualquer Object, as regras de Link, o agente delegado, as policies da raiz sobre cada permissão que a execução pede, e os efeitos de Operation aninhada pelo tipo dela; o CI roda o `check` com as policies do bank (`examples/bank/policies.cedar`).
+
+**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando. Perguntas abertas ao dono: acusar também policies que liberam por atributo uma permissão de alvo de Operation sensível (desbloqueio indireto) e `permit` sem atributo em Operation sensível; o que o template de Link escreve em `requires`; peso de dependências do bin `base` (o app passa a depender de `aprumo-cli`, com `syn` e `aprumo-postgres`).
 
 ---
 

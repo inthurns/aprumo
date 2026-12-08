@@ -155,3 +155,134 @@ fn a_file_that_is_not_rust_is_found() {
         file: "src/bad.rs".into()
     }));
 }
+
+#[test]
+fn a_renamed_or_wrapped_declaration_is_found() {
+    let sources = [
+        source(
+            "src/a.rs",
+            "use aprumo::define_type as dt;\ndt! { Alias1 { attrs: { x: Text } } }",
+        ),
+        source(
+            "src/b.rs",
+            "macro_rules! hide { () => { aprumo::define_type! { Hidden { attrs: { x: Text } } } }; }\nhide!();",
+        ),
+        source(
+            "src/c.rs",
+            "cfg_if::cfg_if! { if #[cfg(x)] { define_link! { L: A -> B, ref } } }",
+        ),
+    ];
+    let findings = check_sources(&sources, &app::DECLARATIONS, &app::catalog(), None);
+    let hidden: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| matches!(f, Finding::Hidden { .. }))
+        .collect();
+    assert_eq!(hidden.len(), 3, "{findings:?}");
+}
+
+#[test]
+fn a_same_name_declaration_elsewhere_is_not_the_listed_one() {
+    // The listed `Note` is `app::Note`: the same name in another module is
+    // not it.
+    let here = [source(
+        "src/app.rs",
+        "define_type! { Note { attrs: { body: Text } } }",
+    )];
+    assert!(
+        check_sources(&here, &app::DECLARATIONS, &app::catalog(), None)
+            .iter()
+            .all(|f| !matches!(f, Finding::NotListed { .. }))
+    );
+    let elsewhere = [source(
+        "src/other.rs",
+        "define_type! { Note { attrs: { y: Int } } }",
+    )];
+    let findings = check_sources(&elsewhere, &app::DECLARATIONS, &app::catalog(), None);
+    assert!(findings.contains(&Finding::NotListed {
+        file: "src/other.rs".into(),
+        macro_name: "define_type".into(),
+        name: "Note".into(),
+    }));
+}
+
+#[test]
+fn test_modules_are_not_the_app() {
+    let sources = [source(
+        "src/app.rs",
+        "#[cfg(test)]\nmod tests { aprumo::define_type! { Scratch { attrs: { x: Text } } } }",
+    )];
+    let findings = check_sources(&sources, &app::DECLARATIONS, &app::catalog(), None);
+    assert!(
+        findings
+            .iter()
+            .all(|f| !matches!(f, Finding::NotListed { .. })),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn bad_command_lines_are_usage_errors() {
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let (code, _, _) = aprumo_cli::run(&args, app::DECLARATIONS, app::catalog());
+        code
+    };
+    let usage = std::process::ExitCode::from(2);
+    for args in [
+        &["check", "--polcies", "x"][..],
+        &["check", "--policies"][..],
+        &["check", "extra"][..],
+        &["check", "--src", "a", "--src", "b"][..],
+        &["explain"][..],
+        &["new", "type", "--group", "g"][..],
+        &["new", "type", "Type", "--group", "g"][..],
+        &["new", "operation", "note.type", "--group", "g"][..],
+        &["frobnicate"][..],
+    ] {
+        assert_eq!(run(args), usage, "{args:?}");
+    }
+}
+
+/// An app with an Operation written through another (for `explain`).
+mod nested {
+    use aprumo::{catalog, define_link, define_operation, define_role, define_type};
+
+    define_type! { Order { attrs: { open: Bool }, permissions: { read: sales }, ops: [close] } }
+    define_type! { Shop { attrs: { name: Text }, ops: [wrap] } }
+    define_link! { Sells: Shop -> Order, ref }
+    define_operation! { close on Order, group: sales,
+        apply: |order, _input| order.set_open(false),
+    }
+    define_operation! { wrap on Shop, group: sales,
+        uses: { orders: self.links(Sells).to => read + order.close },
+        apply: |_shop, _input, orders| {
+            for order in orders.iter() {
+                order.close(OrderCloseInput {});
+            }
+        },
+    }
+    define_role! { seller: [sales] }
+    catalog! {
+        types: [Order, Shop],
+        links: [Sells],
+        operations: [order.close, shop.wrap],
+        roles: [seller],
+        role_admin: sales,
+    }
+}
+
+#[test]
+fn explain_shows_what_runs_through_another_operation() {
+    let text =
+        aprumo_cli::explain::explain("shop.wrap", &nested::DECLARATIONS, &nested::catalog(), None)
+            .unwrap_or_default();
+    assert!(
+        text.contains("Order orders: close (runs its check and apply there)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Objects orders's path goes through: FOR SHARE"),
+        "{text}"
+    );
+    assert!(text.contains("refused before any Object (403)"), "{text}");
+}

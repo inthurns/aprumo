@@ -59,6 +59,21 @@ pub enum Finding {
         /// The attributes it reads.
         attrs: Vec<String>,
     },
+    /// A `define_*!` renamed (`use ... as`) or written inside another
+    /// macro: the check could not see what it declares.
+    Hidden {
+        /// The file.
+        file: String,
+        /// How.
+        how: String,
+    },
+    /// A `define_*!` whose name could not be read.
+    Unrecognized {
+        /// The file.
+        file: String,
+        /// The macro.
+        macro_name: String,
+    },
     /// A source file that is not Rust.
     Unreadable {
         /// The file.
@@ -101,6 +116,15 @@ impl fmt::Display for Finding {
                 "root policy #{policy} lets {} unlock sensitive `{operation}`: existing assignments need a reconfirmation with step-up",
                 attrs.join(", ")
             ),
+            Self::Hidden { file, how } => {
+                write!(
+                    f,
+                    "{file}: {how}; write define_*! by its own name, at module level"
+                )
+            }
+            Self::Unrecognized { file, macro_name } => {
+                write!(f, "{file}: a {macro_name}! whose name cannot be read")
+            }
             Self::Unreadable { file } => write!(f, "{file}: not valid Rust"),
         }
     }
@@ -120,7 +144,10 @@ pub fn check_sources(
             findings.push(Finding::Unreadable { file: file.clone() });
             continue;
         };
-        let mut scan = Scan::default();
+        let mut scan = Scan {
+            module: module_of(file),
+            ..Scan::default()
+        };
         scan.visit_file(&parsed);
         for nested in scan.nested {
             findings.push(Finding::NotAtModuleLevel {
@@ -128,12 +155,24 @@ pub fn check_sources(
                 macro_name: nested,
             });
         }
-        for (macro_name, name) in scan.declared {
-            if !listed(&macro_name, &name, declarations, catalog) {
+        for how in scan.hidden {
+            findings.push(Finding::Hidden {
+                file: file.clone(),
+                how,
+            });
+        }
+        for macro_name in scan.unrecognized {
+            findings.push(Finding::Unrecognized {
+                file: file.clone(),
+                macro_name,
+            });
+        }
+        for declared in scan.declared {
+            if !listed(&declared, declarations, catalog) {
                 findings.push(Finding::NotListed {
                     file: file.clone(),
-                    macro_name,
-                    name,
+                    macro_name: declared.macro_name,
+                    name: declared.name,
                 });
             }
         }
@@ -172,27 +211,61 @@ pub fn check_sources(
     findings
 }
 
-/// Reads every `.rs` file under `dir`, sorted by path.
+/// Reads every `.rs` file under `dir` (not following symbolic links),
+/// sorted; files are named by their path relative to `dir`, from which their
+/// module comes (`model/widget.rs` is `model::widget`).
 pub fn read_sources(dir: &Path) -> std::io::Result<Vec<(String, String)>> {
     let mut files = Vec::new();
     collect(dir, &mut files)?;
     files.sort();
     files
         .into_iter()
-        .map(|path| Ok((path.display().to_string(), std::fs::read_to_string(&path)?)))
+        .map(|path| {
+            let text = std::fs::read_to_string(&path)?;
+            let relative = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            Ok((relative, text))
+        })
         .collect()
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
             collect(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
     }
     Ok(())
+}
+
+/// The module a source file holds, from its path under `src`: `lib.rs` and
+/// `main.rs` are the root, `x/mod.rs` and `x.rs` are `x` (a leading `src/`
+/// is dropped). Files under `bin/` are other crates.
+fn module_of(file: &str) -> Vec<String> {
+    let file = file.strip_prefix("src/").unwrap_or(file);
+    let mut parts: Vec<String> = file
+        .trim_end_matches(".rs")
+        .split('/')
+        .map(str::to_owned)
+        .collect();
+    if matches!(
+        parts.last().map(String::as_str),
+        Some("lib" | "main" | "mod")
+    ) {
+        parts.pop();
+    }
+    parts
 }
 
 fn warning(warning: &CatalogWarning) -> String {
@@ -212,20 +285,41 @@ const DEFINES: [&str; 4] = [
     "define_role",
 ];
 
+/// A `define_*!` at module level.
+struct Declared {
+    macro_name: String,
+    name: String,
+    /// Its module, from the crate root.
+    module: Vec<String>,
+}
+
 /// The `define_*!` invocations of a file: at module level (with what they
-/// declare) and elsewhere.
+/// declare and where), elsewhere, or hidden.
 #[derive(Default)]
 struct Scan {
+    module: Vec<String>,
     depth: usize,
-    declared: Vec<(String, String)>,
+    declared: Vec<Declared>,
     nested: Vec<String>,
+    hidden: Vec<String>,
+    unrecognized: Vec<String>,
 }
 
 impl<'ast> Visit<'ast> for Scan {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         match item {
-            syn::Item::Mod(_) => syn::visit::visit_item(self, item),
-            syn::Item::Macro(m) => self.found(&m.mac),
+            // Test modules are not the app.
+            syn::Item::Mod(m) if is_cfg_test(&m.attrs) => {}
+            syn::Item::Mod(m) => {
+                self.module.push(m.ident.to_string());
+                syn::visit::visit_item(self, item);
+                self.module.pop();
+            }
+            syn::Item::Macro(m) => self.found(&m.mac, m.ident.as_ref()),
+            syn::Item::Use(u) => {
+                self.renamed(&u.tree);
+                syn::visit::visit_item(self, item);
+            }
             _ => {
                 self.depth += 1;
                 syn::visit::visit_item(self, item);
@@ -235,27 +329,85 @@ impl<'ast> Visit<'ast> for Scan {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        // Reached only for macros not seen as module-level items.
-        let Some(name) = define_name(mac) else {
-            return;
-        };
-        self.nested.push(name);
+        // Reached only for macros that are not module-level items.
+        match define_name(mac) {
+            Some(name) => self.nested.push(name),
+            None => self.inside(mac, None),
+        }
     }
 }
 
 impl Scan {
-    fn found(&mut self, mac: &syn::Macro) {
+    fn found(&mut self, mac: &syn::Macro, defined: Option<&syn::Ident>) {
         let Some(name) = define_name(mac) else {
+            self.inside(mac, defined);
             return;
         };
         if self.depth > 0 {
             self.nested.push(name);
             return;
         }
-        if let Some(declares) = declared_name(&name, &mac.tokens) {
-            self.declared.push((name, declares));
+        match declared_name(&name, &mac.tokens) {
+            Some(declares) => self.declared.push(Declared {
+                macro_name: name,
+                name: declares,
+                module: self.module.clone(),
+            }),
+            None => self.unrecognized.push(name),
         }
     }
+
+    /// A `define_*!` written inside another macro (a `macro_rules!`, a
+    /// wrapper): its expansion cannot be seen here.
+    fn inside(&mut self, mac: &syn::Macro, defined: Option<&syn::Ident>) {
+        let Some(found) = mentions_define(&mac.tokens) else {
+            return;
+        };
+        let outer = match defined {
+            Some(name) => format!("macro_rules! {name}"),
+            None => mac
+                .path
+                .segments
+                .last()
+                .map(|s| format!("{}!", s.ident))
+                .unwrap_or_default(),
+        };
+        self.hidden.push(format!("{found}! inside {outer}"));
+    }
+
+    /// `use ...::define_type as other;`
+    fn renamed(&mut self, tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(path) => self.renamed(&path.tree),
+            syn::UseTree::Group(group) => group.items.iter().for_each(|t| self.renamed(t)),
+            syn::UseTree::Rename(rename)
+                if DEFINES.contains(&rename.ident.to_string().as_str()) =>
+            {
+                self.hidden
+                    .push(format!("{} renamed as `{}`", rename.ident, rename.rename));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg")
+            && a.parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "test")
+    })
+}
+
+/// The first `define_*` named in `tokens`, at any depth.
+fn mentions_define(tokens: &TokenStream) -> Option<String> {
+    tokens.clone().into_iter().find_map(|token| match token {
+        TokenTree::Ident(ident) if DEFINES.contains(&ident.to_string().as_str()) => {
+            Some(ident.to_string())
+        }
+        TokenTree::Group(group) => mentions_define(&group.stream()),
+        _ => None,
+    })
 }
 
 fn define_name(mac: &syn::Macro) -> Option<String> {
@@ -284,12 +436,33 @@ fn declared_name(macro_name: &str, tokens: &TokenStream) -> Option<String> {
     }
 }
 
-fn listed(macro_name: &str, name: &str, declarations: &Declarations, catalog: &Catalog) -> bool {
-    match macro_name {
-        "define_type" => declarations.types.iter().any(|t| t.name == name),
-        "define_link" => declarations.links.iter().any(|l| l.name == name),
+/// Whether the catalog lists this very declaration: types and Links by
+/// their identity (module and name), Operations and roles by name.
+fn listed(declared: &Declared, declarations: &Declarations, catalog: &Catalog) -> bool {
+    let name = declared.name.as_str();
+    let here = |path: &str| same_place(path, &declared.module, name);
+    match declared.macro_name.as_str() {
+        "define_type" => declarations
+            .types
+            .iter()
+            .any(|t| t.name == name && here(t.path)),
+        "define_link" => declarations
+            .links
+            .iter()
+            .any(|l| l.name == name && here(l.path)),
         "define_operation" => declarations.operations.iter().any(|o| o.name == name),
         "define_role" => catalog.roles.iter().any(|r| r.name == name),
         _ => true,
     }
+}
+
+/// Whether `path` (`crate::module::Name`, from `module_path!()`) is `name`
+/// in `module` of its crate.
+fn same_place(path: &str, module: &[String], name: &str) -> bool {
+    let Some((_, rest)) = path.split_once("::") else {
+        return false;
+    };
+    let mut expected = module.to_vec();
+    expected.push(name.to_owned());
+    rest == expected.join("::")
 }

@@ -14,20 +14,24 @@ operation account.open on Account
   input:
     number: Text max 20
     holder: Id
-  locks, in id order (at most 1000 Objects, chains of at most 16):
+  locks:
+    first, the root's membership lock: shared (roles are read)
+    then rows in id order (at most 1000 Objects, chains of at most 16):
     self: new, not stored yet
-    ancestors of every Object authorized: FOR SHARE (their grants count)
     holder: FOR KEY SHARE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
   targets:
     holder: input.holder => reference + link(Holder)
       needs <its type>.reference (a principal is always referable) (or read)
       needs Link Holder: its end type, requires none
   authorization:
+    refused before any Object (403) unless a role, a grant or a root permit can give group accounts
     account.open: the rule of group accounts
     on the new Account: account.create, as it will be stored
-    root policies on account.open: none
+    Links written: "do not escalate" for grants and cedar_attr (role(...) never to oneself); never by an agent acting for a role
+    an agent acting for a person: the person as the principal (within the delegation), the agent only against the base forbids
     root policy #0 on account.create: forbid, reads holder
-  effects (at most 500 Objects and Links):
-    Account.created
-    Holder.created to holder
-    Events: account.open, then one per Object and Link written (cause: it)
+  possible writes (at most 500 Objects and Links):
+    Account (new)
+    Holder to holder: created
+    Events: account.open; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it

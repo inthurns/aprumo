@@ -96,10 +96,27 @@ pub fn explain(
         line(&mut out, format!("    {}", input_field(field)));
     }
 
+    let gives_membership = run
+        .targets
+        .iter()
+        .flat_map(|t| t.modes)
+        .any(|m| matches!(m, Mode::Link(l) | Mode::Unlink(l) if l.kind == LinkKind::MemberOf));
+    line(&mut out, "  locks:".to_owned());
     line(
         &mut out,
         format!(
-            "  locks, in id order (at most {MAX_READS} Objects, chains of at most {MAX_DEPTH}):"
+            "    first, the root's membership lock: {}",
+            if gives_membership {
+                "exclusive (it gives or takes a member_of)"
+            } else {
+                "shared (roles are read)"
+            }
+        ),
+    );
+    line(
+        &mut out,
+        format!(
+            "    then rows in id order (at most {MAX_READS} Objects, chains of at most {MAX_DEPTH}):"
         ),
     );
     let self_lock = if run.creates {
@@ -108,10 +125,6 @@ pub fn explain(
         "FOR NO KEY UPDATE"
     };
     line(&mut out, format!("    self: {self_lock}"));
-    line(
-        &mut out,
-        "    ancestors of every Object authorized: FOR SHARE (their grants count)".to_owned(),
-    );
     for target in run.targets {
         line(
             &mut out,
@@ -121,7 +134,20 @@ pub fn explain(
                 lock_name(target_strength(target.modes))
             ),
         );
+        if !target.steps.is_empty() {
+            line(
+                &mut out,
+                format!(
+                    "    Objects {}'s path goes through: FOR SHARE (resolved again after locking)",
+                    target.name
+                ),
+            );
+        }
     }
+    line(
+        &mut out,
+        "    ancestors of every Object authorized: FOR SHARE (their grants count)".to_owned(),
+    );
 
     line(&mut out, "  targets:".to_owned());
     if run.targets.is_empty() {
@@ -145,6 +171,12 @@ pub fn explain(
     line(&mut out, "  authorization:".to_owned());
     line(
         &mut out,
+        format!(
+            "    refused before any Object (403) unless a role, a grant or a root permit can give group {group}"
+        ),
+    );
+    line(
+        &mut out,
         format!("    {}: the rule of group {group}", run.meta.name),
     );
     if run.creates {
@@ -157,25 +189,31 @@ pub fn explain(
             ),
         );
     }
+    let link_writes = run
+        .targets
+        .iter()
+        .flat_map(|t| t.modes)
+        .any(|m| matches!(m, Mode::Link(_) | Mode::Unlink(_)));
+    if link_writes {
+        line(
+            &mut out,
+            "    Links written: \"do not escalate\" for grants and cedar_attr (role(...) never to oneself); never by an agent acting for a role".to_owned(),
+        );
+    }
+    if decl.agents {
+        line(
+            &mut out,
+            "    an agent acting for a person: the person as the principal (within the delegation), the agent only against the base forbids".to_owned(),
+        );
+    }
     match policies {
         None => line(
             &mut out,
             "    root policies: not given (--policies <file>)".to_owned(),
         ),
         Some(policies) => {
-            // The Operation's own action, and `<type>.create` when it
-            // creates.
-            let create = format!("{}.create", snake(run.self_type.name));
-            let mut actions = vec![operation.to_owned()];
-            if run.creates {
-                actions.push(create);
-            }
-            for action in actions {
-                let naming = policies.naming(&action);
-                if naming.is_empty() {
-                    line(&mut out, format!("    root policies on {action}: none"));
-                }
-                for policy in naming {
+            for action in actions(run, operation) {
+                for policy in policies.naming(&action) {
                     let effect = if policy.permit { "permit" } else { "forbid" };
                     let reads: Vec<&str> = policy.reads.iter().map(String::as_str).collect();
                     line(
@@ -193,7 +231,7 @@ pub fn explain(
 
     line(
         &mut out,
-        format!("  effects (at most {MAX_WRITES} Objects and Links):"),
+        format!("  possible writes (at most {MAX_WRITES} Objects and Links):"),
     );
     for effect in effects(run) {
         line(&mut out, format!("    {effect}"));
@@ -201,7 +239,7 @@ pub fn explain(
     line(
         &mut out,
         format!(
-            "    Events: {}, then one per Object and Link written (cause: it)",
+            "    Events: {}; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it",
             run.meta.name
         ),
     );
@@ -347,10 +385,10 @@ fn needs(target: &Target) -> Vec<String> {
 fn effects(run: &Runnable) -> Vec<String> {
     let mut out = Vec::new();
     if run.creates {
-        out.push(format!("{}.created", run.self_type.name));
+        out.push(format!("{} (new)", run.self_type.name));
     } else {
         out.push(format!(
-            "{}.updated (typed setters on self, if apply sets)",
+            "{} self: attributes, if apply sets them",
             run.self_type.name
         ));
     }
@@ -358,16 +396,44 @@ fn effects(run: &Runnable) -> Vec<String> {
         for mode in target.modes {
             let effect = match mode {
                 Mode::Action { type_name, action } => {
-                    format!("{type_name}.{action} on {}", target.name)
+                    format!("{type_name} {}: {action}", target.name)
                 }
-                Mode::Operation(nested) => {
-                    format!("{} on {} (its own effects)", nested.meta.name, target.name)
-                }
-                Mode::Link(link) => format!("{}.created to {}", link.name, target.name),
-                Mode::Unlink(link) => format!("{}.removed to {}", link.name, target.name),
+                Mode::Operation(nested) => format!(
+                    "{} {}: {} (runs its check and apply there)",
+                    nested.self_type.name, target.name, nested.meta.short
+                ),
+                Mode::Link(link) => format!("{} to {}: created", link.name, target.name),
+                Mode::Unlink(link) => format!("{} to {}: removed", link.name, target.name),
                 Mode::Read | Mode::Reference | Mode::Create => continue,
             };
             out.push(effect);
+        }
+    }
+    out
+}
+
+/// The Cedar actions an execution asks for: the Operation, `<type>.create`
+/// when it creates, and each permission its targets need.
+fn actions(run: &Runnable, operation: &str) -> Vec<String> {
+    let mut out = vec![operation.to_owned()];
+    if run.creates {
+        out.push(format!("{}.create", snake(run.self_type.name)));
+    }
+    for target in run.targets {
+        let Some(ty) = target.type_name.map(snake) else {
+            continue;
+        };
+        for mode in target.modes {
+            let action = match mode {
+                Mode::Read => format!("{ty}.read"),
+                Mode::Reference | Mode::Create => format!("{ty}.reference"),
+                Mode::Action { action, .. } => format!("{ty}.{action}"),
+                Mode::Operation(nested) => nested.meta.name.to_owned(),
+                Mode::Link(_) | Mode::Unlink(_) => continue,
+            };
+            if !out.contains(&action) {
+                out.push(action);
+            }
         }
     }
     out

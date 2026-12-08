@@ -49,28 +49,74 @@ const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Na
        base explain <type.op> [--policies <file>]
 ";
 
+/// A command line, split: the command, its positional arguments and its
+/// flags (`--name value`).
+struct Line<'a> {
+    command: &'a str,
+    positional: Vec<&'a str>,
+    flags: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Line<'a> {
+    /// Splits `args`; refuses a flag the command does not take, a flag
+    /// without a value, or a flag given twice.
+    fn parse(args: &'a [String]) -> Option<Self> {
+        let (command, rest) = args.split_first()?;
+        let allowed: &[&str] = match command.as_str() {
+            "check" => &["--src", "--policies"],
+            "explain" => &["--policies"],
+            "new" => &["--group", "--dir"],
+            _ => return None,
+        };
+        let mut positional = Vec::new();
+        let mut flags: Vec<(&str, &str)> = Vec::new();
+        let mut rest = rest.iter();
+        while let Some(arg) = rest.next() {
+            if !arg.starts_with("--") {
+                positional.push(arg.as_str());
+                continue;
+            }
+            let value = rest.next().filter(|v| !v.starts_with("--"))?;
+            let known = allowed.contains(&arg.as_str());
+            if !known || flags.iter().any(|(name, _)| name == arg) {
+                return None;
+            }
+            flags.push((arg.as_str(), value.as_str()));
+        }
+        Some(Self {
+            command: command.as_str(),
+            positional,
+            flags,
+        })
+    }
+
+    fn flag(&self, name: &str) -> Option<&'a str> {
+        self.flags.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+}
+
 /// Runs `base` with `args`: the exit code, standard output and standard
-/// error.
+/// error. Usage errors exit with 2, findings with 1.
 pub fn run(
     args: &[String],
     declarations: Declarations,
     catalog: Catalog,
 ) -> (ExitCode, String, String) {
     let usage = || (ExitCode::from(2), String::new(), USAGE.to_owned());
-    let option = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .map(String::as_str)
+    let Some(line) = Line::parse(args) else {
+        return usage();
     };
-    let policies = match option("--policies").map(|file| load_policies(file, &catalog)) {
+    let policies = match line
+        .flag("--policies")
+        .map(|file| load_policies(file, &catalog))
+    {
         None => None,
         Some(Ok(policies)) => Some(policies),
         Some(Err(message)) => return (ExitCode::from(2), String::new(), message),
     };
-    match args.first().map(String::as_str) {
-        Some("check") => {
-            let dir = option("--src").unwrap_or("src");
+    match (line.command, line.positional.as_slice()) {
+        ("check", []) => {
+            let dir = line.flag("--src").unwrap_or("src");
             let sources = match check::read_sources(Path::new(dir)) {
                 Ok(sources) => sources,
                 Err(error) => {
@@ -93,10 +139,7 @@ pub fn run(
             let text: String = findings.iter().map(|f| format!("{f}\n")).collect();
             (ExitCode::FAILURE, String::new(), text)
         }
-        Some("explain") => {
-            let Some(operation) = args.get(1) else {
-                return usage();
-            };
+        ("explain", [operation]) => {
             match explain::explain(operation, &declarations, &catalog, policies.as_ref()) {
                 Some(text) => (ExitCode::SUCCESS, text, String::new()),
                 None => (
@@ -106,34 +149,27 @@ pub fn run(
                 ),
             }
         }
-        Some("new") => {
-            let template = match (args.get(1).map(String::as_str), args.get(2)) {
-                (Some("type"), Some(name)) => option("--group").map(|group| new::Template::Type {
-                    name: name.clone(),
+        ("new", positional) => {
+            let group = line.flag("--group");
+            let template = match (positional, group) {
+                (["type", name], Some(group)) => new::Template::Type {
+                    name: (*name).to_owned(),
                     group: group.to_owned(),
-                }),
-                (Some("link"), Some(name)) => match (args.get(3), args.get(4)) {
-                    (Some(from), Some(to)) => Some(new::Template::Link {
-                        name: name.clone(),
-                        from: from.clone(),
-                        to: to.clone(),
-                    }),
-                    _ => None,
                 },
-                (Some("operation"), Some(full)) => {
-                    match (full.split_once('.'), option("--group")) {
-                        (Some((ty, short)), Some(group)) => Some(new::Template::Operation {
-                            on: camel(ty),
-                            short: short.to_owned(),
-                            group: group.to_owned(),
-                        }),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            let Some(template) = template else {
-                return usage();
+                (["link", name, from, to], None) => new::Template::Link {
+                    name: (*name).to_owned(),
+                    from: (*from).to_owned(),
+                    to: (*to).to_owned(),
+                },
+                (["operation", full], Some(group)) => match full.split_once('.') {
+                    Some((ty, short)) => new::Template::Operation {
+                        on: camel(ty),
+                        short: short.to_owned(),
+                        group: group.to_owned(),
+                    },
+                    None => return usage(),
+                },
+                _ => return usage(),
             };
             let generated = match new::render(&template) {
                 Ok(generated) => generated,
@@ -145,7 +181,7 @@ pub fn run(
                     );
                 }
             };
-            let dir = option("--dir").unwrap_or("src");
+            let dir = line.flag("--dir").unwrap_or("src");
             let path = Path::new(dir).join(&generated.file);
             // Never overwrite: create the file only if it does not exist.
             let written = std::fs::OpenOptions::new()

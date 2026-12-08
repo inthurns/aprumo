@@ -42,31 +42,39 @@ fn generated_files_compile_and_pass_check() -> Result<(), Box<dyn std::error::Er
     // The app: each generated file as a module (as `mod x;` would), the
     // lines `base new` asks to add, a role and the catalog; its main runs
     // `base check` on the generated files themselves.
-    let mut app = String::new();
+    // Laid out as a submodule `model` (as in `src/model/`), with the very
+    // lines `base new` printed: `mod x;` becomes the file inline.
+    let mut model = String::new();
     for file in &files {
         let module = file.file.trim_end_matches(".rs");
-        app.push_str(&format!(
-            "mod {module} {{\n{}\n}}\npub use {module}::*;\n\n",
-            file.text
-        ));
+        for line in &file.add {
+            if line.starts_with("mod ") {
+                model.push_str(&format!("mod {module} {{\n{}\n}}\n", file.text));
+            } else if line.starts_with("pub use ") {
+                model.push_str(&format!("{line}\n"));
+            }
+        }
     }
-    app.push_str(
-        r#"aprumo::define_role! { keeper: [widgets, admin] }
+    let mut app = format!(
+        r#"mod model {{
+{model}
+aprumo::define_role! {{ keeper: [widgets, admin] }}
 
-aprumo::catalog! {
+aprumo::catalog! {{
     types: [Widget],
     links: [WidgetTag],
     operations: [widget.ping],
     roles: [keeper],
     role_admin: admin,
-}
+}}
+}}
 
-"#,
+"#
     );
     app.push_str("const SOURCES: &[(&str, &str)] = &[\n");
     for file in &files {
         app.push_str(&format!(
-            "    (\"src/{}\", r##\"{}\"##),\n",
+            "    (\"src/model/{}\", r##\"{}\"##),\n",
             file.file, file.text
         ));
     }
@@ -76,7 +84,7 @@ aprumo::catalog! {
 fn main() -> std::process::ExitCode {
     let sources: Vec<(String, String)> =
         SOURCES.iter().map(|(f, t)| ((*f).to_owned(), (*t).to_owned())).collect();
-    let findings = aprumo_cli::check::check_sources(&sources, &DECLARATIONS, &catalog(), None);
+    let findings = aprumo_cli::check::check_sources(&sources, &model::DECLARATIONS, &model::catalog(), None);
     if findings.is_empty() {
         return std::process::ExitCode::SUCCESS;
     }

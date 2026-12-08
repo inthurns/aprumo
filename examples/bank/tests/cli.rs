@@ -5,10 +5,7 @@ use std::path::Path;
 use aprumo::authz::Authorizer;
 use aprumo::id::RootId;
 
-const POLICIES: &str = r#"forbid(principal, action == Aprumo::Action::"account.create", resource)
-  unless { resource has holder && resource.holder == principal };
-forbid(principal, action == Aprumo::Action::"transfer.approve", resource)
-  unless { resource has approvers && principal in resource.approvers };"#;
+const POLICIES: &str = include_str!("../policies.cedar");
 
 #[test]
 fn every_bank_operation_is_explained() {

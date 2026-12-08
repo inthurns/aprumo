@@ -76,6 +76,7 @@ define_type! {{ {name} {{
                     format!("mod {module};"),
                     format!("pub use {module}::{name};"),
                     format!("catalog! types: [..., {name}]"),
+                    format!("define_role! that uses it: [..., {group}] (if no role has it yet)"),
                 ],
             })
         }
@@ -92,7 +93,7 @@ define_type! {{ {name} {{
 use aprumo::define_link;
 
 #[allow(unused_imports)]
-use crate::*;
+use super::*;
 
 define_link! {{ {name}: {from} -> {to}, ref }}
 "#
@@ -117,7 +118,7 @@ define_link! {{ {name}: {from} -> {to}, ref }}
 use aprumo::define_operation;
 
 #[allow(unused_imports)]
-use crate::*;
+use super::*;
 
 define_operation! {{ {short} on {on}, group: {group},
     callers: [Person],
@@ -131,26 +132,90 @@ define_operation! {{ {short} on {on}, group: {group},
                 ),
                 add: vec![
                     format!("mod {module};"),
-                    format!("pub use {module}::*;"),
                     format!("catalog! operations: [..., {}.{short}]", snake(on)),
+                    format!("define_role! that runs it: [..., {group}] (if no role has it yet)"),
                 ],
             })
         }
     }
 }
 
+/// Words Rust reserves, and Operation names that are permissions.
+const RESERVED: [&str; 55] = [
+    "as",
+    "async",
+    "await",
+    "break",
+    "const",
+    "continue",
+    "crate",
+    "dyn",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "pub",
+    "ref",
+    "return",
+    "self",
+    "Self",
+    "static",
+    "struct",
+    "super",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "abstract",
+    "become",
+    "box",
+    "do",
+    "final",
+    "gen",
+    "macro",
+    "override",
+    "priv",
+    "try",
+    "typeof",
+    "unsized",
+    "virtual",
+    "yield",
+    "read",
+    "reference",
+    "create",
+];
+
+/// A `CamelCase` name whose module (`snake_case`) is no reserved word.
 fn camel(name: &str) -> Result<(), NewError> {
     let ok = name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && name.chars().all(|c| c.is_ascii_alphanumeric());
+        && name.chars().all(|c| c.is_ascii_alphanumeric())
+        && !RESERVED.contains(&name)
+        && !RESERVED.contains(&snake(name).as_str());
     ok.then_some(())
         .ok_or_else(|| NewError::BadName(name.to_owned()))
 }
 
+/// A `snake_case` name that is no reserved word.
 fn lower(name: &str) -> Result<(), NewError> {
     let ok = name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
         && name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !RESERVED.contains(&name);
     ok.then_some(())
         .ok_or_else(|| NewError::BadName(name.to_owned()))
 }
