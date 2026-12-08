@@ -52,7 +52,7 @@ fn token(sub: &str) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let claims = json!({
-        "iss": ISS, "sub": sub, "aud": [AUD], "exp": now + 300, "root": uuid_text(ROOT_A.raw()),
+        "iss": ISS, "sub": sub, "aud": [AUD], "iat": now, "exp": now + 300, "root": uuid_text(ROOT_A.raw()),
     });
     let head = URL_SAFE_NO_PAD
         .encode(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "bank" }).to_string());
@@ -114,6 +114,7 @@ async fn serve(db: &TestDb) -> Result<String, Box<dyn Error>> {
         step_up_acr: "urn:step-up".into(),
         step_up_window: Duration::from_secs(60),
         clock_skew: Duration::from_secs(30),
+        max_token_lifetime: Duration::from_secs(3600),
     })?;
     let api = Arc::new(Api::new(executor, config, Pool::new(db.app_config())));
     let app = router(api, &bank::DECLARATIONS);

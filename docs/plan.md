@@ -331,15 +331,24 @@ Da revisão independente (2026-12-09): `act.iss`, se presente, tem de ser igual 
 
 ## M6 — CLI `base` (desenho §0)
 
-**Entrega**
-- `base new <tipo|operation>`: gera o arquivo com todos os limites escritos (nada implícito).
-- `base check`: confere `triggers`, lista os `.trust`, recalcula `cedar_attr` quando policies mudam.
-- `base explain <operation>`: mostra travas, alvos, autorização e efeitos em linha.
-- `base fix`: mantém `triggers` atualizado.
+Decisões de 2026-12-09:
+- **Escopo:** `base new`, `base explain` e `base check` com o que já existe. `triggers`, `.trust` e `base fix` ficam como pendência até existirem handlers (`define_handler!`) e `Tainted`.
+- **Como a CLI vê o app:** um bin `base` de duas linhas no próprio app (`aprumo_cli::main(DECLARATIONS, catalog())`). `explain` usa os metadados compilados; as conferências de fonte leem o código com `syn`, sem executar o app. O bin não conecta ao banco nem serve HTTP; policies da raiz (para `explain` e `check`) vêm por arquivo.
+- **`base new`** só cria arquivos novos (recusa sobrescrever) e imprime as linhas a acrescentar (`mod`, `catalog!`), sem editar arquivos existentes; todo limite escrito no arquivo gerado.
+- **`base check`** acusa: `define_*!` fora do `catalog!`; `define_*!` fora do nível de módulo; Link sombra (`check_links`); os avisos do catálogo (ex.: grupo sem cargo); policy da raiz que faz um `cedar_attr`/`access` liberar Operation `sensitive` (as atribuições existentes precisam de reconfirmação com step-up). Sai com código de erro se acusar algo; roda no CI sobre o `examples/bank`.
+- **`base explain`**: saída determinística (snapshot) com travas, alvos, autorização (grupo, cargos, grants, policies da raiz que nomeiam a Operation) e efeitos.
+- Ajuste do M5b no mesmo branch: `iat` obrigatório; `exp − iat ≤ max_token_lifetime` (no `HttpConfig`, com teto em constante, 24h); `iat` no futuro além da folga = 401; README: conexão com o Postgres por TLS fora da rede local.
 
-**Testes:** snapshots da saída de cada comando sobre o `examples/bank`; `base check` falha num exemplo plantado com `triggers` errado.
+**Entrega**
+- `base new <type|link|operation>`: gera o arquivo com todos os limites escritos (nada implícito).
+- `base check`: as acusações acima.
+- `base explain <operation>`: travas, alvos, autorização e efeitos em linha.
+
+**Testes:** snapshots do `explain` sobre o `examples/bank`; o `check` passa no bank e falha num exemplo plantado para cada acusação; o arquivo do `base new` compila (trybuild) e passa no `check`.
 
 **Pronto quando:** um arquivo criado pelo `base new` compila e passa no `base check` sem edição.
+
+**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando.
 
 ---
 

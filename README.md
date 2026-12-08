@@ -60,6 +60,10 @@ groups only on the subtree of the Object it starts from (by `parent`), to a
 Person or a Contact. An app where each customer only touches what is theirs
 gives customers grants, not roles.
 
+Connections to Postgres from `aprumo-axum`'s pool are plain: outside a
+local network or socket, put TLS in front of the database (or connect
+through a TLS-terminating proxy).
+
 The workspace is split into crates with one role each; `aprumo-cli` is a
 placeholder for now:
 

@@ -64,6 +64,7 @@ fn settings(keys: Value, fetches: Arc<AtomicUsize>) -> HttpSettings {
         step_up_acr: "urn:step-up".into(),
         step_up_window: Duration::from_secs(60),
         clock_skew: Duration::from_secs(30),
+        max_token_lifetime: Duration::from_secs(3600),
     }
 }
 
@@ -85,7 +86,7 @@ fn claims() -> Value {
         "iss": ISS,
         "sub": "ana",
         "aud": [AUD],
-        "exp": now() + 300,
+        "iat": now(), "exp": now() + 300,
         "root": uuid_text(ROOT),
     })
 }
@@ -166,10 +167,11 @@ async fn tokens_are_refused_for_each_broken_rule() -> Result<(), Box<dyn std::er
                 &key,
             ),
         ),
-        (
-            "expired",
-            token(&header(), &with("exp", json!(now() - 120)), &key),
-        ),
+        ("expired", {
+            let mut c = with("exp", json!(now() - 120));
+            c["iat"] = json!(now() - 200);
+            token(&header(), &c, &key)
+        }),
         (
             "not yet",
             token(&header(), &with("nbf", json!(now() + 120)), &key),
@@ -337,6 +339,15 @@ fn each_unsafe_configuration_is_refused_at_startup() {
         refused(&|s| s.step_up_window = MAX_STEP_UP_WINDOW + Duration::from_secs(1)),
         Some(ConfigError::StepUpWindowTooLarge)
     );
+    assert_eq!(
+        refused(&|s| s.max_token_lifetime =
+            aprumo_axum::config::MAX_TOKEN_LIFETIME + Duration::from_secs(1)),
+        Some(ConfigError::TokenLifetime)
+    );
+    assert_eq!(
+        refused(&|s| s.max_token_lifetime = Duration::ZERO),
+        Some(ConfigError::TokenLifetime)
+    );
     let mut twice = settings(keys(), fetches.clone());
     twice.issuers.push(Issuer {
         iss: ISS.into(),
@@ -464,4 +475,39 @@ async fn cached_keys_outlive_a_failed_reload_until_they_expire() {
     // Past their lifetime, with no successful reload, keys are gone.
     let expired = start + KEYS_TTL + Duration::from_secs(1);
     assert!(cache.key_at("k1", expired).await.is_none());
+}
+
+#[tokio::test]
+async fn iat_is_required_and_bounds_the_lifetime() -> Result<(), Box<dyn std::error::Error>> {
+    let (config, _) = config()?;
+    let key = signing(1);
+    // The configured lifetime is one hour.
+    let mut no_iat = claims();
+    if let Some(c) = no_iat.as_object_mut() {
+        c.remove("iat");
+    }
+    let mut future = claims();
+    future["iat"] = json!(now() + 120);
+    let mut too_long = claims();
+    too_long["iat"] = json!(now());
+    too_long["exp"] = json!(now() + 3601);
+    for (name, c) in [
+        ("no iat", no_iat),
+        ("iat in the future", future),
+        ("lives too long", too_long),
+    ] {
+        assert_eq!(
+            check(&config, &token(&header(), &c, &key)).await,
+            Err(Invalid),
+            "{name}"
+        );
+    }
+    let mut within = claims();
+    within["exp"] = json!(now() + 3600);
+    assert!(
+        check(&config, &token(&header(), &within, &key))
+            .await
+            .is_ok()
+    );
+    Ok(())
 }

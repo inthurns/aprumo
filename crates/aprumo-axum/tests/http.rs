@@ -98,7 +98,7 @@ fn now() -> u64 {
 /// A token for `sub` in `root`, with `extra` claims.
 fn token(sub: &str, root: u128, extra: Value) -> String {
     let mut claims = json!({
-        "iss": ISS, "sub": sub, "aud": [AUD], "exp": now() + 300, "root": uuid_text(root),
+        "iss": ISS, "sub": sub, "aud": [AUD], "iat": now(), "exp": now() + 300, "root": uuid_text(root),
     });
     if let (Some(claims), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
         claims.extend(extra.clone());
@@ -191,6 +191,7 @@ async fn server() -> Result<Server, Box<dyn Error>> {
         step_up_acr: "urn:step-up".into(),
         step_up_window: Duration::from_secs(60),
         clock_skew: Duration::from_secs(30),
+        max_token_lifetime: Duration::from_secs(3600),
     })?;
     let api = Arc::new(Api::new(executor, config, Pool::new(db.app_config())));
     Ok(Server {
@@ -371,7 +372,7 @@ fn tokens_and_identities_are_checked_before_anything() -> TestResult {
         let unsigned = {
             let head = URL_SAFE_NO_PAD
                 .encode(json!({ "alg": "none", "typ": "at+jwt", "kid": "k1" }).to_string());
-            let claims = json!({ "iss": ISS, "sub": "ana", "aud": [AUD], "exp": now() + 300, "root": uuid_text(ROOT_A.raw()) });
+            let claims = json!({ "iss": ISS, "sub": "ana", "aud": [AUD], "iat": now(), "exp": now() + 300, "root": uuid_text(ROOT_A.raw()) });
             format!("{head}.{}.", URL_SAFE_NO_PAD.encode(claims.to_string()))
         };
         assert!(unauthenticated(
