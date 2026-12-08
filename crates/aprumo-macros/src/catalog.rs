@@ -170,6 +170,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
                 #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
             ];
+            #(assert!(
+                ::aprumo::decl::same_name(<#types as ::aprumo::decl::Type>::META.name, stringify!(#types)),
+                concat!("catalog!: list `", stringify!(#types), "` by its declared name, not an alias")
+            );)*
+            #(assert!(
+                ::aprumo::decl::same_name(<#links as ::aprumo::decl::Link>::META.name, stringify!(#links)),
+                concat!("catalog!: list `", stringify!(#links), "` by its declared name, not an alias")
+            );)*
             assert!(
                 ::aprumo::decl::names_unique(&[#(<#types as ::aprumo::decl::Type>::META.name),*]),
                 "catalog!: two listed types share a name"

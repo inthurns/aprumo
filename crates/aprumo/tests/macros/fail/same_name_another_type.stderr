@@ -5,3 +5,9 @@ error[E0080]: evaluation panicked: operation `transfer.make`, target `dst`: `Tra
 13 | |         uses: { dst: input.dst => account.credit },
 14 | |     }
    | |_____^ evaluation of `ops::_` failed here
+
+error[E0080]: evaluation panicked: Link `Credit`: write `to` by its declared name, not an alias
+  --> tests/macros/fail/same_name_another_type.rs:17:1
+   |
+17 | aprumo::define_link! { Credit: Transfer -> EndAccount, ref }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

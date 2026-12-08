@@ -135,6 +135,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut checks = Vec::new();
     let on_text = on.to_string();
     let on_path = quote!(<#on as ::aprumo::decl::Type>::PATH);
+    let alias = format!(
+        "operation `{full}`: write the type by its declared name, not an alias (`{on_text}`)"
+    );
+    checks.push(quote! {
+        const _: () = assert!(::aprumo::decl::same_name(<#on as ::aprumo::decl::Type>::META.name, #on_text), #alias);
+    });
     let mut cites: Vec<Ident> = Vec::new();
     let mut cited_types: Vec<Ident> = Vec::new();
     let mut nested = Vec::new();

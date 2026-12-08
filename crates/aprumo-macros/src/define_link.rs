@@ -159,9 +159,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             quote!(::aprumo::catalog::LinkEnd::Principal(#kind))
         };
         let grant_names: Vec<String> = grants.iter().map(ToString::to_string).collect();
-        let to_check = to_type.then(
-            || quote!(const _: ::aprumo::decl::TypeMeta = <#to as ::aprumo::decl::Type>::META;),
-        );
+        let to_check = to_type.then(|| {
+            quote! {
+                const _: () = assert!(
+                    ::aprumo::decl::same_name(<#to as ::aprumo::decl::Type>::META.name, #to_name),
+                    concat!("Link `", #link_name, "`: write `to` by its declared name, not an alias")
+                );
+            }
+        });
 
         Ok(quote! {
             #[doc = concat!("Link `", #link_name, "`, declared with `define_link!`.")]
@@ -192,7 +197,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 }
             }
 
-            const _: ::aprumo::decl::TypeMeta = <#from as ::aprumo::decl::Type>::META;
+            const _: () = assert!(
+                ::aprumo::decl::same_name(<#from as ::aprumo::decl::Type>::META.name, #from_name),
+                concat!("Link `", #link_name, "`: write `from` by its declared name, not an alias")
+            );
             #to_check
             #(#requirement_checks)*
         })

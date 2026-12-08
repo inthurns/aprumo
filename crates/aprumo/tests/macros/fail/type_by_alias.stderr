@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: operation `acct.open`: write the type by its declared name, not an alias (`Acct`)
+ --> tests/macros/fail/type_by_alias.rs:5:1
+  |
+5 | define_operation! { open on Acct, group: accounts }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

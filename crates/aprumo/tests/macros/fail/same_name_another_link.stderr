@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: Operation `account.share` cites a Link missing from `links`
+error[E0080]: evaluation panicked: catalog!: list `DecoyShare` by its declared name, not an alias
   --> tests/macros/fail/same_name_another_link.rs:18:1
    |
 18 | / catalog! {
