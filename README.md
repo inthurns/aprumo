@@ -83,6 +83,8 @@ theirs, customers get grants, not roles.
 - Root policies are fixed when the root is created; there is no way to
   change them yet.
 - Grants reach the subtree by `parent` only, not teams through `member_of`.
+- No agent writes a structural Link (`grant`, `member_of`, `cedar_attr`):
+  human confirmation of an agent's draft does not exist yet.
 - No SCIM provisioning: identities are added by Operations.
 - Each issuer's JWKS is fetched over HTTPS, never following a redirect (a
   3xx is an error: configure the final URL), and never through a proxy

@@ -29,6 +29,21 @@ The first public release.
 - **`aprumo-cli`**: the `base` command (`new`, `check`, `explain`), as a
   two-line binary of the app behind a `base` feature.
 
+### Rules worth knowing
+
+- Writing an `access` attribute follows "do not escalate", as a
+  `cedar_attr` Link does.
+- A `uses` path needs `read` on every Object it goes through (other than
+  `self`); refused looks like missing (409).
+- An agent uses only its delegated groups, on every action. It never
+  writes a structural Link (`grant`, `member_of`, `cedar_attr`) until human
+  confirmation exists.
+- An identity is linked to someone else only to recover one left with
+  none, and without escalating.
+- JWKS: no redirects; the only proxy is `HttpSettings::egress_proxy`.
+- `Api::report_to` hears why a request was refused; the client gets fixed
+  answers only.
+
 ### Not yet
 
 Handlers and triggers (and `base fix`), `define_agent!`, read models and

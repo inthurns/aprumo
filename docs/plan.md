@@ -388,4 +388,85 @@ Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branc
 ## Revisão final do núcleo
 Antes da tag 0.1, rodar uma rodada de revisão com subagentes independentes (segurança, isolamento, DX), cada um recebendo só `docs/design.md` e o código. Cada falha encontrada vira primeiro um teste que falha e depois a correção.
 
-**Lacuna do M5b fechada (branch `review-core`):** o `HttpJwks` é testado contra um servidor TLS real (CA de teste em `crates/aprumo-axum/testdata/`, fora do pacote publicado; confiada só por um construtor privado usado nos testes da própria crate). Cobre: redirect para o mesmo host seguido; para outro host (`localhost` → `127.0.0.1`, que o certificado cobre) e para outra porta, não seguido, e o outro host nunca é consultado; JWKS de 64 MiB sem `Content-Length` cortado no teto; e o `HttpJwks::new` não confia na CA de teste. Sem as guardas, os três testes de proteção falham.
+**Lacuna do M5b fechada (branch `review-core`):** o `HttpJwks` é testado contra um servidor TLS real, com uma CA de teste em `crates/aprumo-axum/testdata/` (publicada com o crate, para os testes rodarem a partir do pacote) e confiada só por um construtor privado. Cobre:
+- redirect para o mesmo host e para outro host: 3xx é falha (`KeyError::Redirected`), e o outro host nunca é consultado;
+- JWKS de 64 MiB sem `Content-Length`: cortado no teto;
+- o proxy explícito: é a única saída, e um proxy fora do ar faz o fetch falhar em vez de ir direto;
+- proxy das variáveis de ambiente: ignorado (teste em processo filho);
+- `HttpJwks::new`: não confia na CA de teste.
+
+Sem as guardas, os testes de proteção falham (conferido por mutação).
+
+**Rodada de revisão (2026-12-08)**
+
+Quatro revisores independentes (segurança, isolamento entre raízes, DX, cadeia de suprimentos/release), cada um só com `docs/design.md` e o código. Bloqueadores e importantes viraram primeiro um teste que falha e depois a correção (PR `review-core`). Decisões do dono nesta rodada:
+- **Identidade (§12.1):** `identity.add` em principal existente:
+  - para si mesmo, sempre;
+  - para outro, só se ele não tem identidade (recuperação) e com "não escalar";
+  - para outro que ainda tem identidade, recusado.
+
+  `identity.remove` de outro segue "não escalar".
+- **Caminho (§12):** atravessar um Object exige `read` nele, em cada passo (fora o `self`). Sem `read`, 409 idêntico ao de inexistente. O `explain` mostra cada travessia.
+- **Agente e Link estrutural:** todo agente (por pessoa ou por cargo) é recusado ao criar ou remover `grant`/`member_of`/`cedar_attr`. **O que vai reabrir isso é a confirmação humana** (rascunho + confirmação, §4.1).
+- **JWKS (B5):** nenhum redirect; proxy de egress só por `HttpSettings::egress_proxy`, validado na partida, nunca lido do ambiente. Substitui a decisão do M5b.
+- **CODEOWNERS:** `@inthurns/maintainers`. Ligar "Require review from Code Owners" só com um segundo mantenedor.
+
+Achados corrigidos (bloqueador = B, importante = I):
+
+| Revisor | Achado | Correção |
+|---|---|---|
+| Segurança (B) | Escrever atributo `access` não seguia "não escalar" | `Gift::Access`: quem escreve tem os grupos do que as policies liberam por ele |
+| Segurança (I) | `identity.add`/`remove` permitia personificar | Regra de identidade acima |
+| Segurança (I) | Caminho revelava a existência e os Links de Object ilegível | `read` em cada Object atravessado |
+| Segurança (I) | `permit` da raiz numa permissão de alvo ignorava a delegação | Agente só usa grupos delegados em toda ação |
+| Segurança (I) | Agente por pessoa escrevia Link estrutural sem confirmação | Recusado, como acima |
+| Isolamento (I) | Lock de `unique` sem a raiz na chave | Migração 0008 (`lock_id`): chave = `lock_id` + hash |
+| Isolamento (I) | `hashtext(raiz)` colidia entre raízes nos locks de cadeia e `member_of` | Locks `(namespace, lock_id)`, como o desenho B1 pede |
+| Supply (I) | A configuração do GitHub de que o release depende não existia | Passo que recusa o release sem environment, ruleset de tag e ruleset da `main`; docs |
+| Supply (I) | Atestação antes da conferência dos bytes | Atesta depois do reempacotamento |
+| Supply (I) | Token do bootstrap exposto a build scripts | Pacote conferido sem token; `publish-new` inline com `--no-verify`; `change-owners` à parte |
+| Supply (I) | Sem CODEOWNERS | `.github/CODEOWNERS` + passo de CI |
+| Supply (I) | JWKS seguia redirect e não usava proxy | Como acima |
+| DX (B) | Nenhum caminho do README até um app rodando | `examples/bank/examples/server.rs` (compilado no CI, rodado à mão) + "Getting started" |
+| DX (I) | Sintaxe das macros fora do docs.rs | Referência em `crates/aprumo-macros/docs/` nas macros públicas |
+| DX (I) | Escritas de `roles` públicas pulavam o executor | `pub(crate)` |
+| DX (I) | Exemplo fabricava step-up | `Caller` e README dizem de onde vem `step_up_at` |
+| DX (I) | Erros engolidos sem diagnóstico | `Api::report_to` e `Invalid(reason)` |
+| DX (I) | Erros de macro sem o culpado | Mensagens com o atributo, a Operation ou o grupo (`decl::Message`); typo em `requires` aponta para o nome |
+| DX (I) | README dizia que servia o OpenAPI | Corrigido: o documento é gerado para o app servir |
+| Supply (menor, regressão deste PR) | `testdata/` excluída quebrava os testes do pacote | Publicada |
+
+**Pendências da revisão final (menores), sem bloquear a 0.1:**
+- Segurança:
+  - um segundo Link `owner` a si desliga um `forbid` que lê `holder`;
+  - os tetos de leitura são conferidos depois de trabalho sem limite (`LIMIT MAX_READS+1` nas consultas de `children`/`links`);
+  - `grant.renounce` sem `Idempotency-Key`;
+  - referenciar principal revela se ele existe;
+  - as checagens de efeito confiam no `LinkMeta` do próprio efeito.
+  - **Pergunta ao dono:** escrever `access` que libera Operation `sensitive` (sem apontar para principal, ex.: `frozen`) deve exigir step-up? O §92 fala de `access` "apontando para outro principal". Hoje vale só "não escalar".
+- Isolamento:
+  - `Principal`/`Caller` não carregam a raiz;
+  - `begin_root` não confere se o papel de login é membro de `aprumo_owner`.
+- Supply chain:
+  - conferir o checksum de cada crate antes de `cargo publish` (hoje só depois, no índice);
+  - fixar o toolchain contra `rust-toolchain.toml` (`RUSTUP_TOOLCHAIN`);
+  - empacotar em sandbox sem rede (`unshare -rn`);
+  - no `deny.toml`: `multiple-versions` como erro (o `base64` 0.22 do `aprumo-axum` duplica o 0.23), banir `openssl-sys`/`native-tls` e lista de crates com build script;
+  - imagem do `cargo-deny-action` e `ubuntu-latest` sem pin;
+  - auto-aprovação no environment;
+  - CI sem `cargo package`;
+  - meta do cargo-vet (auditorias das dependências críticas) continua.
+- DX:
+  - erros em cascata quando um `define_operation!` falha (o resto acusa itens ausentes);
+  - typo num modo sugere renomear o método do handle;
+  - dica do `base new` ignora o `--dir`;
+  - `--help` sai com 2;
+  - `explain` com typo não lista as Operations;
+  - `--policies` inválido sai com 2;
+  - achados do `check` sem caminho relativo nem linha;
+  - `ops` do tipo não é conferido contra o `catalog!`;
+  - `execute(this: Option<u128>)` com a escolha errada vira `NotFound`;
+  - `give_role` por string;
+  - `router` recebe as declarações de novo;
+  - docs internas (passos do plano, módulos omitidos no `//!`);
+  - o snippet do README é um trecho, não o arquivo inteiro.
