@@ -17,13 +17,13 @@ define_type! { Account {
         credit: payments,
         debit: payments,
     },
-    ops: [open, freeze, close],
+    ops: [open, deposit, freeze, close],
 }}
 
 define_type! { Transfer {
     attrs: { amount: Money(BRL) },
     interaction: { src: Debit -> Account, dst: Credit -> Account },
-    permissions: { read: payments, reference: payments },
+    permissions: { read: payments, reference: payments, create: payments },
     ops: [make],
 }}
 
@@ -33,7 +33,15 @@ define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }
 define_link! { Approver: Transfer -> Person, ref, cedar_attr: role("approvers") }
 
 define_operation! { open on Account, group: accounts, agents: allow, creates: true,
-    input: { number: Text max 20 },
+    input: { number: Text max 20, holder: Id },
+    uses: { holder: input.holder => reference + link(Holder) },
+    apply: |_account, _input, holder| holder.link_holder(),
+}
+
+define_operation! { deposit on Account, group: accounts,
+    input: { amount: Money(BRL)+ },
+    uses: { this: self => account.credit },
+    apply: |_account, input, this| this.credit(input.amount),
 }
 
 define_operation! { freeze on Account, group: accounts, callers: [Person, System],
@@ -60,10 +68,11 @@ define_operation! { make on Transfer, group: payments, creates: true,
 
 define_role! { teller: [accounts, payments] }
 define_role! { manager: [accounts, closing, payments] }
+define_role! { cashier: [payments] }
 
 catalog! {
     types: [Account, Transfer],
     links: [Debit, Credit, Holder, Approver],
-    operations: [account.open, account.freeze, account.close, transfer.make],
-    roles: [teller, manager],
+    operations: [account.open, account.deposit, account.freeze, account.close, transfer.make],
+    roles: [teller, manager, cashier],
 }

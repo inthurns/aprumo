@@ -422,6 +422,26 @@ pub const fn type_listed(types: &[TypeMeta], path: &str) -> bool {
     false
 }
 
+/// Whether the parent of `ty`, when `ty` can be created, declares
+/// `reference` or `read`: creating a child references its parent.
+pub const fn parent_referable(types: &[TypeMeta], ty: &TypeMeta) -> bool {
+    let Some(parent) = ty.parent else {
+        return true;
+    };
+    if !has_permission(ty.permissions, "create") {
+        return true;
+    }
+    let mut i = 0;
+    while i < types.len() {
+        if str_eq(types[i].path, parent) {
+            return has_permission(types[i].permissions, "reference")
+                || has_permission(types[i].permissions, "read");
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether every type path in `paths` is in `types`.
 pub const fn types_listed(paths: &[&str], types: &[TypeMeta]) -> bool {
     let mut i = 0;

@@ -177,6 +177,9 @@ Decisões de 2026-12-08 (registradas também no desenho v18):
 - `sensitive` falha fechado: o principal autenticado traz `step_up_at`; sem step-up recente (janela em constante), a Operation é negada.
 - Events: a referência ao Event da Operation é `cause` no cabeçalho (migração 0003, `cause_seq` com FK e `cause_seq < seq`); o `verify` confere que aponta para um Event de Operation da mesma raiz.
 - O executor roda `DECLARATIONS.check_links()` ao iniciar.
+- Criação (decisão de 2026-12-08): criar `T` exige a regra da Operation e `T.create`, avaliada sobre o Object novo como será gravado (sob o pai, com atributos iniciais e os Links de `cedar_attr` que a Operation cria); o modo `create` no pai exige `reference`. `T` sem `create` não compila; tipo criável sob um pai que não declara `reference`/`read` é erro no `catalog!`.
+- Policies da raiz ficam em `aprumo.roots.policies` (migração 0004), conferidas ao criar a raiz e lidas em toda execução; texto inválido nega tudo.
+- Kind do Event de cada Object escrito: `<Tipo>.created` na criação; `<Tipo>.<action ou Operation>` quando o Object passou por uma só; `<Tipo>.updated` nos demais casos (inclui `set` no `self`).
 
 **Entrega**
 - Caminhos resolvidos no banco.
@@ -217,6 +220,11 @@ Próximo marco depois do M4b (decisão de 2026-12-08). Até ele, **permissões v
 - `member_of`: até o M4b definir o que uma participação dá, criar ou remover um Link `member_of` exige `sensitive: true` (conservador).
 - No M4b, o `apply` passa a receber tipos que só permitem criar/remover os Links declarados com `link(L)`/`unlink(L)`; no M4a a regra é conferida por leitura dos tokens.
 - Cargos criados por raiz em runtime (compostos de grupos, Operation `sensitive`, "não escalar") fazem parte do desenho e não entram no M4. Os cargos de `define_role!` são só os padrão de cada raiz nova.
+- Operation escrita através de outra (`read + order.close`) não tem `uses` próprio no M4b (conferido em compilação): profundidade 1, grafo acíclico por construção, todas as travas conhecidas antes de travar. Aninhar com `uses` próprio fica para depois.
+- Operations sobre um Link (origens `link`/`from`/`to`) e o passo `.from` continuam recusados em compilação; listas de registros (`input.items[].product`) também.
+- Mudar as policies de uma raiz depois de criada (Operation estrutural, `sensitive`, "não escalar") não entra no M4b.
+- Os Links de `cedar_attr` do alvo são lidos sem trava de Link (as travas são por Object): um Link criado/removido por execução concorrente pode não ser visto. Rever junto com o M4c.
+- O pai entra na entidade Cedar do Object no M4c (o `T.create` já é avaliado depois de resolver o pai).
 - Do M3: `cedar_attr` "role nunca para si"/"owner pode apontar para si", "não escalar" na escrita de `access`, Contact "só entrega e só lê".
 - Criar raiz deve virar Operation do sistema (hoje o papel do app insere em `roots`).
 

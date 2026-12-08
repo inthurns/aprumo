@@ -189,6 +189,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         checks.push(quote! {
             const _: () = assert!(::aprumo::decl::creation_covers(#on_meta.attrs, &[#(#names),*]), #message);
         });
+        let permission = format!(
+            "operation `{full}` creates a `{on_text}`: `{on_text}` declares no permission `create`"
+        );
+        checks.push(quote! {
+            const _: () = assert!(::aprumo::decl::has_permission(#on_meta.permissions, "create"), #permission);
+        });
     }
 
     let mut cites: Vec<Ident> = Vec::new();
@@ -427,7 +433,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             ] {
                 let uses_it = target.modes.iter().any(|m| match m {
                     Mode::Read => needed == "read",
-                    Mode::Reference => needed == "reference",
+                    // The parent of a new Object is referenced.
+                    Mode::Reference | Mode::Create => needed == "reference",
                     _ => false,
                 });
                 if !uses_it {
@@ -459,7 +466,6 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 quote!(::aprumo::run::PathStep::Links(&<#link as ::aprumo::decl::Link>::META))
             }
             Step::To => quote!(::aprumo::run::PathStep::To),
-            Step::From => quote!(::aprumo::run::PathStep::From),
         });
         let type_name = match &known_type {
             Some(ty) => {
@@ -509,7 +515,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         });
         let index_lit = index;
         let missing = quote! {
-            cx.recorder.fail(::aprumo::run::ApplyError::MissingTarget { target: #target_text });
+            __aprumo_cx.recorder.fail(::aprumo::run::ApplyError::MissingTarget { target: #target_text });
         };
         if collection {
             let all = format_ident!("{}All", handle);
@@ -538,21 +544,21 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 }
             });
             handle_bindings.push(quote! {
-                let Some(objects) = cx.targets.get(#index_lit) else {
+                let Some(__aprumo_objects) = __aprumo_cx.targets.get(#index_lit) else {
                     #missing
                     return None;
                 };
-                let #target_name = #all { objects, recorder: cx.recorder };
+                let #target_name = #all { objects: __aprumo_objects, recorder: __aprumo_cx.recorder };
             });
             handle_params.push(quote!(&#all<'_>));
             handle_types.push(quote!(#all<'a>));
         } else {
             handle_bindings.push(quote! {
-                let Some(object) = cx.targets.get(#index_lit).and_then(|objects| objects.first()) else {
+                let Some(__aprumo_object) = __aprumo_cx.targets.get(#index_lit).and_then(|objects| objects.first()) else {
                     #missing
                     return None;
                 };
-                let #target_name = #handle { object, recorder: cx.recorder };
+                let #target_name = #handle { object: __aprumo_object, recorder: __aprumo_cx.recorder };
             });
             handle_params.push(quote!(&#handle<'_>));
             handle_types.push(quote!(#handle<'a>));
@@ -665,23 +671,23 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
     // apply and check, wrapped around the typed handles.
     let params = quote!(&#self_handle<'_>, &#input_struct, #(#handle_params),*);
-    let args = quote!(&this, &input, #(#handle_args),*);
+    let args = quote!(&__aprumo_self, &__aprumo_input, #(#handle_args),*);
     let call_apply = match &apply {
         Some(closure) => quote! {
-            fn call<F: FnOnce(#params)>(f: F) -> F { f }
-            (call(#closure))(#args);
+            fn __aprumo_call<F: FnOnce(#params)>(f: F) -> F { f }
+            (__aprumo_call(#closure))(#args);
         },
-        None => quote!(let _ = (&this, &input, #(&#target_idents),*);),
+        None => quote!(let _ = (&__aprumo_self, &__aprumo_input, #(&#target_idents),*);),
     };
     let (check_fn, check_spec) = match &check {
         Some(closure) => (
             quote! {
-                fn __check(cx: &::aprumo::run::ApplyContext<'_>) -> bool {
-                    let Some((this, input, #(#target_idents),*)) = Self::__bind(cx) else {
+                fn __check(__aprumo_cx: &::aprumo::run::ApplyContext<'_>) -> bool {
+                    let Some((__aprumo_self, __aprumo_input, #(#target_idents),*)) = Self::__bind(__aprumo_cx) else {
                         return false;
                     };
-                    fn call<F: FnOnce(#params) -> bool>(f: F) -> F { f }
-                    (call(#closure))(#args)
+                    fn __aprumo_call<F: FnOnce(#params) -> bool>(f: F) -> F { f }
+                    (__aprumo_call(#closure))(#args)
                 }
             },
             quote!(Some(#marker::__check)),
@@ -752,22 +758,22 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             /// Self, input and target handles for `apply` and `check`.
             #[allow(clippy::type_complexity)]
             fn __bind<'a>(
-                cx: &'a ::aprumo::run::ApplyContext<'a>,
+                __aprumo_cx: &'a ::aprumo::run::ApplyContext<'a>,
             ) -> ::core::option::Option<(#self_handle<'a>, #input_struct, #(#handle_types),*)> {
-                let input = match <#input_struct as ::aprumo::run::Input>::from_values(cx.input) {
+                let __aprumo_input = match <#input_struct as ::aprumo::run::Input>::from_values(__aprumo_cx.input) {
                     Ok(input) => input,
                     Err(error) => {
-                        cx.recorder.fail(error.into());
+                        __aprumo_cx.recorder.fail(error.into());
                         return None;
                     }
                 };
-                let this = #self_handle { object: cx.this, recorder: cx.recorder };
+                let __aprumo_self = #self_handle { object: __aprumo_cx.this, recorder: __aprumo_cx.recorder };
                 #(#handle_bindings)*
-                Some((this, input, #(#target_idents),*))
+                Some((__aprumo_self, __aprumo_input, #(#target_idents),*))
             }
 
-            fn __apply(cx: &::aprumo::run::ApplyContext<'_>) {
-                let Some((this, input, #(#target_idents),*)) = Self::__bind(cx) else {
+            fn __apply(__aprumo_cx: &::aprumo::run::ApplyContext<'_>) {
+                let Some((__aprumo_self, __aprumo_input, #(#target_idents),*)) = Self::__bind(__aprumo_cx) else {
                     return;
                 };
                 #call_apply
@@ -829,7 +835,7 @@ fn is_collection(path: &crate::common::UsePath) -> bool {
         || path
             .steps
             .iter()
-            .any(|s| matches!(s, Step::Children(_) | Step::Links(_) | Step::From))
+            .any(|s| matches!(s, Step::Children(_) | Step::Links(_)))
 }
 
 fn origin_spec(origin: &Origin) -> TokenStream {
@@ -1094,6 +1100,12 @@ fn parse_uses(value: &TokenStream) -> syn::Result<Vec<Use>> {
     )?;
     let mut out = Vec::new();
     for (name, spec) in parse_with(inner, entries)? {
+        if name.to_string().starts_with("__aprumo") {
+            return Err(syn::Error::new(
+                name.span(),
+                "names starting with `__aprumo` are reserved",
+            ));
+        }
         let (path, modes) = split_arrow(spec, &name)?;
         let path = parse_path(path)?;
         let modes = split_top(modes, '+')

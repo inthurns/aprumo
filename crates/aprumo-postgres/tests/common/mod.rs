@@ -181,7 +181,7 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
     let mut app = db.connect_as(Role::App).await?;
     let tx = aprumo_postgres::begin_root(&mut app, root).await?;
     tx.execute(
-        "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+        "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, '')",
         &[&seed.root],
     )
     .await?;

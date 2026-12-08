@@ -13,6 +13,7 @@ define_link! { Credit: Transfer -> Account, ref }
 define_type! { Transfer {
     attrs: { amount: Money(BRL) },
     interaction: { src: Debit -> Account, dst: Credit -> Account },
+    permissions: { create: payments },
     ops: [make],
 }}
 define_operation! { make on Transfer, group: payments, creates: true,

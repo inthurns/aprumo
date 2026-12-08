@@ -151,8 +151,6 @@ pub enum Step {
     Links(Ident),
     /// `.to`
     To,
-    /// `.from`
-    From,
 }
 
 /// Where a `uses` path starts.
@@ -210,7 +208,7 @@ impl UsePath {
             match step {
                 Step::Children(ty) => types.push(ty),
                 Step::Links(link) => links.push(link),
-                Step::Parent | Step::To | Step::From => {}
+                Step::Parent | Step::To => {}
             }
         }
         (types, links)
@@ -239,7 +237,12 @@ pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
             let step = match name.to_string().as_str() {
                 "parent" => Step::Parent,
                 "to" => Step::To,
-                "from" => Step::From,
+                "from" => {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        "path step `.from` is not supported yet (it belongs to Operations on a Link)",
+                    ));
+                }
                 "children" | "links" => {
                     let content;
                     syn::parenthesized!(content in input);
@@ -254,7 +257,7 @@ pub fn parse_path(tokens: TokenStream) -> syn::Result<UsePath> {
                     return Err(syn::Error::new(
                         name.span(),
                         format!(
-                            "unknown path step `.{other}`: use .parent, .children(T), .links(L), .to or .from"
+                            "unknown path step `.{other}`: use .parent, .children(T), .links(L) or .to"
                         ),
                     ));
                 }

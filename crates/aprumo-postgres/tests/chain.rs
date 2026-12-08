@@ -65,7 +65,7 @@ fn draft(n: u64) -> Draft {
 async fn create_root(app: &mut Client, root: RootId) -> TestResult {
     let tx = aprumo_postgres::begin_root(app, root).await?;
     tx.execute(
-        "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+        "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, '')",
         &[&uuid(root.raw())],
     )
     .await?;

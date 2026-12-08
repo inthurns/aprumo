@@ -276,8 +276,6 @@ pub enum PathStep {
     Links(&'static LinkMeta),
     /// `.to`: no-op after `.links(L)`.
     To,
-    /// `.from`: the Objects at `from` of the Links that reached here.
-    From,
 }
 
 /// A mode a target is used with.

@@ -122,6 +122,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let message =
             format!("catalog!: type `{ty}` lists in `ops` an Operation missing from `operations`");
         let parent = format!("catalog!: the parent of `{ty}` is missing from `types`");
+        let referable = format!(
+            "catalog!: `{ty}` can be created under its parent, which declares no permission `reference` (or `read`)"
+        );
         let interaction =
             format!("catalog!: an interaction Link of `{ty}` is missing from `links`");
         checks.push(quote! {
@@ -137,6 +140,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 #parent
             );
             assert!(::aprumo::decl::links_listed(<#ty as ::aprumo::decl::Type>::META.links, LINKS), #interaction);
+            assert!(::aprumo::decl::parent_referable(TYPES, &<#ty as ::aprumo::decl::Type>::META), #referable);
         });
     }
 

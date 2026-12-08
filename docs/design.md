@@ -63,18 +63,20 @@ define_link! { Approver: Expense -> Person, ref, cedar_attr: role("approver") }
 
 ## 4. Operations (`define_operation!`)
 ```
-define_type! { Transfer { attrs:{ amount: Money+ }, interaction:{ src: Debit -> Account, dst: Credit -> Account }, ops:[make] } }
-define_operation! { make on Transfer, group: payments,
-  uses: { src: input.src => read + account.debit,
-          dst: root.Account[number == input.dst] => account.credit },
-  apply: |t, src, dst| { src.debit(t.amount); dst.credit(t.amount) },
+define_type! { Transfer { attrs:{ amount: Money(BRL) }, interaction:{ src: Debit -> Account, dst: Credit -> Account },
+  permissions:{ read: payments, reference: payments, create: payments }, ops:[make] } }
+define_operation! { make on Transfer, group: payments, creates: true,
+  input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
+  uses: { src: input.src => read + account.debit + link(Debit),
+          dst: root.Account[number == input.dst] => account.credit + link(Credit) },
+  apply: |_t, input, src, dst| { src.debit(input.amount); src.link_debit(); dst.credit(input.amount); dst.link_credit() },
 }
 ```
 - `group:` obrigatório e único: o grupo de permissões da Operation é a regra dela (§7). `define_role! { nome: [grupos] }` declara os cargos padrão que toda raiz recebe ao nascer; grupo inexistente é erro de compilação. Cargos criados por raiz em runtime também são compostos de grupos.
 - `catalog! { types: [...], links: [...], operations: [...], roles: [...] }`: lista explícita de tudo o que o app declara. Item citado e ausente da lista é erro de compilação; `define_*!` fora da lista é acusado pelo `base check`.
 - **Modelo de ameaça das macros:** as regras de compilação protegem contra **erro** do autor do app, não contra o autor burlando de propósito (ele já controla o código e o banco). Uma declaração "sombra" escrita de propósito num bloco local (mesmo nome, mesmo `module_path!`) pode enganar as conferências de compilação; não engana o que roda: a autorização vem só do catálogo do `catalog!`, e o executor recusa iniciar se alguma Operation resolve um Link diferente do listado (`DECLARATIONS.check_links()`). O `base check` acusa `define_*!` fora do nível de módulo.
 - **`input: { ... }`** explícito e tipado, com todo limite escrito (`Text max N`, `[Id] max N`), opcionais com `?`, e `personal` marcado (o Event da Operation guarda o input); é a fonte do schema da API.
-- **`creates: true`**: `self` é novo, id UUIDv7 gerado pelo servidor; atributos iniciais vêm do input ou do `init` do tipo; invariantes conferidas no Object novo.
+- **`creates: true`**: `self` é novo, id UUIDv7 gerado pelo servidor; atributos iniciais vêm do input ou do `init` do tipo; invariantes conferidas no Object novo. Criar um `T` exige a regra da Operation **e** `T.create`, avaliada sobre o Object novo como será gravado (posicionado sob o pai, com atributos e Links de `cedar_attr` que a Operation cria), para policies da raiz com `access`/`cedar_attr`; `T` sem `create` declarado não compila. O modo `create` no alvo pai exige `reference` (ou `read`) nele.
 - **`apply`** é fn síncrona e pura, `|self, input, alvos na ordem do uses|`; cada alvo chega como handle preso à chamada com só os métodos dos modos declarados (actions e Operations nomeadas, `link_*`/`unlink_*` dos Links declarados, leitura só com `read`, `available(n)` até N com `reveals`). O executor aplica os rascunhos, confere invariantes e grava.
 - `callers` padrão `Person`. Agentes só chamam Operations com `agents: allow` (qualquer transporte). `expose` padrão `http`.
 - **`uses { nome: caminho => modos }`**, modos combináveis com `+`: `read`, `reference`, `<tipo>.<op_ou_action>` (escrita), `create`, `link(L)` e `unlink(L)` (cria ou remove o Link `L` até o alvo; o `apply` só cria e remove Links declarados assim, e a macro usa o kind, os `requires`, o "não escalar" e o `sensitive` de `L`).
@@ -195,7 +197,8 @@ define_link!{ Mention: Comment -> Person, ref }
 define_operation!{ post on Comment, group: commenting, creates: true,
   uses:{ post: input.post => create, who: input.mentions[] in root.Person max 20 => reference + link(Mention) },
   triggers:[notify_mention],
-  apply:|c| c.new(Comment{body}).link_all(Mention, who) }
+  input:{ body: Text max 2000 personal, post: Id, mentions: [Id] max 20 },
+  apply:|_c, _input, _post, who| for person in who.iter() { person.link_mention() } }
 define_handler!{ notify_mention, on: Mention.created, as: causer, do: deliver(to) }
 
 // Pedido com estoque

@@ -9,10 +9,10 @@ define_type! { Product {
     actions: { reserve: stock -= Qty+ reveals availability(max: 20), reservation_ttl: 30m },
     permissions: { reference: sales, reserve: sales },
 }}
-define_type! { Order { attrs: { note: Text }, ops: [place] } }
+define_type! { Order { attrs: { note: Text }, permissions: { reference: commenting }, ops: [place] } }
 define_link! { OrderItem: Order -> Product, ref }
 define_type! {
-    Comment { attrs: { body: Text }, parent: Order, permissions: { read: commenting }, ops: [post] }
+    Comment { attrs: { body: Text }, parent: Order, permissions: { read: commenting, create: commenting }, ops: [post] }
 }
 define_link! { Mention: Comment -> Person, ref }
 define_operation! { place on Order, group: sales,
