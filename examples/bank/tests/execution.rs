@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use aprumo::id::RootId;
 use aprumo::money::{Currency, MoneyDelta};
-use aprumo::principal::{Actor, Principal, PrincipalKind};
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
 use aprumo_postgres::chain;
@@ -545,12 +545,151 @@ fn only_the_role_admin_group_gives_and_takes_roles() -> TestResult {
             .give_role(&mut client, ROOT_A, stepped_up(CASHIER), "cashier", TELLER)
             .await;
         assert!(matches!(gave, Err(ExecError::Denied)), "{gave:?}");
+        // Nor take one from someone else.
         let took = executor
-            .take_role(&mut client, ROOT_A, stepped_up(TELLER), "teller", TELLER)
+            .take_role(&mut client, ROOT_A, stepped_up(CASHIER), "teller", TELLER)
             .await;
         assert!(matches!(took, Err(ExecError::Denied)), "{took:?}");
+        // Renouncing one's own role needs no role_admin (but a step-up).
+        let lazy = executor
+            .take_role(&mut client, ROOT_A, caller(TELLER), "teller", TELLER)
+            .await;
+        assert!(matches!(lazy, Err(ExecError::StepUpRequired)), "{lazy:?}");
+        executor
+            .take_role(&mut client, ROOT_A, stepped_up(TELLER), "teller", TELLER)
+            .await?;
         let events = events(&mut client, ROOT_A).await?;
         assert!(events.iter().any(|(_, kind, _)| kind == "role.give"));
+        assert!(events.iter().any(|(_, kind, _)| kind == "role.take"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn the_last_role_admin_stays() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        // Manager and supervisor both hold `staff`. The supervisor may go...
+        executor
+            .take_role(
+                &mut client,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                "supervisor",
+                SUPERVISOR,
+            )
+            .await?;
+        // ...then the last one with `staff` cannot, by renouncing or by
+        // being removed.
+        let before = events(&mut client, ROOT_A).await?;
+        let renounced = executor
+            .take_role(&mut client, ROOT_A, stepped_up(MANAGER), "manager", MANAGER)
+            .await;
+        assert!(
+            matches!(renounced, Err(ExecError::Conflict)),
+            "{renounced:?}"
+        );
+        assert_eq!(events(&mut client, ROOT_A).await?, before);
+        db.drop().await
+    })
+}
+
+#[test]
+fn crossed_removals_never_leave_the_root_without_a_role_admin() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let mut other = db.connect_as(Role::App).await?;
+        // The two people with `staff` renounce at once: the exclusive
+        // membership lock serializes them, and the second finds itself the
+        // last one.
+        let (manager, supervisor) = tokio::join!(
+            executor.take_role(&mut client, ROOT_A, stepped_up(MANAGER), "manager", MANAGER),
+            executor.take_role(
+                &mut other,
+                ROOT_A,
+                stepped_up(SUPERVISOR),
+                "supervisor",
+                SUPERVISOR
+            ),
+        );
+        let passed = [manager.is_ok(), supervisor.is_ok()];
+        assert_eq!(
+            passed.iter().filter(|p| **p).count(),
+            1,
+            "{manager:?} {supervisor:?}"
+        );
+        assert!(
+            matches!(manager, Err(ExecError::Conflict))
+                || matches!(supervisor, Err(ExecError::Conflict)),
+            "{manager:?} {supervisor:?}"
+        );
+        assert_eq!(roles_with_staff(&mut client).await?, 1);
+        db.drop().await
+    })
+}
+
+/// How many people hold a role with `staff`.
+async fn roles_with_staff(client: &mut Client) -> Result<i64, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let n = aprumo_postgres::roles::holders(&tx, ROOT_A, &["manager", "supervisor"]).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
+#[test]
+fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let transfer = a_transfer(&executor, &mut client).await?;
+        let agent = Principal {
+            kind: PrincipalKind::Agent,
+            id: 0x900,
+        };
+        executor
+            .give_role(&mut client, ROOT_A, stepped_up(MANAGER), "manager", agent)
+            .await?;
+        let input = TransferAppointInput {
+            approver: Id(TELLER.id),
+        };
+        // For a role: no human behind it, so never.
+        let for_role = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("manager"))),
+            },
+            step_up_at: None,
+        };
+        let refused = executor
+            .execute::<TransferAppoint>(&mut client, ROOT_A, for_role, Some(transfer), &input)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        let refused = executor
+            .execute::<TransferDismiss>(
+                &mut client,
+                ROOT_A,
+                for_role,
+                Some(transfer),
+                &TransferDismissInput {
+                    approver: Id(TELLER.id),
+                },
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        // For a person, the same agent may (it holds what `approvers`
+        // unlocks).
+        let for_person = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Person(MANAGER.id)),
+            },
+            step_up_at: None,
+        };
+        executor
+            .execute::<TransferAppoint>(&mut client, ROOT_A, for_person, Some(transfer), &input)
+            .await?;
         db.drop().await
     })
 }

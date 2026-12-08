@@ -3,7 +3,11 @@
 //! ```text
 //! define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }
 //! define_link! { CanManage: Account -> Person, grant(accounts), requires: edit(from) }
+//! define_link! { Viewer: Folder -> Contact, grant(viewing), reshare: false }
 //! ```
+//!
+//! A grant points to a Person or a Contact only. `reshare: false` stops
+//! whoever holds a group through this Link from giving it on.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -61,6 +65,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let mut requirement_checks = Vec::new();
         let mut required = Vec::new();
         let mut cedar_attr = quote!(None);
+        let mut reshare = true;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -134,11 +139,20 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     };
                     cedar_attr = quote!(Some(::aprumo::catalog::CedarAttr::#variant(#attr)));
                 }
+                "reshare" => {
+                    if grants.is_empty() {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "reshare applies to grant Links",
+                        ));
+                    }
+                    reshare = input.parse::<syn::LitBool>()?.value;
+                }
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
-                            "`{other}` is not supported in define_link! (requires, cedar_attr)"
+                            "`{other}` is not supported in define_link! (requires, cedar_attr, reshare)"
                         ),
                     ));
                 }
@@ -146,6 +160,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
 
         let (link_name, from_name, to_name) = (name.to_string(), from.to_string(), to.to_string());
+        if !grants.is_empty() && !matches!(to_name.as_str(), "Person" | "Contact") {
+            return Err(syn::Error::new(
+                to.span(),
+                format!(
+                    "grant Link `{link_name}` points to `{to_name}`: a grant goes to a Person or a Contact"
+                ),
+            ));
+        }
         let to_type = !PRINCIPALS.contains(&to_name.as_str());
         let to_meta = if to_type {
             quote!(<#to as ::aprumo::decl::Type>::PATH)
@@ -182,6 +204,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     to_type: #to_type,
                     kind: ::aprumo::catalog::LinkKind::#kind,
                     grants: &[#(#grant_names),*],
+                    reshare: #reshare,
                     requires: &[#(#required),*],
                 };
                 fn decl() -> ::aprumo::catalog::LinkDecl {

@@ -629,6 +629,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let group_text = group_name.to_string();
     let short_text = short.to_string();
     let caller_kinds = callers.iter().map(|c| principal_kind(&c.to_string()));
+    let contact = callers.iter().any(|c| c == "Contact");
     let context_attrs = context.iter().map(|(name, ty)| {
         let (name, ty) = (name.to_string(), Ident::new(ty, on.span()));
         quote!(::aprumo::catalog::Attr { name: #name, ty: ::aprumo::catalog::AttrType::#ty })
@@ -794,6 +795,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 on: #on_path,
                 group: #group_text,
                 sensitive: #sensitive,
+                contact: #contact,
                 links: &[#(#link_paths),*],
                 cites: &[#(#cite_paths),*],
                 types: &[#(#type_paths),*],

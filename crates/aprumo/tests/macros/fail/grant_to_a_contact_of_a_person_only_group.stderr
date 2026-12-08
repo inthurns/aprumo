@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: Link `Guest` grants a Contact a group with an Operation Contacts cannot call
+  --> tests/macros/fail/grant_to_a_contact_of_a_person_only_group.rs:8:1
+   |
+ 8 | / catalog! {
+ 9 | |     types: [Folder],
+10 | |     links: [Guest],
+11 | |     operations: [folder.write],
+12 | |     roles: [owner],
+13 | |     role_admin: admin,
+14 | | }
+   | |_^ evaluation of `_` failed here

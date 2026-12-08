@@ -49,9 +49,10 @@ Early development (`0.0.x`). This release ships the first building blocks:
   fixed order (authorize, resolve, lock in canonical order, check, apply,
   invariants, write state and Events).
 
-Until grants take effect (next milestone), **permissions apply to the whole
-root**: fine for a team, not for an app where each customer may only touch
-what is theirs.
+Roles give permission groups in the whole root; a `grant(...)` Link gives
+groups only on the subtree of the Object it starts from (by `parent`), to a
+Person or a Contact. An app where each customer only touches what is theirs
+gives customers grants, not roles.
 
 The workspace is split into crates with one role each; `aprumo-axum` and
 `aprumo-cli` are placeholders for now:

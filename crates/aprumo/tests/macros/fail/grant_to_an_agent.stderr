@@ -1,0 +1,5 @@
+error: grant Link `Share` points to `Agent`: a grant goes to a Person or a Contact
+ --> tests/macros/fail/grant_to_an_agent.rs:6:33
+  |
+6 | define_link! { Share: Folder -> Agent, grant(editing) }
+  |                                 ^^^^^

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aprumo::authz::{
-    Authorizer, Caller, Decision, Escalation, Gift, Grounds, PolicyError, Request, Target, Value,
+    Authorizer, Caller, Decision, Escalation, Gift, Grounds, Held, PolicyError, Request, Target,
+    Value, Via,
 };
 use aprumo::catalog::{
     Attr, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, GroupDecl, LinkDecl, LinkEnd,
@@ -152,6 +153,7 @@ fn target(type_name: &str, root: RootId) -> Target {
         root,
         attrs,
         contacts: BTreeSet::new(),
+        grants: Vec::new(),
     }
 }
 
@@ -186,7 +188,10 @@ fn the_role_permit_allows_and_says_so() -> Result<(), Box<dyn std::error::Error>
     );
     assert_eq!(
         decision,
-        Decision::Allow(vec![Grounds::Group("payments".to_string())])
+        Decision::Allow(vec![Grounds::Group {
+            group: "payments".to_string(),
+            via: vec![Via::Role("teller".to_string())],
+        }])
     );
 
     // Without a role that includes the group: default deny, no grounds.
@@ -546,6 +551,10 @@ proptest! {
         operation in prop::sample::select(vec!["account.open", "account.close", "transfer.make", "transfer.view"]),
         linked in any::<bool>(),
         forge_contacts in any::<bool>(),
+        grants in prop::collection::vec(
+            (prop::sample::select(vec!["accounts", "payments", "viewing"]), 0u128..4),
+            0..4,
+        ),
     ) {
         let catalog = catalog();
         let authz = SHARED.as_ref().map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -566,6 +575,11 @@ proptest! {
         if linked {
             resource.contacts.insert(caller.principal.id);
         }
+        // Grants add groups on this target; they never lift a forbid.
+        resource.grants = grants
+            .iter()
+            .map(|(group, at)| Held { group: (*group).to_string(), at: *at })
+            .collect();
         if forge_contacts {
             // A caller-built target claiming the link: must not count.
             resource.attrs.insert(
@@ -585,6 +599,58 @@ proptest! {
             prop_assert!(matches!(decision, Decision::Deny(_)), "allowed: {:?} {} {:?}", kind, operation, policies);
         }
     }
+}
+
+#[test]
+fn a_grant_on_the_target_allows_and_the_explain_names_the_object()
+-> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let none = authz.root_policies(ROOT_A, "")?;
+    let mut granted = target("Transfer", ROOT_A);
+    granted.grants.push(Held {
+        group: "payments".to_string(),
+        at: 7,
+    });
+    let decision = authz.authorize(
+        &request(
+            caller(PrincipalKind::Person, ROOT_A, &[]),
+            "transfer.make",
+            granted,
+        ),
+        &none,
+    );
+    assert_eq!(
+        decision,
+        Decision::Allow(vec![Grounds::Group {
+            group: "payments".to_string(),
+            via: vec![Via::Grant(7)],
+        }])
+    );
+    // Without the grant, nothing permits it.
+    let decision = authz.authorize(
+        &request(
+            caller(PrincipalKind::Person, ROOT_A, &[]),
+            "transfer.make",
+            target("Transfer", ROOT_A),
+        ),
+        &none,
+    );
+    assert_eq!(decision, Decision::Deny(vec![]));
+    Ok(())
+}
+
+#[test]
+fn root_policies_cannot_name_grants() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let refused = authz.root_policies(
+        ROOT_A,
+        r#"permit(principal in Aprumo::Grant::"x", action == Aprumo::Action::"account.open", resource);"#,
+    );
+    assert!(
+        matches!(refused, Err(PolicyError::ForbiddenEntity { .. })),
+        "{refused:?}"
+    );
+    Ok(())
 }
 
 #[test]

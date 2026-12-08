@@ -84,6 +84,33 @@ pub async fn load(
     Ok(roles.into_iter().collect())
 }
 
+/// How many people hold any of `roles` in the root (only people give and
+/// take roles, so only they count).
+pub async fn holders(tx: &Transaction<'_>, root: RootId, roles: &[&str]) -> Result<i64, Error> {
+    let names: Vec<String> = roles.iter().map(|r| (*r).to_owned()).collect();
+    let count: i64 = tx
+        .query_one(
+            "SELECT count(DISTINCT l.to_id)
+             FROM aprumo.links l
+             JOIN aprumo.objects r ON r.root = l.root AND r.id = l.from_id
+             JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
+             WHERE l.root = $1::text::uuid AND l.type = $2 AND r.type = $3
+               AND r.attrs ->> 'name' = ANY($4)
+               AND p.type = $5 AND p.attrs ->> 'kind' = $6",
+            &[
+                &uuid_text(root.raw()),
+                &MEMBER_OF,
+                &ROLE_TYPE,
+                &names,
+                &PRINCIPAL_TYPE,
+                &PrincipalKind::Person.as_str(),
+            ],
+        )
+        .await?
+        .try_get(0)?;
+    Ok(count)
+}
+
 /// Makes sure the principal has its Object in the root. An id already
 /// standing for another kind (or for a non-principal Object) is refused.
 pub async fn ensure_principal(
