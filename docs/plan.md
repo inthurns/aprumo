@@ -291,6 +291,8 @@ Da revisão independente (2026-12-08):
 - A chave de idempotência pertence ao ator **e** a quem ele representa; a linha guarda o `self` da chamada (mesma chave e corpo sobre outro Object = reuso recusado).
 - `identity.add` liga a um principal existente do mesmo tipo (senão `NotFound`, igual para qualquer outro id) ou a um novo, com id gerado pelo servidor; tipos que entram: Person, Contact, Agent, Integration (nunca System). Delegar exige o agente já existente (senão `NotFound`): nenhum dos dois cria principal a partir de um id dado.
 
+Respostas do dono depois da revisão (2026-12-08): recusa antes do Cedar só se nem cargo, nem grant, nem policy da raiz que nomeie a Operation pode liberá-la; agente por pessoa = duas avaliações (pessoa como principal; agente só para os `forbid` da base), decisão = interseção; agente só autentica com a pessoa tendo identidade ligada; tipo da pessoa em `callers` e `agents: allow`; delegação de no máximo 90 dias (`MAX_DELEGATION`); repetir a chave depois de perder o acesso devolve só status e ids (aceitável; documentado no desenho §11).
+
 **Testes**
 - No executor, as variantes que o HTTP vai igualar já são indistinguíveis: `self` negado vs inexistente; alvo sem `read` vs inexistente; criação sob pai inacessível vs inexistente.
 - Identidade: ligar a de outro = conflito; remover revoga; não remove a única do último admin.

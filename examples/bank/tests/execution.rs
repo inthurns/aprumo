@@ -732,6 +732,53 @@ fn an_agent_acting_for_a_role_never_names_an_approver() -> TestResult {
 }
 
 #[test]
+fn an_agent_is_its_person_for_the_root_policies() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                Identity {
+                    iss: ISSUER,
+                    sub: "agent-new",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                agent,
+                &["accounts"],
+                SystemTime::now() + Duration::from_secs(3600),
+            )
+            .await?;
+        // The root policy lets only the holder open an account: the agent
+        // acting for the manager opens one held by the manager.
+        let for_manager = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Person(MANAGER.id)),
+            },
+            step_up_at: None,
+        };
+        let input = AccountOpenInput {
+            number: "777".into(),
+            holder: Id(MANAGER.id),
+        };
+        executor
+            .execute::<AccountOpen>(&mut client, ROOT_A, for_manager, None, &input)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
 fn a_link_reaches_only_the_kind_it_declares() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;

@@ -245,6 +245,17 @@ pub struct RootPolicies {
     /// unlock those Operations (a permit that starts to hold, or a forbid
     /// that stops holding).
     unlocks: Vec<(BTreeSet<String>, BTreeSet<String>)>,
+    /// The Operations some root `permit` names: they may be allowed without
+    /// a role or a grant.
+    permits: BTreeSet<String>,
+}
+
+impl RootPolicies {
+    /// Whether some root `permit` names `operation` (it may allow it with
+    /// no role nor grant).
+    pub fn may_permit(&self, operation: &str) -> bool {
+        self.permits.contains(operation)
+    }
 }
 
 /// The authorizer of an app: schema and base policies built from its catalog.
@@ -328,6 +339,7 @@ impl Authorizer {
         let allowed = self.root_readable_attrs();
         let mut set = self.base.clone();
         let mut unlocks = Vec::new();
+        let mut permits = BTreeSet::new();
         for (index, policy) in ordered.into_iter().enumerate() {
             // 1. Every policy names its actions.
             let actions: BTreeSet<String> = match policy.action_constraint() {
@@ -358,6 +370,9 @@ impl Authorizer {
                     entity_type,
                 });
             }
+            if policy.effect() == cedar_policy::Effect::Permit {
+                permits.extend(actions.iter().cloned());
+            }
             unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
@@ -376,7 +391,12 @@ impl Authorizer {
                     .collect(),
             });
         }
-        Ok(RootPolicies { root, set, unlocks })
+        Ok(RootPolicies {
+            root,
+            set,
+            unlocks,
+            permits,
+        })
     }
 
     /// Decides a request against the base and the target root's policies.

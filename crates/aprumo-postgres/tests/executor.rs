@@ -56,7 +56,7 @@ mod app {
             }
         },
     }
-    define_operation! { seal on Batch, group: stock,
+    define_operation! { seal on Batch, group: stock, agents: allow,
         uses: { items: self.links(Contains).to => read + item.close },
         apply: |_batch, _input, items| {
             for item in items.iter() {
@@ -848,6 +848,86 @@ fn the_same_key_on_another_self_is_refused() -> TestResult {
             matches!(other, Err(ExecError::IdempotencyMismatch)),
             "{other:?}"
         );
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_cannot_reach_through_an_operation_closed_to_agents() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let item = Id(add(&executor, &mut client, "A", 0).await?);
+        let batch = executor
+            .execute::<app::BatchFill>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &app::BatchFillInput {
+                    note: "one".into(),
+                    items: vec![item],
+                    qty: QtyDelta::new(1)?,
+                },
+            )
+            .await?
+            .created
+            .ok_or("no batch")?;
+        let stepped = Caller {
+            step_up_at: Some(std::time::SystemTime::now()),
+            ..keeper()
+        };
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped,
+                Identity {
+                    iss: ISSUER,
+                    sub: "agent",
+                },
+                aprumo_postgres::executor::IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped,
+                agent,
+                &["stock"],
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            )
+            .await?;
+        // `seal` allows agents; the `item.close` it writes through does not:
+        // checked as the agent, the nested Operation hits the base forbid.
+        let for_keeper = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(aprumo::principal::Delegator::Person(KEEPER.id)),
+            },
+            step_up_at: None,
+        };
+        let refused = executor
+            .execute::<app::BatchSeal>(
+                &mut client,
+                ROOT_A,
+                for_keeper,
+                Some(batch),
+                &app::BatchSealInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        // The keeper, in person, may.
+        executor
+            .execute::<app::BatchSeal>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(batch),
+                &app::BatchSealInput {},
+            )
+            .await?;
         db.drop().await
     })
 }

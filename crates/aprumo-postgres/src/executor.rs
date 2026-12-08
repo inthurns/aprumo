@@ -65,6 +65,10 @@ pub const IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest `Idempotency-Key`, in characters (printable ASCII).
 pub const IDEMPOTENCY_KEY_MAX: usize = 255;
 
+/// Longest validity of a delegation to an agent. Renewing is delegating
+/// again (with step-up); an app may ask for less.
+pub const MAX_DELEGATION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
@@ -259,6 +263,9 @@ struct Authority {
     roles: Vec<String>,
     /// For an agent acting for a person: its delegation's groups.
     delegated: Option<BTreeSet<String>>,
+    /// For an agent acting for a person: the agent, checked against the
+    /// base forbids (the person is the principal of the policies).
+    agent: Option<Principal>,
 }
 
 /// What authorization needs inside one execution.
@@ -266,6 +273,8 @@ struct Scope<'a, 't> {
     tx: &'a Transaction<'t>,
     root: RootId,
     caller: authz::Caller,
+    /// An agent acting for the caller's person (see [`Authority`]).
+    agent: Option<Principal>,
     policies: RootPolicies,
     /// Grants the caller holds on each Object (from it or its ancestors).
     held: BTreeMap<u128, Vec<GrantHeld>>,
@@ -451,6 +460,7 @@ impl Executor {
             || agent.kind != PrincipalKind::Agent
             || groups.is_empty()
             || until <= SystemTime::now()
+            || until > SystemTime::now() + MAX_DELEGATION
         {
             return Err(ExecError::Denied);
         }
@@ -763,7 +773,7 @@ impl Executor {
         //    (grants come from there).
         let holder = authority.holder;
         if !self
-            .callable(&tx, root, &authority, caller, run.meta.name)
+            .callable(&tx, root, &authority, &policies, caller, run.meta.name)
             .await?
         {
             return Err(ExecError::Denied);
@@ -771,12 +781,20 @@ impl Executor {
         let mut scope = Scope {
             tx: &tx,
             root,
+            // The principal of the policies is whom the caller acts for: an
+            // agent acting for a person is checked as the person, and again,
+            // as itself, against the base forbids.
             caller: authz::Caller {
-                principal,
+                principal: if authority.agent.is_some() {
+                    holder
+                } else {
+                    principal
+                },
                 root,
                 roles: authority.roles,
                 delegated: authority.delegated,
             },
+            agent: authority.agent,
             policies,
             held: BTreeMap::new(),
         };
@@ -1614,6 +1632,7 @@ impl Executor {
                 holder: actor.principal,
                 roles: roles::load(tx, root, actor.principal).await?,
                 delegated: None,
+                agent: None,
             }),
             (true, Some(Delegator::Person(id))) => {
                 let person = Principal {
@@ -1624,10 +1643,16 @@ impl Executor {
                     .await?
                     .filter(|d| SystemTime::now() < d.until)
                     .ok_or(ExecError::Unauthenticated)?;
+                // A person who cannot sign in has no agents: the delegation
+                // stays, but counts again only once an identity is linked.
+                if !roles::has_identity(tx, root, person).await? {
+                    return Err(ExecError::Unauthenticated);
+                }
                 Ok(Authority {
                     holder: person,
                     roles: roles::load(tx, root, person).await?,
                     delegated: Some(delegation.groups),
+                    agent: Some(actor.principal),
                 })
             }
             (true, Some(Delegator::Role(id))) => {
@@ -1648,6 +1673,7 @@ impl Executor {
                     holder: actor.principal,
                     roles: vec![role.name.to_owned()],
                     delegated: None,
+                    agent: None,
                 })
             }
             _ => Err(ExecError::Unauthenticated),
@@ -1655,14 +1681,17 @@ impl Executor {
     }
 
     /// Whether the caller could run `operation` anywhere: its kind is among
-    /// the callers (or `agents: allow`), and it holds the Operation's group
-    /// by a role or by some grant in the root (within its delegation). A
-    /// refusal here tells nothing about any Object.
+    /// the callers (an agent: `agents: allow`, and the kind of whom it acts
+    /// for among the callers), and it holds the Operation's group by a role
+    /// or by some grant in the root (within its delegation), or a root
+    /// `permit` names the Operation. A refusal here tells nothing about any
+    /// Object.
     async fn callable(
         &self,
         tx: &Transaction<'_>,
         root: RootId,
         authority: &Authority,
+        policies: &RootPolicies,
         caller: Caller,
         operation: &str,
     ) -> Result<bool, ExecError> {
@@ -1670,10 +1699,12 @@ impl Executor {
             return Ok(false);
         };
         let kind = caller.actor.principal.kind;
-        let admitted = if kind == PrincipalKind::Agent {
-            decl.agents
-        } else {
-            decl.callers.contains(&kind)
+        let admitted = match (kind, authority.agent) {
+            (PrincipalKind::Agent, Some(_)) => {
+                decl.agents && decl.callers.contains(&authority.holder.kind)
+            }
+            (PrincipalKind::Agent, None) => decl.agents,
+            _ => decl.callers.contains(&kind),
         };
         let Some(group) = self.catalog.group_of(operation) else {
             return Ok(false);
@@ -1684,6 +1715,9 @@ impl Executor {
             .is_none_or(|groups| groups.contains(group));
         if !admitted || !delegated {
             return Ok(false);
+        }
+        if policies.may_permit(operation) {
+            return Ok(true);
         }
         let by_role = authority
             .roles
@@ -1974,10 +2008,32 @@ impl Executor {
             },
             context,
         };
-        Ok(matches!(
+        if !matches!(
             self.authorizer.authorize(&request, &scope.policies),
             Decision::Allow(_)
-        ))
+        ) {
+            return Ok(false);
+        }
+        // An agent acting for a person: the same request as the agent, only
+        // for the base forbids (agents outside `agents: allow`, sensitive
+        // Operations, across roots). The decision is the intersection.
+        let Some(agent) = scope.agent else {
+            return Ok(true);
+        };
+        let as_agent = Request {
+            caller: authz::Caller {
+                principal: agent,
+                root: scope.root,
+                roles: Vec::new(),
+                delegated: None,
+            },
+            ..request
+        };
+        let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
+            Decision::Deny(grounds) => grounds.iter().any(|g| matches!(g, authz::Grounds::Base(_))),
+            Decision::Allow(_) => false,
+        };
+        Ok(!forbidden)
     }
 
     /// A Link's `requires`: the actor holds each required Operation on the

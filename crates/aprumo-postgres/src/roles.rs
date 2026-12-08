@@ -348,6 +348,30 @@ fn membership_fields(role: &str, principal: Principal) -> BTreeMap<String, Vec<u
     ])
 }
 
+/// Whether some identity signs in as `principal`.
+pub async fn has_identity(
+    tx: &Transaction<'_>,
+    root: RootId,
+    principal: Principal,
+) -> Result<bool, Error> {
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM aprumo.identities i
+             JOIN aprumo.objects p ON p.root = i.root AND p.id = i.principal
+             WHERE i.root = $1::text::uuid AND i.principal = $2::text::uuid
+               AND p.type = $3 AND p.attrs ->> 'kind' = $4
+             LIMIT 1",
+            &[
+                &uuid_text(root.raw()),
+                &uuid_text(principal.id),
+                &PRINCIPAL_TYPE,
+                &principal.kind.as_str(),
+            ],
+        )
+        .await?;
+    Ok(row.is_some())
+}
+
 /// Whether `principal` has its Object in the root (of its kind).
 pub async fn principal_exists(
     tx: &Transaction<'_>,
