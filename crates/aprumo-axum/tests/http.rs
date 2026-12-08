@@ -1,0 +1,551 @@
+//! The HTTP layer on Postgres 17: answers that must be equal byte for byte,
+//! and the attacks of the plan (M5b).
+
+#[path = "../../aprumo-postgres/tests/common/mod.rs"]
+mod common;
+
+use std::error::Error;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aprumo::principal::{Actor, Principal, PrincipalKind};
+use aprumo::wire::uuid_text;
+use aprumo_axum::config::{HttpConfig, HttpSettings, Issuer, RootSource};
+use aprumo_axum::keys::{FetchFuture, KeySource};
+use aprumo_axum::pool::Pool;
+use aprumo_axum::routes::{Api, router};
+use aprumo_postgres::begin_root;
+use aprumo_postgres::executor::{Caller, Executor, IdentityOf};
+use aprumo_postgres::roles::Identity;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+mod app {
+    use aprumo::{catalog, define_link, define_operation, define_role, define_type};
+
+    define_type! { Folder {
+        attrs: { name: Text, body: Text init "" },
+        parent: Folder,
+        permissions: { read: editing, reference: editing, create: editing },
+        ops: [nest, write, share, copy, purge],
+    }}
+    define_link! { Share: Folder -> Person, grant(editing) }
+
+    define_operation! { nest on Folder, group: editing, creates: true,
+        input: { name: Text max 50, parent: Id },
+        uses: { parent: input.parent => create },
+    }
+    define_operation! { write on Folder, group: editing,
+        input: { body: Text max 200 },
+        apply: |folder, input| folder.set_body(input.body.clone()),
+    }
+    define_operation! { share on Folder, group: editing,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Share) },
+        apply: |_folder, _input, who| who.link_share(),
+    }
+    // Reads another folder (a target with `read`).
+    define_operation! { copy on Folder, group: editing,
+        input: { from: Id },
+        uses: { from: input.from => read },
+    }
+    define_operation! { purge on Folder, group: admin, sensitive: true }
+    define_role! { owner: [editing, admin] }
+
+    catalog! {
+        types: [Folder],
+        links: [Share],
+        operations: [folder.nest, folder.write, folder.share, folder.copy, folder.purge],
+        roles: [owner],
+        role_admin: admin,
+    }
+}
+
+const ISS: &str = "https://idp.example";
+const AUD: &str = "https://api.example";
+const ANA: Principal = Principal {
+    kind: PrincipalKind::Person,
+    id: 0x300,
+};
+
+fn key() -> SigningKey {
+    SigningKey::from_bytes(&[7; 32])
+}
+
+struct Fixed(Vec<u8>);
+
+impl KeySource for Fixed {
+    fn fetch(&self) -> FetchFuture<'_> {
+        let body = self.0.clone();
+        Box::pin(async move { Ok(body) })
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A token for `sub` in `root`, with `extra` claims.
+fn token(sub: &str, root: u128, extra: Value) -> String {
+    let mut claims = json!({
+        "iss": ISS, "sub": sub, "aud": [AUD], "exp": now() + 300, "root": uuid_text(root),
+    });
+    if let (Some(claims), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+        claims.extend(extra.clone());
+    }
+    let head =
+        URL_SAFE_NO_PAD.encode(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "k1" }).to_string());
+    let body = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let signed = format!("{head}.{body}");
+    let signature = key().sign(signed.as_bytes());
+    format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+}
+
+struct Server {
+    router: Router,
+    db: TestDb,
+    top: u128,
+    bruno: Principal,
+}
+
+/// Ana owns the root; Bruno can sign in with no role; a top folder.
+async fn server() -> Result<Server, Box<dyn Error>> {
+    let db = TestDb::fresh().await?;
+    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    let mut client = db.connect_as(Role::App).await?;
+    executor
+        .create_root(
+            &mut client,
+            ROOT_A,
+            "",
+            ANA,
+            "owner",
+            Identity {
+                iss: ISS,
+                sub: "ana",
+            },
+        )
+        .await?;
+    let ana = Caller {
+        actor: Actor {
+            principal: ANA,
+            on_behalf_of: None,
+        },
+        step_up_at: Some(SystemTime::now()),
+    };
+    let (_, bruno) = executor
+        .add_identity(
+            &mut client,
+            ROOT_A,
+            ana,
+            Identity {
+                iss: ISS,
+                sub: "bruno",
+            },
+            IdentityOf::New(PrincipalKind::Person),
+        )
+        .await?;
+    executor
+        .add_identity(
+            &mut client,
+            ROOT_A,
+            ana,
+            Identity {
+                iss: ISS,
+                sub: "agent",
+            },
+            IdentityOf::New(PrincipalKind::Agent),
+        )
+        .await?;
+    let top = aprumo_postgres::new_id()?;
+    let tx = begin_root(&mut client, ROOT_A).await?;
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type, attrs)
+         VALUES ($1::text::uuid, $2::text::uuid, 'Folder', '{\"name\": \"top\", \"body\": \"\"}')",
+        &[&uuid_text(ROOT_A.raw()), &uuid_text(top)],
+    )
+    .await?;
+    tx.commit().await?;
+
+    let jwks = json!({ "keys": [{
+        "kty": "OKP", "crv": "Ed25519", "kid": "k1", "use": "sig", "alg": "EdDSA",
+        "x": URL_SAFE_NO_PAD.encode(key().verifying_key().as_bytes()),
+    }]});
+    let config = HttpConfig::new(HttpSettings {
+        api_audience: AUD.into(),
+        issuers: vec![Issuer {
+            iss: ISS.into(),
+            keys: Box::new(Fixed(jwks.to_string().into_bytes())),
+        }],
+        root: RootSource::Claim("root".into()),
+        step_up_acr: "urn:step-up".into(),
+        step_up_window: Duration::from_secs(60),
+        clock_skew: Duration::from_secs(30),
+    })?;
+    let api = Arc::new(Api::new(executor, config, Pool::new(db.app_config())));
+    Ok(Server {
+        router: router(api, &app::DECLARATIONS),
+        db,
+        top,
+        bruno,
+    })
+}
+
+/// An HTTP answer, whole.
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fresh_key() -> String {
+    format!(
+        "key-{}",
+        NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+async fn post(
+    router: &Router,
+    path: &str,
+    token: Option<&str>,
+    key: Option<&str>,
+    body: &str,
+) -> Result<Answer, Box<dyn Error>> {
+    let mut request = Request::post(path).header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(key) = key {
+        request = request.header("idempotency-key", key);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_owned()))?)
+        .await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 1 << 20).await?.to_vec();
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// Ana creates a folder under `parent`.
+async fn nest(s: &Server, who: &str, parent: u128) -> Result<Answer, Box<dyn Error>> {
+    post(
+        &s.router,
+        &format!("/r/{}/folder/nest", uuid_text(ROOT_A.raw())),
+        Some(&token(who, ROOT_A.raw(), json!({}))),
+        Some(&fresh_key()),
+        &json!({ "name": "f", "parent": uuid_text(parent) }).to_string(),
+    )
+    .await
+}
+
+fn created(answer: &Answer) -> Result<u128, Box<dyn Error>> {
+    let id = answer.json()["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or("no id")?;
+    Ok(aprumo::wire::parse_uuid(&id).ok_or("bad id")?)
+}
+
+fn root_path(rest: &str) -> String {
+    format!("/r/{}{rest}", uuid_text(ROOT_A.raw()))
+}
+
+#[test]
+fn what_the_caller_cannot_know_is_answered_the_same_byte_for_byte() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let a = created(&nest(&s, "ana", s.top).await?)?;
+        let b = created(&nest(&s, "ana", s.top).await?)?;
+        // Bruno may edit A (a grant), nothing else.
+        let share = post(
+            &s.router,
+            &root_path(&format!("/folder/{}/share", uuid_text(a))),
+            Some(&token("ana", ROOT_A.raw(), json!({}))),
+            Some(&fresh_key()),
+            &json!({ "who": uuid_text(s.bruno.id) }).to_string(),
+        )
+        .await?;
+        assert_eq!(share.status, StatusCode::OK, "{:?}", share.json());
+        let bruno = token("bruno", ROOT_A.raw(), json!({}));
+        let missing = a ^ 0xffff;
+
+        // `self` refused vs missing: 404, the same bytes.
+        let write = |id: u128| {
+            let router = s.router.clone();
+            let bruno = bruno.clone();
+            async move {
+                post(
+                    &router,
+                    &root_path(&format!("/folder/{}/write", uuid_text(id))),
+                    Some(&bruno),
+                    Some("same-key"),
+                    r#"{"body": "x"}"#,
+                )
+                .await
+            }
+        };
+        let refused = write(b).await?;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND);
+        assert_eq!(refused, write(missing).await?);
+
+        // A target without read vs missing: 409, the same bytes.
+        let copy = |from: u128| {
+            let router = s.router.clone();
+            let bruno = bruno.clone();
+            async move {
+                post(
+                    &router,
+                    &root_path(&format!("/folder/{}/copy", uuid_text(a))),
+                    Some(&bruno),
+                    Some(&fresh_key()),
+                    &json!({ "from": uuid_text(from) }).to_string(),
+                )
+                .await
+            }
+        };
+        let unreadable = copy(b).await?;
+        assert_eq!(unreadable.status, StatusCode::CONFLICT);
+        assert_eq!(unreadable, copy(missing).await?);
+
+        // Creating under an inaccessible parent vs a missing one: the same.
+        let under_b = nest(&s, "bruno", b).await?;
+        assert_eq!(under_b.status, StatusCode::CONFLICT);
+        assert_eq!(under_b, nest(&s, "bruno", missing).await?);
+        // And where he may, it works.
+        assert_eq!(nest(&s, "bruno", a).await?.status, StatusCode::OK);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn tokens_and_identities_are_checked_before_anything() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let path = root_path(&format!("/folder/{}/write", uuid_text(s.top)));
+        let body = r#"{"body": "x"}"#;
+        let unauthenticated = |a: &Answer| {
+            a.status == StatusCode::UNAUTHORIZED
+                && a.headers
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(r#"Bearer error="invalid_token""#)
+        };
+        // No token; an identity not linked; alg none.
+        let none = post(&s.router, &path, None, Some("k"), body).await?;
+        assert!(unauthenticated(&none), "{none:?}");
+        let stranger = post(
+            &s.router,
+            &path,
+            Some(&token("carla", ROOT_A.raw(), json!({}))),
+            Some("k"),
+            body,
+        )
+        .await?;
+        assert!(unauthenticated(&stranger), "{stranger:?}");
+        let unsigned = {
+            let head = URL_SAFE_NO_PAD
+                .encode(json!({ "alg": "none", "typ": "at+jwt", "kid": "k1" }).to_string());
+            let claims = json!({ "iss": ISS, "sub": "ana", "aud": [AUD], "exp": now() + 300, "root": uuid_text(ROOT_A.raw()) });
+            format!("{head}.{}.", URL_SAFE_NO_PAD.encode(claims.to_string()))
+        };
+        assert!(unauthenticated(
+            &post(&s.router, &path, Some(&unsigned), Some("k"), body).await?
+        ));
+        // An agent claiming to act for Ana with no delegation.
+        let forged = token("ana", ROOT_A.raw(), json!({ "act": { "sub": "agent" } }));
+        assert!(unauthenticated(
+            &post(&s.router, &path, Some(&forged), Some("k"), body).await?
+        ));
+        // A token for another root: not found.
+        let elsewhere = token("ana", ROOT_B.raw(), json!({}));
+        let other_root = post(&s.router, &path, Some(&elsewhere), Some("k"), body).await?;
+        assert_eq!(other_root.status, StatusCode::NOT_FOUND);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn bodies_and_keys_are_read_strictly() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let ana = token("ana", ROOT_A.raw(), json!({}));
+        let path = root_path(&format!("/folder/{}/write", uuid_text(s.top)));
+        let status = |a: Answer| a.status;
+        assert_eq!(
+            status(post(&s.router, &path, Some(&ana), None, r#"{"body": "x"}"#).await?),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(
+                post(
+                    &s.router,
+                    &path,
+                    Some(&ana),
+                    Some("tab\tkey"),
+                    r#"{"body": "x"}"#
+                )
+                .await?
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        for body in [
+            r#"{"body": "x", "body": "y"}"#,
+            r#"{"body": "x", "other": 1}"#,
+            r#"{"body": null}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                status(post(&s.router, &path, Some(&ana), Some(&fresh_key()), body).await?),
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+        // The same key: the same answer; with another body: refused.
+        let first = post(
+            &s.router,
+            &path,
+            Some(&ana),
+            Some("k-1"),
+            r#"{"body": "x"}"#,
+        )
+        .await?;
+        assert_eq!(first.status, StatusCode::OK);
+        assert_eq!(
+            post(
+                &s.router,
+                &path,
+                Some(&ana),
+                Some("k-1"),
+                r#"{"body": "x"}"#
+            )
+            .await?,
+            first
+        );
+        let reused = post(
+            &s.router,
+            &path,
+            Some(&ana),
+            Some("k-1"),
+            r#"{"body": "y"}"#,
+        )
+        .await?;
+        assert_eq!(reused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Only status and ids come back.
+        let keys: Vec<String> = first
+            .json()
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        assert_eq!(keys, ["event"]);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_sensitive_operation_asks_for_a_step_up() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let path = root_path(&format!("/folder/{}/purge", uuid_text(s.top)));
+        let plain = token("ana", ROOT_A.raw(), json!({}));
+        let asked = post(&s.router, &path, Some(&plain), Some(&fresh_key()), "{}").await?;
+        assert_eq!(asked.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            asked
+                .headers
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"Bearer error="insufficient_user_authentication""#)
+        );
+        let stepped = token(
+            "ana",
+            ROOT_A.raw(),
+            json!({ "acr": "urn:step-up", "auth_time": now() - 5 }),
+        );
+        assert_eq!(
+            post(&s.router, &path, Some(&stepped), Some(&fresh_key()), "{}")
+                .await?
+                .status,
+            StatusCode::OK
+        );
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_grant_is_renounced_over_http() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let a = created(&nest(&s, "ana", s.top).await?)?;
+        post(
+            &s.router,
+            &root_path(&format!("/folder/{}/share", uuid_text(a))),
+            Some(&token("ana", ROOT_A.raw(), json!({}))),
+            Some(&fresh_key()),
+            &json!({ "who": uuid_text(s.bruno.id) }).to_string(),
+        )
+        .await?;
+        let mut client = s.db.connect_as(Role::App).await?;
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let link: String = tx
+            .query_one(
+                "SELECT id::text FROM aprumo.links WHERE type = 'Share'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        let bruno = token("bruno", ROOT_A.raw(), json!({}));
+        let renounce = |link: String| {
+            let router = s.router.clone();
+            let bruno = bruno.clone();
+            async move {
+                post(
+                    &router,
+                    &root_path(&format!("/grants/{link}/renounce")),
+                    Some(&bruno),
+                    None,
+                    "",
+                )
+                .await
+            }
+        };
+        let missing = renounce(uuid_text(ROOT_A.raw())).await?;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(renounce(link.clone()).await?.status, StatusCode::OK);
+        assert_eq!(renounce(link).await?, missing);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn the_openapi_document_describes_the_routes() -> Result<(), Box<dyn Error>> {
+    let document = aprumo_axum::openapi::document("folders", &app::DECLARATIONS);
+    insta::assert_json_snapshot!(document);
+    Ok(())
+}

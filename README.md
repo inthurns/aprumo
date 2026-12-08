@@ -49,20 +49,26 @@ Early development (`0.0.x`). This release ships the first building blocks:
   fixed order (authorize, resolve, lock in canonical order, check, apply,
   invariants, write state and Events).
 
+- `aprumo-axum`: one `POST /r/{root}/...` per Operation exposed over HTTP,
+  with strict EdDSA access tokens (`at+jwt`) mapped to principals by an
+  identity table, a required `Idempotency-Key`, strict JSON bodies, fixed
+  answers that never tell what the caller may not know, and an OpenAPI
+  document.
+
 Roles give permission groups in the whole root; a `grant(...)` Link gives
 groups only on the subtree of the Object it starts from (by `parent`), to a
 Person or a Contact. An app where each customer only touches what is theirs
 gives customers grants, not roles.
 
-The workspace is split into crates with one role each; `aprumo-axum` and
-`aprumo-cli` are placeholders for now:
+The workspace is split into crates with one role each; `aprumo-cli` is a
+placeholder for now:
 
 | Crate | Role |
 |---|---|
 | `aprumo` | Core types, declarations and errors. No I/O. |
 | `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`, `define_role!`, `catalog!`. |
 | `aprumo-postgres` | Schema, base migrations, per-root transactions with row-level security, the executor. |
-| `aprumo-axum` | HTTP API generated from Operations. |
+| `aprumo-axum` | HTTP API generated from Operations: tokens, routes, OpenAPI. |
 | `aprumo-cli` | The `base` command. |
 
 `examples/bank` is an example app that grows with the framework.
