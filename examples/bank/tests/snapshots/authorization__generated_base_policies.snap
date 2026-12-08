@@ -2,6 +2,27 @@
 source: examples/bank/tests/authorization.rs
 expression: authz.base_text()
 ---
+@id("rule:account.read")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.read", resource);
+
+@id("rule:account.reference")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"account.reference", resource);
+
+@id("rule:account.create")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.create", resource);
+
+@id("rule:account.credit")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"account.credit", resource);
+
+@id("rule:account.debit")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"account.debit", resource);
+
+@id("rule:transfer.read")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.read", resource);
+
+@id("rule:transfer.reference")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.reference", resource);
+
 @id("rule:account.open")
 permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.open", resource);
 

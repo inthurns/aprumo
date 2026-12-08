@@ -101,20 +101,21 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let from_missing =
             format!("catalog!: Link `{link}` starts from a type missing from `types`");
         let to_missing = format!("catalog!: Link `{link}` points to a type missing from `types`");
-        let no_group = format!("catalog!: Link `{link}` grants a group no Operation is in");
+        let no_group =
+            format!("catalog!: Link `{link}` grants a group no Operation or permission is in");
         let requires =
             format!("catalog!: Link `{link}` requires an Operation missing from `operations`");
         checks.push(quote! {
             assert!(::aprumo::decl::type_listed(TYPES, LINKS[#i].from), #from_missing);
             assert!(!LINKS[#i].to_type || ::aprumo::decl::type_listed(TYPES, LINKS[#i].to), #to_missing);
-            assert!(::aprumo::decl::groups_exist(OPERATIONS, LINKS[#i].grants), #no_group);
+            assert!(::aprumo::decl::groups_exist(TYPES, OPERATIONS, LINKS[#i].grants), #no_group);
             assert!(::aprumo::decl::operations_listed(LINKS[#i].requires, OPERATIONS), #requires);
         });
     }
     for role in &roles {
-        let message = format!("role `{role}` names a group no Operation is in");
+        let message = format!("role `{role}` names a group no Operation or permission is in");
         checks.push(quote! {
-            assert!(::aprumo::decl::groups_exist(OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups), #message);
+            assert!(::aprumo::decl::groups_exist(TYPES, OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups), #message);
         });
     }
     for ty in &types {
@@ -145,20 +146,43 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
                 #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
             ];
+            const TYPES: &[::aprumo::decl::TypeMeta] = &[#(<#types as ::aprumo::decl::Type>::META),*];
+            // Permissions of the types first (read, reference, create,
+            // actions), then Operations: each is a Cedar action with one
+            // rule, its group, in the order they first name it.
+            let mut operations = Vec::new();
+            let mut rules: Vec<(&'static str, &'static str)> = Vec::new();
+            for ty in TYPES {
+                for permission in ty.permissions {
+                    operations.push(::aprumo::catalog::OperationDecl {
+                        name: permission.full,
+                        on: ty.name,
+                        callers: vec![
+                            ::aprumo::principal::PrincipalKind::Person,
+                            ::aprumo::principal::PrincipalKind::Integration,
+                            ::aprumo::principal::PrincipalKind::Contact,
+                            ::aprumo::principal::PrincipalKind::System,
+                        ],
+                        agents: true,
+                        sensitive: false,
+                        context: vec![],
+                    });
+                    rules.push((permission.full, permission.group));
+                }
+            }
+            operations.extend([#(#op_paths::operation_decl()),*].into_iter().flatten());
+            rules.extend(OPERATIONS.iter().map(|o| (o.name, o.group)));
             let mut groups: Vec<::aprumo::catalog::GroupDecl> = Vec::new();
-            for operation in OPERATIONS {
-                match groups.iter_mut().find(|g| g.name == operation.group) {
-                    Some(group) => group.operations.push(operation.name),
-                    None => groups.push(::aprumo::catalog::GroupDecl {
-                        name: operation.group,
-                        operations: vec![operation.name],
-                    }),
+            for (name, group) in rules {
+                match groups.iter_mut().find(|g| g.name == group) {
+                    Some(found) => found.operations.push(name),
+                    None => groups.push(::aprumo::catalog::GroupDecl { name: group, operations: vec![name] }),
                 }
             }
             ::aprumo::catalog::Catalog {
                 types: vec![#(<#types as ::aprumo::decl::Type>::decl()),*],
                 links: vec![#(<#links as ::aprumo::decl::Link>::decl()),*],
-                operations: [#(#op_paths::operation_decl()),*].into_iter().flatten().collect(),
+                operations,
                 groups,
                 roles: vec![#(<#roles as ::aprumo::decl::Role>::decl()),*],
             }

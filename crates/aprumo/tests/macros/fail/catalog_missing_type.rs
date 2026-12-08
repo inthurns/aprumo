@@ -1,7 +1,7 @@
 use aprumo::{catalog, define_operation, define_type};
 
-define_type! { Account { attrs: { frozen: Bool }, ops: [open] } }
-define_type! { Ledger { attrs: { note: Text } } }
+define_type! { Account { permissions: { read: g, reference: g },  attrs: { frozen: Bool }, ops: [open] } }
+define_type! { Ledger { permissions: { read: g, reference: g },  attrs: { note: Text } } }
 define_operation! { open on Account, group: accounts }
 catalog! {
     types: [Ledger],

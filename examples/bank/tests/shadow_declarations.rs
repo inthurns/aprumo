@@ -18,6 +18,7 @@ mod shadowed {
         attrs: { balance: Money(BRL) },
         invariants: [balance >= 0],
         actions: { debit: balance -= Money+ },
+        permissions: { read: notes, debit: notes },
     }}
     define_type! { Note { attrs: { body: Text }, ops: [poke] } }
     define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder") }

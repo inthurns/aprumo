@@ -1,6 +1,6 @@
 use aprumo::{catalog, define_operation, define_type};
 
-define_type! { Account { attrs: { frozen: Bool }, ops: [close, share] } }
+define_type! { Account { permissions: { read: g, reference: g },  attrs: { frozen: Bool }, ops: [close, share] } }
 mod hidden {
     use crate::Account;
     aprumo::define_link! { Share: Account -> Person, grant(admin) }
@@ -13,6 +13,7 @@ use decoy::Share as DecoyShare;
 use hidden::Share;
 define_operation! { close on Account, group: admin, sensitive: true }
 define_operation! { share on Account, group: sharing,
+    input: { person: Id },
     uses: { who: input.person => reference + link(Share) },
 }
 catalog! {

@@ -1,7 +1,8 @@
 error[E0080]: evaluation panicked: operation `order.pay`, target `o`: `Order` cannot write a `Account`; another Object is written only as an end of an interaction type, or along a Link of `Order` (self.links(L).to, or link(L) on the target)
- --> tests/macros/fail/links_step_not_from_the_operation.rs:7:1
-  |
-7 | / define_operation! { pay on Order, group: g,
-8 | |     uses: { o: input.w.links(Funds).to => account.credit },
-9 | | }
-  | |_^ evaluation of `_` failed here
+  --> tests/macros/fail/links_step_not_from_the_operation.rs:7:1
+   |
+ 7 | / define_operation! { pay on Order, group: g,
+ 8 | |     input: { w: Id },
+ 9 | |     uses: { o: input.w.links(Funds).to => account.credit },
+10 | | }
+   | |_^ evaluation of `_` failed here

@@ -1,5 +1,5 @@
 error: attribute `owner` would hold the id of another Object (`Person`); a reference is a Link: declare it with define_link!
- --> tests/macros/fail/attribute_with_object_id.rs:3:42
+ --> tests/macros/fail/attribute_with_object_id.rs:3:83
   |
-3 | define_type! { Booking { attrs: { owner: Person } } }
-  |                                          ^^^^^^
+3 | define_type! { Booking { permissions: { read: g, reference: g },  attrs: { owner: Person } } }
+  |                                                                                   ^^^^^^

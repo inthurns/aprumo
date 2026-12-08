@@ -1,5 +1,5 @@
-error: operation `order.pay`: `apply` names one Link per `link` call
- --> tests/macros/fail/apply_turbofish_two_links.rs:9:23
-  |
-9 |     apply: |o, p| { o.link::<Secret, OrderItem>(p) },
-  |                       ^^^^
+error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_>` in the current scope
+  --> tests/macros/fail/apply_turbofish_two_links.rs:10:31
+   |
+10 |     apply: |o, _input, p| { o.link::<Secret, OrderItem>(p) },
+   |                               ^^^^ method not found in `&OrderPaySelf<'_>`

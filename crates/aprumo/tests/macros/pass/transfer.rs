@@ -3,9 +3,10 @@
 use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
 define_type! { Account {
-    attrs: { number: Text unique(lookup), balance: Money(BRL) },
+    attrs: { number: Text unique(lookup), balance: Money(BRL) init 0 },
     invariants: [balance >= 0],
     actions: { credit: balance += Money+, debit: balance -= Money+ },
+    permissions: { read: payments, reference: payments, credit: payments, debit: payments },
 }}
 define_link! { Debit: Transfer -> Account, ref }
 define_link! { Credit: Transfer -> Account, ref }
@@ -14,10 +15,12 @@ define_type! { Transfer {
     interaction: { src: Debit -> Account, dst: Credit -> Account },
     ops: [make],
 }}
-define_operation! { make on Transfer, group: payments,
+define_operation! { make on Transfer, group: payments, creates: true,
+    input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
     uses: { src: input.src => read + account.debit,
             dst: root.Account[number == input.dst] => account.credit },
-    apply: |t, src, dst| { src.debit(t.amount); dst.credit(t.amount) },
+    check: |_t, input, src, _dst| src.view().balance().is_some_and(|b| b.minor >= i128::from(input.amount.minor())),
+    apply: |_t, input, src, dst| { src.debit(input.amount); dst.credit(input.amount) },
 }
 define_role! { teller: [payments] }
 catalog! {

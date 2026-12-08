@@ -13,6 +13,13 @@ namespace Aprumo {
   entity System in [Role] { root: Root };
   entity Account { root: Root, linked_contacts: Set<Contact>, frozen: Bool, holder?: Person };
   entity Transfer { root: Root, linked_contacts: Set<Contact>, approvers?: Set<Person> };
+  action "account.read" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "account.reference" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "account.create" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "account.credit" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "account.debit" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
+  action "transfer.read" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: {} };
+  action "transfer.reference" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Transfer], context: {} };
   action "account.open" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
   action "account.freeze" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };
   action "account.close" appliesTo { principal: [Person, Agent, Integration, Contact, System], resource: [Account], context: {} };

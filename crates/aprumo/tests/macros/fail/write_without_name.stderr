@@ -1,5 +1,5 @@
 error: mode `write` on target `src`: a write to another target names an action or Operation (`<type>.<action>`); modes are read, reference, create, link(L), unlink(L) and named writes
- --> tests/macros/fail/write_without_name.rs:6:38
+ --> tests/macros/fail/write_without_name.rs:7:38
   |
-6 |     uses: { src: input.src => read + write },
+7 |     uses: { src: input.src => read + write },
   |                                      ^^^^^

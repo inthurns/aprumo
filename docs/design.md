@@ -192,7 +192,7 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 ```
 // Comentário com menções
 define_link!{ Mention: Comment -> Person, ref }
-define_operation!{ create on Comment, group: commenting,
+define_operation!{ post on Comment, group: commenting, creates: true,
   uses:{ post: input.post => create, who: input.mentions[] in root.Person max 20 => reference + link(Mention) },
   triggers:[notify_mention],
   apply:|c| c.new(Comment{body}).link_all(Mention, who) }

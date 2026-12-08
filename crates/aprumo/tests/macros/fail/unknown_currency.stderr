@@ -1,5 +1,5 @@
 error[E0080]: evaluation panicked: attribute `Account.balance`: `XYZ` is not an ISO 4217 currency
  --> tests/macros/fail/unknown_currency.rs:3:1
   |
-3 | define_type! { Account { attrs: { balance: Money(XYZ) } } }
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+3 | define_type! { Account { permissions: { read: g, reference: g },  attrs: { balance: Money(XYZ) } } }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
