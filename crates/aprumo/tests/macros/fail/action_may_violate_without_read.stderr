@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `transfer.make`, target `src`: action `account.debit` may violate an invariant; the target needs `read`, or the action must declare `reveals availability(max: N)`
+  --> tests/macros/fail/action_may_violate_without_read.rs:14:1
+   |
+14 | / define_operation! { make on Transfer, group: payments,
+15 | |     uses: { src: input.src => account.debit },
+16 | | }
+   | |_^ evaluation of `_` failed here

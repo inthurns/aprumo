@@ -1,0 +1,216 @@
+//! `catalog!`: the explicit list of everything an app declares.
+//!
+//! ```text
+//! aprumo::catalog! {
+//!   types: [Account, Transfer],
+//!   links: [Holder, Approver],
+//!   operations: [account.open, transfer.make],
+//!   roles: [teller, manager],
+//! }
+//! ```
+//!
+//! Generates `pub fn catalog() -> Catalog`, with permission groups in the
+//! order Operations first name them, and compile-time checks that cross
+//! declarations: every item cited is listed, roles and grants name existing
+//! groups, and an Operation that gives a grant of a group with a sensitive
+//! Operation is itself `sensitive: true`.
+
+use proc_macro2::{Delimiter, TokenStream};
+use quote::quote;
+use syn::parse::ParseStream;
+use syn::{Ident, Token};
+
+use crate::common::{camel, entries, group, ident_list, parse_with, split_top};
+
+pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
+    let body = parse_with(input, |input: ParseStream<'_>| entries(input))?;
+    let (mut types, mut links, mut operations, mut roles) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (key, value) in body {
+        match key.to_string().as_str() {
+            "types" => types = ident_list(&value, "`types: [Type, ...]`")?,
+            "links" => links = ident_list(&value, "`links: [Link, ...]`")?,
+            "operations" => operations = parse_operations(&value)?,
+            "roles" => roles = ident_list(&value, "`roles: [role, ...]`")?,
+            other => {
+                return Err(syn::Error::new(
+                    key.span(),
+                    format!("`{other}` is not a catalog! list (types, links, operations, roles)"),
+                ));
+            }
+        }
+    }
+
+    // Each item once.
+    let mut seen = Vec::new();
+    let items = types
+        .iter()
+        .chain(&links)
+        .chain(&roles)
+        .map(ToString::to_string);
+    for name in items.chain(operations.iter().map(|(m, s)| format!("{m}.{s}"))) {
+        if seen.contains(&name) {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!("catalog! lists `{name}` twice"),
+            ));
+        }
+        seen.push(name);
+    }
+
+    let write = |(module, short): &(Ident, Ident)| {
+        let ty = Ident::new(&camel(&module.to_string()), module.span());
+        let short = short.to_string();
+        quote!(<#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#short) }>>)
+    };
+    let op_paths: Vec<TokenStream> = operations.iter().map(write).collect();
+    let op_names: Vec<String> = operations.iter().map(|(m, s)| format!("{m}.{s}")).collect();
+
+    // Checks, each with a message naming the item.
+    let mut checks = Vec::new();
+    for (i, (path, name)) in op_paths.iter().zip(&op_names).enumerate() {
+        let not_op = format!("catalog!: `{name}` is an action, not an Operation");
+        let type_missing =
+            format!("catalog!: Operation `{name}` runs on a type missing from `types`");
+        let link_missing =
+            format!("catalog!: Operation `{name}` cites a Link missing from `links`");
+        let renamed =
+            format!("catalog!: `{name}` resolved to another declaration (name collision)");
+        let cited_type = format!("catalog!: Operation `{name}` cites a type missing from `types`");
+        let nested = format!(
+            "catalog!: Operation `{name}` writes through an Operation missing from `operations`"
+        );
+        let grant = format!(
+            "Operation `{name}` gives a grant of a group that has a sensitive Operation: it must be `sensitive: true`"
+        );
+        checks.push(quote! {
+            assert!(#path::OPERATION.is_some(), #not_op);
+            assert!(!#path::OPERATION.is_some() || ::aprumo::decl::same_name(OPERATIONS[#i].name, #name), #renamed);
+            assert!(::aprumo::decl::types_listed(OPERATIONS[#i].types, TYPES), #cited_type);
+            assert!(::aprumo::decl::operations_listed(OPERATIONS[#i].nested, OPERATIONS), #nested);
+            assert!(::aprumo::decl::type_listed(TYPES, OPERATIONS[#i].on), #type_missing);
+            assert!(::aprumo::decl::links_listed(OPERATIONS[#i].cites, LINKS), #link_missing);
+            assert!(
+                !::aprumo::decl::gives_sensitive_grant(&OPERATIONS[#i], OPERATIONS, LINKS)
+                    || OPERATIONS[#i].sensitive,
+                #grant
+            );
+        });
+    }
+    for (i, link) in links.iter().enumerate() {
+        let from_missing =
+            format!("catalog!: Link `{link}` starts from a type missing from `types`");
+        let to_missing = format!("catalog!: Link `{link}` points to a type missing from `types`");
+        let no_group = format!("catalog!: Link `{link}` grants a group no Operation is in");
+        let requires =
+            format!("catalog!: Link `{link}` requires an Operation missing from `operations`");
+        checks.push(quote! {
+            assert!(::aprumo::decl::type_listed(TYPES, LINKS[#i].from), #from_missing);
+            assert!(!LINKS[#i].to_type || ::aprumo::decl::type_listed(TYPES, LINKS[#i].to), #to_missing);
+            assert!(::aprumo::decl::groups_exist(OPERATIONS, LINKS[#i].grants), #no_group);
+            assert!(::aprumo::decl::operations_listed(LINKS[#i].requires, OPERATIONS), #requires);
+        });
+    }
+    for role in &roles {
+        let message = format!("role `{role}` names a group no Operation is in");
+        checks.push(quote! {
+            assert!(::aprumo::decl::groups_exist(OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups), #message);
+        });
+    }
+    for ty in &types {
+        let message =
+            format!("catalog!: type `{ty}` lists in `ops` an Operation missing from `operations`");
+        let parent = format!("catalog!: the parent of `{ty}` is missing from `types`");
+        let interaction =
+            format!("catalog!: an interaction Link of `{ty}` is missing from `links`");
+        checks.push(quote! {
+            assert!(
+                ::aprumo::decl::type_ops_listed(&<#ty as ::aprumo::decl::Type>::META, OPERATIONS),
+                #message
+            );
+            assert!(
+                match <#ty as ::aprumo::decl::Type>::META.parent {
+                    Some(parent) => ::aprumo::decl::type_listed(TYPES, parent),
+                    None => true,
+                },
+                #parent
+            );
+            assert!(::aprumo::decl::links_listed(<#ty as ::aprumo::decl::Type>::META.links, LINKS), #interaction);
+        });
+    }
+
+    Ok(quote! {
+        /// Everything this app declares, as listed in `catalog!`.
+        pub fn catalog() -> ::aprumo::catalog::Catalog {
+            const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
+                #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
+            ];
+            let mut groups: Vec<::aprumo::catalog::GroupDecl> = Vec::new();
+            for operation in OPERATIONS {
+                match groups.iter_mut().find(|g| g.name == operation.group) {
+                    Some(group) => group.operations.push(operation.name),
+                    None => groups.push(::aprumo::catalog::GroupDecl {
+                        name: operation.group,
+                        operations: vec![operation.name],
+                    }),
+                }
+            }
+            ::aprumo::catalog::Catalog {
+                types: vec![#(<#types as ::aprumo::decl::Type>::decl()),*],
+                links: vec![#(<#links as ::aprumo::decl::Link>::decl()),*],
+                operations: [#(#op_paths::operation_decl()),*].into_iter().flatten().collect(),
+                groups,
+                roles: vec![#(<#roles as ::aprumo::decl::Role>::decl()),*],
+            }
+        }
+
+        /// Everything this app declares, as `const` metadata.
+        pub const DECLARATIONS: ::aprumo::decl::Declarations = ::aprumo::decl::Declarations {
+            types: &[#(<#types as ::aprumo::decl::Type>::META),*],
+            links: &[#(<#links as ::aprumo::decl::Link>::META),*],
+            operations: &[#(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*],
+        };
+
+        const _: () = {
+            const TYPES: &[::aprumo::decl::TypeMeta] = &[#(<#types as ::aprumo::decl::Type>::META),*];
+            const LINKS: &[::aprumo::decl::LinkMeta] = &[#(<#links as ::aprumo::decl::Link>::META),*];
+            const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
+                #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
+            ];
+            #(assert!(
+                ::aprumo::decl::same_name(<#types as ::aprumo::decl::Type>::META.name, stringify!(#types)),
+                concat!("catalog!: list `", stringify!(#types), "` by its declared name, not an alias")
+            );)*
+            #(assert!(
+                ::aprumo::decl::same_name(<#links as ::aprumo::decl::Link>::META.name, stringify!(#links)),
+                concat!("catalog!: list `", stringify!(#links), "` by its declared name, not an alias")
+            );)*
+            assert!(
+                ::aprumo::decl::names_unique(&[#(<#types as ::aprumo::decl::Type>::META.name),*]),
+                "catalog!: two listed types share a name"
+            );
+            assert!(
+                ::aprumo::decl::names_unique(&[#(<#links as ::aprumo::decl::Link>::META.name),*]),
+                "catalog!: two listed Links share a name"
+            );
+            #(#checks)*
+        };
+    })
+}
+
+/// `[account.open, transfer.make]` → `(account, open)`, ...
+fn parse_operations(value: &TokenStream) -> syn::Result<Vec<(Ident, Ident)>> {
+    let inner = group(value, Delimiter::Bracket, "`operations: [type.op, ...]`")?;
+    split_top(inner, ',')
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            parse_with(part, |input: ParseStream<'_>| {
+                let module: Ident = input.parse()?;
+                input.parse::<Token![.]>()?;
+                let short: Ident = input.parse()?;
+                Ok((module, short))
+            })
+        })
+        .collect()
+}

@@ -1,0 +1,5 @@
+error: path origin `to` belongs to Operations on a Link, which are not supported yet
+ --> tests/macros/fail/origin_to_outside_a_link.rs:9:16
+  |
+9 |     uses: { o: to => read + account.credit },
+  |                ^^

@@ -73,16 +73,64 @@ impl CedarAttr {
     }
 }
 
-/// A Link from an Object type to a principal.
+/// Kind of Link (design §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// `parent` (structural).
+    Parent,
+    /// `member_of` (structural).
+    MemberOf,
+    /// `grant(groups)` (structural): gives permission groups on the subtree
+    /// of `from`.
+    Grant,
+    /// `ref`.
+    Ref,
+}
+
+/// What a Link points to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEnd {
+    /// An Object type.
+    Type(&'static str),
+    /// A principal.
+    Principal(PrincipalKind),
+}
+
+/// Which end of a Link a requirement is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkSide {
+    /// `from`.
+    From,
+    /// `to`.
+    To,
+}
+
+/// `requires: op(side)`: creating or removing the Link needs Operation `op`
+/// of the type at that end (e.g. `edit(from)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requirement {
+    /// Short Operation name.
+    pub operation: &'static str,
+    /// End it applies to.
+    pub side: LinkSide,
+}
+
+/// A Link between an Object type and an Object type or principal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkDecl {
     /// Link name, e.g. `Holder`.
     pub name: &'static str,
     /// Object type it starts from.
     pub from: &'static str,
-    /// Kind of principal it points to.
-    pub to: PrincipalKind,
-    /// Attribute it becomes in authorization, if any.
+    /// What it points to.
+    pub to: LinkEnd,
+    /// Kind.
+    pub kind: LinkKind,
+    /// Groups a `grant` Link gives (empty for other kinds).
+    pub grants: Vec<&'static str>,
+    /// Operations required to create or remove it.
+    pub requires: Vec<Requirement>,
+    /// Attribute it becomes in authorization, if any (Links to principals).
     pub cedar_attr: Option<CedarAttr>,
 }
 
@@ -196,6 +244,15 @@ pub enum CatalogError {
         /// Cedar's message.
         message: String,
     },
+    /// A Link that cannot be: `cedar_attr` to a non-principal, `grant`
+    /// without groups or of an unknown group, an unknown end type.
+    #[error("link `{link}` is inconsistent: {reason}")]
+    InvalidLink {
+        /// The Link.
+        link: String,
+        /// What is wrong.
+        reason: &'static str,
+    },
     /// Two attributes with the same name on one type, or a base attribute.
     #[error("type `{type_name}` has attribute `{attr}` twice or reserved")]
     AttributeClash {
@@ -279,6 +336,38 @@ impl Catalog {
                     operation: decl.name.into(),
                     kind: kind.as_str(),
                 });
+            }
+        }
+
+        // 3b. Links: known types, cedar_attr only to principals, grants of
+        //     known groups.
+        for link in &self.links {
+            if !names.contains(link.from) {
+                return Err(CatalogError::UnknownType {
+                    name: link.from.into(),
+                });
+            }
+            if let LinkEnd::Type(to) = link.to
+                && !names.contains(to)
+            {
+                return Err(CatalogError::UnknownType { name: to.into() });
+            }
+            let invalid = |reason| CatalogError::InvalidLink {
+                link: link.name.into(),
+                reason,
+            };
+            if link.cedar_attr.is_some() && !matches!(link.to, LinkEnd::Principal(_)) {
+                return Err(invalid("cedar_attr needs a principal at `to`"));
+            }
+            if (link.kind == LinkKind::Grant) == link.grants.is_empty() {
+                return Err(invalid("grant names its groups, and only grant does"));
+            }
+            if link
+                .grants
+                .iter()
+                .any(|g| !self.groups.iter().any(|d| d.name == *g))
+            {
+                return Err(invalid("grant of an unknown group"));
             }
         }
 

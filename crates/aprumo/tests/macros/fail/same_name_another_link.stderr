@@ -1,0 +1,10 @@
+error[E0080]: evaluation panicked: catalog!: list `DecoyShare` by its declared name, not an alias
+  --> tests/macros/fail/same_name_another_link.rs:18:1
+   |
+18 | / catalog! {
+19 | |     types: [Account],
+20 | |     links: [DecoyShare],
+21 | |     operations: [account.close, account.share],
+22 | |     roles: [],
+23 | | }
+   | |_^ evaluation of `_` failed here

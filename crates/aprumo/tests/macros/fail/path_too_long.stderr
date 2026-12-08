@@ -1,0 +1,5 @@
+error: path `self.parent.parent.parent.parent` takes 4 steps; at most 3 are allowed
+ --> tests/macros/fail/path_too_long.rs:5:18
+  |
+5 |     uses: { far: self.parent.parent.parent.parent => read },
+  |                  ^^^^

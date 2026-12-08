@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `team.join` creates or removes `member_of` Link `Member`: it must be `sensitive: true`
+ --> tests/macros/fail/member_of_without_sensitive.rs:5:1
+  |
+5 | / define_operation! { join on Team, group: teams,
+6 | |     uses: { who: actor => reference + link(Member) },
+7 | | }
+  | |_^ evaluation of `_` failed here

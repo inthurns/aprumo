@@ -1,0 +1,10 @@
+error[E0080]: evaluation panicked: role `teller` names a group no Operation is in
+  --> tests/macros/fail/role_with_unknown_group.rs:6:1
+   |
+ 6 | / catalog! {
+ 7 | |     types: [Account],
+ 8 | |     links: [],
+ 9 | |     operations: [account.open],
+10 | |     roles: [teller],
+11 | | }
+   | |_^ evaluation of `_` failed here

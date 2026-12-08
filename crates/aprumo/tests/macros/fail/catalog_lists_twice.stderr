@@ -1,0 +1,12 @@
+error: catalog! lists `Account` twice
+  --> tests/macros/fail/catalog_lists_twice.rs:5:1
+   |
+ 5 | / catalog! {
+ 6 | |     types: [Account, Account],
+ 7 | |     links: [],
+ 8 | |     operations: [account.open],
+ 9 | |     roles: [],
+10 | | }
+   | |_^
+   |
+   = note: this error originates in the macro `catalog` (in Nightly builds, run with -Z macro-backtrace for more info)

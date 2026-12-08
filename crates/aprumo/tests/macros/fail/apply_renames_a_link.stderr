@@ -1,0 +1,5 @@
+error: operation `order.pay`: `apply` cannot hold `use` items or raw identifiers; name Links directly
+ --> tests/macros/fail/apply_renames_a_link.rs:9:21
+  |
+9 |     apply: |o, p| { use crate::Secret as OrderItem; o.link(OrderItem, p) },
+  |                     ^^^

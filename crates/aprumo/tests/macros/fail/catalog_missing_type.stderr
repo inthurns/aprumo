@@ -1,0 +1,10 @@
+error[E0080]: evaluation panicked: catalog!: Operation `account.open` runs on a type missing from `types`
+  --> tests/macros/fail/catalog_missing_type.rs:6:1
+   |
+ 6 | / catalog! {
+ 7 | |     types: [Ledger],
+ 8 | |     links: [],
+ 9 | |     operations: [account.open],
+10 | |     roles: [],
+11 | | }
+   | |_^ evaluation of `_` failed here

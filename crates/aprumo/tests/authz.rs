@@ -7,8 +7,8 @@ use aprumo::authz::{
     Authorizer, Caller, Decision, Escalation, Gift, Grounds, PolicyError, Request, Target, Value,
 };
 use aprumo::catalog::{
-    Attr, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, GroupDecl, LinkDecl,
-    OperationDecl, RoleDecl, TypeDecl,
+    Attr, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, GroupDecl, LinkDecl, LinkEnd,
+    LinkKind, OperationDecl, RoleDecl, TypeDecl,
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Principal, PrincipalKind};
@@ -70,13 +70,19 @@ fn catalog() -> Catalog {
             LinkDecl {
                 name: "Holder",
                 from: "Account",
-                to: Person,
+                to: LinkEnd::Principal(Person),
+                kind: LinkKind::Ref,
+                grants: vec![],
+                requires: vec![],
                 cedar_attr: Some(CedarAttr::Owner("holder")),
             },
             LinkDecl {
                 name: "Approver",
                 from: "Transfer",
-                to: Person,
+                to: LinkEnd::Principal(Person),
+                kind: LinkKind::Ref,
+                grants: vec![],
+                requires: vec![],
                 cedar_attr: Some(CedarAttr::Role("approvers")),
             },
         ],

@@ -1,6 +1,6 @@
 [package]
 name = "aprumo-macros"
-description = "Declaration macros for aprumo: define_type!, define_link! and define_operation!."
+description = "Declaration macros for aprumo: define_type!, define_link!, define_operation!, define_role! and catalog!."
 keywords = ["framework", "authorization", "cedar", "macros"]
 categories = ["web-programming", "development-tools::procedural-macro-helpers"]
 version.workspace = true
@@ -12,6 +12,11 @@ authors.workspace = true
 
 [lib]
 proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
 
 [lints]
 workspace = true
