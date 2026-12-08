@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "aprumo"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aprumo-macros",
  "cedar-policy",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "aprumo-axum"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aprumo",
  "aprumo-postgres",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "aprumo-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aprumo",
  "aprumo-postgres",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "aprumo-macros"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aprumo-postgres"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aprumo",
  "getrandom 0.4.4",

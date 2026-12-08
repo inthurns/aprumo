@@ -25,6 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
+cargo vet --locked
 cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
 ```
 

@@ -1,6 +1,6 @@
 //! The executor: runs one Operation, in a fixed order, in one transaction.
 //!
-//! Read [`Executor::run`] top to bottom; each numbered step is the plan's
+//! Read `Executor::run` top to bottom; each numbered step is the plan's
 //! (M4b):
 //!
 //! 1. Open the root's transaction (the membership lock first), establish
@@ -16,7 +16,7 @@
 //!    the new Object under its parent), and each mode of each target.
 //! 6. Run `check`.
 //! 7. Run `apply` (and the Operations written through) to get the effects
-//!    (6 and 7 are pure and synchronous: [`check_and_apply`]).
+//!    (6 and 7 are pure and synchronous: `check_and_apply`).
 //! 8. Apply the effects; check invariants, uniqueness, the write ceiling
 //!    and, for a new Object, `<type>.create` on it.
 //! 9. Write state and Events, then commit.

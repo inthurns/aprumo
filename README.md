@@ -26,17 +26,18 @@ Principles:
 
 ## Status
 
-Early development (`0.0.x`). This release ships the first building blocks:
+`0.1`: the first public release. Pin the exact version
+(`aprumo = "=0.1.0"`): every `0.x` may break the API, and the changelog
+says how.
 
-- `aprumo::id`: identifiers that always carry their tenant, so cross-tenant
-  references fail at construction time.
-- `aprumo::commitment`: salted commitments for the event chain, so personal
-  data can be erased without breaking audit integrity.
-- `aprumo::event`: the per-root Event chain over those commitments, a signed
-  (Ed25519) erasure list and a verifier that never reads values.
-- `aprumo-postgres`: root isolation enforced by Postgres row-level security,
-  and storage of the Event chain.
-- `aprumo::catalog` and `aprumo::authz`: what an app declares (types,
+### What is ready
+
+- `aprumo::id`: identifiers that always carry their root (tenant), so
+  cross-root references fail at construction time.
+- `aprumo::event` and `aprumo::commitment`: the per-root Event chain, chained
+  by hash over salted commitments, a signed (Ed25519) erasure list and a
+  verifier that never reads values.
+- `aprumo::catalog` and `aprumo::authz`: what an app declares (types, Links,
   Operations, permission groups, roles) and authorization in
   [Cedar](https://www.cedarpolicy.com/) generated from it: one rule per
   Operation, base forbids that root policies cannot override, root policies
@@ -45,33 +46,112 @@ Early development (`0.0.x`). This release ships the first building blocks:
 - `aprumo-macros`: `define_type!`, `define_link!`, `define_operation!`
   (typed input, typed handles for `apply`), `define_role!` and `catalog!`,
   with the cross-declaration rules checked at compile time.
-- `aprumo-postgres::executor`: runs an Operation in one transaction, in a
-  fixed order (authorize, resolve, lock in canonical order, check, apply,
-  invariants, write state and Events).
+- `aprumo-postgres`: root isolation by row-level security, the Event chain
+  in storage, and the executor. It runs an Operation in one transaction in a
+  fixed order: authorize, resolve, lock in canonical order, check, apply,
+  invariants, write state and Events. Roles, grants on a subtree,
+  delegation to agents, identities and idempotency are part of the base.
+- `aprumo-axum`: one `POST /r/{root}/...` per Operation exposed over HTTP. It
+  takes strict EdDSA access tokens (`at+jwt`), mapped to principals by an
+  identity table, and requires an `Idempotency-Key`. Bodies are strict JSON,
+  answers are fixed and never tell what the caller may not know, and it
+  serves an OpenAPI document.
+- `aprumo-cli`: the `base` command (`new`, `check`, `explain`). It never
+  connects to a database.
 
-- `aprumo-axum`: one `POST /r/{root}/...` per Operation exposed over HTTP,
-  with strict EdDSA access tokens (`at+jwt`) mapped to principals by an
-  identity table, a required `Idempotency-Key`, strict JSON bodies, fixed
-  answers that never tell what the caller may not know, and an OpenAPI
-  document.
-
-Roles give permission groups in the whole root; a `grant(...)` Link gives
+Roles give permission groups in the whole root. A `grant(...)` Link gives
 groups only on the subtree of the Object it starts from (by `parent`), to a
-Person or a Contact. An app where each customer only touches what is theirs
-gives customers grants, not roles.
+Person or a Contact. In an app where each customer only touches what is
+theirs, customers get grants, not roles.
 
-- `aprumo-cli`: the `base` command, as a two-line binary of the app
-  (`aprumo_cli::main(DECLARATIONS, catalog())`) behind a `base` feature, run
-  with `cargo run --features base --bin base -- check`: `base new` writes new
-  declarations with every limit written, `base check` finds what the
-  compiler cannot see, `base explain` shows what an Operation locks, needs
-  and writes. It never connects to a database.
+### What does not exist yet
 
-Connections to Postgres from `aprumo-axum`'s pool are plain: outside a
-local network or socket, put TLS in front of the database (or connect
-through a TLS-terminating proxy).
+- handlers and triggers (and `base fix`);
+- `define_agent!`;
+- read models and `GET` routes (HTTP is write-only for now);
+- personal data with per-subject keys (DEK) and crypto-shredding of values;
+- import of existing data;
+- integrations (outbound calls, webhooks);
+- Blobs;
+- definitive deletion.
 
-The workspace is split into crates with one role each:
+### Known limits
+
+- Every ceiling is a named constant: at most 500 writes and 1000 reads per
+  Operation, 16 levels of nesting, 24h idempotency window, 90-day
+  delegations, 64 KiB request bodies, 24h token lifetime.
+- Root policies are fixed when the root is created; there is no way to
+  change them yet.
+- Grants reach the subtree by `parent` only, not teams through `member_of`.
+- No SCIM provisioning: identities are added by Operations.
+- Connections from `aprumo-axum`'s pool to Postgres are plain. Outside a
+  local network or socket, put TLS in front of the database, or connect
+  through a TLS-terminating proxy.
+
+## Example: a bank
+
+[`examples/bank`](examples/bank) is an app that grows with the framework.
+Its whole model is one file:
+
+```rust
+define_type! { Account {
+    attrs: {
+        number: Text unique(lookup),
+        balance: Money(BRL) init 0,
+        frozen: Bool access init false,
+    },
+    invariants: [balance >= 0],
+    actions: { credit: balance += Money+, debit: balance -= Money+ },
+    permissions: { read: accounts, reference: payments, create: accounts,
+                   credit: payments, debit: payments },
+    ops: [open, deposit, freeze, close],
+}}
+
+define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder"), requires: [open(from)] }
+
+define_operation! { make on Transfer, group: payments, creates: true,
+    callers: [Person, Integration],
+    input: { src: Id, dst: Text max 20, amount: Money(BRL)+ },
+    uses: {
+        src: input.src => read + account.debit + link(Debit),
+        dst: root.Account[number == input.dst] => reference + account.credit + link(Credit),
+    },
+    apply: |_transfer, input, src, dst| {
+        src.debit(input.amount);
+        src.link_debit();
+        dst.credit(input.amount);
+        dst.link_credit();
+    },
+}
+
+define_role! { teller: [accounts, payments] }
+```
+
+What each Operation may touch is in its `uses`: the executor refuses any
+other write. The invariant `balance >= 0` is checked after `apply`, inside
+the transaction. Each root narrows authorization with Cedar policies
+([`policies.cedar`](examples/bank/policies.cedar)):
+
+```cedar
+forbid(principal, action == Aprumo::Action::"transfer.approve", resource)
+  unless { resource has approvers && principal in resource.approvers };
+```
+
+The `base` command is a two-line binary of the app, behind a `base` feature
+so that the app itself does not depend on it:
+
+```sh
+cargo run -p bank --features base --bin base -- check --src examples/bank/src --policies examples/bank/policies.cedar
+cargo run -p bank --features base --bin base -- explain transfer.make
+cargo run -p bank --features base --bin base -- new operation account.rename --group accounts --dir examples/bank/src
+```
+
+`check` finds what the compiler cannot see (declarations outside the
+catalog, shadow Links, root policies that unlock sensitive Operations).
+`explain` shows what an Operation locks, needs and writes. `new` writes new
+declarations with every limit written.
+
+## Crates
 
 | Crate | Role |
 |---|---|
@@ -81,10 +161,34 @@ The workspace is split into crates with one role each:
 | `aprumo-axum` | HTTP API generated from Operations: tokens, routes, OpenAPI. |
 | `aprumo-cli` | The `base` command. |
 
-`examples/bank` is an example app that grows with the framework.
-
 The full design (in Portuguese) is in [`docs/design.md`](docs/design.md).
-APIs will change until `0.1`.
+Changes per version are in [`CHANGELOG.md`](CHANGELOG.md).
+
+## Releasing
+
+A `v*` tag publishes the five crates through
+[`.github/workflows/release.yml`](.github/workflows/release.yml), with
+crates.io Trusted Publishing (no stored token). Nobody publishes by hand.
+The workflow relies on this GitHub setup (Settings of the repository):
+
+1. **Tag ruleset** (Rules → Rulesets → New tag ruleset): target `v*`,
+   enforcement *Active*, rules *Restrict creations*, *Restrict updates* and
+   *Restrict deletions*, bypass list only *Repository admin*. Only an admin
+   creates a release tag; nobody moves or deletes one.
+2. **Environment `release`** (Environments → New environment):
+   *Required reviewers*: the maintainer; *Prevent self-review* off (a single
+   maintainer approves their own tag); *Deployment branches and tags*:
+   *Selected branches and tags*, with only the tag rule `v*` (no branch).
+3. **crates.io**: each crate has a Trusted Publisher for this repository,
+   workflow `release.yml`, environment `release`, and has "Trusted
+   Publishing only" on. The one-time bootstrap is in
+   [`docs/release.md`](docs/release.md).
+
+To release: bump `version` in the workspace `Cargo.toml` (and the internal
+dependency versions), add the version to `CHANGELOG.md`, merge to `main`,
+then tag that commit `vX.Y.Z` and approve the `release` deployment.
+The workflow refuses a tag whose commit is not on `main` or whose version
+differs from the crates'.
 
 ## License
 

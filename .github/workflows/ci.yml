@@ -70,6 +70,19 @@ jobs:
       - run: cargo nextest run -p aprumo-cli --locked
       - run: cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
 
+  # Every dependency is audited (imported public audits) or exempted in
+  # supply-chain/config.toml; a new exemption is justified in its PR.
+  vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-vet@0.10.4
+      - run: cargo vet --locked
+
   deny:
     runs-on: ubuntu-latest
     steps:

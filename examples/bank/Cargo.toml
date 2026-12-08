@@ -19,12 +19,12 @@ required-features = ["base"]
 
 [dependencies]
 aprumo.workspace = true
-aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.0.1", optional = true }
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.1.0", optional = true }
 
 [dev-dependencies]
-aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.0.1" }
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.1.0" }
 aprumo-postgres.workspace = true
-aprumo-axum = { path = "../../crates/aprumo-axum", version = "0.0.1" }
+aprumo-axum = { path = "../../crates/aprumo-axum", version = "0.1.0" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
 ed25519-dalek = "3"

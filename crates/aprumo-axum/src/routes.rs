@@ -1,7 +1,7 @@
 //! The routes: one `POST` per Operation exposed over HTTP, under
 //! `/r/{root}`, and the base's `POST /r/{root}/grants/{id}/renounce`.
 //!
-//! Read [`call`] top to bottom: root, token, identity, `Idempotency-Key`,
+//! Read `call` top to bottom: root, token, identity, `Idempotency-Key`,
 //! body, `self`, then the executor. Every refusal is one of a few fixed
 //! answers; what the caller learns depends only on what it already knows
 //! (design §12): a refused or missing `self` is the same 404, a failure on

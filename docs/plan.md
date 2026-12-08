@@ -31,6 +31,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
+cargo vet --locked
 cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar   # desde o M6
 ```
 Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 real (container), nunca mock de banco.
@@ -371,6 +372,15 @@ Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branc
 - `CHANGELOG.md`.
 
 **Pronto quando:** uma tag `v0.1.0` publica os crates pelo job, e o docs.rs gera a documentação de todos.
+
+**Decisões do dono (2026-12-09):**
+- **Exceção única a "nunca publicar à mão":** o Trusted Publishing do crates.io só se configura em crate que já existe. O dono publica uma vez, à mão, a 0.0.1 de `aprumo-macros`, `aprumo-postgres`, `aprumo-axum` e `aprumo-cli` a partir da `main` (código real; os três últimos com `--no-verify`, porque a `aprumo 0.0.1` publicada é um placeholder, e são *yanked* depois da 0.1.0). Em seguida: Trusted Publisher de cada crate apontando para `release.yml`/environment `release`, `github:inthurns:maintainers` como dono, "Trusted Publishing only" em todos (inclusive `aprumo`), token revogado. Passo a passo em `docs/release.md`. A 0.1.0 sai só pelo job.
+- Os cinco crates em 0.1.0, na ordem das dependências; `bank` segue `publish = false`. README com seção de maturidade (0.x, fixe a versão; pronto; ainda não existe; limites conhecidos) e o `CHANGELOG.md` com o mesmo resumo.
+- Disparo: tag `v*` com ruleset (só admins criam; ninguém apaga nem move); environment `release` com aprovação do dono, aceitando só tags `v*`. O job 1 (`package`, sem OIDC) falha se o commit da tag não descende da `main` ou se a versão dos crates difere da tag; empacota offline depois de `cargo fetch`. O job 2 (`publish`, único com `id-token: write`) atesta os `.crate`, confere que reempacotar dá os mesmos bytes (o empacotamento é reprodutível), publica na ordem das dependências com `crates-io-auth-action` fixada por SHA e espera o índice de cada crate, conferindo que o checksum do índice é o atestado. Sem `pull_request_target`/`workflow_run`, sem cache. A configuração do GitHub está no README ("Releasing").
+  - A atestação fica no job de publicação, não no de empacotamento, para que `id-token: write` exista só num job; o que ela cobre é o artefato produzido pelo job 1.
+- `cargo-vet`: `cargo vet init` com imports públicos (Mozilla, Google, Bytecode Alliance, ZcashFoundation); o resto em `exemptions`, versionado em `supply-chain/`; `cargo vet --locked` num job paralelo do CI. Isenção nova em PR precisa de justificativa no PR.
+  - `policy.aprumo` tem `audit-as-crates-io = false`: o nome no crates.io é este workspace (a 0.0.1 foi reserva de nome), não terceiro a auditar (o `cargo vet` não guarda comentários no `config.toml`).
+  - **Meta:** substituir as isenções das dependências críticas (`cedar-policy`, `tokio-postgres`, `ed25519-dalek`, `rustls`) por auditorias importadas ou próprias.
 
 ---
 
