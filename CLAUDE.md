@@ -25,6 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
+cargo run -p bank --bin base --locked -- check --src examples/bank/src
 ```
 
 Os testes de banco leem `APRUMO_TEST_DATABASE_URL`, e falham (não pulam) se ela não estiver definida:

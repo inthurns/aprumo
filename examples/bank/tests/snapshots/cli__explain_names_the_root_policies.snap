@@ -1,0 +1,33 @@
+---
+source: examples/bank/tests/cli.rs
+expression: text
+---
+operation account.open on Account
+  group: accounts
+  roles with it: teller, manager, supervisor
+  grants of it: none
+  callers: Person
+  agents: allowed
+  sensitive: no
+  route: POST /r/{root}/account/open (Idempotency-Key required)
+  creates: a new Account (id made by the server; parent: none)
+  input:
+    number: Text max 20
+    holder: Id
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: new, not stored yet
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+    holder: FOR KEY SHARE
+  targets:
+    holder: input.holder => reference + link(Holder)
+      needs <its type>.reference (a principal is always referable) (or read)
+      needs Link Holder: its end type, requires none
+  authorization:
+    account.open: the rule of group accounts
+    on the new Account: account.create, as it will be stored
+    root policies on account.open: none
+    root policy #0 on account.create: forbid, reads holder
+  effects (at most 500 Objects and Links):
+    Account.created
+    Holder.created to holder
+    Events: account.open, then one per Object and Link written (cause: it)

@@ -31,6 +31,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
+cargo run -p bank --bin base --locked -- check --src examples/bank/src   # desde o M6
 ```
 Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 real (container), nunca mock de banco.
 

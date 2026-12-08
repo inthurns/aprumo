@@ -2277,7 +2277,7 @@ fn uuids(rows: &[tokio_postgres::Row]) -> Vec<u128> {
 }
 
 /// The strongest lock a target's modes need.
-fn target_strength(modes: &[Mode]) -> Strength {
+pub fn target_strength(modes: &[Mode]) -> Strength {
     modes
         .iter()
         .map(|mode| match mode {

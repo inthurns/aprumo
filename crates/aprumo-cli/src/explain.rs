@@ -1,0 +1,385 @@
+//! `base explain <operation>`: what an Operation locks, reads, needs and
+//! writes, from the app's compiled declarations (no database).
+
+use std::fmt::Write as _;
+
+use aprumo::authz::RootPolicies;
+use aprumo::catalog::{Catalog, LinkKind};
+use aprumo::decl::Declarations;
+use aprumo::principal::PrincipalKind;
+use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
+use aprumo_postgres::executor::{MAX_DEPTH, MAX_READS, MAX_WRITES, Strength, target_strength};
+
+/// The explanation of `operation`, or `None` if the app has no such
+/// Operation. Deterministic: the same declarations give the same text.
+pub fn explain(
+    operation: &str,
+    declarations: &Declarations,
+    catalog: &Catalog,
+    policies: Option<&RootPolicies>,
+) -> Option<String> {
+    let run = declarations
+        .runnables
+        .iter()
+        .flatten()
+        .find(|r| r.meta.name == operation)?;
+    let decl = catalog.operations.iter().find(|o| o.name == operation)?;
+    let group = run.meta.group;
+    let mut out = String::new();
+    let line = |out: &mut String, text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+
+    line(
+        &mut out,
+        format!("operation {} on {}", run.meta.name, run.self_type.name),
+    );
+    line(&mut out, format!("  group: {group}"));
+    let roles: Vec<&str> = catalog
+        .roles
+        .iter()
+        .filter(|r| r.groups.contains(&group))
+        .map(|r| r.name)
+        .collect();
+    line(&mut out, format!("  roles with it: {}", list(&roles)));
+    let grants: Vec<String> = catalog
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&group))
+        .map(|l| format!("{} (on the subtree of its {})", l.name, l.from))
+        .collect();
+    line(&mut out, format!("  grants of it: {}", list(&grants)));
+    let callers: Vec<&str> = decl.callers.iter().map(|k| kind_name(*k)).collect();
+    line(&mut out, format!("  callers: {}", callers.join(", ")));
+    line(
+        &mut out,
+        format!(
+            "  agents: {}",
+            if decl.agents { "allowed" } else { "never" }
+        ),
+    );
+    line(
+        &mut out,
+        format!(
+            "  sensitive: {}",
+            if decl.sensitive {
+                "yes (a person, stepped up; never an agent)"
+            } else {
+                "no"
+            }
+        ),
+    );
+    match run.route {
+        Some(route) => line(
+            &mut out,
+            format!("  route: POST /r/{{root}}{route} (Idempotency-Key required)"),
+        ),
+        None => line(&mut out, "  route: none (expose: none)".to_owned()),
+    }
+    if run.creates {
+        let parent = run.self_type.parent.unwrap_or("none");
+        line(
+            &mut out,
+            format!(
+                "  creates: a new {} (id made by the server; parent: {parent})",
+                run.self_type.name
+            ),
+        );
+    }
+
+    line(&mut out, "  input:".to_owned());
+    if run.input.is_empty() {
+        line(&mut out, "    (none)".to_owned());
+    }
+    for field in run.input {
+        line(&mut out, format!("    {}", input_field(field)));
+    }
+
+    line(
+        &mut out,
+        format!(
+            "  locks, in id order (at most {MAX_READS} Objects, chains of at most {MAX_DEPTH}):"
+        ),
+    );
+    let self_lock = if run.creates {
+        "new, not stored yet"
+    } else {
+        "FOR NO KEY UPDATE"
+    };
+    line(&mut out, format!("    self: {self_lock}"));
+    line(
+        &mut out,
+        "    ancestors of every Object authorized: FOR SHARE (their grants count)".to_owned(),
+    );
+    for target in run.targets {
+        line(
+            &mut out,
+            format!(
+                "    {}: {}",
+                target.name,
+                lock_name(target_strength(target.modes))
+            ),
+        );
+    }
+
+    line(&mut out, "  targets:".to_owned());
+    if run.targets.is_empty() {
+        line(&mut out, "    (none)".to_owned());
+    }
+    for target in run.targets {
+        line(
+            &mut out,
+            format!(
+                "    {}: {} => {}",
+                target.name,
+                path(target),
+                modes(target.modes)
+            ),
+        );
+        for need in needs(target) {
+            line(&mut out, format!("      needs {need}"));
+        }
+    }
+
+    line(&mut out, "  authorization:".to_owned());
+    line(
+        &mut out,
+        format!("    {}: the rule of group {group}", run.meta.name),
+    );
+    if run.creates {
+        line(
+            &mut out,
+            format!(
+                "    on the new {}: {}.create, as it will be stored",
+                run.self_type.name,
+                snake(run.self_type.name)
+            ),
+        );
+    }
+    match policies {
+        None => line(
+            &mut out,
+            "    root policies: not given (--policies <file>)".to_owned(),
+        ),
+        Some(policies) => {
+            // The Operation's own action, and `<type>.create` when it
+            // creates.
+            let create = format!("{}.create", snake(run.self_type.name));
+            let mut actions = vec![operation.to_owned()];
+            if run.creates {
+                actions.push(create);
+            }
+            for action in actions {
+                let naming = policies.naming(&action);
+                if naming.is_empty() {
+                    line(&mut out, format!("    root policies on {action}: none"));
+                }
+                for policy in naming {
+                    let effect = if policy.permit { "permit" } else { "forbid" };
+                    let reads: Vec<&str> = policy.reads.iter().map(String::as_str).collect();
+                    line(
+                        &mut out,
+                        format!(
+                            "    root policy #{} on {action}: {effect}, reads {}",
+                            policy.index,
+                            list(&reads)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    line(
+        &mut out,
+        format!("  effects (at most {MAX_WRITES} Objects and Links):"),
+    );
+    for effect in effects(run) {
+        line(&mut out, format!("    {effect}"));
+    }
+    line(
+        &mut out,
+        format!(
+            "    Events: {}, then one per Object and Link written (cause: it)",
+            run.meta.name
+        ),
+    );
+    let _ = writeln!(out);
+    Some(out)
+}
+
+fn list<T: AsRef<str>>(items: &[T]) -> String {
+    if items.is_empty() {
+        return "none".to_owned();
+    }
+    items
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn kind_name(kind: PrincipalKind) -> &'static str {
+    match kind {
+        PrincipalKind::Person => "Person",
+        PrincipalKind::Agent => "Agent",
+        PrincipalKind::Integration => "Integration",
+        PrincipalKind::Contact => "Contact",
+        PrincipalKind::System => "System",
+        PrincipalKind::External => "External",
+    }
+}
+
+fn lock_name(strength: Strength) -> &'static str {
+    match strength {
+        Strength::KeyShare => "FOR KEY SHARE",
+        Strength::Share => "FOR SHARE",
+        Strength::Update => "FOR NO KEY UPDATE",
+    }
+}
+
+fn input_field(field: &InputField) -> String {
+    let kind = match field.kind {
+        InputKind::Id => "Id".to_owned(),
+        InputKind::Ids { max } => format!("[Id] max {max}"),
+        InputKind::Text { max } => format!("Text max {max}"),
+        InputKind::Bool => "Bool".to_owned(),
+        InputKind::Int => "Int".to_owned(),
+        InputKind::Money(currency) => format!(
+            "Money{}",
+            currency.map(|c| format!("({c})")).unwrap_or_default()
+        ),
+        InputKind::MoneyDelta(currency) => {
+            format!(
+                "Money{}+",
+                currency.map(|c| format!("({c})")).unwrap_or_default()
+            )
+        }
+        InputKind::Qty => "Qty".to_owned(),
+        InputKind::QtyDelta => "Qty+".to_owned(),
+    };
+    let optional = if field.optional { "?" } else { "" };
+    let personal = if field.personal { " personal" } else { "" };
+    format!("{}{optional}: {kind}{personal}", field.name)
+}
+
+fn path(target: &Target) -> String {
+    let mut out = match target.origin {
+        Origin::SelfObject => "self".to_owned(),
+        Origin::Parent => "parent".to_owned(),
+        Origin::Actor => "actor".to_owned(),
+        Origin::Input(field) => format!("input.{field}"),
+        Origin::Lookup {
+            type_name,
+            attr,
+            input,
+        } => format!("root.{type_name}[{attr} == input.{input}]"),
+        Origin::List {
+            type_name,
+            input,
+            max,
+        } => format!("input.{input}[] in root.{type_name} max {max}"),
+    };
+    for step in target.steps {
+        match step {
+            PathStep::Parent => out.push_str(".parent"),
+            PathStep::Children(ty) => {
+                let _ = write!(out, ".children({ty})");
+            }
+            PathStep::Links(link) => {
+                let _ = write!(out, ".links({})", link.name);
+            }
+            PathStep::To => out.push_str(".to"),
+        }
+    }
+    out
+}
+
+fn modes(modes: &[Mode]) -> String {
+    modes
+        .iter()
+        .map(|mode| match mode {
+            Mode::Read => "read".to_owned(),
+            Mode::Reference => "reference".to_owned(),
+            Mode::Create => "create".to_owned(),
+            Mode::Link(link) => format!("link({})", link.name),
+            Mode::Unlink(link) => format!("unlink({})", link.name),
+            Mode::Action { type_name, action } => format!("{}.{action}", snake(type_name)),
+            Mode::Operation(run) => run.meta.name.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// The Cedar actions each mode of a target needs.
+fn needs(target: &Target) -> Vec<String> {
+    let ty = target.type_name.map(snake);
+    let on = |permission: &str| match &ty {
+        Some(ty) => format!("{ty}.{permission}"),
+        None => format!("<its type>.{permission} (a principal is always referable)"),
+    };
+    target
+        .modes
+        .iter()
+        .map(|mode| match mode {
+            Mode::Read => on("read"),
+            Mode::Reference => format!("{} (or read)", on("reference")),
+            Mode::Create => format!("{} (or read): the new Object's parent", on("reference")),
+            Mode::Link(link) | Mode::Unlink(link) => {
+                let requires: Vec<String> = link
+                    .requires
+                    .iter()
+                    .map(|(_, op)| (*op).to_owned())
+                    .collect();
+                format!(
+                    "Link {}: its end type, requires {}",
+                    link.name,
+                    list(&requires)
+                )
+            }
+            Mode::Action { type_name, action } => format!("{}.{action}", snake(type_name)),
+            Mode::Operation(run) => format!("{} (as if called; no uses of its own)", run.meta.name),
+        })
+        .collect()
+}
+
+fn effects(run: &Runnable) -> Vec<String> {
+    let mut out = Vec::new();
+    if run.creates {
+        out.push(format!("{}.created", run.self_type.name));
+    } else {
+        out.push(format!(
+            "{}.updated (typed setters on self, if apply sets)",
+            run.self_type.name
+        ));
+    }
+    for target in run.targets {
+        for mode in target.modes {
+            let effect = match mode {
+                Mode::Action { type_name, action } => {
+                    format!("{type_name}.{action} on {}", target.name)
+                }
+                Mode::Operation(nested) => {
+                    format!("{} on {} (its own effects)", nested.meta.name, target.name)
+                }
+                Mode::Link(link) => format!("{}.created to {}", link.name, target.name),
+                Mode::Unlink(link) => format!("{}.removed to {}", link.name, target.name),
+                Mode::Read | Mode::Reference | Mode::Create => continue,
+            };
+            out.push(effect);
+        }
+    }
+    out
+}
+
+pub(crate) fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}

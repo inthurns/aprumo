@@ -1,0 +1,214 @@
+---
+source: examples/bank/tests/cli.rs
+expression: all
+---
+operation account.open on Account
+  group: accounts
+  roles with it: teller, manager, supervisor
+  grants of it: none
+  callers: Person
+  agents: allowed
+  sensitive: no
+  route: POST /r/{root}/account/open (Idempotency-Key required)
+  creates: a new Account (id made by the server; parent: none)
+  input:
+    number: Text max 20
+    holder: Id
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: new, not stored yet
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+    holder: FOR KEY SHARE
+  targets:
+    holder: input.holder => reference + link(Holder)
+      needs <its type>.reference (a principal is always referable) (or read)
+      needs Link Holder: its end type, requires none
+  authorization:
+    account.open: the rule of group accounts
+    on the new Account: account.create, as it will be stored
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Account.created
+    Holder.created to holder
+    Events: account.open, then one per Object and Link written (cause: it)
+
+operation account.deposit on Account
+  group: accounts
+  roles with it: teller, manager, supervisor
+  grants of it: none
+  callers: Person
+  agents: never
+  sensitive: no
+  route: POST /r/{root}/account/{id}/deposit (Idempotency-Key required)
+  input:
+    amount: Money(BRL)+
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: FOR NO KEY UPDATE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+    this: FOR NO KEY UPDATE
+  targets:
+    this: self => account.credit
+      needs account.credit
+  authorization:
+    account.deposit: the rule of group accounts
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Account.updated (typed setters on self, if apply sets)
+    Account.credit on this
+    Events: account.deposit, then one per Object and Link written (cause: it)
+
+operation account.freeze on Account
+  group: accounts
+  roles with it: teller, manager, supervisor
+  grants of it: none
+  callers: Person, System
+  agents: never
+  sensitive: no
+  route: POST /r/{root}/account/{id}/freeze (Idempotency-Key required)
+  input:
+    (none)
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: FOR NO KEY UPDATE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+  targets:
+    (none)
+  authorization:
+    account.freeze: the rule of group accounts
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Account.updated (typed setters on self, if apply sets)
+    Events: account.freeze, then one per Object and Link written (cause: it)
+
+operation account.close on Account
+  group: closing
+  roles with it: manager
+  grants of it: none
+  callers: Person
+  agents: never
+  sensitive: yes (a person, stepped up; never an agent)
+  route: POST /r/{root}/account/{id}/close (Idempotency-Key required)
+  input:
+    (none)
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: FOR NO KEY UPDATE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+  targets:
+    (none)
+  authorization:
+    account.close: the rule of group closing
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Account.updated (typed setters on self, if apply sets)
+    Events: account.close, then one per Object and Link written (cause: it)
+
+operation transfer.make on Transfer
+  group: payments
+  roles with it: teller, manager, cashier, supervisor
+  grants of it: none
+  callers: Person, Integration
+  agents: never
+  sensitive: no
+  route: POST /r/{root}/transfer/make (Idempotency-Key required)
+  creates: a new Transfer (id made by the server; parent: none)
+  input:
+    src: Id
+    dst: Text max 20
+    amount: Money(BRL)+
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: new, not stored yet
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+    src: FOR NO KEY UPDATE
+    dst: FOR NO KEY UPDATE
+  targets:
+    src: input.src => read + account.debit + link(Debit)
+      needs account.read
+      needs account.debit
+      needs Link Debit: its end type, requires none
+    dst: root.Account[number == input.dst] => reference + account.credit + link(Credit)
+      needs account.reference (or read)
+      needs account.credit
+      needs Link Credit: its end type, requires none
+  authorization:
+    transfer.make: the rule of group payments
+    on the new Transfer: transfer.create, as it will be stored
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Transfer.created
+    Account.debit on src
+    Debit.created to src
+    Account.credit on dst
+    Credit.created to dst
+    Events: transfer.make, then one per Object and Link written (cause: it)
+
+operation transfer.appoint on Transfer
+  group: payments
+  roles with it: teller, manager, cashier, supervisor
+  grants of it: none
+  callers: Person
+  agents: allowed
+  sensitive: no
+  route: POST /r/{root}/transfer/{id}/appoint (Idempotency-Key required)
+  input:
+    approver: Id
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: FOR NO KEY UPDATE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+    who: FOR KEY SHARE
+  targets:
+    who: input.approver => reference + link(Approver)
+      needs <its type>.reference (a principal is always referable) (or read)
+      needs Link Approver: its end type, requires none
+  authorization:
+    transfer.appoint: the rule of group payments
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Transfer.updated (typed setters on self, if apply sets)
+    Approver.created to who
+    Events: transfer.appoint, then one per Object and Link written (cause: it)
+
+operation transfer.dismiss on Transfer
+  group: payments
+  roles with it: teller, manager, cashier, supervisor
+  grants of it: none
+  callers: Person
+  agents: allowed
+  sensitive: no
+  route: POST /r/{root}/transfer/{id}/dismiss (Idempotency-Key required)
+  input:
+    approver: Id
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: FOR NO KEY UPDATE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+    who: FOR KEY SHARE
+  targets:
+    who: input.approver => reference + unlink(Approver)
+      needs <its type>.reference (a principal is always referable) (or read)
+      needs Link Approver: its end type, requires none
+  authorization:
+    transfer.dismiss: the rule of group payments
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Transfer.updated (typed setters on self, if apply sets)
+    Approver.removed to who
+    Events: transfer.dismiss, then one per Object and Link written (cause: it)
+
+operation transfer.approve on Transfer
+  group: approving
+  roles with it: manager
+  grants of it: none
+  callers: Person
+  agents: never
+  sensitive: no
+  route: POST /r/{root}/transfer/{id}/approve (Idempotency-Key required)
+  input:
+    (none)
+  locks, in id order (at most 1000 Objects, chains of at most 16):
+    self: FOR NO KEY UPDATE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+  targets:
+    (none)
+  authorization:
+    transfer.approve: the rule of group approving
+    root policies: not given (--policies <file>)
+  effects (at most 500 Objects and Links):
+    Transfer.updated (typed setters on self, if apply sets)
+    Events: transfer.approve, then one per Object and Link written (cause: it)
