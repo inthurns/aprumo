@@ -180,6 +180,9 @@ pub enum Gift<'a> {
     Grant(&'a str),
     /// A `cedar_attr` pointing at someone else, by attribute name.
     CedarAttr(&'a str),
+    /// A write of an `access` attribute, by name (design §7: "não escalar"
+    /// covers writing `access`).
+    Access(&'a str),
 }
 
 /// Giving would escalate: the giver lacks these groups.
@@ -494,7 +497,7 @@ impl Authorizer {
 
     /// The permission groups a gift unlocks: the role's groups, the
     /// granted group, or the groups of the Operations root policies unlock
-    /// through a `cedar_attr`. An unknown role or group is an error.
+    /// through a `cedar_attr` or an `access` attribute. An unknown role or group is an error.
     pub fn gift_groups(
         &self,
         gift: &Gift<'_>,
@@ -518,12 +521,29 @@ impl Authorizer {
                 .filter_map(|op| self.catalog.group_of(op))
                 .map(String::from)
                 .collect(),
-            Gift::Role(name) | Gift::Grant(name) | Gift::CedarAttr(name) => {
+            Gift::Access(attr) if self.access_names().contains(attr) => policies
+                .unlocks
+                .iter()
+                .filter(|(_, read)| read.contains(attr))
+                .flat_map(|(actions, _)| actions.iter())
+                .filter_map(|op| self.catalog.group_of(op))
+                .map(String::from)
+                .collect(),
+            Gift::Role(name) | Gift::Grant(name) | Gift::CedarAttr(name) | Gift::Access(name) => {
                 return Err(Escalation {
                     missing: vec![name.to_owned()],
                 });
             }
         })
+    }
+
+    /// Names of every `access` attribute.
+    fn access_names(&self) -> BTreeSet<&'static str> {
+        self.catalog
+            .types
+            .iter()
+            .flat_map(|t| t.access.iter().map(|a| a.name))
+            .collect()
     }
 
     /// Names of every `cedar_attr`.

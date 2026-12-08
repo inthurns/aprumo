@@ -50,7 +50,8 @@ pub const PRINCIPAL_TYPE: &str = "aprumo.Principal";
 pub const MEMBER_OF: &str = "aprumo.MemberOf";
 
 /// Namespace of the advisory lock on a root's memberships:
-/// `pg_advisory_xact_lock[_shared](MEMBERSHIP_LOCK, hashtext(root))`.
+/// `pg_advisory_xact_lock[_shared](MEMBERSHIP_LOCK, lock_id)`, with the
+/// root's internal `lock_id` (two roots never share it).
 pub const MEMBERSHIP_LOCK: i32 = 0x6170_0002;
 
 /// The id of a role's Object: the same in every root for a given name.
@@ -66,10 +67,12 @@ pub async fn lock_memberships(
     root: RootId,
     exclusive: bool,
 ) -> Result<(), Error> {
+    // A root that does not exist has nothing to lock (what follows finds
+    // no roles in it).
     let sql = if exclusive {
-        "SELECT pg_advisory_xact_lock($1, hashtext($2))"
+        "SELECT pg_advisory_xact_lock($1, lock_id) FROM aprumo.roots WHERE id = $2::text::uuid"
     } else {
-        "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))"
+        "SELECT pg_advisory_xact_lock_shared($1, lock_id) FROM aprumo.roots WHERE id = $2::text::uuid"
     };
     tx.execute(sql, &[&MEMBERSHIP_LOCK, &uuid_text(root.raw())])
         .await?;

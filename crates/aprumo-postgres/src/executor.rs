@@ -73,9 +73,11 @@ pub const MAX_DELEGATION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// How recent a step-up must be for a `sensitive` Operation.
 pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// Namespace of the advisory locks that serialize `unique` checks:
-/// `pg_advisory_xact_lock(UNIQUE_LOCK, hashtext(type/attrs/values))`.
-const UNIQUE_LOCK: i32 = 0x6170_0003;
+// `unique` checks are serialized by a one-integer advisory lock (its own
+// key space, apart from the two-integer locks): the root's internal
+// `lock_id` in the high 32 bits and hashtext(type/attrs/values) in the low
+// 32. Two roots never share it; a hash collision only serializes two
+// values of the same root.
 
 /// Who calls, as the authentication layer established it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1052,6 +1054,7 @@ impl Executor {
         // which of its attributes changed, for its Event's fields.
         let mut changed: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
         let mut changed_attrs: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
+        let mut access_writes: BTreeSet<&'static str> = BTreeSet::new();
         let mut links: Vec<LinkWrite> = Vec::new();
         for (owner, effect) in &effects {
             match effect {
@@ -1081,7 +1084,13 @@ impl Executor {
                         .insert(action_meta.attr);
                 }
                 Effect::Set { attr, value } => {
-                    let (_, attrs) = state.get_mut(owner).ok_or(ExecError::Conflict)?;
+                    let (type_name, attrs) = state.get_mut(owner).ok_or(ExecError::Conflict)?;
+                    let access = self
+                        .type_meta(type_name)
+                        .is_some_and(|m| m.attrs.iter().any(|a| a.name == *attr && a.access));
+                    if access {
+                        access_writes.insert(*attr);
+                    }
                     attrs.insert((*attr).to_owned(), value.clone());
                     changed_attrs.entry(*owner).or_default().insert(attr);
                     // A nested Operation's own writes are labeled by it.
@@ -1117,6 +1126,13 @@ impl Executor {
         written.extend(created);
         if written.len() + links.len() > MAX_WRITES {
             return Err(ExecError::TooManyWrites);
+        }
+        // Writing an `access` attribute gives what root policies unlock
+        // through it: "do not escalate" (design §7), as for `cedar_attr`.
+        for attr in &access_writes {
+            if !self.may_give(&scope, &Gift::Access(attr)) {
+                return Err(ExecError::Denied);
+            }
         }
         // A Link with `cedar_attr` gives authority: `role(...)` never points
         // at the human behind the actor; anything else pointing at another
@@ -1906,6 +1922,17 @@ impl Executor {
         new_links: &[(&str, u128)],
         context: BTreeMap<String, authz::Value>,
     ) -> Result<bool, ExecError> {
+        // An agent uses only the groups its person delegated (design §7),
+        // whatever would allow the action: a role, a grant or a root policy.
+        if scope.caller.delegated.is_some() {
+            let delegated = self
+                .catalog
+                .group_of(action)
+                .is_some_and(|group| scope.caller.may_use(group));
+            if !delegated {
+                return Ok(false);
+            }
+        }
         let mut attrs = BTreeMap::new();
         for attr in meta.attrs.iter().filter(|a| a.access) {
             let value = match object.attrs.get(attr.name) {
@@ -2117,14 +2144,16 @@ impl Executor {
                 }
             }
         }
+        let root_text = uuid_text(root.raw());
         for lock_key in keys.keys() {
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-                &[&UNIQUE_LOCK, lock_key],
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock(
+                            (lock_id::bigint << 32) | (hashtext($2)::bigint & 4294967295))::text
+                 FROM aprumo.roots WHERE id = $1::text::uuid",
+                &[&root_text, lock_key],
             )
             .await?;
         }
-        let root_text = uuid_text(root.raw());
         for (id, meta, key) in keys.values() {
             let (_, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
             let wanted: serde_json::Map<String, Json> = key

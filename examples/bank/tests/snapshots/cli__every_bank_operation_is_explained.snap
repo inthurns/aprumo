@@ -41,7 +41,7 @@ operation account.deposit on Account
   roles with it: teller, manager, supervisor
   grants of it: none
   callers: Person
-  agents: never
+  agents: allowed
   sensitive: no
   route: POST /r/{root}/account/{id}/deposit (Idempotency-Key required)
   input:
@@ -58,6 +58,7 @@ operation account.deposit on Account
   authorization:
     refused before any Object (403) unless a role, a grant or a root permit can give group accounts
     account.deposit: the rule of group accounts
+    an agent acting for a person: the person as the principal (within the delegation), the agent only against the base forbids
     root policies: not given (--policies <file>)
   possible writes (at most 500 Objects and Links):
     Account self: attributes, if apply sets them
