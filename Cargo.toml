@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -18,8 +18,8 @@ repository = "https://github.com/inthurns/aprumo"
 authors = ["Inthurn"]
 
 [workspace.dependencies]
-aprumo = { path = "crates/aprumo", version = "0.0.1" }
-aprumo-postgres = { path = "crates/aprumo-postgres", version = "0.0.1" }
+aprumo = { path = "crates/aprumo", version = "0.1.0" }
+aprumo-postgres = { path = "crates/aprumo-postgres", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

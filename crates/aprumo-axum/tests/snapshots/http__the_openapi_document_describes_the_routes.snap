@@ -6,7 +6,7 @@ expression: document
   "openapi": "3.1.0",
   "info": {
     "title": "folders",
-    "version": "0.0.1"
+    "version": "0.1.0"
   },
   "paths": {
     "/r/{root}/folder/nest": {

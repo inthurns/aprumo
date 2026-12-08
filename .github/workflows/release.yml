@@ -1,0 +1,140 @@
+# Publishes the crates to crates.io when a `v*` tag is pushed (plan M7).
+#
+# - Actions are pinned by commit SHA; no cache (a poisoned cache must not
+#   reach a release); triggered only by a tag push (never
+#   pull_request_target or workflow_run).
+# - `package` builds and checks the `.crate` files with no OIDC token.
+# - `publish` runs in the protected `release` environment (owner approval,
+#   `v*` tags only). It alone has `id-token: write`. It attests the
+#   packaged `.crate` files and repackages them to check they are the same
+#   bytes. It publishes in dependency order with Trusted Publishing (no
+#   stored token), and checks that the index's checksum of each published
+#   version is the attested one.
+# The GitHub setup this relies on (tag ruleset, environment) is in the
+# README, under "Releasing".
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # In dependency order.
+  CRATES: aprumo-macros aprumo aprumo-postgres aprumo-axum aprumo-cli
+  # One fixed toolchain for both jobs: the publish job repackages and must
+  # get the bytes the package job attested, even if a new Rust comes out
+  # between the two. Changed on purpose, in a PR (docs/release.md).
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag's commit is on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Every published crate has the tag's version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo metadata --no-deps --format-version 1 --locked \
+            | jq -e --arg v "$version" --arg crates "$CRATES" '
+                ($crates | split(" ")) as $names
+                | [.packages[] | select(.name as $n | $names | index($n))]
+                | length == ($names | length) and all(.version == $v)'
+      - run: rustc --version && cargo --version
+      - run: cargo fetch --locked
+      # Offline after the fetch: packaging (and the build that verifies
+      # each package) reaches no network.
+      - run: cargo package --workspace --exclude bank --locked --offline
+      - name: Checksums
+        run: |
+          mkdir dist
+          cp target/package/*.crate dist/
+          cd dist && sha256sum *.crate > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crates
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing and the attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crates
+          path: dist
+      - name: The artifact matches its own checksums
+        run: cd dist && sha256sum --check --strict SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.crate
+      - name: Repackaging gives the attested bytes
+        run: |
+          rustc --version && cargo --version
+          cargo package --workspace --exclude bank --locked --no-verify
+          cd target/package && sha256sum --check --strict ../../dist/SHA256SUMS
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish in dependency order, checking each checksum
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          indexed() {
+            curl -sf "https://index.crates.io/$1" \
+              | jq -r --arg v "$version" 'select(.vers == $v) | .cksum' || true
+          }
+          for crate in $CRATES; do
+            want="$(grep " $crate-$version.crate\$" dist/SHA256SUMS | cut -d' ' -f1)"
+            [ -n "$want" ] || { echo "::error::$crate: no attested checksum"; exit 1; }
+            path="$(printf '%s' "$crate" | cut -c1-2)/$(printf '%s' "$crate" | cut -c3-4)/$crate"
+            # A re-run after a partial release skips what is already out
+            # (with the attested checksum; anything else fails below).
+            if [ -z "$(indexed "$path")" ]; then
+              # Packaging is reproducible: what publish uploads is what was
+              # attested (checked above, and against the index below).
+              cargo publish -p "$crate" --locked --no-verify
+            fi
+            # Wait for the index (the next crate depends on this one).
+            got=""
+            for _ in $(seq 1 60); do
+              got="$(indexed "$path")"
+              [ -n "$got" ] && break
+              sleep 10
+            done
+            if [ "$got" != "$want" ]; then
+              echo "::error::$crate $version: index checksum '$got' is not the attested '$want'"
+              exit 1
+            fi
+            echo "$crate $version published, checksum $got"
+          done

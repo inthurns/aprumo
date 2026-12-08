@@ -40,17 +40,48 @@ jobs:
           tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.4
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo nextest run --workspace --locked
+      # aprumo-cli (its trybuild included) runs in the `cli` job.
+      - run: cargo nextest run --workspace --exclude aprumo-cli --locked
       - run: cargo test --workspace --doc --locked
-      # base check on the example app (no database, no network).
-      - run: cargo run -p bank --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
-      - run: cargo llvm-cov nextest --workspace --locked --lcov --output-path lcov.info
+      - run: cargo llvm-cov nextest --workspace --exclude aprumo-cli --locked --lcov --output-path lcov.info
       - run: cargo llvm-cov report --summary-only
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-lcov
           path: lcov.info
           if-no-files-found: error
+
+  # The base command, in parallel: its tests (trybuild compiles a generated
+  # app) and `base check` on the example app (no database, no network).
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: cargo clippy -p bank --features base --bin base --locked -- -D warnings
+      - run: cargo nextest run -p aprumo-cli --locked
+      - run: cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
+
+  # Every dependency is audited (imported public audits) or exempted in
+  # supply-chain/config.toml; a new exemption is justified in its PR.
+  vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-vet@0.10.4
+      - run: cargo vet --locked
 
   deny:
     runs-on: ubuntu-latest

@@ -23,7 +23,7 @@ operation account.open on Account
   targets:
     holder: input.holder => reference + link(Holder)
       needs <its type>.reference (a principal is always referable) (or read)
-      needs Link Holder: its end type, requires none
+      needs Link Holder: its end type, requires open
   authorization:
     refused before any Object (403) unless a role, a grant or a root permit can give group accounts
     account.open: the rule of group accounts

@@ -31,7 +31,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --doc --locked
 cargo deny check
-cargo run -p bank --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar   # desde o M6
+cargo vet --locked
+cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar   # desde o M6
 ```
 Mais, quando o marco toca o banco: os testes de integração contra Postgres 17 real (container), nunca mock de banco.
 
@@ -351,7 +352,14 @@ Decisões de 2026-12-09:
 
 Da revisão independente (2026-12-09): os templates usam `use super::*` (funcionam com os tipos num submódulo; o teste usa esse layout e as linhas impressas); `base new` recusa palavras reservadas do Rust e `read`/`reference`/`create`; o `check` compara tipos e Links pela identidade (módulo + nome; a sombra de mesmo nome noutro módulo é acusada), acusa `define_*!` renomeado (`use ... as`) ou escrito dentro de outra macro, ignora `#[cfg(test)] mod`, não segue symlinks e acusa declaração ilegível; argumentos estritos (flag desconhecida, sem valor ou repetida, posicional a mais = uso, código 2); o `explain` mostra a trava de vínculos, os Objects por onde o caminho passa, a recusa antes de qualquer Object, as regras de Link, o agente delegado, as policies da raiz sobre cada permissão que a execução pede, e os efeitos de Operation aninhada pelo tipo dela; o CI roda o `check` com as policies do bank (`examples/bank/policies.cedar`).
 
-**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando. Perguntas abertas ao dono: acusar também policies que liberam por atributo uma permissão de alvo de Operation sensível (desbloqueio indireto) e `permit` sem atributo em Operation sensível; o que o template de Link escreve em `requires`; peso de dependências do bin `base` (o app passa a depender de `aprumo-cli`, com `syn` e `aprumo-postgres`).
+Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branch do M7:
+- **Aviso** (não falha): policy da raiz que libera por atributo uma permissão de alvo usada por Operation `sensitive`, nomeando a Operation (só para alvos de tipo conhecido em compilação).
+- **Erro:** `permit` sem condição numa Operation `sensitive`, e (achado 7 da revisão, decisão do dono) `permit` sem condição numa permissão de alvo usada por Operation `sensitive`. "Sem condição" inclui condição que não lê atributo do recurso nem do contexto (`when { true }`, `unless { false }`).
+- O template de Link escreve `requires: []` explícito (o `define_link!` aceita lista); o `check` avisa `requires` vazio em Link estrutural (`grant`, `member_of`, `cedar_attr`). O bank passou a escrever os seus.
+- O bin `base` fica atrás da feature `base` (`required-features`); `base new`, a doc da CLI e o README mostram `cargo run --features base --bin base`.
+- CI: os testes da CLI (com o trybuild) e o `base check` rodam num job paralelo (`cli`).
+
+**Pendências:** `triggers`/`base fix` (com handlers), `.trust` (com `Tainted`), `define_*!` fora do nível de módulo é acusado pelo `check` mas as macros continuam aceitando.
 
 ---
 
@@ -364,6 +372,16 @@ Da revisão independente (2026-12-09): os templates usam `use super::*` (funcion
 - `CHANGELOG.md`.
 
 **Pronto quando:** uma tag `v0.1.0` publica os crates pelo job, e o docs.rs gera a documentação de todos.
+
+**Decisões do dono (2026-12-09):**
+- **Exceção única a "nunca publicar à mão":** o Trusted Publishing do crates.io só se configura em crate que já existe. O dono publica uma vez, à mão, a 0.0.1 de `aprumo-macros`, `aprumo-postgres`, `aprumo-axum` e `aprumo-cli` a partir da `main` (código real; os três últimos com `--no-verify`, porque a `aprumo 0.0.1` publicada é um placeholder, e são *yanked* depois da 0.1.0). Em seguida: Trusted Publisher de cada crate apontando para `release.yml`/environment `release`, `github:inthurns:maintainers` como dono, "Trusted Publishing only" em todos (inclusive `aprumo`), token revogado. Passo a passo em `docs/release.md`. A 0.1.0 sai só pelo job.
+- Os cinco crates em 0.1.0, na ordem das dependências; `bank` segue `publish = false`. README com seção de maturidade (0.x, fixe a versão; pronto; ainda não existe; limites conhecidos) e o `CHANGELOG.md` com o mesmo resumo.
+- Disparo: tag `v*` com ruleset (só admins criam; ninguém apaga nem move); environment `release` com aprovação do dono, aceitando só tags `v*`. O job 1 (`package`, sem OIDC) falha se o commit da tag não descende da `main` ou se a versão dos crates difere da tag; empacota offline depois de `cargo fetch`. O job 2 (`publish`, único com `id-token: write`) atesta os `.crate`, confere que reempacotar dá os mesmos bytes (o empacotamento é reprodutível), publica na ordem das dependências com `crates-io-auth-action` fixada por SHA e espera o índice de cada crate, conferindo que o checksum do índice é o atestado. Sem `pull_request_target`/`workflow_run`, sem cache. A configuração do GitHub está no README ("Releasing").
+  - Toolchain fixo no release (`RUST_TOOLCHAIN`, hoje 1.100.1), lido pelos dois jobs: o reempacotamento do `publish` usa o mesmo Rust que gerou os `.crate` atestados. Trocar é decisão explícita, num PR.
+  - A atestação fica no job de publicação, não no de empacotamento, para que `id-token: write` exista só num job; o que ela cobre é o artefato produzido pelo job 1.
+- `cargo-vet`: `cargo vet init` com imports públicos (Mozilla, Google, Bytecode Alliance, ZcashFoundation); o resto em `exemptions`, versionado em `supply-chain/`; `cargo vet --locked` num job paralelo do CI. Isenção nova em PR precisa de justificativa no PR.
+  - Os cinco crates têm `policy.<crate>` com `audit-as-crates-io = false`: o nome no crates.io é este workspace (inclusive as 0.0.1 do bootstrap), não terceiro a auditar (o `cargo vet` não guarda comentários no `config.toml`).
+  - **Meta:** substituir as isenções das dependências críticas (`cedar-policy`, `tokio-postgres`, `ed25519-dalek`, `rustls`) por auditorias importadas ou próprias.
 
 ---
 

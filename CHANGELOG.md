@@ -1,0 +1,43 @@
+# Changelog
+
+Every `0.x` may break the API: pin the exact version. This file says what
+changed and how to move.
+
+## 0.1.0
+
+The first public release.
+
+### Ready
+
+- **`aprumo`**: identifiers that carry their root; the per-root Event chain
+  over salted commitments, with a signed erasure list and a verifier that
+  never reads values; declarations (types, Links, Operations, permission
+  groups, roles); authorization in Cedar generated from them (one rule per
+  Operation, base forbids, root policies limited to `access`/`cedar_attr`
+  and context, "do not escalate"); strict JSON for the wire.
+- **`aprumo-macros`**: `define_type!`, `define_link!`, `define_operation!`,
+  `define_role!` and `catalog!`, with cross-declaration rules checked at
+  compile time and typed handles for `apply`.
+- **`aprumo-postgres`**: base schema and migrations, root isolation by
+  row-level security, the Event chain in storage, and the executor (one
+  transaction per Operation, fixed order, canonical locking, invariants,
+  declared effects only). Roles, grants on a subtree, delegation to agents,
+  identities and idempotency.
+- **`aprumo-axum`**: one `POST /r/{root}/...` per exposed Operation; strict
+  EdDSA access tokens mapped to principals by an identity table; required
+  `Idempotency-Key`; strict JSON bodies; fixed answers; OpenAPI document.
+- **`aprumo-cli`**: the `base` command (`new`, `check`, `explain`), as a
+  two-line binary of the app behind a `base` feature.
+
+### Not yet
+
+Handlers and triggers (and `base fix`), `define_agent!`, read models and
+`GET` routes, personal data with per-subject keys (DEK), import of existing
+data, integrations, Blobs, definitive deletion.
+
+### Known limits
+
+Root policies are fixed when the root is created. Grants reach a subtree by
+`parent` only (not teams through `member_of`). No SCIM provisioning.
+Connections to Postgres are plain: put TLS in front of the database outside
+a local network. All ceilings are named constants (see the README).

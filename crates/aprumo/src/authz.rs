@@ -248,8 +248,9 @@ pub struct RootPolicies {
     /// The Operations some root `permit` names: they may be allowed without
     /// a role or a grant.
     permits: BTreeSet<String>,
-    /// For each root policy, in text order: whether it is a permit.
-    effects: Vec<bool>,
+    /// For each root policy, in text order: whether it is a permit, and
+    /// whether its condition reads a resource or context attribute.
+    effects: Vec<(bool, bool)>,
 }
 
 /// A root policy that names an Operation.
@@ -261,6 +262,8 @@ pub struct Naming {
     pub permit: bool,
     /// The resource attributes it reads (`access` and `cedar_attr`).
     pub reads: BTreeSet<String>,
+    /// It has a condition that reads a resource or context attribute.
+    pub conditional: bool,
 }
 
 impl RootPolicies {
@@ -277,10 +280,11 @@ impl RootPolicies {
             .zip(&self.effects)
             .enumerate()
             .filter(|(_, ((actions, _), _))| actions.contains(operation))
-            .map(|(index, ((_, reads), permit))| Naming {
+            .map(|(index, ((_, reads), (permit, conditional)))| Naming {
                 index,
                 permit: *permit,
                 reads: reads.clone(),
+                conditional: *conditional,
             })
             .collect()
     }
@@ -403,7 +407,10 @@ impl Authorizer {
             if permit {
                 permits.extend(actions.iter().cloned());
             }
-            effects.push(permit);
+            // A condition counts only if it reads something: an attribute
+            // of the resource or of the context (`when { true }` does not).
+            let conditional = !read.is_empty() || json.get("conditions").is_some_and(reads_context);
+            effects.push((permit, conditional));
             unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
@@ -860,6 +867,22 @@ fn named_policies(text: &str) -> Option<PolicySet> {
 /// collecting into `read` the resource attributes it does read. Allowed:
 /// `context.*`, and `access`/`cedar_attr` attributes read directly on
 /// `resource`.
+/// Whether a condition reads a context attribute (`context.x`).
+fn reads_context(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            let here = map
+                .get(".")
+                .and_then(|dot| dot.get("left"))
+                .and_then(|left| left.get("Var"))
+                .is_some_and(|var| var == "context");
+            here || map.values().any(reads_context)
+        }
+        Json::Array(items) => items.iter().any(reads_context),
+        _ => false,
+    }
+}
+
 fn forbidden_attr(
     json: &Json,
     allowed: &BTreeSet<&str>,

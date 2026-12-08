@@ -1,12 +1,29 @@
 //! The `base` command for aprumo apps (design §0).
 //!
-//! An app gets it with a two-line binary of its own:
+//! An app gets it with a two-line binary of its own, behind a feature so
+//! that the app itself does not depend on this tool:
+//!
+//! ```toml
+//! [features]
+//! base = ["dep:aprumo-cli"]
+//!
+//! [[bin]]
+//! name = "base"
+//! path = "src/bin/base.rs"
+//! required-features = ["base"]
+//!
+//! [dependencies]
+//! aprumo-cli = { version = "0.1", optional = true }
+//! ```
 //!
 //! ```ignore
+//! // src/bin/base.rs
 //! fn main() -> std::process::ExitCode {
 //!     aprumo_cli::main(my_app::DECLARATIONS, my_app::catalog())
 //! }
 //! ```
+//!
+//! and runs it with `cargo run --features base --bin base -- <command>`.
 //!
 //! - `base new type <Name> --group <g>`, `base new link <Name> <From> <To>`,
 //!   `base new operation <type>.<op> --group <g>` (`--dir <src>`, default
@@ -129,15 +146,12 @@ pub fn run(
             };
             let findings =
                 check::check_sources(&sources, &declarations, &catalog, policies.as_ref());
-            if findings.is_empty() {
-                return (
-                    ExitCode::SUCCESS,
-                    "base check: ok\n".to_owned(),
-                    String::new(),
-                );
-            }
             let text: String = findings.iter().map(|f| format!("{f}\n")).collect();
-            (ExitCode::FAILURE, String::new(), text)
+            // Warnings are reported; only errors fail.
+            if findings.iter().any(check::Finding::is_error) {
+                return (ExitCode::FAILURE, String::new(), text);
+            }
+            (ExitCode::SUCCESS, "base check: ok\n".to_owned(), text)
         }
         ("explain", [operation]) => {
             match explain::explain(operation, &declarations, &catalog, policies.as_ref()) {
@@ -202,6 +216,7 @@ pub fn run(
             for line in &generated.add {
                 out.push_str(&format!("  {line}\n"));
             }
+            out.push_str("then: cargo run --features base --bin base -- check\n");
             (ExitCode::SUCCESS, out, String::new())
         }
         _ => usage(),

@@ -15,7 +15,7 @@
 //! - [`event`]: the per-root Event chain over those commitments, the signed
 //!   erasure list and the verifier.
 //! - [`principal`]: who acts in a root.
-//! - [`catalog`] and [`authz`]: what an app declares, and authorization in
+//! - [`catalog`](mod@catalog) and [`authz`]: what an app declares, and authorization in
 //!   Cedar built from it (deny by default, base forbids no root policy can
 //!   override).
 //!
