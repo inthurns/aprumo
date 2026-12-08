@@ -80,11 +80,17 @@ pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 // values of the same root.
 
 /// Who calls, as the authentication layer established it.
+///
+/// Build it only from a verified token (`aprumo-axum` does, for its
+/// routes): the actor from the identity table, `step_up_at` from the
+/// token's `auth_time` when its `acr` is the step-up one. A `Caller` made by
+/// hand with `step_up_at: Some(now)` skips the step-up: tests only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
     /// The actor (and on whose behalf).
     pub actor: Actor,
-    /// When the human behind the actor last stepped up, if ever.
+    /// When the human behind the actor last stepped up, if ever (from a
+    /// verified token, never set by hand outside tests).
     pub step_up_at: Option<SystemTime>,
 }
 

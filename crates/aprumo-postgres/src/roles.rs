@@ -7,6 +7,11 @@
 //! (until `define_actor!` gives actors their own type). Reading a
 //! principal's roles takes the membership lock in shared mode; giving or
 //! taking a role takes it exclusive (see `executor`).
+//!
+//! Every write here (roots, memberships, identities, delegations) is
+//! crate-private: an app goes through the [`crate::executor::Executor`],
+//! which checks step-up, `role_admin` and "do not escalate" first. What is
+//! public only reads (or takes the membership lock).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -141,7 +146,7 @@ pub async fn holders(tx: &Transaction<'_>, root: RootId, roles: &[&str]) -> Resu
 
 /// Makes sure the principal has its Object in the root. An id already
 /// standing for another kind (or for a non-principal Object) is refused.
-pub async fn ensure_principal(
+pub(crate) async fn ensure_principal(
     tx: &Transaction<'_>,
     root: RootId,
     principal: Principal,
@@ -180,7 +185,7 @@ pub async fn ensure_principal(
 /// caller), one role Object per default role, and the first principal
 /// holding `first_role`. A system step: the base runs it when an app signs
 /// a new tenant up.
-pub async fn create_root(
+pub(crate) async fn create_root(
     client: &mut Client,
     root: RootId,
     policies: &str,
@@ -236,7 +241,7 @@ pub async fn create_root(
 /// Links `principal` to `role` and records the Link's Event (caused by the
 /// Operation Event `cause`). Returns false, writing nothing, when the
 /// principal already holds the role.
-pub async fn link_member(
+pub(crate) async fn link_member(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -275,7 +280,7 @@ pub async fn link_member(
 
 /// Removes the Link from `principal` to `role`, if any, and records it.
 /// Returns whether there was one.
-pub async fn unlink_member(
+pub(crate) async fn unlink_member(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -314,7 +319,7 @@ pub fn origin_of(actor: Actor) -> Origin {
 
 /// An Event of the base's own structure, with the actor as author of every
 /// field.
-pub fn structural_draft(
+pub(crate) fn structural_draft(
     kind: &str,
     actor: Actor,
     cause: Option<u64>,
@@ -423,7 +428,7 @@ pub async fn identity(
 
 /// Links `identity` to `principal`. Returns false, writing nothing, when
 /// the identity is already linked (to anyone).
-pub async fn add_identity(
+pub(crate) async fn add_identity(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -458,7 +463,7 @@ pub async fn add_identity(
 }
 
 /// Unlinks `identity`, returning whom it was linked to.
-pub async fn remove_identity(
+pub(crate) async fn remove_identity(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -546,7 +551,7 @@ pub async fn delegation(
 }
 
 /// Records (or replaces) what `person` delegates to `agent`.
-pub async fn set_delegation(
+pub(crate) async fn set_delegation(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
@@ -597,7 +602,7 @@ pub async fn set_delegation(
 
 /// Removes what `person` delegated to `agent`. Returns whether there was a
 /// delegation.
-pub async fn remove_delegation(
+pub(crate) async fn remove_delegation(
     tx: &Transaction<'_>,
     root: RootId,
     actor: Actor,
