@@ -32,3 +32,4 @@ pub mod id;
 pub mod money;
 pub mod principal;
 pub mod run;
+pub mod wire;

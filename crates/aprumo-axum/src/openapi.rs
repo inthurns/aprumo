@@ -1,0 +1,133 @@
+//! The OpenAPI 3.1 description of the routes, from the `input:` blocks.
+
+use aprumo::decl::Declarations;
+use aprumo::run::{InputField, InputKind, Runnable};
+use aprumo::wire::MAX_JSON_INT;
+use serde_json::{Map, Value, json};
+
+/// The OpenAPI document of `declarations`' exposed Operations.
+pub fn document(title: &str, declarations: &Declarations) -> Value {
+    let mut paths = Map::new();
+    for run in declarations.runnables.iter().flatten() {
+        let Some(route) = run.route else {
+            continue;
+        };
+        paths.insert(
+            format!("/r/{{root}}{route}"),
+            json!({ "post": operation(run) }),
+        );
+    }
+    paths.insert(
+        "/r/{root}/grants/{id}/renounce".to_owned(),
+        json!({ "post": {
+            "operationId": "grant.renounce",
+            "summary": "Renounce a grant given to the caller.",
+            "parameters": [path_param("root"), path_param("id")],
+            "responses": responses(false),
+        }}),
+    );
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": title, "version": env!("CARGO_PKG_VERSION") },
+        "paths": paths,
+        "components": {
+            "securitySchemes": {
+                "bearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT (at+jwt, EdDSA)" }
+            }
+        },
+        "security": [{ "bearer": [] }],
+    })
+}
+
+fn operation(run: &Runnable) -> Value {
+    let mut parameters = vec![path_param("root")];
+    if !run.creates {
+        parameters.push(path_param("id"));
+    }
+    parameters.push(json!({
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1, "maxLength": aprumo_postgres::executor::IDEMPOTENCY_KEY_MAX, "pattern": "^[\\x20-\\x7e]+$" },
+    }));
+    let properties: Map<String, Value> = run
+        .input
+        .iter()
+        .map(|field| (field.name.to_owned(), schema(field)))
+        .collect();
+    let required: Vec<&str> = run
+        .input
+        .iter()
+        .filter(|f| !f.optional)
+        .map(|f| f.name)
+        .collect();
+    json!({
+        "operationId": run.meta.name,
+        "parameters": parameters,
+        "requestBody": {
+            "required": true,
+            "content": { "application/json": { "schema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            }}},
+        },
+        "responses": responses(run.creates),
+    })
+}
+
+fn path_param(name: &str) -> Value {
+    json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } })
+}
+
+const DECIMAL: &str = "^-?(0|[1-9][0-9]*)$";
+const POSITIVE: &str = "^[1-9][0-9]*$";
+
+fn money(pattern: &str, currency: Option<&str>) -> Value {
+    let currency = match currency {
+        Some(code) => json!({ "type": "string", "const": code }),
+        None => json!({ "type": "string", "pattern": "^[A-Z]{3}$" }),
+    };
+    json!({
+        "type": "object",
+        "properties": { "minor": { "type": "string", "pattern": pattern }, "currency": currency },
+        "required": ["minor", "currency"],
+        "additionalProperties": false,
+    })
+}
+
+fn schema(field: &InputField) -> Value {
+    match field.kind {
+        InputKind::Id => json!({ "type": "string", "format": "uuid" }),
+        InputKind::Ids { max } => {
+            json!({ "type": "array", "items": { "type": "string", "format": "uuid" }, "maxItems": max, "uniqueItems": true })
+        }
+        InputKind::Text { max } => json!({ "type": "string", "maxLength": max }),
+        InputKind::Bool => json!({ "type": "boolean" }),
+        InputKind::Int => {
+            json!({ "type": "integer", "minimum": -MAX_JSON_INT, "maximum": MAX_JSON_INT })
+        }
+        InputKind::Money(currency) => money(DECIMAL, currency),
+        InputKind::MoneyDelta(currency) => money(POSITIVE, currency),
+        InputKind::Qty => json!({ "type": "string", "pattern": DECIMAL }),
+        InputKind::QtyDelta => json!({ "type": "string", "pattern": POSITIVE }),
+    }
+}
+
+fn responses(creates: bool) -> Value {
+    let mut ok = json!({ "event": { "type": "string", "pattern": POSITIVE } });
+    if creates {
+        ok["id"] = json!({ "type": "string", "format": "uuid" });
+    }
+    let error = |description: &str| json!({ "description": description });
+    json!({
+        "200": { "description": "Done: the Event's sequence (and the created Object's id).", "content": { "application/json": { "schema": { "type": "object", "properties": ok } } } },
+        "400": error("Malformed body or Idempotency-Key."),
+        "401": error("Not authenticated, or a step-up is required (WWW-Authenticate)."),
+        "403": error("Not allowed, whatever the Object."),
+        "404": error("No such Object, or not allowed on it (the same answer)."),
+        "409": error("A target is missing, not readable, or in conflict (the same answer)."),
+        "422": error("An invariant or a limit, or an Idempotency-Key reused for another call."),
+    })
+}

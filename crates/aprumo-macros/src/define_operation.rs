@@ -111,6 +111,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut agents = false;
     let mut sensitive = false;
     let mut creates = false;
+    let mut expose: Option<Option<String>> = Some(None);
     let mut context = Vec::new();
     let mut fields: Vec<Field> = Vec::new();
     let mut uses = Vec::new();
@@ -130,6 +131,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "sensitive" => sensitive = syn::parse2::<LitBool>(value)?.value,
             "creates" => creates = syn::parse2::<LitBool>(value)?.value,
             "context" => context = parse_context(&value)?,
+            "expose" => expose = parse_expose(&value)?,
             "input" => fields = parse_input(&value)?,
             "uses" => uses = parse_uses(&value)?,
             "check" => check = Some(value),
@@ -138,7 +140,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, creates, context, input, uses, check, apply)"
+                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, creates, context, input, uses, check, apply, expose)"
                     ),
                 ));
             }
@@ -165,6 +167,23 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     for target in &uses {
         check_input_refs(&target.path.origin, &fields)?;
     }
+
+    // The HTTP route under `/r/{root}`: written, or `/<type>/{id}/<op>`
+    // (`/<type>/<op>` when creating). An existing `self` is `{id}`.
+    let route_spec = match &expose {
+        None => quote!(None),
+        Some(written) => {
+            let route = match written {
+                Some(path) => {
+                    check_route(path, creates, &short)?;
+                    path.clone()
+                }
+                None if creates => format!("/{}/{short}", snake(&on_text)),
+                None => format!("/{}/{{id}}/{short}", snake(&on_text)),
+            };
+            quote!(Some(#route))
+        }
+    };
 
     // Names of everything generated.
     let marker = format_ident!("{}{}", on, camel(&short.to_string()));
@@ -843,6 +862,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 targets: &[#(#target_specs),*],
                 check: #check_spec,
                 apply: #marker::__apply,
+                route: #route_spec,
             };
         }
 
@@ -1235,4 +1255,53 @@ fn created_or_removed(modes: &[Mode]) -> Option<&Ident> {
         Mode::Link(link) | Mode::Unlink(link) => Some(link),
         _ => None,
     })
+}
+
+/// `expose: http`, `expose: http(path: "/...")` or `expose: none`.
+fn parse_expose(value: &TokenStream) -> syn::Result<Option<Option<String>>> {
+    parse_with(value.clone(), |input| {
+        let word: Ident = input.parse()?;
+        match word.to_string().as_str() {
+            "none" => Ok(None),
+            "http" if input.is_empty() => Ok(Some(None)),
+            "http" => {
+                let args;
+                syn::parenthesized!(args in input);
+                let key: Ident = args.parse()?;
+                if key != "path" {
+                    return Err(syn::Error::new(key.span(), "write `http(path: \"/...\")`"));
+                }
+                args.parse::<Token![:]>()?;
+                let path: syn::LitStr = args.parse()?;
+                Ok(Some(Some(path.value())))
+            }
+            _ => Err(syn::Error::new(
+                word.span(),
+                "expose is `http`, `http(path: \"/...\")` or `none`",
+            )),
+        }
+    })
+}
+
+/// A written route: under `/r/{root}`, plain segments of `a-z`, `0-9`, `_`
+/// and `-`, and `{id}` exactly when `self` exists.
+fn check_route(path: &str, creates: bool, short: &Ident) -> syn::Result<()> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    };
+    let well_formed = path.starts_with('/')
+        && segments.iter().skip(1).all(|s| *s == "{id}" || plain(s))
+        && segments.iter().filter(|s| **s == "{id}").count() == usize::from(!creates);
+    if well_formed {
+        return Ok(());
+    }
+    Err(syn::Error::new(
+        short.span(),
+        format!(
+            "route `{path}`: segments of a-z, 0-9, `_`, `-`, starting with `/`, and `{{id}}` once when the Operation runs on an existing Object (never when it creates)"
+        ),
+    ))
 }

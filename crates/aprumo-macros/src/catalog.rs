@@ -233,6 +233,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             links: &[#(<#links as ::aprumo::decl::Link>::META),*],
             operations: &[#(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*],
             role_admin: #role_admin_text,
+            runnables: &[#(#op_paths::RUNNABLE),*],
         };
 
         const _: () = {
@@ -256,6 +257,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             assert!(
                 ::aprumo::decl::names_unique(&[#(<#links as ::aprumo::decl::Link>::META.name),*]),
                 "catalog!: two listed Links share a name"
+            );
+            assert!(
+                ::aprumo::decl::routes_unique(&[#(#op_paths::RUNNABLE),*]),
+                "catalog!: two Operations share an HTTP route, or one takes a route of the base (`/grants/{{id}}/renounce`)"
             );
             #(#checks)*
         };

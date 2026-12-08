@@ -1,0 +1,402 @@
+//! The routes: one `POST` per Operation exposed over HTTP, under
+//! `/r/{root}`, and the base's `POST /r/{root}/grants/{id}/renounce`.
+//!
+//! Read [`call`] top to bottom: root, token, identity, `Idempotency-Key`,
+//! body, `self`, then the executor. Every refusal is one of a few fixed
+//! answers; what the caller learns depends only on what it already knows
+//! (design §12): a refused or missing `self` is the same 404, a failure on
+//! a target the same 409, byte for byte.
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use aprumo::decl::Declarations;
+use aprumo::id::RootId;
+use aprumo::principal::{Actor, Delegator, PrincipalKind};
+use aprumo::run::Runnable;
+use aprumo::wire::{decode_input, parse_uuid, uuid_text};
+use aprumo_postgres::executor::{Call, Caller, ExecError, Executor, Once, Outcome};
+use aprumo_postgres::roles::Identity;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use sha2::{Digest, Sha256};
+
+use crate::config::HttpConfig;
+use crate::pool::Pool;
+use crate::token::{Verified, verify};
+
+/// Largest request body read, in bytes.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// What every route shares.
+pub struct Api {
+    executor: Executor,
+    config: HttpConfig,
+    pool: Pool,
+}
+
+impl Api {
+    /// An API running `executor`'s Operations, trusting tokens as `config`
+    /// says, on connections from `pool`.
+    pub fn new(executor: Executor, config: HttpConfig, pool: Pool) -> Self {
+        Self {
+            executor,
+            config,
+            pool,
+        }
+    }
+}
+
+/// The router: a route per exposed Operation of `declarations`, plus the
+/// base's.
+pub fn router(api: Arc<Api>, declarations: &Declarations) -> Router {
+    let mut router = Router::new();
+    for run in declarations.runnables.iter().flatten() {
+        let Some(route) = run.route else {
+            continue;
+        };
+        let run: &'static Runnable = run;
+        let path = format!("/r/{{root}}{route}");
+        router = router.route(
+            &path,
+            post(
+                move |state: State<Arc<Api>>,
+                      Path(params): Path<Vec<(String, String)>>,
+                      headers: HeaderMap,
+                      body: Bytes| { call(state, run, params, headers, body) },
+            ),
+        );
+    }
+    router
+        .route("/r/{root}/grants/{id}/renounce", post(renounce))
+        .with_state(api)
+}
+
+/// One call of an exposed Operation.
+async fn call(
+    State(api): State<Arc<Api>>,
+    run: &'static Runnable,
+    params: Vec<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // 1. The root of the path (malformed: not found).
+    let Some(root) = param(&params, "root")
+        .and_then(parse_uuid)
+        .map(RootId::from_raw)
+    else {
+        return answer(Answer::NotFound);
+    };
+    // 2. The token, then its root against the path's.
+    let token = match bearer(&headers) {
+        Some(token) => verify(&api.config, token, SystemTime::now()).await,
+        None => return answer(Answer::Unauthenticated),
+    };
+    let Ok(token) = token else {
+        return answer(Answer::Unauthenticated);
+    };
+    if token.root != root {
+        return answer(Answer::NotFound);
+    }
+    let Ok(mut client) = api.pool.get().await else {
+        return answer(Answer::Internal);
+    };
+    let response = run_call(
+        &api,
+        &mut client,
+        root,
+        &token,
+        run,
+        &params,
+        &headers,
+        &body,
+    )
+    .await;
+    api.pool.put(client);
+    response
+}
+
+/// Steps 3 to 7 of [`call`], on a connection.
+#[allow(clippy::too_many_arguments)]
+async fn run_call(
+    api: &Api,
+    client: &mut tokio_postgres::Client,
+    root: RootId,
+    token: &Verified,
+    run: &'static Runnable,
+    params: &[(String, String)],
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Response {
+    // 3. Who calls: the identity table, never a claim.
+    let caller = match caller(&api.executor, client, root, token).await {
+        Ok(caller) => caller,
+        Err(refusal) => return answer(refusal),
+    };
+    // 4. The Idempotency-Key: required.
+    let Some(key) = headers.get("idempotency-key").and_then(|k| k.to_str().ok()) else {
+        return answer(Answer::BadRequest);
+    };
+    // 5. The body, strictly.
+    if body.len() > MAX_BODY_BYTES {
+        return answer(Answer::BadRequest);
+    }
+    let Ok(input) = decode_input(body, run.input) else {
+        return answer(Answer::BadRequest);
+    };
+    // 6. `self`, from the path (malformed: not found, like missing).
+    let this = match param(params, "id") {
+        Some(id) => match parse_uuid(id) {
+            Some(id) => Some(id),
+            None => return answer(Answer::NotFound),
+        },
+        None => None,
+    };
+    // 7. Run.
+    let once = Once {
+        key,
+        body_hash: Sha256::digest(body).into(),
+    };
+    let call = Call {
+        root,
+        caller,
+        this,
+        run,
+        input,
+        once: Some(once),
+    };
+    match api.executor.execute_call(client, call).await {
+        Ok(outcome) => success(outcome, run.creates),
+        Err(error) => answer(refusal(error)),
+    }
+}
+
+/// `grant.renounce`: the caller renounces a grant given to it.
+async fn renounce(
+    State(api): State<Arc<Api>>,
+    Path((root, link)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(root) = parse_uuid(&root).map(RootId::from_raw) else {
+        return answer(Answer::NotFound);
+    };
+    let token = match bearer(&headers) {
+        Some(token) => verify(&api.config, token, SystemTime::now()).await,
+        None => return answer(Answer::Unauthenticated),
+    };
+    let Ok(token) = token else {
+        return answer(Answer::Unauthenticated);
+    };
+    if token.root != root {
+        return answer(Answer::NotFound);
+    }
+    let Some(link) = parse_uuid(&link) else {
+        return answer(Answer::NotFound);
+    };
+    let Ok(mut client) = api.pool.get().await else {
+        return answer(Answer::Internal);
+    };
+    let response = match caller(&api.executor, &mut client, root, &token).await {
+        Err(refusal) => answer(refusal),
+        Ok(caller) => match api
+            .executor
+            .renounce_grant(&mut client, root, caller, link)
+            .await
+        {
+            Ok(event) => success(
+                Outcome {
+                    event,
+                    created: None,
+                },
+                false,
+            ),
+            Err(error) => answer(refusal(error)),
+        },
+    };
+    api.pool.put(client);
+    response
+}
+
+/// The caller a token stands for: its subject's principal, or an agent
+/// (its own identity, `act`) acting for that person.
+async fn caller(
+    executor: &Executor,
+    client: &mut tokio_postgres::Client,
+    root: RootId,
+    token: &Verified,
+) -> Result<Caller, Answer> {
+    let identity = Identity {
+        iss: &token.iss,
+        sub: &token.sub,
+    };
+    let subject = executor
+        .principal_for(client, root, identity)
+        .await
+        .map_err(|_| Answer::Internal)?
+        .ok_or(Answer::Unauthenticated)?;
+    let Some((act_iss, act_sub)) = &token.act else {
+        return Ok(Caller {
+            actor: Actor {
+                principal: subject,
+                on_behalf_of: None,
+            },
+            step_up_at: token.step_up_at,
+        });
+    };
+    let agent = executor
+        .principal_for(
+            client,
+            root,
+            Identity {
+                iss: act_iss,
+                sub: act_sub,
+            },
+        )
+        .await
+        .map_err(|_| Answer::Internal)?
+        .ok_or(Answer::Unauthenticated)?;
+    if agent.kind != PrincipalKind::Agent || subject.kind != PrincipalKind::Person {
+        return Err(Answer::Unauthenticated);
+    }
+    Ok(Caller {
+        actor: Actor {
+            principal: agent,
+            on_behalf_of: Some(Delegator::Person(subject.id)),
+        },
+        // Agents never step up.
+        step_up_at: None,
+    })
+}
+
+fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// The fixed answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    BadRequest,
+    Unauthenticated,
+    StepUp,
+    Forbidden,
+    NotFound,
+    Conflict,
+    Invariant(&'static str),
+    Unprocessable(&'static str),
+    Internal,
+}
+
+fn refusal(error: ExecError) -> Answer {
+    match error {
+        ExecError::NotFound => Answer::NotFound,
+        ExecError::Conflict => Answer::Conflict,
+        ExecError::Denied => Answer::Forbidden,
+        ExecError::Unauthenticated => Answer::Unauthenticated,
+        ExecError::StepUpRequired => Answer::StepUp,
+        ExecError::InvariantViolated { attr, .. } => Answer::Invariant(attr),
+        ExecError::CheckFailed => Answer::Unprocessable("check_failed"),
+        ExecError::TooManyWrites => Answer::Unprocessable("too_many_writes"),
+        ExecError::TooManyReads => Answer::Unprocessable("too_many_reads"),
+        ExecError::TooDeep => Answer::Unprocessable("too_deep"),
+        ExecError::IdempotencyMismatch => Answer::Unprocessable("idempotency_key_reused"),
+        ExecError::BadIdempotencyKey | ExecError::Input(_) => Answer::BadRequest,
+        ExecError::NoSuchRole
+        | ExecError::UndeclaredEffect
+        | ExecError::CheckWrote
+        | ExecError::Apply(_)
+        | ExecError::Storage(_) => Answer::Internal,
+    }
+}
+
+/// A fixed answer: status, `content-type: application/json`, and a fixed
+/// body (and `WWW-Authenticate` for 401). Nothing else varies.
+fn answer(answer: Answer) -> Response {
+    let (status, body) = match answer {
+        Answer::BadRequest => (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"bad_request"}"#.to_owned(),
+        ),
+        Answer::Unauthenticated | Answer::StepUp => (
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":"unauthenticated"}"#.to_owned(),
+        ),
+        Answer::Forbidden => (StatusCode::FORBIDDEN, r#"{"error":"forbidden"}"#.to_owned()),
+        Answer::NotFound => (StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#.to_owned()),
+        Answer::Conflict => (StatusCode::CONFLICT, r#"{"error":"conflict"}"#.to_owned()),
+        Answer::Invariant(attr) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "error": "invariant", "attr": attr }).to_string(),
+        ),
+        Answer::Unprocessable(what) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "error": what }).to_string(),
+        ),
+        Answer::Internal => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":"internal"}"#.to_owned(),
+        ),
+    };
+    let mut response = (status, Body::from(body)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    match answer {
+        Answer::Unauthenticated => {
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(r#"Bearer error="invalid_token""#),
+            );
+        }
+        Answer::StepUp => {
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(r#"Bearer error="insufficient_user_authentication""#),
+            );
+        }
+        _ => {}
+    }
+    response
+}
+
+/// Success: status and ids only (never attributes).
+fn success(outcome: Outcome, created: bool) -> Response {
+    let mut body = serde_json::json!({ "event": outcome.event.to_string() });
+    if let (true, Some(id)) = (created, outcome.created) {
+        body["id"] = serde_json::Value::String(uuid_text(id));
+    }
+    let mut response = (StatusCode::OK, Body::from(body.to_string())).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+// Handlers must be Send: so must be the executor's future (no RefCell
+// held across an await). This fails to compile otherwise.
+#[allow(dead_code)]
+fn executor_future_is_send(
+    api: &'static Api,
+    client: &'static mut tokio_postgres::Client,
+    call: Call<'static>,
+) {
+    fn is_send<T: Send>(_: T) {}
+    is_send(api.executor.execute_call(client, call));
+}
