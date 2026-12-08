@@ -343,19 +343,30 @@ pub const fn groups_exist(
 pub const fn role_groups_exist(
     types: &[TypeMeta],
     operations: &[OperationMeta],
-    groups: &[&str],
+    groups: &[&'static str],
     role_admin: &str,
 ) -> bool {
+    role_group_unknown(types, operations, groups, role_admin).is_none()
+}
+
+/// The first of a role's `groups` no Operation or permission is in (other
+/// than `role_admin`), if any.
+pub const fn role_group_unknown(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    groups: &[&'static str],
+    role_admin: &str,
+) -> Option<&'static str> {
     let mut i = 0;
     while i < groups.len() {
         let known =
             group_exists(operations, groups[i]) || permission_group_exists(types, groups[i]);
         if !known && !str_eq(groups[i], role_admin) {
-            return false;
+            return Some(groups[i]);
         }
         i += 1;
     }
-    true
+    None
 }
 
 /// Whether some role includes `group`.
@@ -572,14 +583,19 @@ pub const fn operations_listed(pairs: &[(&str, &str)], operations: &[OperationMe
 
 /// Whether every Operation a type lists in `ops` is in `operations`.
 pub const fn type_ops_listed(ty: &TypeMeta, operations: &[OperationMeta]) -> bool {
+    type_op_unlisted(ty, operations).is_none()
+}
+
+/// The first Operation of a type's `ops` missing from `operations`, if any.
+pub const fn type_op_unlisted(ty: &TypeMeta, operations: &[OperationMeta]) -> Option<&'static str> {
     let mut k = 0;
     while k < ty.ops.len() {
         if !operation_listed(operations, ty.path, ty.ops[k]) {
-            return false;
+            return Some(ty.ops[k]);
         }
         k += 1;
     }
-    true
+    None
 }
 
 /// Whether `permissions` declares `permission`.
@@ -597,14 +613,71 @@ pub const fn has_permission(permissions: &[PermissionMeta], permission: &str) ->
 /// Whether every attribute of a type created from `input` gets a value:
 /// from an input field of the same name, or from its `init`.
 pub const fn creation_covers(attrs: &[AttrMeta], input: &[&str]) -> bool {
+    creation_gap(attrs, input).is_none()
+}
+
+/// The first attribute a creation from `input` leaves without a value (no
+/// input field of its name, no `init`), if any.
+pub const fn creation_gap(attrs: &[AttrMeta], input: &[&str]) -> Option<&'static str> {
     let mut i = 0;
     while i < attrs.len() {
         if attrs[i].init.is_none() && !contains(input, attrs[i].name) {
-            return false;
+            return Some(attrs[i].name);
         }
         i += 1;
     }
-    true
+    None
+}
+
+/// Most bytes of a compile-time error message (longer ones are cut).
+pub const MESSAGE_BYTES: usize = 512;
+
+/// A compile-time error message built from parts, so that a check made
+/// during constant evaluation can name what it found (the macros use it).
+#[doc(hidden)]
+pub struct Message {
+    buf: [u8; MESSAGE_BYTES],
+    len: usize,
+}
+
+impl Message {
+    /// Empty.
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; MESSAGE_BYTES],
+            len: 0,
+        }
+    }
+
+    /// Appends `part`.
+    pub const fn push(mut self, part: &str) -> Self {
+        let bytes = part.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && self.len < MESSAGE_BYTES {
+            self.buf[self.len] = bytes[i];
+            self.len += 1;
+            i += 1;
+        }
+        self
+    }
+
+    /// The text (whole UTF-8 characters only).
+    pub const fn as_str(&self) -> &str {
+        let mut len = self.len;
+        loop {
+            let (head, _) = self.buf.split_at(len);
+            if let Ok(text) = core::str::from_utf8(head) {
+                return text;
+            }
+            len -= 1;
+        }
+    }
+}
+
+impl Default for Message {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Whether the names in `names` are all different.

@@ -203,11 +203,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
     if creates {
         let names: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
-        let message = format!(
-            "operation `{full}` creates a `{on_text}`: every attribute needs an input field of the same name or an `init`"
-        );
+        let head = format!("operation `{full}` creates a `{on_text}`: attribute `");
+        let tail = "` needs an input field of the same name or an `init`";
         checks.push(quote! {
-            const _: () = assert!(::aprumo::decl::creation_covers(#on_meta.attrs, &[#(#names),*]), #message);
+            const _: () = if let Some(attr) = ::aprumo::decl::creation_gap(#on_meta.attrs, &[#(#names),*]) {
+                panic!("{}", ::aprumo::decl::Message::new().push(#head).push(attr).push(#tail).as_str());
+            };
         });
         let permission = format!(
             "operation `{full}` creates a `{on_text}`: `{on_text}` declares no permission `create`"

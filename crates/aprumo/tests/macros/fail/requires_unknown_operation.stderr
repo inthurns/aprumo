@@ -1,8 +1,8 @@
 error[E0277]: `Account` has no action or Operation by this name
- --> tests/macros/fail/requires_unknown_operation.rs:5:24
+ --> tests/macros/fail/requires_unknown_operation.rs:5:58
   |
 5 | define_link! { Holder: Account -> Person, ref, requires: edit(from) }
-  |                        ^^^^^^^ unsatisfied trait bound
+  |                                                          ^^^^ unsatisfied trait bound
   |
 help: the trait `aprumo::decl::Write<4206689019978932209>` is not implemented for `Account`
  --> tests/macros/fail/requires_unknown_operation.rs:4:1

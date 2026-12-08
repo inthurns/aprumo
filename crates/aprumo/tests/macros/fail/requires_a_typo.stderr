@@ -1,0 +1,14 @@
+error[E0277]: `Account` has no action or Operation by this name
+  --> tests/macros/fail/requires_a_typo.rs:10:59
+   |
+10 | define_link! { Holder: Account -> Person, ref, requires: [opne(from)] }
+   |                                                           ^^^^ unsatisfied trait bound
+   |
+   = note: actions come from `actions:` in define_type!, Operations from `define_operation! { <name> on Account, ... }`
+help: the trait `Write<17881960909649572811>` is not implemented for `Account`
+      but trait `Write<17892686645580689641>` is implemented for it
+  --> tests/macros/fail/requires_a_typo.rs:9:1
+   |
+ 9 | define_operation! { open on Account, group: accounts }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the macro `define_operation` (in Nightly builds, run with -Z macro-backtrace for more info)

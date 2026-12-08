@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `account.open` creates a `Account`: attribute `balance` needs an input field of the same name or an `init`
+  --> tests/macros/fail/creates_without_a_value.rs:10:1
+   |
+10 | / define_operation! { open on Account, group: accounts, creates: true,
+11 | |     input: { number: Text max 20 },
+12 | | }
+   | |_^ evaluation of `_` failed here

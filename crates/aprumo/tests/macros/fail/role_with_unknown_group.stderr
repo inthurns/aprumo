@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: role `teller` names a group no Operation or permission is in
+error[E0080]: evaluation panicked: role `teller` names group `payments`, which no Operation or permission is in
   --> tests/macros/fail/role_with_unknown_group.rs:6:1
    |
  6 | / catalog! {
