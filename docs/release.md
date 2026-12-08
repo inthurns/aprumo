@@ -73,6 +73,10 @@ different checksum. It never publishes a crate twice.
    `aprumo-macros` in `crates/aprumo/Cargo.toml`), then `cargo update
    --workspace`.
 2. Add the version to `CHANGELOG.md`.
+   If the release should use a newer Rust, change `RUST_TOOLCHAIN` in
+   `.github/workflows/release.yml` in the same PR. Both jobs read it, so the
+   publish job's repackaging uses the toolchain that made the attested
+   `.crate` files.
 3. PR → green CI → merge.
 4. Tag the merge commit `vX.Y.Z` (admins only, by the ruleset) and approve
    the `release` deployment.
