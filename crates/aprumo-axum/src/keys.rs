@@ -199,13 +199,22 @@ pub struct HttpJwks {
 impl HttpJwks {
     /// Fetches the JWKS at `url` (HTTPS only).
     pub fn new(url: &str) -> Result<Self, KeyError> {
+        Self::build(url, None)
+    }
+
+    // `extra_root`: only the tests' CA (a real TLS server in the tests).
+    fn build(url: &str, extra_root: Option<reqwest::Certificate>) -> Result<Self, KeyError> {
         let url = reqwest::Url::parse(url).map_err(|_| KeyError::NotHttps)?;
         if url.scheme() != "https" || url.host_str().is_none() {
             return Err(KeyError::NotHttps);
         }
         let host = url.host_str().map(str::to_owned);
         let port = url.port_or_known_default();
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if let Some(root) = extra_root {
+            builder = builder.add_root_certificate(root);
+        }
+        let client = builder
             .timeout(FETCH_TIMEOUT)
             .https_only(true)
             // The base reads no environment variable (no proxy from it).
@@ -265,5 +274,207 @@ impl KeySource for HttpJwks {
             }
             Ok(body)
         })
+    }
+}
+
+/// The reference source against a real TLS server (a test CA, two names for
+/// one server: `localhost` and `127.0.0.1` are different hosts).
+#[cfg(all(test, feature = "jwks-http"))]
+mod tls_tests {
+    use super::{HttpJwks, KeyError, KeySource, MAX_JWKS_BYTES};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+    const CA: &[u8] = include_bytes!("../testdata/ca.der");
+    const LEAF: &[u8] = include_bytes!("../testdata/leaf.der");
+    const LEAF_KEY: &[u8] = include_bytes!("../testdata/leaf.key.der");
+    const JWKS: &str = r#"{"keys":[]}"#;
+
+    /// What the server answers to a request for `path`.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// A 302 to `https://{host}:{port}/jwks`.
+        Redirect {
+            host: &'static str,
+            port_offset: u16,
+        },
+        /// The JWKS.
+        Jwks,
+        /// A body of this many bytes, streamed with no Content-Length.
+        Giant(usize),
+    }
+
+    /// Serves `/start` with `first` and `/jwks` with `Answer::Jwks`; counts
+    /// requests per path.
+    async fn serve(first: Answer) -> Result<(u16, Arc<[AtomicUsize; 2]>), Failure> {
+        // ring, as reqwest's client; post-quantum key exchange (why this is
+        // deprecated) does not matter for a local test server.
+        #[expect(deprecated, reason = "test server on ring, like the client")]
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(LEAF.to_vec())],
+                PrivateKeyDer::try_from(LEAF_KEY.to_vec())?,
+            )?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let hits: Arc<[AtomicUsize; 2]> = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let hits = counted.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = vec![0u8; 4096];
+                    let Ok(n) = tls.read(&mut request).await else {
+                        return;
+                    };
+                    let line = String::from_utf8_lossy(&request[..n]).into_owned();
+                    let answer = if line.starts_with("GET /start ") {
+                        hits[0].fetch_add(1, Ordering::SeqCst);
+                        first
+                    } else {
+                        hits[1].fetch_add(1, Ordering::SeqCst);
+                        Answer::Jwks
+                    };
+                    let _ = respond(&mut tls, answer, port).await;
+                });
+            }
+        });
+        Ok((port, hits))
+    }
+
+    async fn respond<S: AsyncWriteExt + Unpin>(
+        out: &mut S,
+        answer: Answer,
+        port: u16,
+    ) -> std::io::Result<()> {
+        match answer {
+            Answer::Redirect { host, port_offset } => {
+                let to = format!("https://{host}:{}/jwks", port + port_offset);
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                out.write_all(head.as_bytes()).await?;
+            }
+            Answer::Jwks => {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    JWKS.len()
+                );
+                out.write_all(head.as_bytes()).await?;
+                out.write_all(JWKS.as_bytes()).await?;
+            }
+            Answer::Giant(size) => {
+                out.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                    .await?;
+                let chunk = vec![b' '; 16 * 1024];
+                let mut sent = 0;
+                while sent < size {
+                    out.write_all(&chunk).await?;
+                    sent += chunk.len();
+                }
+            }
+        }
+        out.shutdown().await
+    }
+
+    fn source(url: &str) -> Result<HttpJwks, KeyError> {
+        HttpJwks::build(
+            url,
+            Some(reqwest::Certificate::from_der(CA).map_err(|_| KeyError::Fetch)?),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_same_host_redirect_is_followed_over_real_tls() -> Result<(), Failure> {
+        let (port, hits) = serve(Answer::Redirect {
+            host: "localhost",
+            port_offset: 0,
+        })
+        .await?;
+        let body = source(&format!("https://localhost:{port}/start"))?
+            .fetch()
+            .await?;
+        assert_eq!(body, JWKS.as_bytes());
+        assert_eq!(hits[1].load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_not_followed() -> Result<(), Failure> {
+        // `127.0.0.1` is another host for the same server (the certificate
+        // covers it): the only thing refusing the redirect is the policy.
+        let (port, hits) = serve(Answer::Redirect {
+            host: "127.0.0.1",
+            port_offset: 0,
+        })
+        .await?;
+        let fetched = source(&format!("https://localhost:{port}/start"))?
+            .fetch()
+            .await;
+        assert!(matches!(fetched, Err(KeyError::Fetch)), "{fetched:?}");
+        assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hits[1].load(Ordering::SeqCst),
+            0,
+            "the other host was asked"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_port_is_not_followed() -> Result<(), Failure> {
+        let (port, _) = serve(Answer::Redirect {
+            host: "localhost",
+            port_offset: 1,
+        })
+        .await?;
+        let fetched = source(&format!("https://localhost:{port}/start"))?
+            .fetch()
+            .await;
+        assert!(matches!(fetched, Err(KeyError::Fetch)), "{fetched:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_giant_jwks_is_cut_at_the_ceiling() -> Result<(), Failure> {
+        const { assert!(MAX_JWKS_BYTES < 64 * 1024 * 1024) };
+        // 64 MiB announced by nothing (no Content-Length): reading stops at
+        // the ceiling instead of holding it all.
+        let (port, _) = serve(Answer::Giant(64 * 1024 * 1024)).await?;
+        let fetched = source(&format!("https://localhost:{port}/start"))?
+            .fetch()
+            .await;
+        assert!(matches!(fetched, Err(KeyError::TooLarge)), "{fetched:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_test_ca_is_not_trusted_by_the_reference_source() -> Result<(), Failure> {
+        // Without the test CA (as `HttpJwks::new` builds it), the server is
+        // refused: the tests above trust it only through `build`.
+        let (port, hits) = serve(Answer::Jwks).await?;
+        let fetched = HttpJwks::new(&format!("https://localhost:{port}/start"))?
+            .fetch()
+            .await;
+        assert!(matches!(fetched, Err(KeyError::Fetch)), "{fetched:?}");
+        assert_eq!(
+            hits[0].load(Ordering::SeqCst) + hits[1].load(Ordering::SeqCst),
+            0
+        );
+        Ok(())
     }
 }

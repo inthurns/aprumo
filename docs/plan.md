@@ -387,3 +387,5 @@ Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branc
 
 ## Revisão final do núcleo
 Antes da tag 0.1, rodar uma rodada de revisão com subagentes independentes (segurança, isolamento, DX), cada um recebendo só `docs/design.md` e o código. Cada falha encontrada vira primeiro um teste que falha e depois a correção.
+
+**Lacuna do M5b fechada (branch `review-core`):** o `HttpJwks` é testado contra um servidor TLS real (CA de teste em `crates/aprumo-axum/testdata/`, fora do pacote publicado; confiada só por um construtor privado usado nos testes da própria crate). Cobre: redirect para o mesmo host seguido; para outro host (`localhost` → `127.0.0.1`, que o certificado cobre) e para outra porta, não seguido, e o outro host nunca é consultado; JWKS de 64 MiB sem `Content-Length` cortado no teto; e o `HttpJwks::new` não confia na CA de teste. Sem as guardas, os três testes de proteção falham.
