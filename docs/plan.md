@@ -286,6 +286,11 @@ Decisões de 2026-12-08 (também no desenho):
 - **Erros** ("o status só depende do que quem chama já sabe"): recusa ou ausência do `self` = `NotFound` (idênticos); falha em alvo (inexistente, sem `read`, criação sob pai inacessível) = `Conflict` (idênticos); `Forbidden`/`Denied` só quando a recusa não depende de Object (principal fora de `callers`, grupo da Operation em lugar nenhum, criação sem pai recusada, "não escalar"); invariante legível = `InvariantViolated`, senão `Conflict`; step-up = `StepUpRequired`.
 - **Idempotência:** `Idempotency-Key` obrigatória (até 255 caracteres imprimíveis), registrada na **mesma transação** da Operation, única por (raiz, ator, Operation, chave), com hash do corpo e só ids/status; concorrente com a mesma chave espera e devolve a mesma resposta; só sucessos são guardados; corpo diferente = erro genérico; janela em constante (24h); limpeza por papel próprio do banco, não pelo app.
 
+Da revisão independente (2026-12-08):
+- Um agente nunca remove um Link estrutural da sua pessoa sem os grupos (renúncia livre só para humano agindo por si); "si mesmo" de um agente é só a pessoa.
+- A chave de idempotência pertence ao ator **e** a quem ele representa; a linha guarda o `self` da chamada (mesma chave e corpo sobre outro Object = reuso recusado).
+- `identity.add` liga a um principal existente do mesmo tipo (senão `NotFound`, igual para qualquer outro id) ou a um novo, com id gerado pelo servidor; tipos que entram: Person, Contact, Agent, Integration (nunca System). Delegar exige o agente já existente (senão `NotFound`): nenhum dos dois cria principal a partir de um id dado.
+
 **Testes**
 - No executor, as variantes que o HTTP vai igualar já são indistinguíveis: `self` negado vs inexistente; alvo sem `read` vs inexistente; criação sob pai inacessível vs inexistente.
 - Identidade: ligar a de outro = conflito; remover revoga; não remove a única do último admin.

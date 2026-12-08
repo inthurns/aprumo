@@ -797,8 +797,8 @@ fn only_the_shredder_sweeps_expired_keys() -> TestResult {
         // A key from more than a window ago.
         let tx = begin_root(&mut client, ROOT_A).await?;
         tx.execute(
-            "INSERT INTO aprumo.idempotency (root, actor_kind, actor, operation, key, body_hash, at)
-             VALUES ($1::text::uuid, 'person', $2::text::uuid, 'item.add', 'old', $3,
+            "INSERT INTO aprumo.idempotency (root, actor_kind, actor, on_behalf_of, operation, key, body_hash, at)
+             VALUES ($1::text::uuid, 'person', $2::text::uuid, '', 'item.add', 'old', $3,
                      now() - interval '25 hours')",
             &[&common::uuid(ROOT_A.raw()), &common::uuid(KEEPER.id), &vec![1u8; 32]],
         )
@@ -812,6 +812,42 @@ fn only_the_shredder_sweeps_expired_keys() -> TestResult {
         let mut shredder = db.connect_as(Role::Shredder).await?;
         let swept = aprumo_postgres::executor::sweep_idempotency(&mut shredder, ROOT_A).await?;
         assert_eq!(swept, 1);
+        db.drop().await
+    })
+}
+
+#[test]
+fn the_same_key_on_another_self_is_refused() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let x = add(&executor, &mut client, "X", 0).await?;
+        let y = add(&executor, &mut client, "Y", 0).await?;
+        let close = app::ItemCloseInput {};
+        executor
+            .execute_once::<app::ItemClose>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(x),
+                &close,
+                once("k-5", 1),
+            )
+            .await?;
+        let other = executor
+            .execute_once::<app::ItemClose>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(y),
+                &close,
+                once("k-5", 1),
+            )
+            .await;
+        assert!(
+            matches!(other, Err(ExecError::IdempotencyMismatch)),
+            "{other:?}"
+        );
         db.drop().await
     })
 }

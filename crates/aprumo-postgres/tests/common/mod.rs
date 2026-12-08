@@ -209,8 +209,8 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
     )
     .await?;
     tx.execute(
-        "INSERT INTO aprumo.idempotency (root, actor_kind, actor, operation, key, body_hash)
-         VALUES ($1::text::uuid, 'person', $2::text::uuid, 'account.open', 'k1', $3)",
+        "INSERT INTO aprumo.idempotency (root, actor_kind, actor, on_behalf_of, operation, key, body_hash)
+         VALUES ($1::text::uuid, 'person', $2::text::uuid, '', 'account.open', 'k1', $3)",
         &[&seed.root, &seed.object, &vec![0u8; 32]],
     )
     .await?;

@@ -221,6 +221,25 @@ struct Row {
     attrs: BTreeMap<String, Value>,
 }
 
+/// Whom an identity signs in as: a new principal (its id made by the
+/// server) or an existing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityOf {
+    /// A new principal of this kind.
+    New(PrincipalKind),
+    /// A principal already in the root.
+    Existing(Principal),
+}
+
+/// Principal kinds an identity may sign in as. The system and external
+/// authors never sign in.
+const SIGN_IN_KINDS: [PrincipalKind; 4] = [
+    PrincipalKind::Person,
+    PrincipalKind::Contact,
+    PrincipalKind::Agent,
+    PrincipalKind::Integration,
+];
+
 /// A call to run at most once: its `Idempotency-Key` and the hash of its
 /// body (as the transport received it).
 #[derive(Clone, Copy, Debug)]
@@ -327,18 +346,43 @@ impl Executor {
         Ok(principal)
     }
 
-    /// `identity.add`: links `identity` to `principal`. Sensitive: a person
-    /// in the `role_admin` group, stepped up. An identity linked already (to
-    /// anyone) is a conflict.
+    /// `identity.add`: links `identity` to a principal, new or existing,
+    /// of a kind that signs in (never the system). Sensitive: a person in
+    /// the `role_admin` group, stepped up. An identity linked already (to
+    /// anyone) is a conflict; an existing principal that is not there (or
+    /// any other Object) is `NotFound`. Returns the Event and the principal.
     pub async fn add_identity(
         &self,
         client: &mut Client,
         root: RootId,
         caller: Caller,
         identity: Identity<'_>,
-        principal: Principal,
-    ) -> Result<u64, ExecError> {
+        of: IdentityOf,
+    ) -> Result<(u64, Principal), ExecError> {
+        let kind = match of {
+            IdentityOf::New(kind) => kind,
+            IdentityOf::Existing(principal) => principal.kind,
+        };
+        if !SIGN_IN_KINDS.contains(&kind) {
+            return Err(ExecError::Denied);
+        }
         let tx = self.structural(client, root, caller).await?;
+        let principal = match of {
+            IdentityOf::New(kind) => {
+                let principal = Principal {
+                    kind,
+                    id: new_id()?,
+                };
+                roles::ensure_principal(&tx, root, principal).await?;
+                principal
+            }
+            IdentityOf::Existing(principal) => {
+                if !roles::principal_exists(&tx, root, principal).await? {
+                    return Err(ExecError::NotFound);
+                }
+                principal
+            }
+        };
         let fields = BTreeMap::from([("iss".to_string(), identity.iss.as_bytes().to_vec())]);
         let seq = chain::append(
             &tx,
@@ -352,7 +396,7 @@ impl Executor {
             return Err(ExecError::Conflict);
         }
         tx.commit().await?;
-        Ok(seq)
+        Ok((seq, principal))
     }
 
     /// `identity.remove`: unlinks `identity`. Sensitive, like
@@ -418,6 +462,10 @@ impl Executor {
         let held = self.groups_held(&tx, root, person).await?;
         if !groups.iter().all(|g| held.contains(*g)) {
             return Err(ExecError::Denied);
+        }
+        // The agent signs in already: delegating never creates it.
+        if !roles::principal_exists(&tx, root, agent).await? {
+            return Err(ExecError::NotFound);
         }
         let fields = BTreeMap::from([("groups".to_string(), groups.join(",").into_bytes())]);
         let seq = chain::append(
@@ -701,7 +749,7 @@ impl Executor {
         let policies = self.policies(&tx, root).await?;
         let authority = self.authority(&tx, root, caller).await?;
         if let Some(once) = once
-            && let Some(done) = claim(&tx, root, principal, run.meta.name, once).await?
+            && let Some(done) = claim(&tx, root, caller.actor, run.meta.name, this, once).await?
         {
             return Ok(done);
         }
@@ -1287,7 +1335,7 @@ impl Executor {
             created,
         };
         if let Some(once) = once {
-            remember(&tx, root, principal, run.meta.name, once, outcome).await?;
+            remember(&tx, root, caller.actor, run.meta.name, once, outcome).await?;
         }
         tx.commit().await?;
         Ok(outcome)
@@ -1686,10 +1734,15 @@ impl Executor {
             return true;
         };
         let target = Principal { kind, id: write.to };
-        let is_self = target == human_behind(actor) || target == actor.principal;
+        // "Self" is the human behind the actor; only a human acting for
+        // itself removes its own Link freely (an agent never renounces for
+        // anyone).
+        let is_self = target == human_behind(actor);
+        let by_itself = actor.on_behalf_of.is_none();
         match (write.create, cedar_attr, is_self) {
             (true, CedarAttr::Role(_), true) => false,
-            (_, CedarAttr::Owner(_), true) | (false, _, true) => true,
+            (true, CedarAttr::Owner(_), true) => true,
+            (false, _, true) if by_itself => true,
             _ => self.may_give(scope, &Gift::CedarAttr(cedar_attr.name())),
         }
     }
@@ -1712,7 +1765,11 @@ impl Executor {
         let Some(LinkEnd::Principal(kind)) = to else {
             return false;
         };
-        let renouncing = !write.create && Principal { kind, id: write.to } == human_behind(actor);
+        // Only a human acting for itself renounces freely; an agent removing
+        // its person's grant needs the grant's groups, like anyone else.
+        let renouncing = !write.create
+            && actor.on_behalf_of.is_none()
+            && Principal { kind, id: write.to } == actor.principal;
         if renouncing {
             return true;
         }
@@ -2414,15 +2471,18 @@ pub async fn sweep_idempotency(shredder: &mut Client, root: RootId) -> Result<u6
 }
 
 /// Claims `once.key` for this call in the transaction. Returns the first
-/// answer when the key was already used with the same body; a repeated key
-/// with another body is refused. A key still being used by a concurrent
-/// call makes this one wait for it (the unique index), then answer the
-/// same. Expired keys (older than [`IDEMPOTENCY_WINDOW`]) are reused.
+/// answer when the key was already used for the same call (same body, same
+/// `self`); a repeated key for another call is refused. The key belongs to
+/// the actor and to whom it acts for. A key still being used by a
+/// concurrent call makes this one wait for it (the unique index), then
+/// answer the same. Expired keys (older than [`IDEMPOTENCY_WINDOW`]) are
+/// reused.
 async fn claim(
     tx: &Transaction<'_>,
     root: RootId,
-    actor: Principal,
+    actor: Actor,
     operation: &str,
+    target: Option<u128>,
     once: Once<'_>,
 ) -> Result<Option<Outcome>, ExecError> {
     let printable = once.key.bytes().all(|b| (0x20..=0x7e).contains(&b));
@@ -2433,23 +2493,29 @@ async fn claim(
         u32::try_from(IDEMPOTENCY_WINDOW.as_secs()).map_err(|_| ExecError::BadIdempotencyKey)?,
     );
     let root_text = uuid_text(root.raw());
-    let actor_id = uuid_text(actor.id);
+    let actor_id = uuid_text(actor.principal.id);
+    let behalf = on_behalf_text(actor);
     let hash = once.body_hash.as_slice();
+    let target = target.map(uuid_text);
     let claimed = tx
         .query_opt(
-            "INSERT INTO aprumo.idempotency (root, actor_kind, actor, operation, key, body_hash)
-             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6)
-             ON CONFLICT (root, actor_kind, actor, operation, key) DO UPDATE
-                 SET body_hash = EXCLUDED.body_hash, event = NULL, created = NULL, at = now()
-                 WHERE aprumo.idempotency.at < now() - make_interval(secs => $7)
+            "INSERT INTO aprumo.idempotency
+                 (root, actor_kind, actor, on_behalf_of, operation, key, body_hash, target)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7, $8::text::uuid)
+             ON CONFLICT (root, actor_kind, actor, on_behalf_of, operation, key) DO UPDATE
+                 SET body_hash = EXCLUDED.body_hash, target = EXCLUDED.target,
+                     event = NULL, created = NULL, at = now()
+                 WHERE aprumo.idempotency.at < now() - make_interval(secs => $9)
              RETURNING 1",
             &[
                 &root_text,
-                &actor.kind.as_str(),
+                &actor.principal.kind.as_str(),
                 &actor_id,
+                &behalf,
                 &operation,
                 &once.key,
                 &hash,
+                &target,
                 &window,
             ],
         )
@@ -2459,24 +2525,26 @@ async fn claim(
     }
     let row = tx
         .query_one(
-            "SELECT body_hash, event, created::text FROM aprumo.idempotency
+            "SELECT body_hash, target::text, event, created::text FROM aprumo.idempotency
              WHERE root = $1::text::uuid AND actor_kind = $2 AND actor = $3::text::uuid
-               AND operation = $4 AND key = $5",
+               AND on_behalf_of = $4 AND operation = $5 AND key = $6",
             &[
                 &root_text,
-                &actor.kind.as_str(),
+                &actor.principal.kind.as_str(),
                 &actor_id,
+                &behalf,
                 &operation,
                 &once.key,
             ],
         )
         .await?;
     let stored: Vec<u8> = row.try_get(0)?;
-    if stored != once.body_hash {
+    let stored_target: Option<String> = row.try_get(1)?;
+    if stored != once.body_hash || stored_target != target {
         return Err(ExecError::IdempotencyMismatch);
     }
-    let event: Option<i64> = row.try_get(1)?;
-    let created: Option<String> = row.try_get(2)?;
+    let event: Option<i64> = row.try_get(2)?;
+    let created: Option<String> = row.try_get(3)?;
     let event = event
         .and_then(|e| u64::try_from(e).ok())
         .ok_or(ExecError::IdempotencyMismatch)?;
@@ -2490,20 +2558,21 @@ async fn claim(
 async fn remember(
     tx: &Transaction<'_>,
     root: RootId,
-    actor: Principal,
+    actor: Actor,
     operation: &str,
     once: Once<'_>,
     outcome: Outcome,
 ) -> Result<(), ExecError> {
     let event = i64::try_from(outcome.event).map_err(|_| ExecError::IdempotencyMismatch)?;
     tx.execute(
-        "UPDATE aprumo.idempotency SET event = $6, created = $7::text::uuid
+        "UPDATE aprumo.idempotency SET event = $7, created = $8::text::uuid
          WHERE root = $1::text::uuid AND actor_kind = $2 AND actor = $3::text::uuid
-           AND operation = $4 AND key = $5",
+           AND on_behalf_of = $4 AND operation = $5 AND key = $6",
         &[
             &uuid_text(root.raw()),
-            &actor.kind.as_str(),
-            &uuid_text(actor.id),
+            &actor.principal.kind.as_str(),
+            &uuid_text(actor.principal.id),
+            &on_behalf_text(actor),
             &operation,
             &once.key,
             &event,
@@ -2512,6 +2581,14 @@ async fn remember(
     )
     .await?;
     Ok(())
+}
+
+/// Whom an actor acts for, as stored with its idempotency keys.
+fn on_behalf_text(actor: Actor) -> String {
+    match actor.on_behalf_of {
+        None => String::new(),
+        Some(delegator) => format!("{}:{:032x}", delegator.kind_str(), delegator.id()),
+    }
 }
 
 /// The human behind an actor: the person it acts for, or itself.

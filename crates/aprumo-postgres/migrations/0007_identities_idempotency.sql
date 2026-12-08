@@ -20,13 +20,20 @@ CREATE TABLE aprumo.idempotency (
     root uuid NOT NULL REFERENCES aprumo.roots (id),
     actor_kind text NOT NULL,
     actor uuid NOT NULL,
+    -- Em nome de quem o ator age ('' quando age por si; 'person:<id>' ou
+    -- 'role:<id>' para um agente): a mesma chave de um agente por duas
+    -- pessoas são chamadas diferentes.
+    on_behalf_of text NOT NULL,
     operation text NOT NULL,
     key text NOT NULL CHECK (length(key) BETWEEN 1 AND 255),
     body_hash bytea NOT NULL CHECK (octet_length(body_hash) = 32),
+    -- O `self` da chamada (nulo na criação): a mesma chave e corpo sobre
+    -- outro Object é reuso, não repetição.
+    target uuid,
     event bigint,
     created uuid,
     at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (root, actor_kind, actor, operation, key)
+    PRIMARY KEY (root, actor_kind, actor, on_behalf_of, operation, key)
 );
 
 ALTER TABLE aprumo.identities OWNER TO aprumo_owner;

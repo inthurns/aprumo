@@ -348,6 +348,22 @@ fn membership_fields(role: &str, principal: Principal) -> BTreeMap<String, Vec<u
     ])
 }
 
+/// Whether `principal` has its Object in the root (of its kind).
+pub async fn principal_exists(
+    tx: &Transaction<'_>,
+    root: RootId,
+    principal: Principal,
+) -> Result<bool, Error> {
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM aprumo.objects
+             WHERE root = $1::text::uuid AND id = $2::text::uuid AND type = $3 AND attrs ->> 'kind' = $4",
+            &[&uuid_text(root.raw()), &uuid_text(principal.id), &PRINCIPAL_TYPE, &principal.kind.as_str()],
+        )
+        .await?;
+    Ok(row.is_some())
+}
+
 /// The principal an identity is linked to in the root, if any.
 pub async fn identity(
     tx: &Transaction<'_>,
@@ -388,7 +404,6 @@ pub async fn add_identity(
     identity: Identity<'_>,
     principal: Principal,
 ) -> Result<bool, Error> {
-    ensure_principal(tx, root, principal).await?;
     let inserted = tx
         .execute(
             "INSERT INTO aprumo.identities (root, iss, sub, principal)
@@ -514,7 +529,6 @@ pub async fn set_delegation(
     delegation: &Delegation,
 ) -> Result<(), Error> {
     ensure_principal(tx, root, person).await?;
-    ensure_principal(tx, root, agent).await?;
     let until = delegation
         .until
         .duration_since(UNIX_EPOCH)

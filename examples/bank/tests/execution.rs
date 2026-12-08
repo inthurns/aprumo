@@ -13,7 +13,7 @@ use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
 use aprumo_postgres::chain;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, STEP_UP_WINDOW};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, STEP_UP_WINDOW};
 use aprumo_postgres::roles::Identity;
 use bank::{
     AccountClose, AccountCloseInput, AccountDeposit, AccountDepositInput, AccountOpen,
@@ -111,7 +111,7 @@ async fn bank_root(db: &TestDb, root: RootId) -> Result<(Executor, Client), Box<
                 iss: ISSUER,
                 sub: "supervisor",
             },
-            SUPERVISOR,
+            IdentityOf::Existing(SUPERVISOR),
         )
         .await?;
     Ok((executor, client))
