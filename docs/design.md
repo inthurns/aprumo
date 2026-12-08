@@ -272,6 +272,7 @@ Demais: transferência (acima), reserva com dono (`owner("booked_by")`), CPF ún
 - **Backups cifrados com chave que só a KMS libera, com política de vários aprovadores**; restore publicado na WORM; verificação Merkle na partida; pular faixas de `sequence` e reconciliar `call`. Times pequenos: modo documentado com custodiante externo ou time-lock.
 
 ## B5. Rede, upload, integrações, supply chain
+- JWKS (o único egress da base hoje): nenhum redirect (3xx = erro, a configuração aponta a URL final); proxy de egress só por configuração explícita no `HttpConfig` (`egress_proxy`, validado na partida), nunca lido do ambiente. Substitui a decisão do M5b de seguir redirect para o mesmo host.
 - Egress por proxy com **lista de permissão** (só global unicast segundo o registro IANA), negando explicitamente NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), `::ffff:0:0/96`, 6to4, Teredo e os IPs públicos da própria infraestrutura; `CONNECT ip:porta`; TLS pelo hostname; sem redirects; teto de resposta.
 - Backup contínuo cifra com chave pública/envelope (sem aprovação); decifrar exige vários aprovadores; snapshots de disco do provedor bloqueados por IAM.
 - Links de ação em mensagens exigem interação explícita na página (não basta carregar a página ou executar JS), ou sessão autenticada.

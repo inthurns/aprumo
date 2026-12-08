@@ -30,7 +30,18 @@ pub struct Issuer {
     /// `iss`, an HTTPS URL.
     pub iss: String,
     /// Its JWKS.
-    pub keys: Box<dyn KeySource>,
+    pub keys: IssuerKeys,
+}
+
+/// Where an issuer's JWKS comes from.
+pub enum IssuerKeys {
+    /// The JWKS at this HTTPS URL, fetched by [`crate::keys::HttpJwks`]:
+    /// never following a redirect, through
+    /// [`HttpSettings::egress_proxy`] when set.
+    #[cfg(feature = "jwks-http")]
+    Https(String),
+    /// Any other source (the app's own).
+    Source(Box<dyn KeySource>),
 }
 
 /// Every value of [`HttpConfig`], all required.
@@ -51,6 +62,11 @@ pub struct HttpSettings {
     pub clock_skew: Duration,
     /// Longest `exp − iat` accepted (at most [`MAX_TOKEN_LIFETIME`]).
     pub max_token_lifetime: Duration,
+    /// The egress proxy the JWKS fetches go through (`http://` or
+    /// `https://`, CONNECT), or none. Only from here: no proxy is read from
+    /// the environment. In production, the egress proxy with an allowlist
+    /// (design B5).
+    pub egress_proxy: Option<String>,
 }
 
 /// Why a configuration is refused at startup.
@@ -89,6 +105,32 @@ pub enum ConfigError {
     /// Step-up window above [`MAX_STEP_UP_WINDOW`].
     #[error("the step-up window is above its ceiling")]
     StepUpWindowTooLarge,
+    /// The egress proxy is not an `http://` or `https://` URL.
+    #[error("the egress proxy `{proxy}` is not a valid http(s) URL")]
+    BadProxy {
+        /// The proxy as given.
+        proxy: String,
+    },
+    /// An issuer's JWKS URL is not HTTPS.
+    #[error("the JWKS of issuer `{iss}` is not an https URL")]
+    JwksNotHttps {
+        /// The issuer.
+        iss: String,
+    },
+}
+
+/// The egress proxy is a valid `http(s)://` URL with a host (it is used only
+/// to fetch JWKS, so without `jwks-http` any proxy is refused).
+fn check_proxy(proxy: &str) -> Result<(), ConfigError> {
+    let bad = || ConfigError::BadProxy {
+        proxy: proxy.to_owned(),
+    };
+    #[cfg(feature = "jwks-http")]
+    return crate::keys::egress_proxy(proxy)
+        .map(|_| ())
+        .map_err(|_| bad());
+    #[cfg(not(feature = "jwks-http"))]
+    return Err(bad());
 }
 
 /// A checked configuration.
@@ -130,6 +172,9 @@ impl HttpConfig {
         {
             return Err(ConfigError::TokenLifetime);
         }
+        if let Some(proxy) = &settings.egress_proxy {
+            check_proxy(proxy)?;
+        }
         let mut issuers: Vec<(String, KeyCache)> = Vec::new();
         for issuer in settings.issuers {
             let https = issuer
@@ -142,7 +187,23 @@ impl HttpConfig {
             if issuers.iter().any(|(iss, _)| *iss == issuer.iss) {
                 return Err(ConfigError::DuplicateIssuer { iss: issuer.iss });
             }
-            issuers.push((issuer.iss, KeyCache::new(issuer.keys)));
+            let source = match issuer.keys {
+                #[cfg(feature = "jwks-http")]
+                IssuerKeys::Https(url) => {
+                    let proxy = settings.egress_proxy.as_deref();
+                    match crate::keys::HttpJwks::new(&url, proxy) {
+                        Ok(jwks) => Box::new(jwks) as Box<dyn KeySource>,
+                        Err(crate::keys::KeyError::BadProxy) => {
+                            return Err(ConfigError::BadProxy {
+                                proxy: proxy.unwrap_or_default().to_owned(),
+                            });
+                        }
+                        Err(_) => return Err(ConfigError::JwksNotHttps { iss: issuer.iss }),
+                    }
+                }
+                IssuerKeys::Source(source) => source,
+            };
+            issuers.push((issuer.iss, KeyCache::new(source)));
         }
         Ok(Self {
             api_audience: settings.api_audience,

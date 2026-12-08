@@ -11,9 +11,6 @@ repository.workspace = true
 readme = "../../README.md"
 authors.workspace = true
 
-# Test-only TLS material (a throwaway CA) does not ship.
-exclude = ["testdata/"]
-
 [features]
 default = ["jwks-http"]
 # Fetches each issuer's JWKS over HTTPS (reqwest + rustls).

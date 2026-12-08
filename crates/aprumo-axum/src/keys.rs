@@ -30,9 +30,15 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Why keys could not be had.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
-    /// The fetch failed (network, status, timeout, redirect elsewhere).
+    /// The fetch failed (network, status, timeout).
     #[error("could not fetch the JWKS")]
     Fetch,
+    /// The JWKS URL answered with a redirect, which is never followed.
+    #[error("the JWKS URL redirects; configure the final URL")]
+    Redirected,
+    /// The egress proxy is not an `http://` or `https://` URL.
+    #[error("the egress proxy is not a valid http(s) URL")]
+    BadProxy,
     /// The document is larger than [`MAX_JWKS_BYTES`].
     #[error("the JWKS is too large")]
     TooLarge,
@@ -187,8 +193,11 @@ impl KeyCache {
     }
 }
 
-/// The reference [`KeySource`]: the JWKS at an HTTPS URL, with no redirect
-/// to another host, at most [`MAX_JWKS_BYTES`], within [`FETCH_TIMEOUT`].
+/// The reference [`KeySource`]: the JWKS at an HTTPS URL, at most
+/// [`MAX_JWKS_BYTES`], within [`FETCH_TIMEOUT`]. A redirect is never
+/// followed (design B5): a 3xx is [`KeyError::Redirected`]. No proxy is read
+/// from the environment; the only proxy is the one given here (in
+/// production, the egress proxy, design B5).
 #[cfg(feature = "jwks-http")]
 pub struct HttpJwks {
     url: reqwest::Url,
@@ -197,59 +206,48 @@ pub struct HttpJwks {
 
 #[cfg(feature = "jwks-http")]
 impl HttpJwks {
-    /// Fetches the JWKS at `url` (HTTPS only).
-    pub fn new(url: &str) -> Result<Self, KeyError> {
-        Self::build(url, None)
+    /// Fetches the JWKS at `url` (HTTPS only), through `proxy` if given.
+    pub fn new(url: &str, proxy: Option<&str>) -> Result<Self, KeyError> {
+        Self::build(url, proxy, None)
     }
 
     // `extra_root`: only the tests' CA (a real TLS server in the tests).
-    fn build(url: &str, extra_root: Option<reqwest::Certificate>) -> Result<Self, KeyError> {
+    fn build(
+        url: &str,
+        proxy: Option<&str>,
+        extra_root: Option<reqwest::Certificate>,
+    ) -> Result<Self, KeyError> {
         let url = reqwest::Url::parse(url).map_err(|_| KeyError::NotHttps)?;
         if url.scheme() != "https" || url.host_str().is_none() {
             return Err(KeyError::NotHttps);
         }
-        let host = url.host_str().map(str::to_owned);
-        let port = url.port_or_known_default();
-        let mut builder = reqwest::Client::builder();
+        // `no_proxy` first: it drops the environment's proxies (and any set
+        // before it); the explicit one comes after.
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(FETCH_TIMEOUT)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(egress_proxy(proxy)?);
+        }
         if let Some(root) = extra_root {
             builder = builder.add_root_certificate(root);
         }
-        let client = builder
-            .timeout(FETCH_TIMEOUT)
-            .https_only(true)
-            // The base reads no environment variable (no proxy from it).
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                // `previous` holds the original URL and the redirects so far.
-                let followed = attempt.previous().len().saturating_sub(1);
-                if same_host_redirect(host.as_deref(), port, attempt.url(), followed) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .build()
-            .map_err(|_| KeyError::Fetch)?;
+        let client = builder.build().map_err(|_| KeyError::Fetch)?;
         Ok(Self { url, client })
     }
 }
 
-/// Most redirects followed (all to the same host, over HTTPS).
-pub const MAX_REDIRECTS: usize = 3;
-
-/// Whether a redirect to `next` may be followed: HTTPS, the same host and
-/// port, and not too many.
+/// The egress proxy: an `http://` or `https://` URL with a host.
 #[cfg(feature = "jwks-http")]
-pub fn same_host_redirect(
-    host: Option<&str>,
-    port: Option<u16>,
-    next: &reqwest::Url,
-    followed: usize,
-) -> bool {
-    next.scheme() == "https"
-        && next.host_str() == host
-        && next.port_or_known_default() == port
-        && followed < MAX_REDIRECTS
+pub(crate) fn egress_proxy(proxy: &str) -> Result<reqwest::Proxy, KeyError> {
+    let parsed = reqwest::Url::parse(proxy).map_err(|_| KeyError::BadProxy)?;
+    let scheme_ok = matches!(parsed.scheme(), "http" | "https");
+    if !scheme_ok || parsed.host_str().is_none() {
+        return Err(KeyError::BadProxy);
+    }
+    reqwest::Proxy::all(parsed).map_err(|_| KeyError::BadProxy)
 }
 
 #[cfg(feature = "jwks-http")]
@@ -262,6 +260,9 @@ impl KeySource for HttpJwks {
                 .send()
                 .await
                 .map_err(|_| KeyError::Fetch)?;
+            if response.status().is_redirection() {
+                return Err(KeyError::Redirected);
+            }
             if !response.status().is_success() {
                 return Err(KeyError::Fetch);
             }
@@ -278,14 +279,15 @@ impl KeySource for HttpJwks {
 }
 
 /// The reference source against a real TLS server (a test CA, two names for
-/// one server: `localhost` and `127.0.0.1` are different hosts).
+/// one server: `localhost` and `127.0.0.1` are different hosts), and a
+/// CONNECT proxy.
 #[cfg(all(test, feature = "jwks-http"))]
 mod tls_tests {
     use super::{HttpJwks, KeyError, KeySource, MAX_JWKS_BYTES};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -296,22 +298,19 @@ mod tls_tests {
     const LEAF_KEY: &[u8] = include_bytes!("../testdata/leaf.key.der");
     const JWKS: &str = r#"{"keys":[]}"#;
 
-    /// What the server answers to a request for `path`.
+    /// What the server answers to `GET /start`.
     #[derive(Clone, Copy)]
     enum Answer {
         /// A 302 to `https://{host}:{port}/jwks`.
-        Redirect {
-            host: &'static str,
-            port_offset: u16,
-        },
+        Redirect(&'static str),
         /// The JWKS.
         Jwks,
         /// A body of this many bytes, streamed with no Content-Length.
         Giant(usize),
     }
 
-    /// Serves `/start` with `first` and `/jwks` with `Answer::Jwks`; counts
-    /// requests per path.
+    /// Serves `/start` with `first` and anything else with the JWKS; counts
+    /// requests: `[/start, other]`.
     async fn serve(first: Answer) -> Result<(u16, Arc<[AtomicUsize; 2]>), Failure> {
         // ring, as reqwest's client; post-quantum key exchange (why this is
         // deprecated) does not matter for a local test server.
@@ -362,10 +361,9 @@ mod tls_tests {
         port: u16,
     ) -> std::io::Result<()> {
         match answer {
-            Answer::Redirect { host, port_offset } => {
-                let to = format!("https://{host}:{}/jwks", port + port_offset);
+            Answer::Redirect(host) => {
                 let head = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: https://{host}:{port}/jwks\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 out.write_all(head.as_bytes()).await?;
             }
@@ -378,8 +376,10 @@ mod tls_tests {
                 out.write_all(JWKS.as_bytes()).await?;
             }
             Answer::Giant(size) => {
-                out.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
-                    .await?;
+                out.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
                 let chunk = vec![b' '; 16 * 1024];
                 let mut sent = 0;
                 while sent < size {
@@ -391,61 +391,78 @@ mod tls_tests {
         out.shutdown().await
     }
 
-    fn source(url: &str) -> Result<HttpJwks, KeyError> {
-        HttpJwks::build(
-            url,
-            Some(reqwest::Certificate::from_der(CA).map_err(|_| KeyError::Fetch)?),
-        )
+    /// A CONNECT proxy on a local port; counts the tunnels it opened.
+    async fn connect_proxy() -> Result<(u16, Arc<AtomicUsize>), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let tunnels = Arc::new(AtomicUsize::new(0));
+        let counted = tunnels.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; 4096];
+                    let Ok(n) = client.read(&mut head).await else {
+                        return;
+                    };
+                    let text = String::from_utf8_lossy(&head[..n]).into_owned();
+                    let Some(target) = text
+                        .strip_prefix("CONNECT ")
+                        .and_then(|rest| rest.split(' ').next())
+                    else {
+                        return;
+                    };
+                    // The test server listens on 127.0.0.1 whatever name
+                    // the client used.
+                    let port = target.rsplit(':').next().unwrap_or_default();
+                    let Ok(mut upstream) = TcpStream::connect(format!("127.0.0.1:{port}")).await
+                    else {
+                        return;
+                    };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        Ok((port, tunnels))
+    }
+
+    fn source(url: &str, proxy: Option<&str>) -> Result<HttpJwks, KeyError> {
+        let ca = reqwest::Certificate::from_der(CA).map_err(|_| KeyError::Fetch)?;
+        HttpJwks::build(url, proxy, Some(ca))
     }
 
     #[tokio::test]
-    async fn a_same_host_redirect_is_followed_over_real_tls() -> Result<(), Failure> {
-        let (port, hits) = serve(Answer::Redirect {
-            host: "localhost",
-            port_offset: 0,
-        })
-        .await?;
-        let body = source(&format!("https://localhost:{port}/start"))?
+    async fn the_jwks_is_fetched_over_real_tls() -> Result<(), Failure> {
+        let (port, hits) = serve(Answer::Jwks).await?;
+        let body = source(&format!("https://localhost:{port}/start"), None)?
             .fetch()
             .await?;
         assert_eq!(body, JWKS.as_bytes());
-        assert_eq!(hits[1].load(Ordering::SeqCst), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_redirect_to_another_host_is_not_followed() -> Result<(), Failure> {
-        // `127.0.0.1` is another host for the same server (the certificate
-        // covers it): the only thing refusing the redirect is the policy.
-        let (port, hits) = serve(Answer::Redirect {
-            host: "127.0.0.1",
-            port_offset: 0,
-        })
-        .await?;
-        let fetched = source(&format!("https://localhost:{port}/start"))?
-            .fetch()
-            .await;
-        assert!(matches!(fetched, Err(KeyError::Fetch)), "{fetched:?}");
         assert_eq!(hits[0].load(Ordering::SeqCst), 1);
-        assert_eq!(
-            hits[1].load(Ordering::SeqCst),
-            0,
-            "the other host was asked"
-        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_redirect_to_another_port_is_not_followed() -> Result<(), Failure> {
-        let (port, _) = serve(Answer::Redirect {
-            host: "localhost",
-            port_offset: 1,
-        })
-        .await?;
-        let fetched = source(&format!("https://localhost:{port}/start"))?
-            .fetch()
-            .await;
-        assert!(matches!(fetched, Err(KeyError::Fetch)), "{fetched:?}");
+    async fn a_redirect_is_never_followed() -> Result<(), Failure> {
+        // To the same host, and to another (`127.0.0.1` is another host for
+        // the same server; the certificate covers it).
+        for host in ["localhost", "127.0.0.1"] {
+            let (port, hits) = serve(Answer::Redirect(host)).await?;
+            let fetched = source(&format!("https://localhost:{port}/start"), None)?
+                .fetch()
+                .await;
+            assert_eq!(fetched, Err(KeyError::Redirected), "{host}");
+            assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+            assert_eq!(hits[1].load(Ordering::SeqCst), 0, "{host} was asked");
+        }
         Ok(())
     }
 
@@ -455,10 +472,71 @@ mod tls_tests {
         // 64 MiB announced by nothing (no Content-Length): reading stops at
         // the ceiling instead of holding it all.
         let (port, _) = serve(Answer::Giant(64 * 1024 * 1024)).await?;
-        let fetched = source(&format!("https://localhost:{port}/start"))?
+        let fetched = source(&format!("https://localhost:{port}/start"), None)?
             .fetch()
             .await;
-        assert!(matches!(fetched, Err(KeyError::TooLarge)), "{fetched:?}");
+        assert_eq!(fetched, Err(KeyError::TooLarge));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_explicit_proxy_is_the_only_way_out() -> Result<(), Failure> {
+        let (port, hits) = serve(Answer::Jwks).await?;
+        let url = format!("https://localhost:{port}/start");
+        // Through the configured proxy: one tunnel.
+        let (proxy_port, tunnels) = connect_proxy().await?;
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        source(&url, Some(&proxy))?.fetch().await?;
+        assert_eq!(tunnels.load(Ordering::SeqCst), 1);
+        // A proxy that is down: the fetch fails rather than going direct.
+        let dead = TcpListener::bind("127.0.0.1:0").await?;
+        let dead_port = dead.local_addr()?.port();
+        drop(dead);
+        let down = source(&url, Some(&format!("http://127.0.0.1:{dead_port}")))?
+            .fetch()
+            .await;
+        assert_eq!(down, Err(KeyError::Fetch));
+        assert_eq!(hits[0].load(Ordering::SeqCst), 1, "went around the proxy");
+        // Not a URL: refused when built.
+        assert!(matches!(
+            source(&url, Some("socks5://127.0.0.1:1")),
+            Err(KeyError::BadProxy)
+        ));
+        Ok(())
+    }
+
+    /// Run by `the_environments_proxy_is_ignored` in a child process with
+    /// `HTTPS_PROXY`/`ALL_PROXY` pointing at a dead port: the fetch goes
+    /// direct.
+    #[tokio::test]
+    #[ignore = "run by the_environments_proxy_is_ignored, with proxy variables set"]
+    async fn child_fetches_direct_despite_proxy_variables() -> Result<(), Failure> {
+        let (port, hits) = serve(Answer::Jwks).await?;
+        source(&format!("https://localhost:{port}/start"), None)?
+            .fetch()
+            .await?;
+        assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_environments_proxy_is_ignored() -> Result<(), Failure> {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let dead_port = dead.local_addr()?.port();
+        drop(dead);
+        let proxy = format!("http://127.0.0.1:{dead_port}");
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "keys::tls_tests::child_fetches_direct_despite_proxy_variables",
+                "--ignored",
+            ])
+            .env("HTTPS_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("all_proxy", &proxy)
+            .status()?;
+        assert!(status.success());
         Ok(())
     }
 
@@ -467,10 +545,10 @@ mod tls_tests {
         // Without the test CA (as `HttpJwks::new` builds it), the server is
         // refused: the tests above trust it only through `build`.
         let (port, hits) = serve(Answer::Jwks).await?;
-        let fetched = HttpJwks::new(&format!("https://localhost:{port}/start"))?
+        let fetched = HttpJwks::new(&format!("https://localhost:{port}/start"), None)?
             .fetch()
             .await;
-        assert!(matches!(fetched, Err(KeyError::Fetch)), "{fetched:?}");
+        assert_eq!(fetched, Err(KeyError::Fetch));
         assert_eq!(
             hits[0].load(Ordering::SeqCst) + hits[1].load(Ordering::SeqCst),
             0

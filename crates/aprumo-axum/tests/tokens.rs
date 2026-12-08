@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aprumo::wire::uuid_text;
 use aprumo_axum::config::{
-    ConfigError, HttpConfig, HttpSettings, Issuer, MAX_CLOCK_SKEW, MAX_STEP_UP_WINDOW, RootSource,
+    ConfigError, HttpConfig, HttpSettings, Issuer, IssuerKeys, MAX_CLOCK_SKEW, MAX_STEP_UP_WINDOW,
+    RootSource,
 };
 use aprumo_axum::keys::{
     FetchFuture, KeyError, KeySource, MAX_JWKS_BYTES, MAX_JWKS_KEYS, parse_jwks,
@@ -55,16 +56,17 @@ fn settings(keys: Value, fetches: Arc<AtomicUsize>) -> HttpSettings {
         api_audience: AUD.into(),
         issuers: vec![Issuer {
             iss: ISS.into(),
-            keys: Box::new(Fixed {
+            keys: IssuerKeys::Source(Box::new(Fixed {
                 body: keys.to_string().into_bytes(),
                 fetches,
-            }),
+            })),
         }],
         root: RootSource::Claim("root".into()),
         step_up_acr: "urn:step-up".into(),
         step_up_window: Duration::from_secs(60),
         clock_skew: Duration::from_secs(30),
         max_token_lifetime: Duration::from_secs(3600),
+        egress_proxy: None,
     }
 }
 
@@ -351,10 +353,10 @@ fn each_unsafe_configuration_is_refused_at_startup() {
     let mut twice = settings(keys(), fetches.clone());
     twice.issuers.push(Issuer {
         iss: ISS.into(),
-        keys: Box::new(Fixed {
+        keys: IssuerKeys::Source(Box::new(Fixed {
             body: Vec::new(),
             fetches: fetches.clone(),
-        }),
+        })),
     });
     assert_eq!(
         HttpConfig::new(twice).err(),
@@ -364,24 +366,53 @@ fn each_unsafe_configuration_is_refused_at_startup() {
 
 #[cfg(feature = "jwks-http")]
 #[test]
-fn the_reference_fetcher_stays_on_https_and_its_host() -> Result<(), Box<dyn std::error::Error>> {
-    use aprumo_axum::keys::{HttpJwks, MAX_REDIRECTS, same_host_redirect};
+fn the_reference_fetcher_and_its_proxy_are_checked_at_startup() {
+    use aprumo_axum::keys::HttpJwks;
     assert!(matches!(
-        HttpJwks::new("http://idp.example/jwks"),
+        HttpJwks::new("http://idp.example/jwks", None),
         Err(KeyError::NotHttps)
     ));
-    let host = Some("idp.example");
-    let same = reqwest::Url::parse("https://idp.example/other")?;
-    let elsewhere = reqwest::Url::parse("https://evil.example/jwks")?;
-    let plain = reqwest::Url::parse("http://idp.example/jwks")?;
-    let other_port = reqwest::Url::parse("https://idp.example:8443/jwks")?;
-    let port = Some(443);
-    assert!(same_host_redirect(host, port, &same, 0));
-    assert!(!same_host_redirect(host, port, &elsewhere, 0));
-    assert!(!same_host_redirect(host, port, &plain, 0));
-    assert!(!same_host_redirect(host, port, &other_port, 0));
-    assert!(!same_host_redirect(host, port, &same, MAX_REDIRECTS));
-    Ok(())
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let with = |keys: IssuerKeys, proxy: Option<&str>| {
+        let mut settings = settings(json!({"keys": []}), fetches.clone());
+        settings.issuers[0].keys = keys;
+        settings.egress_proxy = proxy.map(str::to_owned);
+        HttpConfig::new(settings).err()
+    };
+    assert_eq!(
+        with(IssuerKeys::Https("http://idp.example/jwks".into()), None),
+        Some(ConfigError::JwksNotHttps { iss: ISS.into() })
+    );
+    for proxy in ["socks5://proxy:1080", "proxy:3128", "http://"] {
+        assert_eq!(
+            with(
+                IssuerKeys::Https("https://idp.example/jwks".into()),
+                Some(proxy)
+            ),
+            Some(ConfigError::BadProxy {
+                proxy: proxy.into()
+            }),
+            "{proxy}"
+        );
+    }
+    // Checked even when no issuer fetches over HTTPS.
+    let fixed = IssuerKeys::Source(Box::new(Fixed {
+        body: Vec::new(),
+        fetches: fetches.clone(),
+    }));
+    assert_eq!(
+        with(fixed, Some("ftp://proxy")),
+        Some(ConfigError::BadProxy {
+            proxy: "ftp://proxy".into()
+        })
+    );
+    assert_eq!(
+        with(
+            IssuerKeys::Https("https://idp.example/jwks".into()),
+            Some("http://egress.internal:3128")
+        ),
+        None
+    );
 }
 
 #[tokio::test]

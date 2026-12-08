@@ -84,6 +84,10 @@ theirs, customers get grants, not roles.
   change them yet.
 - Grants reach the subtree by `parent` only, not teams through `member_of`.
 - No SCIM provisioning: identities are added by Operations.
+- Each issuer's JWKS is fetched over HTTPS, never following a redirect (a
+  3xx is an error: configure the final URL), and never through a proxy
+  from the environment. In production, set `HttpSettings::egress_proxy` to
+  the egress proxy with an allowlist (design B5).
 - Connections from `aprumo-axum`'s pool to Postgres are plain. Outside a
   local network or socket, put TLS in front of the database, or connect
   through a TLS-terminating proxy.
