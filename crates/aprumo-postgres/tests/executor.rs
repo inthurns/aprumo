@@ -31,6 +31,17 @@ mod app {
         ops: [fill, seal],
     }}
     define_link! { Contains: Batch -> Item, ref }
+    // `open` is an `access` attribute: root policies may read it.
+    define_type! { Gate {
+        attrs: { name: Text, open: Bool access },
+        permissions: { read: stock, create: stock },
+        ops: [build, pass],
+    }}
+    // Gives `open` from the input, at creation.
+    define_operation! { build on Gate, group: stock, creates: true,
+        input: { name: Text max 20, open: Bool },
+    }
+    define_operation! { pass on Gate, group: passing }
 
     define_operation! { add on Item, group: stock, creates: true,
         input: { code: Text max 20, stock: Qty },
@@ -65,12 +76,13 @@ mod app {
         },
     }
     define_role! { keeper: [stock] }
+    define_role! { warden: [stock, passing] }
 
     catalog! {
-        types: [Item, Batch],
+        types: [Item, Batch, Gate],
         links: [Contains],
-        operations: [item.add, item.close, item.peek, item.drain, batch.fill, batch.seal],
-        roles: [keeper],
+        operations: [item.add, item.close, item.peek, item.drain, batch.fill, batch.seal, gate.build, gate.pass],
+        roles: [keeper, warden],
         role_admin: stock,
     }
 }
@@ -927,6 +939,71 @@ fn an_agent_cannot_reach_through_an_operation_closed_to_agents() -> TestResult {
                 Some(batch),
                 &app::BatchSealInput {},
             )
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_access_attribute_given_at_creation_needs_the_groups_it_unlocks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+        let mut client = db.connect_as(Role::App).await?;
+        // `open` unlocks `gate.pass` (group `passing`).
+        executor
+            .create_root(
+                &mut client,
+                ROOT_A,
+                r#"permit(principal, action == Aprumo::Action::"gate.pass", resource) when { resource.open };"#,
+                KEEPER,
+                "warden",
+                Identity {
+                    iss: ISSUER,
+                    sub: "keeper",
+                },
+            )
+            .await?;
+        let clerk = Principal {
+            kind: PrincipalKind::Person,
+            id: 0x201,
+        };
+        let stepped = Caller {
+            step_up_at: Some(std::time::SystemTime::now()),
+            ..keeper()
+        };
+        executor
+            .give_role(&mut client, ROOT_A, stepped, "keeper", clerk)
+            .await?;
+        let as_clerk = Caller {
+            actor: Actor {
+                principal: clerk,
+                on_behalf_of: None,
+            },
+            step_up_at: None,
+        };
+        // The clerk lacks `passing`: creating a Gate with `open` from the
+        // input would give it away, true or false.
+        for open in [true, false] {
+            let input = app::GateBuildInput {
+                name: "g".into(),
+                open,
+            };
+            let refused = executor
+                .execute::<app::GateBuild>(&mut client, ROOT_A, as_clerk, None, &input)
+                .await;
+            assert!(
+                matches!(refused, Err(ExecError::Denied)),
+                "{open}: {refused:?}"
+            );
+        }
+        // The warden holds it.
+        let input = app::GateBuildInput {
+            name: "g".into(),
+            open: true,
+        };
+        executor
+            .execute::<app::GateBuild>(&mut client, ROOT_A, keeper(), None, &input)
             .await?;
         db.drop().await
     })

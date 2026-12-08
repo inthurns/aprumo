@@ -1196,6 +1196,15 @@ impl Executor {
         if written.len() + links.len() > MAX_WRITES {
             return Err(ExecError::TooManyWrites);
         }
+        // A new Object's `access` attributes given by the input are written
+        // by the caller too (an `init` is the app's, not the caller's).
+        if run.creates {
+            let given = self_type
+                .attrs
+                .iter()
+                .filter(|a| a.access && input.get(a.name).is_some());
+            access_writes.extend(given.map(|a| a.name));
+        }
         // Writing an `access` attribute gives what root policies unlock
         // through it: "do not escalate" (design §7), as for `cedar_attr`.
         for attr in &access_writes {
