@@ -662,3 +662,30 @@ fn tampered_cause_breaks_the_chain() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn events_appended_together_make_the_same_chain() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        create_root(&mut app, ROOT_A).await?;
+        append(&mut app, ROOT_A, 1).await?;
+        // A batch after a single append, caused by it, with a null
+        // on_behalf_of in between, then a single append again.
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let mut batch: Vec<Draft> = (2..=5).map(draft).collect();
+        for d in &mut batch {
+            d.cause = Some(1);
+        }
+        batch[1].actor.on_behalf_of = None;
+        let sealed = chain::append_all(&tx, ROOT_A, batch).await?;
+        let seqs: Vec<u64> = sealed.iter().map(|s| s.header.seq).collect();
+        assert_eq!(seqs, [2, 3, 4, 5]);
+        assert!(chain::append_all(&tx, ROOT_A, Vec::new()).await?.is_empty());
+        tx.commit().await?;
+        append(&mut app, ROOT_A, 6).await?;
+        let head = chain::verify(&mut app, ROOT_A, &[signer().verifying_key()]).await?;
+        assert_eq!(head.events, 6);
+        db.drop().await
+    })
+}
