@@ -64,7 +64,12 @@ async fn connect(url: &str) -> Result<Client, Box<dyn Error>> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["init", sub] => init(sub).await,
         ["serve"] => serve().await,
         _ => Err("usage: server init <sub> | server serve".into()),
@@ -118,9 +123,16 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         egress_proxy: std::env::var("BANK_EGRESS_PROXY").ok(),
     })?;
     let app_config: Config = var("BANK_APP_URL")?.parse()?;
-    let api = Arc::new(Api::new(executor, config, Pool::new(app_config)));
+    // The client gets fixed answers; the reasons go to the app's logs.
+    let api = Api::new(executor, config, Pool::new(app_config))
+        .report_to(|failure| eprintln!("refused: {failure:?}"));
+    let api = Arc::new(api);
 
-    if let Some(root) = std::env::var("BANK_ROOT").ok().as_deref().and_then(parse_uuid) {
+    if let Some(root) = std::env::var("BANK_ROOT")
+        .ok()
+        .as_deref()
+        .and_then(parse_uuid)
+    {
         let mut shredder = connect(&var("BANK_SHREDDER_URL")?).await?;
         tokio::spawn(async move {
             let mut every = tokio::time::interval(SWEEP_EVERY);

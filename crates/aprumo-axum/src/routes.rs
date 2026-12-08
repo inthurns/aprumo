@@ -27,16 +27,33 @@ use sha2::{Digest, Sha256};
 
 use crate::config::HttpConfig;
 use crate::pool::Pool;
-use crate::token::{Verified, verify};
+use crate::token::{Invalid, Verified, verify};
 
 /// Largest request body read, in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// What went wrong in a request, for the app's own logs. The client gets
+/// the fixed answer only, never this.
+#[derive(Debug)]
+pub enum Failure<'a> {
+    /// The token was refused, and why.
+    Token(&'a Invalid),
+    /// No connection to the database.
+    Connect,
+    /// The executor refused or failed (a 500 is one of `Storage`, `Apply`,
+    /// `UndeclaredEffect`, `CheckWrote`, `NoSuchRole`).
+    Executor(&'a ExecError),
+}
+
+/// Where failures are reported.
+type Report = Box<dyn Fn(&Failure<'_>) + Send + Sync>;
 
 /// What every route shares.
 pub struct Api {
     executor: Executor,
     config: HttpConfig,
     pool: Pool,
+    report: Option<Report>,
 }
 
 impl Api {
@@ -47,6 +64,21 @@ impl Api {
             executor,
             config,
             pool,
+            report: None,
+        }
+    }
+
+    /// Calls `report` with every refusal and failure (a refused token and
+    /// why, a database that cannot be reached, the executor's error), for
+    /// the app's logs. Without it, nothing is reported.
+    pub fn report_to(mut self, report: impl Fn(&Failure<'_>) + Send + Sync + 'static) -> Self {
+        self.report = Some(Box::new(report));
+        self
+    }
+
+    fn report(&self, failure: Failure<'_>) {
+        if let Some(report) = &self.report {
+            report(&failure);
         }
     }
 }
@@ -98,13 +130,18 @@ async fn call(
         Some(token) => verify(&api.config, token, SystemTime::now()).await,
         None => return answer(Answer::Unauthenticated),
     };
-    let Ok(token) = token else {
-        return answer(Answer::Unauthenticated);
+    let token = match token {
+        Ok(token) => token,
+        Err(invalid) => {
+            api.report(Failure::Token(&invalid));
+            return answer(Answer::Unauthenticated);
+        }
     };
     if token.root != root {
         return answer(Answer::NotFound);
     }
     let Ok(mut leased) = api.pool.get().await else {
+        api.report(Failure::Connect);
         return answer(Answer::Internal);
     };
     let response = run_call(
@@ -135,7 +172,7 @@ async fn run_call(
     body: &Bytes,
 ) -> Response {
     // 3. Who calls: the identity table, never a claim.
-    let caller = match caller(&api.executor, client, root, token).await {
+    let caller = match caller(api, client, root, token).await {
         Ok(caller) => caller,
         Err(refusal) => return answer(refusal),
     };
@@ -173,7 +210,10 @@ async fn run_call(
     };
     match api.executor.execute_call(client, call).await {
         Ok(outcome) => success(outcome, run.creates),
-        Err(error) => answer(refusal(error)),
+        Err(error) => {
+            api.report(Failure::Executor(&error));
+            answer(refusal(error))
+        }
     }
 }
 
@@ -190,8 +230,12 @@ async fn renounce(
         Some(token) => verify(&api.config, token, SystemTime::now()).await,
         None => return answer(Answer::Unauthenticated),
     };
-    let Ok(token) = token else {
-        return answer(Answer::Unauthenticated);
+    let token = match token {
+        Ok(token) => token,
+        Err(invalid) => {
+            api.report(Failure::Token(&invalid));
+            return answer(Answer::Unauthenticated);
+        }
     };
     if token.root != root {
         return answer(Answer::NotFound);
@@ -200,10 +244,11 @@ async fn renounce(
         return answer(Answer::NotFound);
     };
     let Ok(mut leased) = api.pool.get().await else {
+        api.report(Failure::Connect);
         return answer(Answer::Internal);
     };
     let client = &mut leased.client;
-    let response = match caller(&api.executor, client, root, &token).await {
+    let response = match caller(&api, client, root, &token).await {
         Err(refusal) => answer(refusal),
         Ok(caller) => match api
             .executor
@@ -217,7 +262,10 @@ async fn renounce(
                 },
                 false,
             ),
-            Err(error) => answer(refusal(error)),
+            Err(error) => {
+                api.report(Failure::Executor(&error));
+                answer(refusal(error))
+            }
         },
     };
     api.pool.put(leased);
@@ -227,7 +275,7 @@ async fn renounce(
 /// The caller a token stands for: its subject's principal, or an agent
 /// (its own identity, `act`) acting for that person.
 async fn caller(
-    executor: &Executor,
+    api: &Api,
     client: &mut tokio_postgres::Client,
     root: RootId,
     token: &Verified,
@@ -236,10 +284,15 @@ async fn caller(
         iss: &token.iss,
         sub: &token.sub,
     };
-    let subject = executor
+    let internal = |error: ExecError| {
+        api.report(Failure::Executor(&error));
+        Answer::Internal
+    };
+    let subject = api
+        .executor
         .principal_for(client, root, identity)
         .await
-        .map_err(|_| Answer::Internal)?
+        .map_err(internal)?
         .ok_or(Answer::Unauthenticated)?;
     let Some((act_iss, act_sub)) = &token.act else {
         return Ok(Caller {
@@ -250,7 +303,8 @@ async fn caller(
             step_up_at: token.step_up_at,
         });
     };
-    let agent = executor
+    let agent = api
+        .executor
         .principal_for(
             client,
             root,
@@ -260,7 +314,7 @@ async fn caller(
             },
         )
         .await
-        .map_err(|_| Answer::Internal)?
+        .map_err(internal)?
         .ok_or(Answer::Unauthenticated)?;
     if agent.kind != PrincipalKind::Agent || subject.kind != PrincipalKind::Person {
         return Err(Answer::Unauthenticated);

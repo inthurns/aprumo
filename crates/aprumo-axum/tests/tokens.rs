@@ -211,7 +211,10 @@ async fn tokens_are_refused_for_each_broken_rule() -> Result<(), Box<dyn std::er
         ),
     ];
     for (name, token) in cases {
-        assert_eq!(check(&config, &token).await, Err(Invalid), "{name}");
+        assert!(
+            matches!(check(&config, &token).await, Err(Invalid(_))),
+            "{name}"
+        );
     }
     Ok(())
 }
@@ -257,7 +260,7 @@ async fn unknown_kids_in_a_burst_fetch_the_jwks_once() -> Result<(), Box<dyn std
         h["kid"] = json!(format!("unknown-{n}"));
         assert_eq!(
             check(&config, &token(&h, &claims(), &key)).await,
-            Err(Invalid)
+            Err(Invalid("unknown_kid"))
         );
     }
     assert_eq!(fetches.load(Ordering::SeqCst), 1);
@@ -423,7 +426,7 @@ async fn a_repeated_key_in_a_token_part_is_refused() -> Result<(), Box<dyn std::
     let signed = format!("{head}.{body}");
     let signature = signing(1).sign(signed.as_bytes());
     let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
-    assert_eq!(check(&config, &token).await, Err(Invalid));
+    assert!(matches!(check(&config, &token).await, Err(Invalid(_))));
     Ok(())
 }
 
@@ -452,7 +455,7 @@ async fn the_root_can_come_from_a_resource_indicator() -> Result<(), Box<dyn std
     c["aud"] = json!([AUD, resource(ROOT), resource(ROOT + 1)]);
     assert_eq!(
         check(&config, &token(&header(), &c, &signing(1))).await,
-        Err(Invalid)
+        Err(Invalid("root"))
     );
     Ok(())
 }
@@ -523,14 +526,14 @@ async fn iat_is_required_and_bounds_the_lifetime() -> Result<(), Box<dyn std::er
     let at = now();
     too_long["iat"] = json!(at);
     too_long["exp"] = json!(at + 3601);
-    for (name, c) in [
-        ("no iat", no_iat),
-        ("iat in the future", future),
-        ("lives too long", too_long),
+    for (name, why, c) in [
+        ("no iat", "iat", no_iat),
+        ("iat in the future", "iat_future", future),
+        ("lives too long", "lifetime", too_long),
     ] {
         assert_eq!(
             check(&config, &token(&header(), &c, &key)).await,
-            Err(Invalid),
+            Err(Invalid(why)),
             "{name}"
         );
     }

@@ -37,10 +37,11 @@ pub struct Verified {
     pub act: Option<(String, String)>,
 }
 
-/// A token is refused (always the same answer to the client).
+/// A token is refused (always the same answer to the client), with why,
+/// for the server's own logs ([`crate::routes::Api::report_to`]).
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid token")]
-pub struct Invalid;
+#[error("invalid token: {0}")]
+pub struct Invalid(pub &'static str);
 
 /// Checks `token` against `config` at `now`.
 pub async fn verify(
@@ -49,13 +50,13 @@ pub async fn verify(
     now: SystemTime,
 ) -> Result<Verified, Invalid> {
     if token.len() > MAX_TOKEN_BYTES {
-        return Err(Invalid);
+        return Err(Invalid("too_long"));
     }
     let mut parts = token.split('.');
     let (Some(header_b64), Some(payload_b64), Some(signature_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(Invalid);
+        return Err(Invalid("not_three_parts"));
     };
     let header = json_part(header_b64)?;
     let claims = json_part(payload_b64)?;
@@ -63,55 +64,63 @@ pub async fn verify(
     // Header: the algorithm is pinned, never chosen by the token.
     let text = |v: &Value, name: &str| v.get(name).and_then(Value::as_str).map(str::to_owned);
     if text(&header, "alg").as_deref() != Some("EdDSA") {
-        return Err(Invalid);
+        return Err(Invalid("alg"));
     }
     let typ = text(&header, "typ").map(|t| t.to_ascii_lowercase());
     if !matches!(typ.as_deref(), Some("at+jwt" | "application/at+jwt")) {
-        return Err(Invalid);
+        return Err(Invalid("typ"));
     }
-    let kid = text(&header, "kid").ok_or(Invalid)?;
+    let kid = text(&header, "kid").ok_or(Invalid("kid"))?;
     // No extension is understood: a `crit` header is refused (RFC 7515).
     if header.get("crit").is_some() {
-        return Err(Invalid);
+        return Err(Invalid("crit"));
     }
 
     // The issuer's key, then the signature, before trusting any claim.
-    let iss = text(&claims, "iss").ok_or(Invalid)?;
+    let iss = text(&claims, "iss").ok_or(Invalid("iss"))?;
     let (_, cache) = config
         .issuers
         .iter()
         .find(|(known, _)| *known == iss)
-        .ok_or(Invalid)?;
-    let key = cache.key(&kid).await.ok_or(Invalid)?;
-    let signature = URL_SAFE_NO_PAD.decode(signature_b64).map_err(|_| Invalid)?;
-    let signature = Signature::from_slice(&signature).map_err(|_| Invalid)?;
+        .ok_or(Invalid("unknown_issuer"))?;
+    let key = cache.key(&kid).await.ok_or(Invalid("unknown_kid"))?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature_b64)
+        .map_err(|_| Invalid("signature_encoding"))?;
+    let signature = Signature::from_slice(&signature).map_err(|_| Invalid("signature_encoding"))?;
     let signed = format!("{header_b64}.{payload_b64}");
     key.verify_strict(signed.as_bytes(), &signature)
-        .map_err(|_| Invalid)?;
+        .map_err(|_| Invalid("signature"))?;
 
     // Time, audience, subject, root.
     let now_secs = now
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Invalid)?
+        .map_err(|_| Invalid("clock"))?
         .as_secs();
     let skew = config.clock_skew.as_secs();
-    let exp = claims.get("exp").and_then(Value::as_u64).ok_or(Invalid)?;
+    let exp = claims
+        .get("exp")
+        .and_then(Value::as_u64)
+        .ok_or(Invalid("exp"))?;
     if now_secs > exp.saturating_add(skew) {
-        return Err(Invalid);
+        return Err(Invalid("expired"));
     }
     // `iat` is required: not in the future, and the token lives at most
     // the configured lifetime.
-    let iat = claims.get("iat").and_then(Value::as_u64).ok_or(Invalid)?;
+    let iat = claims
+        .get("iat")
+        .and_then(Value::as_u64)
+        .ok_or(Invalid("iat"))?;
     if iat > now_secs.saturating_add(skew) || exp < iat {
-        return Err(Invalid);
+        return Err(Invalid("iat_future"));
     }
     if exp - iat > config.max_token_lifetime.as_secs() {
-        return Err(Invalid);
+        return Err(Invalid("lifetime"));
     }
     if let Some(nbf) = claims.get("nbf") {
-        let nbf = nbf.as_u64().ok_or(Invalid)?;
+        let nbf = nbf.as_u64().ok_or(Invalid("nbf"))?;
         if now_secs.saturating_add(skew) < nbf {
-            return Err(Invalid);
+            return Err(Invalid("not_yet_valid"));
         }
     }
     let audiences: Vec<String> = match claims.get("aud") {
@@ -121,12 +130,14 @@ pub async fn verify(
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect(),
-        _ => return Err(Invalid),
+        _ => return Err(Invalid("aud")),
     };
     if !audiences.contains(&config.api_audience) {
-        return Err(Invalid);
+        return Err(Invalid("audience"));
     }
-    let sub = text(&claims, "sub").filter(|s| usable(s)).ok_or(Invalid)?;
+    let sub = text(&claims, "sub")
+        .filter(|s| usable(s))
+        .ok_or(Invalid("sub"))?;
     let root = match &config.root {
         RootSource::Claim(name) => text(&claims, name).as_deref().and_then(parse_uuid),
         RootSource::Resource(prefix) => {
@@ -143,7 +154,7 @@ pub async fn verify(
         }
     }
     .map(RootId::from_raw)
-    .ok_or(Invalid)?;
+    .ok_or(Invalid("root"))?;
 
     // A step-up: the configured acr, with a recent auth_time.
     let step_up_at = match (
@@ -162,11 +173,13 @@ pub async fn verify(
     let act = match claims.get("act") {
         None => None,
         Some(act) => {
-            let act_sub = text(act, "sub").filter(|s| usable(s)).ok_or(Invalid)?;
+            let act_sub = text(act, "sub")
+                .filter(|s| usable(s))
+                .ok_or(Invalid("act_sub"))?;
             // The agent is the token issuer's: an `act` naming another
             // issuer is refused.
             if text(act, "iss").is_some_and(|act_iss| act_iss != iss) {
-                return Err(Invalid);
+                return Err(Invalid("act"));
             }
             Some((iss.clone(), act_sub))
         }
@@ -183,8 +196,10 @@ pub async fn verify(
 /// A token part: one JSON object, read strictly (a repeated key is
 /// refused, as in a body).
 fn json_part(part: &str) -> Result<Value, Invalid> {
-    let bytes = URL_SAFE_NO_PAD.decode(part).map_err(|_| Invalid)?;
-    let object = aprumo::wire::parse_object(&bytes).map_err(|_| Invalid)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(part)
+        .map_err(|_| Invalid("part_encoding"))?;
+    let object = aprumo::wire::parse_object(&bytes).map_err(|_| Invalid("part_json"))?;
     Ok(Value::Object(object))
 }
 

@@ -171,7 +171,9 @@ is a whole `main`, compiled in CI. In order:
    Identity { iss, sub })`.
 4. **Serve**: `HttpConfig::new(HttpSettings { .. })` (issuers with
    `IssuerKeys::Https(jwks_url)`, the egress proxy),
-   `Api::new(executor, config, Pool::new(app_config))`, then
+   `Api::new(executor, config, Pool::new(app_config))` (with
+   `.report_to(..)` for the reasons behind the fixed answers: a refused
+   token and why, the executor's error), then
    `axum::serve(listener, router(api, &app::DECLARATIONS))`.
 5. **Sweep** expired idempotency keys of each root, as `aprumo_shredder`,
    on a timer: `sweep_idempotency(&mut shredder, root)`.
