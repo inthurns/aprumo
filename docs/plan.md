@@ -168,11 +168,21 @@ Dividido em dois PRs (decisão de 2026-12-07), cada um com revisão independente
 
 ### M4b — Executor
 
+Decisões de 2026-12-08 (registradas também no desenho v18):
+- `define_operation!` ganha `input: { ... }` explícito e tipado, com todo limite escrito (`Text max N`, `[Id] max N`), campos opcionais (`note?: Text max 500`) e `personal` marcado; é a fonte do schema da API no M5. A macro confere cada `input.x` dos caminhos.
+- `creates: true`: `self` é novo, com id UUIDv7 gerado pelo servidor; atributos iniciais vêm do input ou de `init` no tipo; invariantes conferidas no Object novo. O modo `create` no `uses` é o do pai.
+- `apply` é fn síncrona e pura, `|self, input, alvos na ordem do uses|`, recebendo handles presos à chamada que só têm os métodos dos modos declarados (actions/Operations nomeadas, `link_*`/`unlink_*` dos Links declarados, leitura só com `read`, `available(n)` até N com `reveals`). Substitui a conferência por tokens do M4a.
+- `permissions:` no `define_type!` (`read`, `reference`, `create`, e cada action), cada uma com seu grupo, tudo escrito: viram ações Cedar `<tipo>.<permissão>`. `read` implica `reference`; escrever por Operation usa a regra dela. Permissão que algum `uses` exige e falta = erro de compilação.
+- Cargos: tipos internos `aprumo.Role` (id estável por raiz, semeados para cada `define_role!` quando a raiz nasce) e `aprumo.Principal` (provisório, só o id, até existir `define_actor!`), Link interno `aprumo.MemberOf: Role -> Principal`. O executor lê os cargos na mesma transação, sob o advisory lock `(namespace, raiz)` compartilhado; dar/tirar cargo pega o exclusivo, gera Event e segue "não escalar" e `sensitive`.
+- `sensitive` falha fechado: o principal autenticado traz `step_up_at`; sem step-up recente (janela em constante), a Operation é negada.
+- Events: a referência ao Event da Operation é `cause` no cabeçalho (migração 0003, `cause_seq` com FK e `cause_seq < seq`); o `verify` confere que aponta para um Event de Operation da mesma raiz.
+- O executor roda `DECLARATIONS.check_links()` ao iniciar.
+
 **Entrega**
 - Caminhos resolvidos no banco.
-- **Executor em ordem fixa**, num arquivo só e lido de cima a baixo:
+- **Executor em ordem fixa**, num arquivo só (`aprumo-postgres/src/executor.rs`) e lido de cima a baixo:
   1. Abre a transação da raiz (M1).
-  2. Autoriza a Operation (M3).
+  2. Autoriza a Operation (M3), com os cargos lidos dos Links `member_of`.
   3. Resolve os caminhos de `uses`.
   4. Trava as leituras em ordem canônica `(root, id)` (`FOR SHARE`/`FOR KEY SHARE`).
   5. Autoriza cada modo de cada alvo.
@@ -180,17 +190,25 @@ Dividido em dois PRs (decisão de 2026-12-07), cada um com revisão independente
   7. Roda `apply` e obtém os rascunhos.
   8. Confere invariantes e o teto de 500 escritas.
   9. Grava estado e Events (M2), commita.
-- Events: 1 Event da Operation (kind = nome da Operation, ator, input, autores por campo) + 1 Event por Object/Link escrito (kind = `<Tipo>.<action|created|removed>`, só os campos daquele Object), cada um com referência ao seq do Event da Operation, na mesma transação. O estado continua em `objects.attrs`.
+- Events: 1 Event da Operation (kind = nome da Operation, ator, input, autores por campo) + 1 Event por Object/Link escrito (kind = `<Tipo>.<action|created|removed>`, só os campos daquele Object), cada um com `cause` = seq do Event da Operation, na mesma transação. O estado continua em `objects.attrs`.
+- Operation aninhada (`read + order.close`): executa check/apply/invariantes dela sobre o alvo, autorizada como se o ator a chamasse; herda `sensitive` e `agents`; grafo acíclico e profundidade máxima escrita.
 - `member_of` pega o advisory lock `(namespace, raiz)` como primeiro comando.
 
 **Testes de execução**
 - Transferência do `examples/bank`: sucesso; saldo insuficiente → erro de invariante e nada gravado.
+- Criação: invariante violada → nada gravado; `unique` repetido → conflito genérico.
 - Propriedade: execuções concorrentes de transferências aleatórias nunca deixam saldo negativo e a soma total é preservada (sem write skew).
 - Propriedade: para qualquer conjunto de alvos, a ordem de travas é sempre a canônica (sem deadlock entre duas transferências cruzadas).
 - Alvo sem permissão de `read` → falha com o mesmo erro e o mesmo tamanho de resposta que "não existe".
 - 501 escritas → recusado.
+- Tirar cargo numa transação: uma Operation concorrente que já leu os cargos termina, e a próxima já é negada.
+- `sensitive` sem step-up recente → negada.
+- Adulteração de `cause` (troca, remoção) → `verify` acusa.
 
 **Pronto quando:** o `examples/bank` (Account, Transfer) roda ponta a ponta nos testes.
+
+### M4c — Efeito do grant na subárvore
+Próximo marco depois do M4b (decisão de 2026-12-08). Até ele, **permissões valem na raiz inteira**: adequado para uma equipe, não para um app de clientes em que cada um só mexe no que é seu. Entrega o efeito do Link `grant(grupo)` na autorização, restrito à subárvore do `from`, e o "não escalar" ao dar/tirar grant.
 
 ### Pendências registradas
 - Operations sobre um Link (`define_operation! { x on <Link> }`, com origens `link`/`from`/`to` nos caminhos), previstas no desenho §4: entram no M4b. Até lá, essas origens são recusadas em compilação.
@@ -199,7 +217,7 @@ Dividido em dois PRs (decisão de 2026-12-07), cada um com revisão independente
 - `member_of`: até o M4b definir o que uma participação dá, criar ou remover um Link `member_of` exige `sensitive: true` (conservador).
 - No M4b, o `apply` passa a receber tipos que só permitem criar/remover os Links declarados com `link(L)`/`unlink(L)`; no M4a a regra é conferida por leitura dos tokens.
 - Cargos criados por raiz em runtime (compostos de grupos, Operation `sensitive`, "não escalar") fazem parte do desenho e não entram no M4. Os cargos de `define_role!` são só os padrão de cada raiz nova.
-- Do M3: efeito do `grant` na autorização (subárvore do `from`), `cedar_attr` "role nunca para si"/"owner pode apontar para si", "não escalar" na escrita de `access`, Contact "só entrega e só lê".
+- Do M3: `cedar_attr` "role nunca para si"/"owner pode apontar para si", "não escalar" na escrita de `access`, Contact "só entrega e só lê".
 - Criar raiz deve virar Operation do sistema (hoje o papel do app insere em `roots`).
 
 ---
