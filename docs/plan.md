@@ -373,6 +373,14 @@ Respostas do dono depois do merge do M6 (2026-12-09), feitas no início do branc
 
 **Pronto quando:** uma tag `v0.1.0` publica os crates pelo job, e o docs.rs gera a documentação de todos.
 
+**Feito (2026-12-09):** a tag `v0.1.0` (commit `b5d8db4`, merge da revisão final) publicou os cinco crates pelo job (run `48201270898`).
+- A primeira tentativa falhou no `publish` porque o crate `aprumo` não tinha Trusted Publisher. O dono o configurou, e o re-run do job pulou `aprumo-macros` (já no índice com o checksum atestado) e publicou os outros quatro. A retomada funcionou como desenhada.
+- Conferido por fora do job:
+  - o artefato atestado (`SHA256SUMS`) bate com o `cksum` do índice do crates.io para os cinco;
+  - `gh attestation verify` aceita os cinco `.crate`, emitidos por `release.yml` em `refs/tags/v0.1.0`;
+  - o docs.rs gerou a documentação dos cinco em 0.1.0 (`doc_status: true`).
+- Pendente, com o dono: *yank* das 0.0.1 dos cinco crates (passo 6 de `docs/release.md`).
+
 **Decisões do dono (2026-12-09):**
 - **Exceção única a "nunca publicar à mão":** o Trusted Publishing do crates.io só se configura em crate que já existe. O dono publica uma vez, à mão, a 0.0.1 de `aprumo-macros`, `aprumo-postgres`, `aprumo-axum` e `aprumo-cli` a partir da `main` (código real; os três últimos com `--no-verify`, porque a `aprumo 0.0.1` publicada é um placeholder, e são *yanked* depois da 0.1.0). Em seguida: Trusted Publisher de cada crate apontando para `release.yml`/environment `release`, `github:inthurns:maintainers` como dono, "Trusted Publishing only" em todos (inclusive `aprumo`), token revogado. Passo a passo em `docs/release.md`. A 0.1.0 sai só pelo job.
 - Os cinco crates em 0.1.0, na ordem das dependências; `bank` segue `publish = false`. README com seção de maturidade (0.x, fixe a versão; pronto; ainda não existe; limites conhecidos) e o `CHANGELOG.md` com o mesmo resumo.
