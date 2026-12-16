@@ -373,3 +373,282 @@ fn filters_are_equalities_on_declared_attributes() -> TestResult {
         db.drop().await
     })
 }
+
+// --- Equivalence: the list is exactly what the rules allow -----------------
+
+/// Cases of the equivalence property in every test run.
+const QUICK_CASES: u32 = 200;
+
+/// Cases in the `perf` CI job (plan-leitura L2: at least 2,000).
+const FULL_CASES: u32 = 2_000;
+
+/// A random root: folders (each under an earlier one or at the top, open or
+/// not), grants of `view` (Viewer) and `read` (Reader) to Bruno or Carla,
+/// their roles, and which root policies hold.
+#[derive(Clone, Debug)]
+struct Case {
+    folders: Vec<(Option<usize>, bool)>,
+    viewers: Vec<(usize, usize)>,
+    readers: Vec<(usize, usize)>,
+    /// Per person: (lister, reader).
+    roles: [(bool, bool); 2],
+    /// (permit read when open, permit view when open, forbid read when open).
+    policies: (bool, bool, bool),
+}
+
+fn case() -> impl proptest::strategy::Strategy<Value = Case> {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    let folders = prop::collection::vec((any::<Index>(), any::<bool>()), 1..=10);
+    let grants = || prop::collection::vec((any::<Index>(), 0..2usize), 0..4);
+    (
+        folders,
+        grants(),
+        grants(),
+        any::<[(bool, bool); 2]>(),
+        any::<(bool, bool, bool)>(),
+    )
+        .prop_map(|(raw, viewers, readers, roles, policies)| {
+            let folders: Vec<(Option<usize>, bool)> = raw
+                .iter()
+                .enumerate()
+                .map(|(i, (parent, open))| {
+                    let k = parent.index(i + 1);
+                    ((k > 0).then(|| k - 1), *open)
+                })
+                .collect();
+            let n = folders.len();
+            let pick =
+                |g: Vec<(Index, usize)>| g.into_iter().map(|(f, p)| (f.index(n), p)).collect();
+            Case {
+                folders,
+                viewers: pick(viewers),
+                readers: pick(readers),
+                roles,
+                policies,
+            }
+        })
+}
+
+impl Case {
+    fn policies_text(&self) -> String {
+        let (read, view, forbid) = self.policies;
+        let mut text = String::new();
+        if read {
+            text.push_str(r#"permit(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#);
+        }
+        if view {
+            text.push_str(r#"permit(principal, action == Aprumo::Action::"folders.view", resource) when { resource.open };"#);
+        }
+        if forbid {
+            text.push_str(r#"forbid(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#);
+        }
+        text
+    }
+
+    /// Folder `i` and its ancestors.
+    fn chain(&self, mut i: usize) -> Vec<usize> {
+        let mut out = vec![i];
+        while let Some(parent) = self.folders[i].0 {
+            out.push(parent);
+            i = parent;
+        }
+        out
+    }
+
+    fn granted(&self, grants: &[(usize, usize)], person: usize, folder: usize) -> bool {
+        let chain = self.chain(folder);
+        grants
+            .iter()
+            .any(|(f, p)| *p == person && chain.contains(f))
+    }
+
+    /// The rules, written out: what may `person` read / view on `folder`.
+    fn reads(&self, person: usize, folder: usize) -> bool {
+        let open = self.folders[folder].1;
+        let (_, by_role) = self.roles[person];
+        let allowed =
+            by_role || self.granted(&self.readers, person, folder) || (self.policies.0 && open);
+        allowed && !(self.policies.2 && open)
+    }
+
+    fn views(&self, person: usize, folder: usize) -> bool {
+        let open = self.folders[folder].1;
+        let (by_role, _) = self.roles[person];
+        by_role || self.granted(&self.viewers, person, folder) || (self.policies.1 && open)
+    }
+
+    /// Whether `person` may view the list at all (else: refused, 403).
+    fn may_list(&self, person: usize) -> bool {
+        self.roles[person].0 || self.viewers.iter().any(|(_, p)| *p == person) || self.policies.1
+    }
+}
+
+/// The root of a case, built straight in storage; returns the folders' ids.
+async fn build(
+    executor: &Executor,
+    client: &mut Client,
+    root: aprumo::id::RootId,
+    case: &Case,
+) -> Result<Vec<u128>, Box<dyn Error>> {
+    executor
+        .create_root(
+            client,
+            root,
+            &case.policies_text(),
+            ANA,
+            "owner",
+            Identity {
+                iss: ISSUER,
+                sub: "ana",
+            },
+        )
+        .await?;
+    let tx = begin_root(client, root).await?;
+    let root_text = common::uuid(root.raw());
+    for who in [BRUNO, CARLA] {
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+            &[&root_text, &common::uuid(who.id)],
+        )
+        .await?;
+    }
+    let mut ids: Vec<u128> = Vec::new();
+    for (i, (parent, open)) in case.folders.iter().enumerate() {
+        let id = aprumo_postgres::new_id()?;
+        let attrs = serde_json::json!({ "name": format!("f{i}"), "open": open });
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Folder', $3::text::uuid, $4)",
+            &[
+                &root_text,
+                &common::uuid(id),
+                &parent.map(|p| common::uuid(ids[p])),
+                &attrs,
+            ],
+        )
+        .await?;
+        ids.push(id);
+    }
+    let people = [BRUNO, CARLA];
+    for (link, grants) in [("Viewer", &case.viewers), ("Reader", &case.readers)] {
+        for (folder, person) in grants {
+            tx.execute(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    &root_text,
+                    &common::uuid(aprumo_postgres::new_id()?),
+                    &link,
+                    &common::uuid(ids[*folder]),
+                    &common::uuid(people[*person].id),
+                ],
+            )
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    for (person, (lister, reader)) in case.roles.iter().enumerate() {
+        for (holds, role) in [(*lister, "lister"), (*reader, "reader")] {
+            if holds {
+                executor
+                    .give_role(client, root, caller(ANA), role, people[person])
+                    .await?;
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Every page of the list for `who` in `root`, or the refusal.
+async fn listed(
+    executor: &Executor,
+    client: &mut Client,
+    root: aprumo::id::RootId,
+    who: Principal,
+) -> Result<Vec<u128>, ExecError> {
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let got = executor
+            .list(client, root, caller(who), "folders", &[], after)
+            .await?;
+        ids.extend(got.rows.iter().map(|r| r.id));
+        match got.next {
+            Some(next) => after = Some(next),
+            None => return Ok(ids),
+        }
+    }
+}
+
+#[test]
+fn a_list_is_exactly_what_the_rules_allow() -> TestResult {
+    equivalence(QUICK_CASES)
+}
+
+#[test]
+#[ignore = "perf job: the full equivalence run"]
+fn a_list_is_exactly_what_the_rules_allow_in_2000_cases() -> TestResult {
+    equivalence(FULL_CASES)
+}
+
+fn equivalence(cases: u32) -> TestResult {
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let db = runtime.block_on(TestDb::fresh())?;
+    let (executor, client) = runtime.block_on(async {
+        let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+        let client = db.connect_as(Role::App).await?;
+        Ok::<_, Box<dyn Error>>((executor, client))
+    })?;
+    let client = std::cell::RefCell::new(client);
+    let next_root = std::cell::Cell::new(0x10_000u128);
+    let mut runner = TestRunner::new(Config::with_cases(cases));
+    let outcome = runner.run(&case(), |case| {
+        next_root.set(next_root.get() + 1);
+        let root = aprumo::id::RootId::from_raw(next_root.get());
+        let checked: TestResult = runtime.block_on(async {
+            let mut client = client.borrow_mut();
+            let client = &mut *client;
+            let ids = build(&executor, client, root, &case).await?;
+            for (person, who) in [BRUNO, CARLA].into_iter().enumerate() {
+                // The list.
+                let got = listed(&executor, client, root, who).await;
+                if !case.may_list(person) {
+                    if !matches!(got, Err(ExecError::Denied)) {
+                        return Err(format!("person {person}: expected 403, got {got:?}").into());
+                    }
+                    continue;
+                }
+                let mut expected: Vec<u128> = (0..ids.len())
+                    .filter(|i| case.views(person, *i) && case.reads(person, *i))
+                    .map(|i| ids[i])
+                    .collect();
+                expected.sort_unstable();
+                let got = got?;
+                if got != expected {
+                    return Err(
+                        format!("person {person}: listed {got:?}, expected {expected:?}").into(),
+                    );
+                }
+                // The GET of each folder agrees with the rules too.
+                for (i, id) in ids.iter().enumerate() {
+                    let read = executor
+                        .read(client, root, caller(who), "Folder", *id)
+                        .await;
+                    if read.is_ok() != case.reads(person, i) {
+                        return Err(format!("person {person}, folder {i}: read {read:?}").into());
+                    }
+                }
+            }
+            Ok(())
+        });
+        checked.map_err(|error| TestCaseError::fail(error.to_string()))
+    });
+    runtime.block_on(db.drop())?;
+    outcome.map_err(|error| error.to_string().into())
+}
