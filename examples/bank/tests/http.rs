@@ -32,6 +32,10 @@ const TELLER: Principal = Principal {
     kind: PrincipalKind::Person,
     id: 0x101,
 };
+const CASHIER: Principal = Principal {
+    kind: PrincipalKind::Person,
+    id: 0x102,
+};
 
 struct Fixed(Vec<u8>);
 
@@ -87,6 +91,22 @@ async fn serve(db: &TestDb) -> Result<String, Box<dyn Error>> {
     };
     executor
         .give_role(&mut client, ROOT_A, manager, "teller", TELLER)
+        .await?;
+    // The cashier (payments only) signs in but reads no account.
+    executor
+        .give_role(&mut client, ROOT_A, manager, "cashier", CASHIER)
+        .await?;
+    executor
+        .add_identity(
+            &mut client,
+            ROOT_A,
+            manager,
+            Identity {
+                iss: ISS,
+                sub: "cashier",
+            },
+            IdentityOf::Existing(CASHIER),
+        )
         .await?;
     executor
         .add_identity(
@@ -220,4 +240,99 @@ fn the_bank_openapi_document() -> Result<(), Box<dyn Error>> {
     let document = aprumo_axum::openapi::document("bank", &bank::DECLARATIONS);
     insta::assert_json_snapshot!(document);
     Ok(())
+}
+
+/// A whole GET answer: status, the headers that must not vary, the body.
+async fn get(
+    http: &reqwest::Client,
+    url: String,
+    who: &str,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), Box<dyn Error>> {
+    let response = http.get(url).bearer_auth(token(who)).send().await?;
+    let status = response.status().as_u16();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str() != "date")
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    headers.sort();
+    Ok((status, headers, response.bytes().await?.to_vec()))
+}
+
+#[test]
+fn reading_an_account_over_http() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let db = TestDb::fresh().await?;
+        let base = serve(&db).await?;
+        let http = reqwest::Client::new();
+        let (status, body) = post(
+            &http,
+            format!("{base}/account/open"),
+            "manager",
+            "open-1",
+            json!({ "number": "001", "holder": uuid_text(MANAGER.id) }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let id = body["id"].as_str().ok_or("no id")?.to_owned();
+
+        // The teller reads it: no Idempotency-Key, never cached.
+        let (status, headers, bytes) = get(&http, format!("{base}/account/{id}"), "teller").await?;
+        assert_eq!(status, 200);
+        let body: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            body,
+            json!({
+                "id": id,
+                "attrs": {
+                    "number": "001",
+                    "balance": { "minor": "0", "currency": "BRL" },
+                    "frozen": false,
+                },
+            })
+        );
+        assert!(
+            headers.contains(&("cache-control".into(), "no-store".into())),
+            "{headers:?}"
+        );
+        assert!(
+            headers.contains(&("vary".into(), "authorization".into())),
+            "{headers:?}"
+        );
+
+        // Unreadable, missing, malformed, or under another root: the same
+        // answer, byte for byte.
+        let other_root = base.replace(&uuid_text(ROOT_A.raw()), &uuid_text(0xb));
+        let refusals = [
+            get(&http, format!("{base}/account/{id}"), "cashier").await?,
+            get(
+                &http,
+                format!("{base}/account/{}", uuid_text(0xdead_beef)),
+                "teller",
+            )
+            .await?,
+            get(&http, format!("{base}/account/not-an-id"), "teller").await?,
+            // The segment of a POST route (`/account/open`) is a malformed id
+            // too, not a 405.
+            get(&http, format!("{base}/account/open"), "teller").await?,
+            get(&http, format!("{other_root}/account/{id}"), "teller").await?,
+        ];
+        assert_eq!(refusals[0].0, 404);
+        for refused in &refusals {
+            assert_eq!(refused, &refusals[0]);
+        }
+        // A type that does not expose reading has no GET route.
+        let (status, _, _) = get(&http, format!("{base}/transfer/{id}"), "teller").await?;
+        assert_eq!(status, 404);
+        db.drop().await
+    })
 }

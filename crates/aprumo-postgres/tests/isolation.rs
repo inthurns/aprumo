@@ -575,3 +575,30 @@ fn begin_root_refuses_roles_that_bypass_rls() -> TestResult {
         db.drop().await
     })
 }
+
+/// Reads open their transaction with `begin_root_read_only`: it is
+/// read-only, and any write in it fails with 25006 (a second line of
+/// defense that must not vanish in a refactoring).
+#[test]
+fn the_read_transaction_is_read_only() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut client = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root_read_only(&mut client, ROOT_A).await?;
+        let mode: String = tx
+            .query_one("SELECT current_setting('transaction_read_only')", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(mode, "on");
+        let insert = tx
+            .execute(
+                "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",
+                &[&common::uuid(ROOT_A.raw())],
+            )
+            .await;
+        let code = insert.as_ref().err().and_then(sqlstate);
+        assert_eq!(code, Some("25006"), "{insert:?}");
+        drop(tx);
+        db.drop().await
+    })
+}

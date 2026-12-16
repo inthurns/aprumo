@@ -193,6 +193,20 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
     Ok(())
 }
 
+/// [`begin_root`], then read-only to the end of the transaction
+/// (`transaction_read_only = on`): any write in it fails (SQLSTATE 25006).
+/// Reads (`Executor::read`) open their transaction here, so a bug in the
+/// read path cannot write.
+pub async fn begin_root_read_only(
+    client: &mut Client,
+    root: RootId,
+) -> Result<Transaction<'_>, Error> {
+    let tx = begin_root(client, root).await?;
+    tx.batch_execute("SET LOCAL transaction_read_only = on")
+        .await?;
+    Ok(tx)
+}
+
 /// Opens a transaction bound to one root.
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,

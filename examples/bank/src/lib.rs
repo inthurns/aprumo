@@ -18,6 +18,7 @@ define_type! { Account {
         debit: payments,
     },
     ops: [open, deposit, freeze, close],
+    expose: http(read),
 }}
 
 define_type! { Transfer {
