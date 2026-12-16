@@ -1246,3 +1246,77 @@ fn a_path_never_tells_what_it_goes_through() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn a_contact_reads_only_what_is_linked_to_it() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // Anyone may read a Folder by the root policy; a Contact still only
+        // reaches what is linked to it (a base forbid).
+        let (executor, mut client, top) = folders_with(
+            &db,
+            r#"permit(principal, action == Aprumo::Action::"folder.read", resource);"#,
+        )
+        .await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        let b = nest(&executor, &mut client, ANA, top).await?;
+        let contact = Principal {
+            kind: PrincipalKind::Contact,
+            id: 0x400,
+        };
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"contact\"}')",
+            &[&common::uuid(ROOT_A.raw()), &common::uuid(contact.id)],
+        )
+        .await?;
+        tx.commit().await?;
+        let input = app::FolderInviteInput {
+            who: Id(contact.id),
+        };
+        executor
+            .execute::<app::FolderInvite>(&mut client, ROOT_A, caller(ANA), Some(a), &input)
+            .await?;
+        executor
+            .read(&mut client, ROOT_A, caller(contact), "Folder", a)
+            .await?;
+        let unlinked = executor
+            .read(&mut client, ROOT_A, caller(contact), "Folder", b)
+            .await;
+        assert!(matches!(unlinked, Err(ExecError::NotFound)), "{unlinked:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_grant_reads_its_subtree_until_revoked() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        let b = nest(&executor, &mut client, ANA, top).await?;
+        let a1 = nest(&executor, &mut client, ANA, a).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        // The grant on A reaches A and what is under it; not a sibling.
+        executor
+            .read(&mut client, ROOT_A, caller(BRUNO), "Folder", a)
+            .await?;
+        executor
+            .read(&mut client, ROOT_A, caller(BRUNO), "Folder", a1)
+            .await?;
+        let sibling = executor
+            .read(&mut client, ROOT_A, caller(BRUNO), "Folder", b)
+            .await;
+        assert!(matches!(sibling, Err(ExecError::NotFound)), "{sibling:?}");
+        // Revoked: the next read is refused, under A too.
+        unshare(&executor, &mut client, ANA, a, BRUNO).await?;
+        for id in [a, a1] {
+            let gone = executor
+                .read(&mut client, ROOT_A, caller(BRUNO), "Folder", id)
+                .await;
+            assert!(matches!(gone, Err(ExecError::NotFound)), "{gone:?}");
+        }
+        db.drop().await
+    })
+}

@@ -1,5 +1,6 @@
 //! The routes: one `POST` per Operation exposed over HTTP, under
-//! `/r/{root}`, and the base's `POST /r/{root}/grants/{id}/renounce`.
+//! `/r/{root}`, one `GET /r/{root}/<type>/{id}` per type with
+//! `expose: http(read)`, and the base's `POST /r/{root}/grants/{id}/renounce`.
 //!
 //! Read `call` top to bottom: root, token, identity, `Idempotency-Key`,
 //! body, `self`, then the executor. Every refusal is one of a few fixed
@@ -11,10 +12,11 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use aprumo::decl::Declarations;
+use aprumo::decl::TypeMeta;
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, PrincipalKind};
 use aprumo::run::Runnable;
-use aprumo::wire::{decode_input, parse_uuid, uuid_text};
+use aprumo::wire::{EncodeError, decode_input, encode_object, parse_uuid, uuid_text};
 use aprumo_postgres::executor::{Call, Caller, ExecError, Executor, Once, Outcome};
 use aprumo_postgres::roles::Identity;
 use axum::Router;
@@ -22,7 +24,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use sha2::{Digest, Sha256};
 
 use crate::config::HttpConfig;
@@ -43,6 +45,8 @@ pub enum Failure<'a> {
     /// The executor refused or failed (a 500 is one of `Storage`, `Apply`,
     /// `UndeclaredEffect`, `CheckWrote`, `NoSuchRole`).
     Executor(&'a ExecError),
+    /// A read Object could not be written as JSON (a 500).
+    Encode(&'a EncodeError),
 }
 
 /// Where failures are reported.
@@ -102,6 +106,49 @@ pub fn router(api: Arc<Api>, declarations: &Declarations) -> Router {
                       body: Bytes| { call(state, run, params, headers, body) },
             ),
         );
+    }
+    // `expose: http(read)`: a GET of one Object, opt-in per type.
+    for meta in declarations.types {
+        let Some(route) = meta.read_route else {
+            continue;
+        };
+        let meta: &'static TypeMeta = meta;
+        let path = format!("/r/{{root}}{route}");
+        router = router.route(
+            &path,
+            get(
+                move |state: State<Arc<Api>>,
+                      Path(params): Path<Vec<(String, String)>>,
+                      headers: HeaderMap| async move {
+                    never_cached(read(state, meta, params, headers).await)
+                },
+            ),
+        );
+        // A POST route that also matches `/<type>/{id}` (`/account/open`)
+        // would win the GET with a 405: there the segment is the id, which
+        // is malformed, so the GET answers like any malformed id.
+        let prefix = route.trim_end_matches("{id}");
+        let shadowing = declarations
+            .runnables
+            .iter()
+            .flatten()
+            .filter_map(|run| run.route)
+            .filter_map(|r| r.strip_prefix(prefix).map(|segment| (r, segment)))
+            .filter(|(_, segment)| !segment.contains('/') && !segment.starts_with('{'));
+        for (static_route, segment) in shadowing {
+            let segment = segment.to_owned();
+            router = router.route(
+                &format!("/r/{{root}}{static_route}"),
+                get(
+                    move |state: State<Arc<Api>>,
+                          Path(mut params): Path<Vec<(String, String)>>,
+                          headers: HeaderMap| async move {
+                        params.push(("id".to_owned(), segment.clone()));
+                        never_cached(read(state, meta, params, headers).await)
+                    },
+                ),
+            );
+        }
     }
     router
         .route("/r/{root}/grants/{id}/renounce", post(renounce))
@@ -215,6 +262,93 @@ async fn run_call(
             answer(refusal(error))
         }
     }
+}
+
+/// `GET` of one Object (plan-leitura L1): root, token, identity, then the
+/// executor's read. Refused, missing, malformed or under another root: the
+/// same 404, byte for byte. No `Idempotency-Key`: nothing is written.
+/// Until `Tainted` exists (design §4.1), the answer does not mark values an
+/// agent wrote: whoever shows them must treat them as untrusted.
+async fn read(
+    State(api): State<Arc<Api>>,
+    meta: &'static TypeMeta,
+    params: Vec<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(root) = param(&params, "root")
+        .and_then(parse_uuid)
+        .map(RootId::from_raw)
+    else {
+        return answer(Answer::NotFound);
+    };
+    let token = match bearer(&headers) {
+        Some(token) => verify(&api.config, token, SystemTime::now()).await,
+        None => return answer(Answer::Unauthenticated),
+    };
+    let token = match token {
+        Ok(token) => token,
+        Err(invalid) => {
+            api.report(Failure::Token(&invalid));
+            return answer(Answer::Unauthenticated);
+        }
+    };
+    if token.root != root {
+        return answer(Answer::NotFound);
+    }
+    let Some(id) = param(&params, "id").and_then(parse_uuid) else {
+        return answer(Answer::NotFound);
+    };
+    let Ok(mut leased) = api.pool.get().await else {
+        api.report(Failure::Connect);
+        return answer(Answer::Internal);
+    };
+    let response = read_on(&api, &mut leased.client, root, &token, meta, id).await;
+    api.pool.put(leased);
+    response
+}
+
+/// The executor's part of [`read`], on a connection.
+async fn read_on(
+    api: &Api,
+    client: &mut tokio_postgres::Client,
+    root: RootId,
+    token: &Verified,
+    meta: &'static TypeMeta,
+    id: u128,
+) -> Response {
+    let caller = match caller(api, client, root, token).await {
+        Ok(caller) => caller,
+        Err(refusal) => return answer(refusal),
+    };
+    let object = match api.executor.read(client, root, caller, meta.name, id).await {
+        Ok(object) => object,
+        Err(error) => {
+            api.report(Failure::Executor(&error));
+            return answer(refusal(error));
+        }
+    };
+    let body = match encode_object(object.id, meta.attrs, &object.attrs) {
+        Ok(body) => body,
+        Err(error) => {
+            api.report(Failure::Encode(&error));
+            return answer(Answer::Internal);
+        }
+    };
+    let mut response = (StatusCode::OK, Body::from(body.to_string())).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// Every answer of a read, refusals included: never stored by a cache,
+/// and varying by who asks.
+fn never_cached(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::VARY, HeaderValue::from_static("authorization"));
+    response
 }
 
 /// `grant.renounce`: the caller renounces a grant given to it.

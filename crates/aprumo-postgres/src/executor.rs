@@ -47,7 +47,7 @@ use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
 use crate::roles::Identity;
-use crate::{Error, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
+use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 
 /// Most Objects and Links one execution may write (design §4).
 pub const MAX_WRITES: usize = 500;
@@ -366,6 +366,78 @@ impl Executor {
         )
         .await?;
         Ok(())
+    }
+
+    /// Reads Object `id` of type `type_name` as `caller` (plan-leitura L1):
+    /// its attributes, if the caller may `<type>.read` it, by the same rules
+    /// as a target read in an Operation (roles, grants on its ancestors,
+    /// root policies, an agent within its delegation, a Contact on what is
+    /// linked to it). In a read-only transaction: nothing is written.
+    ///
+    /// Refused, missing, of another type or of another root: the same
+    /// `NotFound` (design §12: the caller learns nothing it did not know).
+    ///
+    /// Until `Tainted` exists (design §4.1), the result does not mark values
+    /// an agent wrote: whoever shows them must treat them as untrusted.
+    pub async fn read(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        type_name: &str,
+        id: u128,
+    ) -> Result<Loaded, ExecError> {
+        let Some(meta) = self.type_meta(type_name) else {
+            return Err(ExecError::NotFound);
+        };
+        // Read-only to the end of the transaction: a bug below cannot write.
+        let tx = begin_root_read_only(client, root).await?;
+        roles::lock_memberships(&tx, root, false).await?;
+        let policies = self.policies(&tx, root).await?;
+        let authority = self.authority(&tx, root, caller).await?;
+        let Some(row) = self.read_row(&tx, root, id, None).await? else {
+            return Err(ExecError::NotFound);
+        };
+        if row.type_name != meta.name {
+            return Err(ExecError::NotFound);
+        }
+        let holder = authority.holder;
+        let mut scope = Scope {
+            tx: &tx,
+            root,
+            // As in an Operation: an agent acting for a person is checked
+            // as the person, and again, as itself, against the base forbids.
+            caller: authz::Caller {
+                principal: if authority.agent.is_some() {
+                    holder
+                } else {
+                    caller.actor.principal
+                },
+                root,
+                roles: authority.roles,
+                delegated: authority.delegated,
+            },
+            agent: authority.agent,
+            policies,
+            held: BTreeMap::new(),
+        };
+        let ancestry = ancestors(&tx, root, id).await?;
+        let held = self.grants_on(&tx, root, holder, &ancestry).await?;
+        scope.held.insert(id, held);
+        let object = Loaded {
+            id,
+            attrs: row.attrs,
+        };
+        let read = format!("{}.read", snake(meta.name));
+        if !self
+            .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
+            .await?
+        {
+            return Err(ExecError::NotFound);
+        }
+        drop(scope);
+        tx.commit().await?;
+        Ok(object)
     }
 
     /// The principal `identity` signs in as, in `root` (none: not

@@ -1,0 +1,5 @@
+error: `expose: http(read)` needs `permissions: { read: <group> }`: reading is authorized by it
+ --> tests/macros/fail/expose_read_without_read.rs:4:16
+  |
+4 | define_type! { Note {
+  |                ^^^^

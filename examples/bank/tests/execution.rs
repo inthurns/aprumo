@@ -11,6 +11,7 @@ use aprumo::id::RootId;
 use aprumo::money::{Currency, MoneyDelta};
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
+use aprumo::run::Value;
 use aprumo_postgres::begin_root;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, STEP_UP_WINDOW};
 use aprumo_postgres::roles::Identity;
@@ -1571,6 +1572,194 @@ fn an_agent_never_writes_an_access_attribute() -> TestResult {
                 &deposit,
             )
             .await?;
+        db.drop().await
+    })
+}
+
+// --- Reading (plan-leitura L1) ---
+
+/// Rows in every table a request could write, in root A.
+async fn written_rows(client: &mut Client) -> Result<Vec<i64>, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let mut counts = Vec::new();
+    for table in ["objects", "links", "events", "event_values", "idempotency"] {
+        let n: i64 = tx
+            .query_one(&format!("SELECT count(*) FROM aprumo.{table}"), &[])
+            .await?
+            .try_get(0)?;
+        counts.push(n);
+    }
+    tx.commit().await?;
+    Ok(counts)
+}
+
+#[test]
+fn reading_an_account_is_the_same_404_for_unreadable_missing_and_elsewhere() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let (_, mut client_b) = bank_root(&db, ROOT_B).await?;
+        let here = account(&executor, &mut client, ROOT_A, "100", 0).await?;
+        let there = account(&executor, &mut client_b, ROOT_B, "100", 0).await?;
+        // Its own accounts "001" and "002".
+        let transfer = a_transfer(&executor, &mut client).await?;
+        // The teller reads accounts.
+        let read = executor
+            .read(&mut client, ROOT_A, caller(TELLER), "Account", here)
+            .await?;
+        assert_eq!(read.id, here);
+        assert_eq!(read.attrs.get("number"), Some(&Value::Text("100".into())));
+        // The cashier (payments only) does not; nor anyone reads a missing
+        // id, another root's Account or a Transfer as an Account. All the
+        // same answer.
+        let refusals = [
+            executor
+                .read(&mut client, ROOT_A, caller(CASHIER), "Account", here)
+                .await,
+            executor
+                .read(&mut client, ROOT_A, caller(TELLER), "Account", 0xdead_beef)
+                .await,
+            executor
+                .read(&mut client, ROOT_A, caller(TELLER), "Account", there)
+                .await,
+            executor
+                .read(&mut client, ROOT_A, caller(TELLER), "Account", transfer)
+                .await,
+            executor
+                .read(&mut client, ROOT_A, caller(TELLER), "Nothing", here)
+                .await,
+        ];
+        for refused in &refusals {
+            assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
+        }
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_taken_role_stops_the_next_read() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        executor
+            .give_role(&mut client, ROOT_A, stepped_up(MANAGER), "teller", CASHIER)
+            .await?;
+        executor
+            .read(&mut client, ROOT_A, caller(CASHIER), "Account", id_account)
+            .await?;
+        executor
+            .take_role(&mut client, ROOT_A, stepped_up(MANAGER), "teller", CASHIER)
+            .await?;
+        let gone = executor
+            .read(&mut client, ROOT_A, caller(CASHIER), "Account", id_account)
+            .await;
+        assert!(matches!(gone, Err(ExecError::NotFound)), "{gone:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_reads_only_within_its_delegation() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // A root permit lets anyone read a frozen account: the cashier
+        // (payments only) reads it by the policy alone.
+        let policies = format!(
+            "{POLICIES}\npermit(principal, action == Aprumo::Action::\"account.read\", resource)\n  when {{ resource.frozen }};"
+        );
+        let (executor, mut client) = bank_root_with(&db, ROOT_A, &policies).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        executor
+            .execute::<AccountFreeze>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(id_account),
+                &AccountFreezeInput {},
+            )
+            .await?;
+        executor
+            .read(&mut client, ROOT_A, caller(CASHIER), "Account", id_account)
+            .await?;
+        // Its agent, delegated `payments`: `account.read` is in `accounts`,
+        // outside the delegation, whatever the policy allows the person.
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("cashier-agent"),
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("cashier"),
+                IdentityOf::Existing(CASHIER),
+            )
+            .await?;
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                stepped_up(CASHIER),
+                agent,
+                &["payments"],
+                soon,
+            )
+            .await?;
+        let outside = executor
+            .read(
+                &mut client,
+                ROOT_A,
+                agent_for(agent, CASHIER),
+                "Account",
+                id_account,
+            )
+            .await;
+        assert!(matches!(outside, Err(ExecError::NotFound)), "{outside:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_account_is_not_read_as_a_transfer() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let here = account(&executor, &mut client, ROOT_A, "100", 0).await?;
+        // The cashier reads transfers (payments), not accounts: an
+        // account's id read as a Transfer is missing.
+        let refused = executor
+            .read(&mut client, ROOT_A, caller(CASHIER), "Transfer", here)
+            .await;
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn reading_never_writes() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
+        let before = written_rows(&mut client).await?;
+        // A thousand reads, half of them refused.
+        for _ in 0..500 {
+            executor
+                .read(&mut client, ROOT_A, caller(TELLER), "Account", id_account)
+                .await?;
+            let _ = executor
+                .read(&mut client, ROOT_A, caller(CASHIER), "Account", id_account)
+                .await;
+        }
+        assert_eq!(written_rows(&mut client).await?, before);
         db.drop().await
     })
 }

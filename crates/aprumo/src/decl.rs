@@ -146,6 +146,9 @@ pub struct TypeMeta {
     pub ends: &'static [&'static str],
     /// `permissions:`: `read`, `reference`, `create` and each action.
     pub permissions: &'static [PermissionMeta],
+    /// `expose: http(read)`: its `GET` route under `/r/{root}`
+    /// (`/account/{id}`), or `None` (no `GET`; the default).
+    pub read_route: Option<&'static str>,
 }
 
 /// A permission of a type: a Cedar action with one rule, its group.
