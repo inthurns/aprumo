@@ -899,6 +899,120 @@ expression: document
         }
       }
     },
+    "/r/{root}/views/accounts": {
+      "get": {
+        "operationId": "accounts.view",
+        "summary": "List Account (who may `accounts.view`; each row needs its `read`). At most 2 rows a page, 100 examined.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": false,
+            "description": "Equality on the attribute (its canonical text).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "The `next` of the page before (opaque; bound to the caller, the read model and the filters; expires).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page (never cached). `next` only when more remain; no total.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "maxItems": 2,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "attrs": {
+                            "type": "object",
+                            "properties": {
+                              "number": {
+                                "type": "string"
+                              },
+                              "balance": {
+                                "type": "object",
+                                "properties": {
+                                  "minor": {
+                                    "type": "string",
+                                    "pattern": "^-?(0|[1-9][0-9]*)$",
+                                    "maxLength": 40
+                                  },
+                                  "currency": {
+                                    "type": "string",
+                                    "const": "BRL"
+                                  }
+                                },
+                                "required": [
+                                  "minor",
+                                  "currency"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "attrs"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "next": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "rows"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A filter not declared, repeated or malformed, or a cursor refused."
+          },
+          "401": {
+            "description": "Not authenticated."
+          },
+          "403": {
+            "description": "No chance of the read model's view, whatever is asked."
+          },
+          "500": {
+            "description": "An internal error."
+          }
+        }
+      }
+    },
     "/r/{root}/grants/{id}/renounce": {
       "post": {
         "operationId": "grant.renounce",

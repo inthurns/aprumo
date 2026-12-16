@@ -12,22 +12,23 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use aprumo::decl::Declarations;
-use aprumo::decl::TypeMeta;
+use aprumo::decl::{AttrMeta, ReadModelMeta, TypeMeta};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, PrincipalKind};
 use aprumo::run::Runnable;
 use aprumo::wire::{EncodeError, decode_input, encode_object, parse_uuid, uuid_text};
-use aprumo_postgres::executor::{Call, Caller, ExecError, Executor, Once, Outcome};
+use aprumo_postgres::executor::{Call, Caller, ExecError, Executor, ListFrom, Once, Outcome};
 use aprumo_postgres::roles::Identity;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use sha2::{Digest, Sha256};
 
 use crate::config::HttpConfig;
+use crate::cursor;
 use crate::pool::Pool;
 use crate::token::{Invalid, Verified, verify};
 
@@ -149,6 +150,24 @@ pub fn router(api: Arc<Api>, declarations: &Declarations) -> Router {
                 ),
             );
         }
+    }
+    // Read models: `GET /r/{root}/views/<name>` (plan-leitura L2).
+    for model in declarations.read_models {
+        let model: &'static ReadModelMeta = model;
+        let Some(meta) = declarations.types.iter().find(|t| t.path == model.on_path) else {
+            continue;
+        };
+        router = router.route(
+            &format!("/r/{{root}}/views/{}", model.name),
+            get(
+                move |state: State<Arc<Api>>,
+                      Path(params): Path<Vec<(String, String)>>,
+                      RawQuery(query): RawQuery,
+                      headers: HeaderMap| async move {
+                    never_cached(list(state, model, meta, params, query, headers).await)
+                },
+            ),
+        );
     }
     router
         .route("/r/{root}/grants/{id}/renounce", post(renounce))
@@ -342,6 +361,142 @@ async fn read_on(
     response
 }
 
+/// `GET /r/{root}/views/<name>?<filters>&cursor=...`: one page of a read
+/// model. Root, token, identity, then the executor's list (the `view`
+/// first, then the filters, then the cursor). The answer is
+/// `{"rows": [{"id", "attrs"}], "next": "<cursor>"}`, `next` only when more
+/// remain; rows show the read model's `fields`. Never cached.
+async fn list(
+    State(api): State<Arc<Api>>,
+    model: &'static ReadModelMeta,
+    meta: &'static TypeMeta,
+    params: Vec<(String, String)>,
+    query: Option<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(root) = param(&params, "root")
+        .and_then(parse_uuid)
+        .map(RootId::from_raw)
+    else {
+        return answer(Answer::NotFound);
+    };
+    let token = match bearer(&headers) {
+        Some(token) => verify(&api.config, token, SystemTime::now()).await,
+        None => return answer(Answer::Unauthenticated),
+    };
+    let token = match token {
+        Ok(token) => token,
+        Err(invalid) => {
+            api.report(Failure::Token(&invalid));
+            return answer(Answer::Unauthenticated);
+        }
+    };
+    if token.root != root {
+        return answer(Answer::NotFound);
+    }
+    // The query: `cursor` (at most once) and the filters.
+    let mut cursors = Vec::new();
+    let mut filters = Vec::new();
+    for (name, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if name == "cursor" {
+            cursors.push(value.into_owned());
+        } else {
+            filters.push((name.into_owned(), value.into_owned()));
+        }
+    }
+    let Ok(mut leased) = api.pool.get().await else {
+        api.report(Failure::Connect);
+        return answer(Answer::Internal);
+    };
+    let response = list_on(
+        &api,
+        &mut leased.client,
+        root,
+        &token,
+        model,
+        meta,
+        &filters,
+        &cursors,
+    )
+    .await;
+    api.pool.put(leased);
+    response
+}
+
+/// The executor's part of [`list`], on a connection.
+#[allow(clippy::too_many_arguments)]
+async fn list_on(
+    api: &Api,
+    client: &mut tokio_postgres::Client,
+    root: RootId,
+    token: &Verified,
+    model: &'static ReadModelMeta,
+    meta: &'static TypeMeta,
+    filters: &[(String, String)],
+    cursors: &[String],
+) -> Response {
+    let caller = match caller(api, client, root, token).await {
+        Ok(caller) => caller,
+        Err(refusal) => return answer(refusal),
+    };
+    let context = cursor::Context {
+        root,
+        actor: caller.actor,
+        read_model: model.name,
+        filters,
+    };
+    let now = SystemTime::now();
+    let mut keys = vec![&api.config.cursor_key];
+    keys.extend(api.config.previous_cursor_key.as_ref());
+    let from = match cursors {
+        [] => ListFrom::Start,
+        [text] => {
+            cursor::open(&keys, &context, text, now).map_or(ListFrom::BadCursor, ListFrom::After)
+        }
+        _ => ListFrom::BadCursor,
+    };
+    let page = match api
+        .executor
+        .list(client, root, caller, model.name, filters, from)
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => {
+            api.report(Failure::Executor(&error));
+            return answer(refusal(error));
+        }
+    };
+    let shown: Vec<AttrMeta> = meta
+        .attrs
+        .iter()
+        .filter(|a| model.fields.contains(&a.name))
+        .copied()
+        .collect();
+    let mut rows = Vec::with_capacity(page.rows.len());
+    for row in &page.rows {
+        match encode_object(row.id, &shown, &row.attrs) {
+            Ok(json) => rows.push(json),
+            Err(error) => {
+                api.report(Failure::Encode(&error));
+                return answer(Answer::Internal);
+            }
+        }
+    }
+    let mut body = serde_json::json!({ "rows": rows });
+    if let Some(next) = page.next {
+        let Ok(sealed) = cursor::seal(&api.config.cursor_key, &context, next, now) else {
+            return answer(Answer::Internal);
+        };
+        body["next"] = serde_json::Value::String(sealed);
+    }
+    let mut response = (StatusCode::OK, Body::from(body.to_string())).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
 /// Every answer of a read, refusals included: never stored by a cache,
 /// and varying by who asks.
 fn never_cached(mut response: Response) -> Response {
@@ -506,7 +661,10 @@ fn refusal(error: ExecError) -> Answer {
         ExecError::TooManyReads => Answer::Conflict,
         ExecError::TooDeep => Answer::Unprocessable("too_deep"),
         ExecError::IdempotencyMismatch => Answer::Unprocessable("idempotency_key_reused"),
-        ExecError::BadIdempotencyKey | ExecError::Input(_) => Answer::BadRequest,
+        ExecError::BadIdempotencyKey
+        | ExecError::Input(_)
+        | ExecError::BadFilter
+        | ExecError::BadCursor => Answer::BadRequest,
         ExecError::NoSuchRole
         | ExecError::UndeclaredEffect
         | ExecError::CheckWrote

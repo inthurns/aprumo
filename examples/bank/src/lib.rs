@@ -1,6 +1,6 @@
 //! Example aprumo app: a bank with accounts and transfers.
 
-use aprumo::{catalog, define_link, define_operation, define_role, define_type};
+use aprumo::{catalog, define_link, define_operation, define_read_model, define_role, define_type};
 
 define_type! { Account {
     attrs: {
@@ -83,10 +83,15 @@ define_operation! { dismiss on Transfer, group: payments, agents: allow,
 
 define_operation! { approve on Transfer, group: approving }
 
-define_role! { teller: [accounts, payments] }
-define_role! { manager: [accounts, approving, closing, payments, staff] }
+// The accounts, a page at a time (`GET /r/{root}/views/accounts`): calling
+// it needs `listing`; each row needs `account.read`.
+define_read_model! { accounts on Account, group: listing,
+fields: [number, balance], filters: [number], max_page: 2, max_scan: 100 }
+
+define_role! { teller: [accounts, payments, listing] }
+define_role! { manager: [accounts, approving, closing, payments, staff, listing] }
 define_role! { cashier: [payments] }
-define_role! { supervisor: [accounts, payments, staff] }
+define_role! { supervisor: [accounts, payments, staff, listing] }
 
 catalog! {
     types: [Account, Transfer],
@@ -102,5 +107,6 @@ catalog! {
         transfer.approve,
     ],
     roles: [teller, manager, cashier, supervisor],
+    read_models: [accounts],
     role_admin: staff,
 }

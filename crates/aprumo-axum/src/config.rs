@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use aprumo_postgres::executor::STEP_UP_WINDOW;
 
+use crate::cursor::CursorKey;
 use crate::keys::{KeyCache, KeySource};
 
 /// Largest clock skew accepted on `exp` and `nbf`.
@@ -67,6 +68,12 @@ pub struct HttpSettings {
     /// the environment. In production, the egress proxy with an allowlist
     /// (design B5).
     pub egress_proxy: Option<String>,
+    /// The key list cursors are sealed with (32 bytes, from the app's secret
+    /// store; never logged).
+    pub cursor_key: CursorKey,
+    /// The key before a rotation: cursors it sealed still open (for at
+    /// most [`crate::cursor::CURSOR_TTL`]); new ones use `cursor_key`.
+    pub previous_cursor_key: Option<CursorKey>,
 }
 
 /// Why a configuration is refused at startup.
@@ -112,6 +119,9 @@ pub enum ConfigError {
         /// `***@`: the error may reach a log.
         proxy: String,
     },
+    /// A cursor key that is all zeros (a placeholder, not a secret).
+    #[error("a cursor key is all zeros")]
+    WeakCursorKey,
     /// An issuer's JWKS URL is not HTTPS.
     #[error("the JWKS of issuer `{iss}` is not an https URL")]
     JwksNotHttps {
@@ -157,6 +167,8 @@ pub struct HttpConfig {
     pub(crate) step_up_window: Duration,
     pub(crate) clock_skew: Duration,
     pub(crate) max_token_lifetime: Duration,
+    pub(crate) cursor_key: CursorKey,
+    pub(crate) previous_cursor_key: Option<CursorKey>,
 }
 
 impl HttpConfig {
@@ -186,6 +198,14 @@ impl HttpConfig {
         if settings.max_token_lifetime.is_zero() || settings.max_token_lifetime > MAX_TOKEN_LIFETIME
         {
             return Err(ConfigError::TokenLifetime);
+        }
+        let weak = settings.cursor_key.is_zero()
+            || settings
+                .previous_cursor_key
+                .as_ref()
+                .is_some_and(CursorKey::is_zero);
+        if weak {
+            return Err(ConfigError::WeakCursorKey);
         }
         if let Some(proxy) = &settings.egress_proxy {
             check_proxy(proxy)?;
@@ -228,6 +248,8 @@ impl HttpConfig {
             step_up_window: settings.step_up_window,
             clock_skew: settings.clock_skew,
             max_token_lifetime: settings.max_token_lifetime,
+            cursor_key: settings.cursor_key,
+            previous_cursor_key: settings.previous_cursor_key,
         })
     }
 }

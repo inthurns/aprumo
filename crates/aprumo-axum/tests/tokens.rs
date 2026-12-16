@@ -67,6 +67,8 @@ fn settings(keys: Value, fetches: Arc<AtomicUsize>) -> HttpSettings {
         clock_skew: Duration::from_secs(30),
         max_token_lifetime: Duration::from_secs(3600),
         egress_proxy: None,
+        cursor_key: aprumo_axum::cursor::CursorKey::new([7; 32]),
+        previous_cursor_key: None,
     }
 }
 

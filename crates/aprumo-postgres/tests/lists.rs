@@ -9,7 +9,7 @@ use std::error::Error;
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::run::{Id, Value};
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, Page};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, ListFrom, Page};
 use aprumo_postgres::roles::Identity;
 use common::{ROOT_A, Role, TestDb, TestResult, run};
 use tokio_postgres::Client;
@@ -186,8 +186,9 @@ async fn page(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
+    let from = after.map_or(ListFrom::Start, ListFrom::After);
     executor
-        .list(client, ROOT_A, caller(who), "folders", &filters, after)
+        .list(client, ROOT_A, caller(who), "folders", &filters, from)
         .await
 }
 
@@ -227,6 +228,16 @@ fn without_view_a_list_is_refused_the_same_way_whatever_is_asked() -> TestResult
             page(&executor, &mut client, BRUNO, &[("nope", "x")], None).await,
             page(&executor, &mut client, BRUNO, &[], Some(top)).await,
             page(&executor, &mut client, CARLA, &[], None).await,
+            executor
+                .list(
+                    &mut client,
+                    ROOT_A,
+                    caller(BRUNO),
+                    "folders",
+                    &[],
+                    ListFrom::BadCursor,
+                )
+                .await,
         ];
         for refused in &refusals {
             assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
@@ -572,8 +583,9 @@ async fn listed(
     let mut ids = Vec::new();
     let mut after = None;
     loop {
+        let from = after.map_or(ListFrom::Start, ListFrom::After);
         let got = executor
-            .list(client, root, caller(who), "folders", &[], after)
+            .list(client, root, caller(who), "folders", &[], from)
             .await?;
         ids.extend(got.rows.iter().map(|r| r.id));
         match got.next {

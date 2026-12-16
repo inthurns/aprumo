@@ -130,6 +130,10 @@ pub enum ExecError {
     /// a value of its attribute's type.
     #[error("bad filter")]
     BadFilter,
+    /// A list's cursor was refused (tampered, expired or of another
+    /// context): checked after the `view` and the filters.
+    #[error("bad cursor")]
+    BadCursor,
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -463,7 +467,7 @@ impl Executor {
         caller: Caller,
         read_model: &str,
         filters: &[(String, String)],
-        after: Option<u128>,
+        from: ListFrom,
     ) -> Result<Page, ExecError> {
         let Some(model) = self
             .declarations
@@ -489,6 +493,11 @@ impl Executor {
             return Err(ExecError::Denied);
         }
         let filters = list_filters(model, meta, filters)?;
+        let after = match from {
+            ListFrom::Start => None,
+            ListFrom::After(id) => Some(id),
+            ListFrom::BadCursor => return Err(ExecError::BadCursor),
+        };
 
         // 2. Candidates, by a SQL pre-filter that may only include more
         //    than allowed: a role or a root permit gives the whole type; a
@@ -3248,6 +3257,19 @@ mod tests {
             prop_assert_eq!(lock_order(&reversed), order);
         }
     }
+}
+
+/// Where a page of a list starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFrom {
+    /// The first page.
+    Start,
+    /// After this row (the `next` of the page before).
+    After(u128),
+    /// The caller sent a cursor that was refused: the list answers
+    /// `BadCursor`, but only after the `view` and the filters (a caller
+    /// without `view` gets the same `Denied` whatever it sends).
+    BadCursor,
 }
 
 /// A page of a read model's list (plan-leitura L2).

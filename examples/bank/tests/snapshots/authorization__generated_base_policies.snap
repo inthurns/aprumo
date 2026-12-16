@@ -50,6 +50,9 @@ permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transf
 @id("rule:transfer.approve")
 permit(principal in Aprumo::Group::"approving", action == Aprumo::Action::"transfer.approve", resource);
 
+@id("rule:accounts.view")
+permit(principal in Aprumo::Group::"listing", action == Aprumo::Action::"accounts.view", resource);
+
 @id("base:cross_root")
 forbid(principal, action, resource)
   unless { principal.root == resource.root };

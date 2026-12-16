@@ -8,6 +8,7 @@
 //! the routes.
 
 pub mod config;
+pub mod cursor;
 pub mod keys;
 pub mod openapi;
 pub mod pool;
