@@ -180,6 +180,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         });
     }
 
+    let model_indexes: Vec<usize> = (0..read_models.len()).collect();
     Ok(quote! {
         /// Everything this app declares, as listed in `catalog!`.
         pub fn catalog() -> ::aprumo::catalog::Catalog {
@@ -293,6 +294,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 ::aprumo::decl::routes_unique(&[#(#op_paths::RUNNABLE),*]),
                 "catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`)"
             );
+            #(assert!(
+                ::aprumo::decl::view_group_is_own(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text),
+                concat!("catalog!: read model `", stringify!(#read_models), "` needs a group of its own (no Operation, permission, role_admin or other read model in it)")
+            );)*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),
                 concat!("catalog!: read model `", stringify!(#read_models), "` lists a type missing from `types`")

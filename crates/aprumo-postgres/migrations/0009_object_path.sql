@@ -2,6 +2,20 @@
 -- subárvore de um grant sem percorrê-la (plano de leitura, L2). Rótulos =
 -- o id em 32 dígitos hex, sem hífens. Imutável como o `parent` (AP005): é
 -- a subárvore de todo grant acima dele. SQLSTATE AP007.
+-- O ltree fica no schema aprumo. Instalado noutro schema, o CREATE
+-- EXTENSION IF NOT EXISTS não o move: a migração para com o motivo
+-- (SQLSTATE AP008).
+DO $$
+DECLARE
+    elsewhere text;
+BEGIN
+    SELECT n.nspname INTO elsewhere
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    WHERE e.extname = 'ltree' AND n.nspname <> 'aprumo';
+    IF elsewhere IS NOT NULL THEN
+        RAISE EXCEPTION 'aprumo: the ltree extension is installed in schema %, and aprumo needs it in schema aprumo (ALTER EXTENSION ltree SET SCHEMA aprumo, if nothing else uses it there)', elsewhere USING ERRCODE = 'AP008';
+    END IF;
+END $$;
 CREATE EXTENSION IF NOT EXISTS ltree WITH SCHEMA aprumo;
 
 ALTER TABLE aprumo.objects ADD COLUMN path aprumo.ltree;
@@ -49,15 +63,16 @@ ALTER FUNCTION aprumo.object_path() OWNER TO aprumo_owner;
 CREATE TRIGGER object_path BEFORE INSERT ON aprumo.objects
     FOR EACH ROW EXECUTE FUNCTION aprumo.object_path();
 
+-- O id também não muda: o caminho o contém.
 CREATE FUNCTION aprumo.object_path_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog, aprumo AS $$
 BEGIN
-    IF NEW.path IS DISTINCT FROM OLD.path THEN
+    IF NEW.path IS DISTINCT FROM OLD.path OR NEW.id IS DISTINCT FROM OLD.id THEN
         RAISE EXCEPTION 'aprumo: an Object''s path never changes' USING ERRCODE = 'AP007';
     END IF;
     RETURN NEW;
 END $$;
 ALTER FUNCTION aprumo.object_path_kept() OWNER TO aprumo_owner;
 
-CREATE TRIGGER object_path_kept BEFORE UPDATE OF path ON aprumo.objects
+CREATE TRIGGER object_path_kept BEFORE UPDATE OF path, id ON aprumo.objects
     FOR EACH ROW EXECUTE FUNCTION aprumo.object_path_kept();

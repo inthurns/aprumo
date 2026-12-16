@@ -375,6 +375,32 @@ pub const fn role_group_unknown(
     None
 }
 
+/// Whether read model `index`'s group is its own: no Operation, no
+/// permission of a type, not `role_admin` and no other read model is in it.
+pub const fn view_group_is_own(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+    role_admin: &str,
+) -> bool {
+    let group = models[index].group;
+    if group_exists(operations, group)
+        || permission_group_exists(types, group)
+        || str_eq(group, role_admin)
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < models.len() {
+        if i != index && str_eq(models[i].group, group) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether some read model's `view` is in `group`.
 const fn view_group_exists(models: &[ReadModelMeta], group: &str) -> bool {
     let mut i = 0;
@@ -791,8 +817,10 @@ pub trait ReadModel {
 pub const MAX_PAGE_CEILING: u32 = 200;
 
 /// Highest `max_scan` a read model may write: a page examines at most this
-/// many rows, whatever the caller may read.
-pub const MAX_SCAN_CEILING: u32 = 5_000;
+/// many rows, whatever the caller may read. Each examined row is two Cedar
+/// decisions; at this ceiling a page stays well inside the 5 s transaction
+/// limit (the `perf` CI job measures it).
+pub const MAX_SCAN_CEILING: u32 = 2_000;
 
 /// First path segments the base serves itself (`/r/{root}/grants/...`,
 /// `/r/{root}/views/...`): no type is named after one (its routes would

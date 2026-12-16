@@ -28,6 +28,9 @@ mod app {
     // A `view` of the list on a subtree; a `read` on a subtree.
     define_link! { Viewer: Folder -> Person, grant(listing), requires: [] }
     define_link! { Reader: Folder -> Person, grant(reading), requires: [] }
+    // A `cedar_attr` Link: every row authorized reads it (the scan-ceiling
+    // perf test).
+    define_link! { Keeper: Folder -> Person, ref, cedar_attr: owner("keeper"), requires: [] }
 
     define_operation! { nest on Folder, group: making, creates: true,
         input: { name: Text max 50, parent: Id },
@@ -50,17 +53,20 @@ mod app {
     }
     define_read_model! { folders on Folder, group: listing,
     fields: [name], filters: [name], max_page: 3, max_scan: 6 }
+    // At the scan ceiling (the perf test).
+    define_read_model! { crowd on Folder, group: crowding,
+    fields: [name], filters: [], max_page: 200, max_scan: 2000 }
 
-    define_role! { owner: [making, granting, listing, reading, admin] }
-    define_role! { lister: [listing] }
+    define_role! { owner: [making, granting, listing, reading, admin, crowding] }
+    define_role! { lister: [listing, crowding] }
     define_role! { reader: [reading] }
 
     catalog! {
         types: [Folder],
-        links: [Viewer, Reader],
+        links: [Viewer, Reader, Keeper],
         operations: [folder.nest, folder.show, folder.lend, folder.recall],
         roles: [owner, lister, reader],
-        read_models: [folders],
+        read_models: [folders, crowd],
         role_admin: admin,
     }
 }
@@ -668,6 +674,10 @@ const PERF_OBJECTS: usize = 100_000;
 /// Objects inserted per transaction (each well inside the 5 s limit).
 const PERF_BATCH: usize = 10_000;
 
+/// What a page at `MAX_SCAN_CEILING` may take: half the 5 s transaction
+/// timeout (plan-leitura L2: never past it).
+const SCAN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2_500);
+
 /// The ceiling the whole list (every page) must stay under: well below the
 /// 5 s transaction timeout.
 const PERF_CEILING: std::time::Duration = std::time::Duration::from_millis(1_500);
@@ -741,6 +751,219 @@ fn a_list_of_ten_among_a_hundred_thousand_stays_fast() -> TestResult {
         );
         assert_eq!(ids.len(), 10);
         assert!(took < PERF_CEILING, "the list took {took:?}");
+        db.drop().await
+    })
+}
+
+// --- From the review of L2 ---------------------------------------------------
+
+#[test]
+fn hidden_rows_after_a_full_page_do_not_show_in_next() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(
+            &db,
+            r#"permit(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#,
+        )
+        .await?;
+        let mut open = Vec::new();
+        for _ in 0..3 {
+            open.push(nest(&executor, &mut client, top, "x").await?);
+        }
+        // A fourth `x`, closed: Bruno cannot read it.
+        nest(&executor, &mut client, top, "x").await?;
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        for id in &open {
+            tx.execute(
+                "UPDATE aprumo.objects SET attrs = jsonb_set(attrs, '{open}', 'true') WHERE id = $1::text::uuid",
+                &[&common::uuid(*id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        give(&executor, &mut client, "lister", BRUNO).await?;
+        // The page is full (3); what follows is unreadable: no `next`, the
+        // same answer as if the closed `x` did not exist.
+        let first = page(&executor, &mut client, BRUNO, &[("name", "x")], None).await?;
+        assert_eq!(first.rows.len(), 3);
+        assert_eq!(first.next, None, "the next cursor reveals a hidden `x`");
+        db.drop().await
+    })
+}
+
+async fn agent_list(
+    executor: &Executor,
+    client: &mut Client,
+    who: Caller,
+) -> Result<Page, ExecError> {
+    executor
+        .list(client, ROOT_A, who, "folders", &[], ListFrom::Start)
+        .await
+}
+
+#[test]
+fn an_agent_lists_only_within_its_delegation() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(&db, "").await?;
+        nest(&executor, &mut client, top, "a").await?;
+        // Bruno views and reads everything by his roles, and signs in.
+        give(&executor, &mut client, "lister", BRUNO).await?;
+        give(&executor, &mut client, "reader", BRUNO).await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno",
+                },
+                aprumo_postgres::executor::IdentityOf::Existing(BRUNO),
+            )
+            .await?;
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno-agent",
+                },
+                aprumo_postgres::executor::IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        let for_bruno = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(aprumo::principal::Delegator::Person(BRUNO.id)),
+            },
+            step_up_at: None,
+        };
+        let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        // `reading` not delegated: the agent views the list, reads no row.
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                agent,
+                &["listing"],
+                soon,
+            )
+            .await?;
+        let rows = agent_list(&executor, &mut client, for_bruno).await?.rows;
+        assert!(rows.is_empty(), "{rows:?}");
+        // `listing` not delegated: refused, before any row.
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                agent,
+                &["reading"],
+                soon,
+            )
+            .await?;
+        let refused = agent_list(&executor, &mut client, for_bruno).await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        // Both: the rows Bruno sees.
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                agent,
+                &["listing", "reading"],
+                soon,
+            )
+            .await?;
+        assert_eq!(
+            agent_list(&executor, &mut client, for_bruno)
+                .await?
+                .rows
+                .len(),
+            2
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_list_never_shows_another_roots_rows() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(&db, "").await?;
+        nest(&executor, &mut client, top, "here").await?;
+        // Another root, with its own folder, built straight in storage.
+        let other = aprumo::id::RootId::from_raw(0xb);
+        let case = Case {
+            folders: vec![(None, true)],
+            viewers: vec![],
+            readers: vec![],
+            roles: [(true, true), (true, true)],
+            policies: (false, false, false),
+        };
+        let there = build(&executor, &mut client, other, &case).await?;
+        let (ids, _) = all(&executor, &mut client, ANA, &[]).await?;
+        assert!(!ids.iter().any(|id| there.contains(id)), "{ids:?}");
+        assert_eq!(ids.len(), 2);
+        db.drop().await
+    })
+}
+
+#[test]
+#[ignore = "perf job: a page at the scan ceiling"]
+fn a_page_at_the_scan_ceiling_stays_fast() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // Anyone reads an open folder: every row is a candidate; none is
+        // open, so Cedar refuses each, after reading its Keeper Link.
+        let (executor, mut client, _top) = root(
+            &db,
+            r#"permit(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#,
+        )
+        .await?;
+        give(&executor, &mut client, "lister", BRUNO).await?;
+        let root_text = common::uuid(ROOT_A.raw());
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             SELECT $1::text::uuid, gen_random_uuid(), 'Folder',
+                    jsonb_build_object('name', 'closed' || n, 'open', false)
+             FROM generate_series(1, 2100) AS n",
+            &[&root_text],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             SELECT root, gen_random_uuid(), 'Keeper', id, $1::text::uuid
+             FROM aprumo.objects WHERE type = 'Folder'",
+            &[&common::uuid(ANA.id)],
+        )
+        .await?;
+        tx.commit().await?;
+        let started = std::time::Instant::now();
+        let page = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                "crowd",
+                &[],
+                ListFrom::Start,
+            )
+            .await?;
+        let took = started.elapsed();
+        println!(
+            "perf: a page examining 2000 rows (each with a cedar_attr Link), {} shown, in {} ms",
+            page.rows.len(),
+            took.as_millis()
+        );
+        assert!(page.rows.is_empty());
+        assert!(page.next.is_some(), "more rows remain past the ceiling");
+        assert!(took < SCAN_BUDGET, "the page took {took:?}");
         db.drop().await
     })
 }

@@ -59,13 +59,14 @@ fn var(name: &str) -> Result<String, Box<dyn Error>> {
 
 /// A 32-byte key written as 64 hex digits.
 fn hex_key(text: &str) -> Result<[u8; 32], Box<dyn Error>> {
-    let text = text.trim();
-    if text.len() != 64 {
+    let digits = text.trim().as_bytes();
+    if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
         return Err("a cursor key is 64 hex digits".into());
     }
+    let value = |d: u8| (d as char).to_digit(16).unwrap_or_default() as u8;
     let mut key = [0u8; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)?;
+    for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
+        *byte = (value(pair[0]) << 4) | value(pair[1]);
     }
     Ok(key)
 }

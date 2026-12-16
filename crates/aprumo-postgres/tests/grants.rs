@@ -1423,3 +1423,34 @@ fn the_path_migration_fills_existing_objects() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn an_object_id_never_changes() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let leaf = nest(&executor, &mut client, ANA, top).await?;
+        // A leaf nothing points to: changing its id would leave its path
+        // stale.
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let moved = tx
+            .execute(
+                "UPDATE aprumo.objects SET id = gen_random_uuid() WHERE id = $1::text::uuid",
+                &[&common::uuid(leaf)],
+            )
+            .await;
+        let error = moved.err().ok_or("an id changed")?;
+        assert_eq!(sqlstate(&error), Some("AP007"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn ltree_elsewhere_stops_the_migration_with_a_clear_message() -> TestResult {
+    run(async {
+        let refused = TestDb::fresh_after("CREATE EXTENSION ltree SCHEMA public;").await;
+        let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(message.contains("AP008"), "{message}");
+        Ok(())
+    })
+}

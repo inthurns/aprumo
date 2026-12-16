@@ -315,6 +315,10 @@ struct Scope<'a, 't> {
     policies: RootPolicies,
     /// Grants the caller holds on each Object (from it or its ancestors).
     held: BTreeMap<u128, Vec<GrantHeld>>,
+    /// The `cedar_attr` Links from each Object, read ahead (a list reads
+    /// them for every row at once): (Link name, `to`). An Object absent here
+    /// has its Links read when authorized.
+    cedar_links: BTreeMap<u128, Vec<(String, u128)>>,
 }
 
 /// A group held through a grant Link given on Object `at`.
@@ -429,6 +433,7 @@ impl Executor {
             agent: authority.agent,
             policies,
             held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
         };
         let ancestry = ancestors(&tx, root, id).await?;
         let held = self.grants_on(&tx, root, holder, &ancestry).await?;
@@ -539,6 +544,7 @@ impl Executor {
             agent: authority.agent,
             policies,
             held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
         };
         let everyone: Vec<u128> = examined
             .iter()
@@ -555,8 +561,46 @@ impl Executor {
                 .collect();
             scope.held.insert(candidate.id, held);
         }
+        // A full page looks on for one more visible row: `next` tells that
+        // more may be seen, never that hidden rows follow (only that some
+        // rows were not examined, when the scan ceiling stopped it).
+        // The `cedar_attr` Links of every examined row, in one query.
+        let cedar_names: Vec<&str> = self
+            .catalog
+            .links
+            .iter()
+            .filter(|l| l.from == meta.name && l.cedar_attr.is_some())
+            .map(|l| l.name)
+            .collect();
+        let examined_ids: Vec<String> = examined.iter().map(|c| uuid_text(c.id)).collect();
+        for candidate in examined {
+            scope.cedar_links.insert(candidate.id, Vec::new());
+        }
+        if !cedar_names.is_empty() {
+            let links = tx
+                .query(
+                    "SELECT from_id::text, type, to_id::text FROM aprumo.links
+                     WHERE root = $1::text::uuid AND from_id = ANY($2::text[]::uuid[])
+                       AND type = ANY($3::text[])",
+                    &[&uuid_text(root.raw()), &examined_ids, &cedar_names],
+                )
+                .await?;
+            for row in &links {
+                let from: String = row.try_get(0)?;
+                let name: String = row.try_get(1)?;
+                let to: String = row.try_get(2)?;
+                let (Some(from), Some(to)) = (parse_uuid(&from), parse_uuid(&to)) else {
+                    continue;
+                };
+                if let Some(read_ahead) = scope.cedar_links.get_mut(&from) {
+                    read_ahead.push((name, to));
+                }
+            }
+        }
         let mut rows = Vec::new();
-        for (index, candidate) in examined.iter().enumerate() {
+        let mut boundary = None;
+        let mut overflow = false;
+        for candidate in examined {
             let object = Loaded {
                 id: candidate.id,
                 attrs: decode_attrs(meta, &candidate.attrs),
@@ -567,21 +611,22 @@ impl Executor {
                 && self
                     .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
                     .await?;
-            if shown {
-                rows.push(object);
+            if !shown {
+                continue;
             }
             if rows.len() == model.max_page as usize {
-                let last = index + 1 == examined.len();
-                let next = (more || !last).then_some(candidate.id);
-                drop(scope);
-                tx.commit().await?;
-                return Ok(Page { rows, next });
+                overflow = true;
+                break;
+            }
+            rows.push(object);
+            if rows.len() == model.max_page as usize {
+                boundary = Some(candidate.id);
             }
         }
-        let next = if more {
-            examined.last().map(|c| c.id)
-        } else {
-            None
+        let next = match (overflow, more) {
+            (true, _) => boundary,
+            (false, true) => examined.last().map(|c| c.id),
+            (false, false) => None,
         };
         drop(scope);
         tx.commit().await?;
@@ -1192,6 +1237,7 @@ impl Executor {
             agent: authority.agent,
             policies,
             held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
         };
         let draft_self = match (run.creates, this) {
             (true, None) => Loaded {
@@ -2351,22 +2397,30 @@ impl Executor {
             let (Some(cedar_attr), LinkEnd::Principal(kind)) = (link.cedar_attr, link.to) else {
                 continue;
             };
-            let rows = scope
-                .tx
-                .query(
-                    "SELECT to_id::text FROM aprumo.links
-                     WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
-                    &[
-                        &uuid_text(scope.root.raw()),
-                        &link.name,
-                        &uuid_text(object.id),
-                    ],
-                )
-                .await?;
-            let stored = rows
-                .iter()
-                .filter_map(|row| row.try_get::<_, String>(0).ok())
-                .filter_map(|id| parse_uuid(&id));
+            let stored: Vec<u128> = match scope.cedar_links.get(&object.id) {
+                Some(read_ahead) => read_ahead
+                    .iter()
+                    .filter(|(name, _)| name == link.name)
+                    .map(|(_, to)| *to)
+                    .collect(),
+                None => scope
+                    .tx
+                    .query(
+                        "SELECT to_id::text FROM aprumo.links
+                         WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
+                        &[
+                            &uuid_text(scope.root.raw()),
+                            &link.name,
+                            &uuid_text(object.id),
+                        ],
+                    )
+                    .await?
+                    .iter()
+                    .filter_map(|row| row.try_get::<_, String>(0).ok())
+                    .filter_map(|id| parse_uuid(&id))
+                    .collect(),
+            };
+            let stored = stored.into_iter();
             let added = new_links
                 .iter()
                 .filter(|(name, _)| *name == link.name)
@@ -3362,7 +3416,8 @@ async fn list_candidates(
     let read_paths = read_paths.map(<[String]>::to_vec);
     for paths in [&view_paths, &read_paths].into_iter().flatten() {
         sql.push_str(&format!(
-            " AND ${}::text[]::aprumo.ltree[] OPERATOR(aprumo.@>) path",
+            // `<@ ANY(...)`: the form the path's GiST index serves.
+            " AND path OPERATOR(aprumo.<@) ANY(${}::text[]::aprumo.ltree[])",
             params.len() + 1
         ));
         params.push(paths);

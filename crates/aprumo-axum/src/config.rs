@@ -119,8 +119,9 @@ pub enum ConfigError {
         /// `***@`: the error may reach a log.
         proxy: String,
     },
-    /// A cursor key that is all zeros (a placeholder, not a secret).
-    #[error("a cursor key is all zeros")]
+    /// A cursor key that is all zeros (a placeholder, not a secret), or a
+    /// previous key equal to the current one.
+    #[error("a cursor key is all zeros, or the previous key is the current one")]
     WeakCursorKey,
     /// An issuer's JWKS URL is not HTTPS.
     #[error("the JWKS of issuer `{iss}` is not an https URL")]
@@ -203,7 +204,9 @@ impl HttpConfig {
             || settings
                 .previous_cursor_key
                 .as_ref()
-                .is_some_and(CursorKey::is_zero);
+                .is_some_and(|previous| {
+                    previous.is_zero() || previous.same_as(&settings.cursor_key)
+                });
         if weak {
             return Err(ConfigError::WeakCursorKey);
         }

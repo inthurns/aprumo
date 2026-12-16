@@ -400,6 +400,19 @@ fn the_reference_fetcher_and_its_proxy_are_checked_at_startup() {
             "{proxy}"
         );
     }
+    // A cursor key that is all zeros, or a rotation to the same key.
+    let mut zero = settings(json!({"keys": []}), fetches.clone());
+    zero.cursor_key = aprumo_axum::cursor::CursorKey::new([0; 32]);
+    assert_eq!(
+        HttpConfig::new(zero).err(),
+        Some(ConfigError::WeakCursorKey)
+    );
+    let mut same = settings(json!({"keys": []}), fetches.clone());
+    same.previous_cursor_key = Some(aprumo_axum::cursor::CursorKey::new([7; 32]));
+    assert_eq!(
+        HttpConfig::new(same).err(),
+        Some(ConfigError::WeakCursorKey)
+    );
     // Credentials in a refused proxy never reach the error (or a log).
     assert_eq!(
         with(

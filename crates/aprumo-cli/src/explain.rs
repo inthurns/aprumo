@@ -621,6 +621,16 @@ fn explain_list(
         .collect();
     line(format!("    grants of it: {}", list(&grants)));
     line("    no chance of it anywhere: 403 before any Object, whatever is asked".to_owned());
+    let read_grants: Vec<String> = catalog
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&read.group))
+        .map(|l| format!("{} (rows under its {})", l.name, l.from))
+        .collect();
+    line(format!(
+        "    grants of the rows' read: {}",
+        list(&read_grants)
+    ));
     line(format!(
         "  each row: {} and {} (group {}), Cedar row by row; with the view and no readable row, an empty list",
         model.view, read.full, read.group

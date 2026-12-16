@@ -40,6 +40,11 @@ impl CursorKey {
     pub(crate) fn is_zero(&self) -> bool {
         self.0.iter().all(|b| *b == 0)
     }
+
+    /// Whether two keys are the same (a rotation to the same key).
+    pub(crate) fn same_as(&self, other: &CursorKey) -> bool {
+        self.0 == other.0
+    }
 }
 
 impl std::fmt::Debug for CursorKey {
