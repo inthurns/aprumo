@@ -346,30 +346,45 @@ pub const fn groups_exist(
 pub const fn role_groups_exist(
     types: &[TypeMeta],
     operations: &[OperationMeta],
+    models: &[ReadModelMeta],
     groups: &[&'static str],
     role_admin: &str,
 ) -> bool {
-    role_group_unknown(types, operations, groups, role_admin).is_none()
+    role_group_unknown(types, operations, models, groups, role_admin).is_none()
 }
 
-/// The first of a role's `groups` no Operation or permission is in (other
-/// than `role_admin`), if any.
+/// The first of a role's `groups` no Operation, permission or read model's
+/// `view` is in (other than `role_admin`), if any.
 pub const fn role_group_unknown(
     types: &[TypeMeta],
     operations: &[OperationMeta],
+    models: &[ReadModelMeta],
     groups: &[&'static str],
     role_admin: &str,
 ) -> Option<&'static str> {
     let mut i = 0;
     while i < groups.len() {
-        let known =
-            group_exists(operations, groups[i]) || permission_group_exists(types, groups[i]);
+        let known = group_exists(operations, groups[i])
+            || permission_group_exists(types, groups[i])
+            || view_group_exists(models, groups[i]);
         if !known && !str_eq(groups[i], role_admin) {
             return Some(groups[i]);
         }
         i += 1;
     }
     None
+}
+
+/// Whether some read model's `view` is in `group`.
+const fn view_group_exists(models: &[ReadModelMeta], group: &str) -> bool {
+    let mut i = 0;
+    while i < models.len() {
+        if str_eq(models[i].group, group) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Whether some role includes `group`.
@@ -893,7 +908,10 @@ pub const fn attr_filterable(meta: &TypeMeta, name: &str) -> bool {
 
 /// Whether a read model's ceilings are written and bounded.
 pub const fn read_model_ceilings_ok(max_page: u32, max_scan: u32) -> bool {
-    max_page >= 1 && max_page <= MAX_PAGE_CEILING && max_scan >= max_page && max_scan <= MAX_SCAN_CEILING
+    max_page >= 1
+        && max_page <= MAX_PAGE_CEILING
+        && max_scan >= max_page
+        && max_scan <= MAX_SCAN_CEILING
 }
 
 /// Whether no two exposed Operations share a route, and none starts with a

@@ -131,7 +131,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         checks.push(quote! {
             assert!(::aprumo::decl::type_listed(TYPES, LINKS[#i].from), #from_missing);
             assert!(!LINKS[#i].to_type || ::aprumo::decl::type_listed(TYPES, LINKS[#i].to), #to_missing);
-            assert!(::aprumo::decl::role_groups_exist(TYPES, OPERATIONS, LINKS[#i].grants, #role_admin_text), #no_group);
+            assert!(::aprumo::decl::role_groups_exist(TYPES, OPERATIONS, READ_MODELS, LINKS[#i].grants, #role_admin_text), #no_group);
             assert!(::aprumo::decl::operations_listed(LINKS[#i].requires, OPERATIONS), #requires);
             assert!(!::aprumo::decl::grants_group(&LINKS[#i], #role_admin_text), #root_power);
             assert!(::aprumo::decl::contact_grant_callable(&LINKS[#i], OPERATIONS), #contact);
@@ -150,7 +150,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let head = format!("role `{role}` names group `");
         let tail = "`, which no Operation or permission is in";
         checks.push(quote! {
-            if let Some(group) = ::aprumo::decl::role_group_unknown(TYPES, OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text) {
+            if let Some(group) = ::aprumo::decl::role_group_unknown(TYPES, OPERATIONS, READ_MODELS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text) {
                 panic!("{}", ::aprumo::decl::Message::new().push(#head).push(group).push(#tail).as_str());
             }
         });
@@ -263,6 +263,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         const _: () = {
             const TYPES: &[::aprumo::decl::TypeMeta] = &[#(<#types as ::aprumo::decl::Type>::META),*];
+            const READ_MODELS: &[::aprumo::decl::ReadModelMeta] =
+                &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
             const LINKS: &[::aprumo::decl::LinkMeta] = &[#(<#links as ::aprumo::decl::Link>::META),*];
             const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
                 #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
