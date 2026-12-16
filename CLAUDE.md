@@ -2,7 +2,9 @@
 
 Regras para quem escreve código neste repositório (pessoas e agentes).
 
-A referência de comportamento é `docs/design.md`. O plano de construção é `docs/plan.md`. Quando os dois divergirem, o desenho vence; quando o desenho for ambíguo, pare e pergunte antes de decidir.
+A referência de comportamento é `docs/design.md`. O plano de construção é `docs/plan.md` (núcleo) e o plano em execução indicado em `docs/autonomia.md`. Quando divergirem, o desenho vence.
+
+**Trabalho autônomo:** siga `docs/autonomia.md`. Quando algo for ambíguo, **não pare para perguntar**: decida por `docs/regras-de-decisao.md` e registre em `docs/decisoes.md`. As únicas paradas são as "Paradas obrigatórias" de `docs/autonomia.md`.
 
 ## Regras de código
 - Rust 2024, `unsafe` proibido, `unwrap`/`expect`/`panic` negados pelo lint do workspace. Erros com tipos próprios (`thiserror`), nunca `String`.
@@ -13,10 +15,10 @@ A referência de comportamento é `docs/design.md`. O plano de construção é `
 - Docs públicas (`///`, `//!`, README) em inglês. Comentários internos podem ser em português.
 
 ## Fluxo
-- Um branch e um PR por marco (`m<N>-<nome>`, a partir da `main`). Nunca push direto na `main`. Nunca publicar no crates.io à mão.
+- Um branch e um PR por marco (prefixo do plano em execução, a partir da `main`). Nunca push direto na `main`. Nunca publicar no crates.io, criar tag ou mexer em configuração do GitHub (paradas obrigatórias).
 - Testes de ataque (garantias de segurança) escritos **antes** da implementação.
 - Testes de banco rodam contra Postgres 17 real, nunca mock.
-- Antes de pedir merge, uma revisão independente compara o diff com `docs/design.md`.
+- Antes do merge, a revisão independente de `docs/autonomia.md` (dois focos) compara o diff com `docs/design.md`. O merge do próprio PR segue as condições de `docs/autonomia.md`, nunca com `--admin`.
 
 ## Verificação padrão
 ```bash
