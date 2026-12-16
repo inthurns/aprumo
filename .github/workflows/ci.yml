@@ -80,7 +80,35 @@ jobs:
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p aprumo-postgres --test lists --run-ignored only --locked --no-capture
+      # Every ignored test of the crate is a perf test (G11).
+      - run: cargo nextest run -p aprumo-postgres --run-ignored only --locked --no-capture
+
+  # The attack tests stay: no test function, trybuild case or authorization
+  # snapshot of `main` disappears or becomes #[ignore] in a pull request
+  # (a rename is declared in the body: `tests-guard: rename a -> b`). The
+  # guard is the copy on `main`, so a pull request cannot loosen its own.
+  tests-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.txt"
+          git worktree add --detach "$RUNNER_TEMP/main" "$BASE"
+          guard="$RUNNER_TEMP/main/.github/tests-guard.py"
+          if [ ! -f "$guard" ]; then
+            # Only while `main` has no guard yet: the pull request that adds it.
+            echo "main has no tests-guard yet: running this pull request's copy"
+            guard=.github/tests-guard.py
+          fi
+          python3 "$guard" "$RUNNER_TEMP/main" . "$RUNNER_TEMP/body.txt"
 
   # The base command, in parallel: its tests (trybuild compiles a generated
   # app) and `base check` on the example app (no database, no network).

@@ -85,8 +85,17 @@ define_operation! { approve on Transfer, group: approving }
 
 // The accounts, a page at a time (`GET /r/{root}/views/accounts`): calling
 // it needs `listing`; each row needs `account.read`.
-define_read_model! { accounts on Account, group: listing,
-fields: [number, balance], filters: [number], max_page: 2, max_scan: 100 }
+define_read_model! { accounts on Account,
+    scope: read,
+    group: listing,
+    order: id_asc,
+    callers: [Person],
+    agents: never,
+    fields: [number, balance],
+    filters: [number],
+    max_page: 2,
+    max_scan: 100,
+}
 
 define_role! { teller: [accounts, payments, listing] }
 define_role! { manager: [accounts, approving, closing, payments, staff, listing] }

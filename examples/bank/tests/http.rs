@@ -390,7 +390,11 @@ fn listing_accounts_over_http() -> TestResult {
         assert_eq!(status, 200);
         let second: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(second["rows"].as_array().map(Vec::len), Some(1));
-        assert!(second.get("next").is_none(), "{second}");
+        assert_eq!(second["next"], serde_json::Value::Null, "{second}");
+        assert!(
+            second.as_object().is_some_and(|o| o.contains_key("next")),
+            "{second}"
+        );
         let (_, _, bytes) = list_page(&http, &base, "?number=002", "teller").await?;
         let filtered: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(filtered["rows"][0]["attrs"]["number"], "002");

@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: read model `listed` needs a group of its own (no Operation, permission, role_admin or other read model in it)
+error[E0080]: evaluation panicked: catalog!: read model `listed` needs a group of views: other read models may share it, but no Operation, permission or role_admin
   --> tests/macros/fail/read_model_shared_group.rs:14:1
    |
 14 | / catalog! {

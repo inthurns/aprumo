@@ -33,8 +33,8 @@ use std::time::{Duration, SystemTime};
 use aprumo::authz::{self, Authorizer, Decision, Gift, Request, RootPolicies};
 use aprumo::catalog::{Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkSide};
 use aprumo::decl::{
-    Declarations, Direction, Init, LinkMeta, ReadModelMeta, ShadowedLink, TypeMeta, ValueType,
-    holds,
+    Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ShadowedLink, TypeMeta,
+    ValueType, holds,
 };
 use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
@@ -3380,10 +3380,10 @@ fn list_filters(
     Ok(out)
 }
 
-/// The candidate rows of a page: of the read model's type, after `after`,
-/// matching the filters, under `view_paths` and `read_paths` when they
-/// are limited, in id order, at most `max_scan + 1` (the last one only
-/// tells that more remain).
+/// The candidate rows of a page: of the read model's type, past `after` in
+/// the declared order, matching the filters, under `view_paths` and
+/// `read_paths` when they are limited, at most `max_scan + 1` (the last one
+/// only tells that more remain).
 #[allow(clippy::too_many_arguments)]
 async fn list_candidates(
     tx: &Transaction<'_>,
@@ -3397,9 +3397,14 @@ async fn list_candidates(
     let type_name = meta.name.to_owned();
     let after = after.map(uuid_text);
     let limit = i64::from(model.max_scan) + 1;
-    let mut sql = String::from(
+    // The declared order; `after` is the last row of the page before.
+    let (past, direction) = match model.order {
+        ListOrder::IdAsc => (">", "ASC"),
+        ListOrder::IdDesc => ("<", "DESC"),
+    };
+    let mut sql = format!(
         "SELECT id::text, attrs, path::text FROM aprumo.objects
-         WHERE type = $1 AND ($2::text IS NULL OR id > $2::text::uuid)",
+         WHERE type = $1 AND ($2::text IS NULL OR id {past} $2::text::uuid)"
     );
     let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&type_name, &after];
     let names: Vec<String> = filters.iter().map(|(n, _)| (*n).to_owned()).collect();
@@ -3422,7 +3427,10 @@ async fn list_candidates(
         ));
         params.push(paths);
     }
-    sql.push_str(&format!(" ORDER BY id LIMIT ${}", params.len() + 1));
+    sql.push_str(&format!(
+        " ORDER BY id {direction} LIMIT ${}",
+        params.len() + 1
+    ));
     params.push(&limit);
     let rows = tx.query(&sql, &params).await?;
     let mut out = Vec::with_capacity(rows.len());

@@ -217,16 +217,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             let models: &[::aprumo::decl::ReadModelMeta] =
                 &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
             for model in models {
+                // As declared: `callers:` and `agents:` decide who calls.
                 operations.push(::aprumo::catalog::OperationDecl {
                     name: model.view,
                     on: model.on,
-                    callers: vec![
-                        ::aprumo::principal::PrincipalKind::Person,
-                        ::aprumo::principal::PrincipalKind::Integration,
-                        ::aprumo::principal::PrincipalKind::Contact,
-                        ::aprumo::principal::PrincipalKind::System,
-                    ],
-                    agents: true,
+                    callers: model.callers.to_vec(),
+                    agents: model.agents,
                     sensitive: false,
                     context: vec![],
                 });
@@ -296,7 +292,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             );
             #(assert!(
                 ::aprumo::decl::view_group_is_own(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text),
-                concat!("catalog!: read model `", stringify!(#read_models), "` needs a group of its own (no Operation, permission, role_admin or other read model in it)")
+                concat!("catalog!: read model `", stringify!(#read_models), "` needs a group of views: other read models may share it, but no Operation, permission or role_admin")
             );)*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),

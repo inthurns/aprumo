@@ -30,6 +30,11 @@ pub enum Template {
         on: String,
         /// The group of its `<name>.view`.
         group: String,
+        /// The first attribute of the type (its first field).
+        field: String,
+        /// The first attribute that may be a filter (`Text`, `Bool`, `Int`,
+        /// `Qty`), if any.
+        filter: Option<String>,
     },
     /// `base new operation <type>.<op> --group <g>`.
     Operation {
@@ -114,7 +119,13 @@ define_link! {{ {name}: {from} -> {to}, ref, requires: [] }}
                 ],
             })
         }
-        Template::ReadModel { name, on, group } => {
+        Template::ReadModel {
+            name,
+            on,
+            group,
+            field,
+            filter,
+        } => {
             lower(name)?;
             camel(on)?;
             lower(group)?;
@@ -133,14 +144,21 @@ use aprumo::define_read_model;
 #[allow(unused_imports)]
 use super::*;
 
-define_read_model! {{ {name} on {on}, group: {group},
-    fields: [name],
-    filters: [],
+// Review every line: who calls, the order, the fields and filters shown.
+define_read_model! {{ {name} on {on},
+    scope: read,
+    group: {group},
+    order: id_asc,
+    callers: [Person],
+    agents: never,
+    fields: [{field}],
+    filters: [{filters}],
     max_page: 50,
     max_scan: 500,
 }}
 "#,
-                    type_module = snake(on)
+                    type_module = snake(on),
+                    filters = filter.as_deref().unwrap_or_default()
                 ),
                 add: vec![
                     format!("mod {module};"),

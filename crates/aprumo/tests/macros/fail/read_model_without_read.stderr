@@ -1,5 +1,5 @@
 error[E0080]: evaluation panicked: read model `accounts`: `Account` declares no `read` permission (every row passes `<type>.read`)
  --> tests/macros/fail/read_model_without_read.rs:8:1
   |
-8 | define_read_model! { accounts on Account, group: listing, fields: [number], filters: [], max_page: 50, max_scan: 500 }
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+8 | define_read_model! { accounts on Account, scope: read, order: id_asc, callers: [Person], agents: never, group: listing, fields: [number], filters: [], max_page: 50, max_scan: 500 }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

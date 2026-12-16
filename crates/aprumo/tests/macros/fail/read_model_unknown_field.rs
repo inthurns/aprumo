@@ -5,6 +5,6 @@ define_type! { Account {
     attrs: { number: Text },
     permissions: { read: accounts },
 }}
-define_read_model! { accounts on Account, group: listing, fields: [numbr], filters: [], max_page: 50, max_scan: 500 }
+define_read_model! { accounts on Account, scope: read, order: id_asc, callers: [Person], agents: never, group: listing, fields: [numbr], filters: [], max_page: 50, max_scan: 500 }
 
 fn main() {}

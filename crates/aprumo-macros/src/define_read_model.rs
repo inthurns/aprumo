@@ -1,7 +1,8 @@
 //! `define_read_model!`: a list of one type's Objects (plan-leitura L2).
 //!
 //! ```text
-//! define_read_model! { accounts on Account, group: listing,
+//! define_read_model! { accounts on Account, scope: read, group: listing,
+//!   order: id_asc, callers: [Person], agents: never,
 //!   fields: [number, balance], filters: [number], max_page: 50, max_scan: 500 }
 //! ```
 //!
@@ -31,6 +32,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let body = entries(input)?;
         let (mut group, mut fields, mut filters, mut max_page, mut max_scan) =
             (None, None, None, None, None);
+        let (mut scope, mut order, mut callers, mut agents) = (None, None, None, None);
         for (key, value) in body {
             match key.to_string().as_str() {
                 "group" => group = Some(syn::parse2::<Ident>(value)?),
@@ -38,11 +40,15 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 "filters" => filters = Some(ident_list(&value, "`filters: [attr, ...]`")?),
                 "max_page" => max_page = Some(syn::parse2::<LitInt>(value)?.base10_parse::<u32>()?),
                 "max_scan" => max_scan = Some(syn::parse2::<LitInt>(value)?.base10_parse::<u32>()?),
+                "scope" => scope = Some(parse_scope(&value)?),
+                "order" => order = Some(parse_order(&value)?),
+                "callers" => callers = Some(parse_callers(&value)?),
+                "agents" => agents = Some(parse_agents(&value)?),
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
-                            "`{other}` is not a define_read_model! key (group, fields, filters, max_page, max_scan)"
+                            "`{other}` is not a define_read_model! key (scope, group, order, callers, agents, fields, filters, max_page, max_scan)"
                         ),
                     ));
                 }
@@ -59,6 +65,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let filters = filters.ok_or_else(|| missing("filters: [attr, ...] (or [])"))?;
         let max_page = max_page.ok_or_else(|| missing("max_page: N"))?;
         let max_scan = max_scan.ok_or_else(|| missing("max_scan: N"))?;
+        let scope = scope.ok_or_else(|| missing("scope: read"))?;
+        let order = order.ok_or_else(|| missing("order: id_asc | id_desc"))?;
+        let callers = callers.ok_or_else(|| missing("callers: [Person, ...]"))?;
+        let agents = agents.ok_or_else(|| missing("agents: allow | never"))?;
         if fields.is_empty() {
             return Err(syn::Error::new(
                 name.span(),
@@ -104,6 +114,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     filters: &[#(#filter_names),*],
                     max_page: #max_page,
                     max_scan: #max_scan,
+                    scope: #scope,
+                    order: #order,
+                    callers: &[#(#callers),*],
+                    agents: #agents,
                 };
             }
 
@@ -115,4 +129,76 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             };
         })
     })
+}
+
+/// `scope: read` (the only scope before L3/L4: `owner(...)` and
+/// `aggregate(...)` come later in the 0.2).
+fn parse_scope(value: &TokenStream) -> syn::Result<TokenStream> {
+    parse_with(value.clone(), |input: ParseStream<'_>| {
+        let word: Ident = input.parse()?;
+        let rest: TokenStream = input.parse()?;
+        match word.to_string().as_str() {
+            "read" if rest.is_empty() => Ok(quote!(::aprumo::decl::ReadScope::Read)),
+            "owner" | "aggregate" => Err(syn::Error::new(
+                word.span(),
+                format!(
+                    "`scope: {word}(...)` arrives in the 0.2 (L3 for owner, L4 for aggregate); today write `scope: read`"
+                ),
+            )),
+            _ => Err(syn::Error::new(
+                word.span(),
+                "write `scope: read` (each row needs `<type>.read`)",
+            )),
+        }
+    })
+}
+
+/// `order: id_asc` or `order: id_desc`.
+fn parse_order(value: &TokenStream) -> syn::Result<TokenStream> {
+    let word: Ident = syn::parse2(value.clone())?;
+    match word.to_string().as_str() {
+        "id_asc" => Ok(quote!(::aprumo::decl::ListOrder::IdAsc)),
+        "id_desc" => Ok(quote!(::aprumo::decl::ListOrder::IdDesc)),
+        _ => Err(syn::Error::new(
+            word.span(),
+            "write `order: id_asc` (oldest first) or `order: id_desc` (newest first)",
+        )),
+    }
+}
+
+/// `callers: [Person, Integration, Contact, System]` (agents: `agents:`).
+fn parse_callers(value: &TokenStream) -> syn::Result<Vec<TokenStream>> {
+    let kinds = ident_list(value, "`callers: [Person, ...]`")?;
+    if kinds.is_empty() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "`callers` names at least one kind",
+        ));
+    }
+    kinds
+        .iter()
+        .map(|kind| match kind.to_string().as_str() {
+            "Person" | "Integration" | "Contact" | "System" => {
+                Ok(quote!(::aprumo::principal::PrincipalKind::#kind))
+            }
+            _ => Err(syn::Error::new(
+                kind.span(),
+                "callers are Person, Integration, Contact or System (`agents:` governs agents)",
+            )),
+        })
+        .collect()
+}
+
+/// `agents: allow` (an agent acting for a person, within its delegation)
+/// or `agents: never`.
+fn parse_agents(value: &TokenStream) -> syn::Result<bool> {
+    let word: Ident = syn::parse2(value.clone())?;
+    match word.to_string().as_str() {
+        "allow" => Ok(true),
+        "never" => Ok(false),
+        _ => Err(syn::Error::new(
+            word.span(),
+            "write `agents: allow` or `agents: never`",
+        )),
+    }
 }

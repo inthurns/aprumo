@@ -1,5 +1,5 @@
 error[E0080]: evaluation panicked: read model `accounts`: 1 <= max_page <= MAX_PAGE_CEILING and max_page <= max_scan <= MAX_SCAN_CEILING
  --> tests/macros/fail/read_model_ceilings.rs:8:1
   |
-8 | define_read_model! { accounts on Account, group: listing, fields: [number], filters: [], max_page: 50, max_scan: 10 }
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+8 | define_read_model! { accounts on Account, scope: read, order: id_asc, callers: [Person], agents: never, group: listing, fields: [number], filters: [], max_page: 50, max_scan: 10 }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

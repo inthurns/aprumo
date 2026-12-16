@@ -92,7 +92,7 @@ fn a_declaration_outside_the_catalog_is_found() {
 fn a_read_model_outside_the_catalog_is_found() {
     let sources = [source(
         "src/lists.rs",
-        "aprumo::define_read_model! { notes on Note, group: listing, fields: [body], filters: [], max_page: 10, max_scan: 100 }",
+        "aprumo::define_read_model! { notes on Note, scope: read, order: id_asc, callers: [Person], agents: never, group: listing, fields: [body], filters: [], max_page: 10, max_scan: 100 }",
     )];
     let findings = check_sources(&sources, &app::DECLARATIONS, &app::catalog(), None);
     assert!(

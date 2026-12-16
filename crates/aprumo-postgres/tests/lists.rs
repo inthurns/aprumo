@@ -51,10 +51,13 @@ mod app {
         uses: { who: input.who => reference + unlink(Reader) },
         apply: |_folder, _input, who| who.unlink_reader(),
     }
-    define_read_model! { folders on Folder, group: listing,
+    define_read_model! { folders on Folder, scope: read, order: id_asc, callers: [Person], agents: allow, group: listing,
     fields: [name], filters: [name], max_page: 3, max_scan: 6 }
+    // Newest first, never for agents; the same group of views (G3).
+    define_read_model! { newest on Folder, scope: read, order: id_desc, callers: [Person], agents: never, group: listing,
+    fields: [name], filters: [], max_page: 3, max_scan: 6 }
     // At the scan ceiling (the perf test).
-    define_read_model! { crowd on Folder, group: crowding,
+    define_read_model! { crowd on Folder, scope: read, order: id_asc, callers: [Person], agents: never, group: crowding,
     fields: [name], filters: [], max_page: 200, max_scan: 2000 }
 
     define_role! { owner: [making, granting, listing, reading, admin, crowding] }
@@ -66,7 +69,7 @@ mod app {
         links: [Viewer, Reader, Keeper],
         operations: [folder.nest, folder.show, folder.lend, folder.recall],
         roles: [owner, lister, reader],
-        read_models: [folders, crowd],
+        read_models: [folders, crowd, newest],
         role_admin: admin,
     }
 }
@@ -964,6 +967,142 @@ fn a_page_at_the_scan_ceiling_stays_fast() -> TestResult {
         assert!(page.rows.is_empty());
         assert!(page.next.is_some(), "more rows remain past the ceiling");
         assert!(took < SCAN_BUDGET, "the page took {took:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn id_desc_lists_the_newest_first_page_by_page() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(&db, "").await?;
+        let mut made = vec![top];
+        for n in 0..7 {
+            made.push(nest(&executor, &mut client, top, &format!("f{n}")).await?);
+        }
+        made.sort_unstable();
+        made.reverse();
+        let mut ids = Vec::new();
+        let mut from = ListFrom::Start;
+        loop {
+            let got = executor
+                .list(&mut client, ROOT_A, caller(ANA), "newest", &[], from)
+                .await?;
+            ids.extend(got.rows.iter().map(|r| r.id));
+            match got.next {
+                Some(next) => from = ListFrom::After(next),
+                None => break,
+            }
+        }
+        assert_eq!(ids, made);
+        db.drop().await
+    })
+}
+
+#[test]
+fn callers_and_agents_decide_who_calls_a_list() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // A root permit would let anyone view the list: only `callers`
+        // stops the Contact.
+        let (executor, mut client, top) = root(
+            &db,
+            r#"permit(principal, action == Aprumo::Action::"folders.view", resource);"#,
+        )
+        .await?;
+        nest(&executor, &mut client, top, "a").await?;
+        // A Contact, outside `callers: [Person]`: refused, before any row.
+        let contact = Principal {
+            kind: PrincipalKind::Contact,
+            id: 0x400,
+        };
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"contact\"}')",
+            &[&common::uuid(ROOT_A.raw()), &common::uuid(contact.id)],
+        )
+        .await?;
+        tx.commit().await?;
+        let outside = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                caller(contact),
+                "folders",
+                &[],
+                ListFrom::Start,
+            )
+            .await;
+        assert!(matches!(outside, Err(ExecError::Denied)), "{outside:?}");
+        // An agent with every group delegated: `newest` says `agents: never`.
+        give(&executor, &mut client, "lister", BRUNO).await?;
+        give(&executor, &mut client, "reader", BRUNO).await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno",
+                },
+                aprumo_postgres::executor::IdentityOf::Existing(BRUNO),
+            )
+            .await?;
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno-agent",
+                },
+                aprumo_postgres::executor::IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                agent,
+                &["listing", "reading"],
+                soon,
+            )
+            .await?;
+        let for_bruno = Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(aprumo::principal::Delegator::Person(BRUNO.id)),
+            },
+            step_up_at: None,
+        };
+        let never = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                for_bruno,
+                "newest",
+                &[],
+                ListFrom::Start,
+            )
+            .await;
+        assert!(matches!(never, Err(ExecError::Denied)), "{never:?}");
+        // `folders` allows agents: the same agent lists.
+        let allowed = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                for_bruno,
+                "folders",
+                &[],
+                ListFrom::Start,
+            )
+            .await?;
+        assert_eq!(allowed.rows.len(), 2);
         db.drop().await
     })
 }

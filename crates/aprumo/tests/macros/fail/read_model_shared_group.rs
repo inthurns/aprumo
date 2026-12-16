@@ -8,7 +8,7 @@ define_type! { Account {
     ops: [touch],
 }}
 define_operation! { touch on Account, group: accounts }
-define_read_model! { listed on Account, group: accounts, fields: [number], filters: [], max_page: 10, max_scan: 100 }
+define_read_model! { listed on Account, scope: read, order: id_asc, callers: [Person], agents: never, group: accounts, fields: [number], filters: [], max_page: 10, max_scan: 100 }
 define_role! { admin: [accounts, staff] }
 
 catalog! {

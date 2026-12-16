@@ -926,7 +926,7 @@ expression: document
             "name": "cursor",
             "in": "query",
             "required": false,
-            "description": "The `next` of the page before (opaque; bound to the caller, the read model and the filters; expires).",
+            "description": "The `next` of the page before (opaque; bound to the caller, the read model, its order and the filters; expires).",
             "schema": {
               "type": "string"
             }
@@ -934,7 +934,7 @@ expression: document
         ],
         "responses": {
           "200": {
-            "description": "A page (never cached). `next` only when more remain; no total.",
+            "description": "A page (never cached). `next` is null when no more remain; no total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.",
             "content": {
               "application/json": {
                 "schema": {
@@ -983,17 +983,21 @@ expression: document
                           "id",
                           "attrs"
                         ],
-                        "additionalProperties": false
+                        "additionalProperties": true
                       }
                     },
                     "next": {
-                      "type": "string"
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
-                    "rows"
+                    "rows",
+                    "next"
                   ],
-                  "additionalProperties": false
+                  "additionalProperties": true
                 }
               }
             }

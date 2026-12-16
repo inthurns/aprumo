@@ -1,0 +1,5 @@
+error: define_read_model! needs `order: id_asc | id_desc`: nothing is implicit
+ --> tests/macros/fail/read_model_missing_order.rs:8:22
+  |
+8 | define_read_model! { accounts on Account, scope: read, callers: [Person], agents: never, group: listing, fields: [number], filters: [...
+  |                      ^^^^^^^^

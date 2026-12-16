@@ -606,6 +606,21 @@ fn explain_list(
         "  calling it: {} (group {})",
         model.view, model.group
     ));
+    let callers: Vec<String> = model.callers.iter().map(|k| format!("{k:?}")).collect();
+    line(format!(
+        "    callers: {}; agents: {}",
+        callers.join(", "),
+        if model.agents {
+            "allow (within their delegation)"
+        } else {
+            "never"
+        }
+    ));
+    line(format!(
+        "  scope: read (each row also needs {}); order: {}",
+        read.full,
+        model.order.name()
+    ));
     let roles: Vec<&str> = catalog
         .roles
         .iter()

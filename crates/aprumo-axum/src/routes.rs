@@ -364,8 +364,9 @@ async fn read_on(
 /// `GET /r/{root}/views/<name>?<filters>&cursor=...`: one page of a read
 /// model. Root, token, identity, then the executor's list (the `view`
 /// first, then the filters, then the cursor). The answer is
-/// `{"rows": [{"id", "attrs"}], "next": "<cursor>"}`, `next` only when more
-/// remain; rows show the read model's `fields`. Never cached.
+/// `{"rows": [{"id", "attrs"}], "next": "<cursor>" | null}`, `next` null
+/// when no more remain; rows show the read model's `fields`. Rows and the
+/// answer may gain keys later (`provenance` is reserved). Never cached.
 async fn list(
     State(api): State<Arc<Api>>,
     model: &'static ReadModelMeta,
@@ -443,6 +444,7 @@ async fn list_on(
         root,
         actor: caller.actor,
         read_model: model.name,
+        order: model.order.name(),
         filters,
     };
     let now = SystemTime::now();
@@ -482,7 +484,7 @@ async fn list_on(
             }
         }
     }
-    let mut body = serde_json::json!({ "rows": rows });
+    let mut body = serde_json::json!({ "rows": rows, "next": null });
     if let Some(next) = page.next {
         let Ok(sealed) = cursor::seal(&api.config.cursor_key, &context, next, now) else {
             return answer(Answer::Internal);

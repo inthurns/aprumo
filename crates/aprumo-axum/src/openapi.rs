@@ -148,7 +148,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
     }
     parameters.push(json!({
         "name": "cursor", "in": "query", "required": false,
-        "description": "The `next` of the page before (opaque; bound to the caller, the read model and the filters; expires).",
+        "description": "The `next` of the page before (opaque; bound to the caller, the read model, its order and the filters; expires).",
         "schema": { "type": "string" },
     }));
     let error = |description: &str| json!({ "description": description });
@@ -160,7 +160,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
         ),
         "parameters": parameters,
         "responses": {
-            "200": { "description": "A page (never cached). `next` only when more remain; no total.", "content": { "application/json": { "schema": {
+            "200": { "description": "A page (never cached). `next` is null when no more remain; no total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.", "content": { "application/json": { "schema": {
                 "type": "object",
                 "properties": {
                     "rows": { "type": "array", "maxItems": model.max_page, "items": {
@@ -170,12 +170,12 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
                             "attrs": { "type": "object", "properties": properties, "additionalProperties": false },
                         },
                         "required": ["id", "attrs"],
-                        "additionalProperties": false,
+                        "additionalProperties": true,
                     }},
-                    "next": { "type": "string" },
+                    "next": { "type": ["string", "null"] },
                 },
-                "required": ["rows"],
-                "additionalProperties": false,
+                "required": ["rows", "next"],
+                "additionalProperties": true,
             }}}},
             "400": error("A filter not declared, repeated or malformed, or a cursor refused."),
             "401": error("Not authenticated."),

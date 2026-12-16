@@ -170,11 +170,40 @@ pub fn run(
                     name: (*name).to_owned(),
                     group: group.to_owned(),
                 },
-                (["read_model", name, on], Some(group)) => new::Template::ReadModel {
-                    name: (*name).to_owned(),
-                    on: (*on).to_owned(),
-                    group: group.to_owned(),
-                },
+                (["read_model", name, on], Some(group)) => {
+                    // The type's attributes, from the app: its first field
+                    // and its first filterable one.
+                    let Some(meta) = declarations.types.iter().find(|t| t.name == *on) else {
+                        return (
+                            ExitCode::from(2),
+                            String::new(),
+                            format!("base new: `{on}` is not a type of this app\n"),
+                        );
+                    };
+                    let Some(first) = meta.attrs.first() else {
+                        return (
+                            ExitCode::from(2),
+                            String::new(),
+                            format!("base new: `{on}` has no attribute to show\n"),
+                        );
+                    };
+                    let filter = meta.attrs.iter().find(|a| {
+                        matches!(
+                            a.ty,
+                            aprumo::decl::ValueType::Text
+                                | aprumo::decl::ValueType::Bool
+                                | aprumo::decl::ValueType::Int
+                                | aprumo::decl::ValueType::Qty
+                        )
+                    });
+                    new::Template::ReadModel {
+                        name: (*name).to_owned(),
+                        on: (*on).to_owned(),
+                        group: group.to_owned(),
+                        field: first.name.to_owned(),
+                        filter: filter.map(|a| a.name.to_owned()),
+                    }
+                }
                 (["link", name, from, to], None) => new::Template::Link {
                     name: (*name).to_owned(),
                     from: (*from).to_owned(),

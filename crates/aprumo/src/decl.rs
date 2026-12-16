@@ -375,8 +375,9 @@ pub const fn role_group_unknown(
     None
 }
 
-/// Whether read model `index`'s group is its own: no Operation, no
-/// permission of a type, not `role_admin` and no other read model is in it.
+/// Whether read model `index`'s group is a group of views (G3): other read
+/// models may share it, but no Operation, no permission of a type and not
+/// `role_admin`.
 pub const fn view_group_is_own(
     types: &[TypeMeta],
     operations: &[OperationMeta],
@@ -385,20 +386,9 @@ pub const fn view_group_is_own(
     role_admin: &str,
 ) -> bool {
     let group = models[index].group;
-    if group_exists(operations, group)
+    !(group_exists(operations, group)
         || permission_group_exists(types, group)
-        || str_eq(group, role_admin)
-    {
-        return false;
-    }
-    let mut i = 0;
-    while i < models.len() {
-        if i != index && str_eq(models[i].group, group) {
-            return false;
-        }
-        i += 1;
-    }
-    true
+        || str_eq(group, role_admin))
 }
 
 /// Whether some read model's `view` is in `group`.
@@ -805,6 +795,41 @@ pub struct ReadModelMeta {
     /// Most rows a page examines (at least `max_page`, at most
     /// [`MAX_SCAN_CEILING`]).
     pub max_scan: u32,
+    /// Who decides each row (`scope: read`: `<type>.read`, row by row).
+    pub scope: ReadScope,
+    /// The order of the rows (the cursor is bound to it).
+    pub order: ListOrder,
+    /// Principal kinds that may call it (agents are governed by `agents`).
+    pub callers: &'static [crate::principal::PrincipalKind],
+    /// `agents: allow` (an agent acting for a person, within its
+    /// delegation) or `agents: never`.
+    pub agents: bool,
+}
+
+/// Who decides each row of a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadScope {
+    /// `scope: read`: each row needs `<type>.read`.
+    Read,
+}
+
+/// The order of a list's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListOrder {
+    /// `order: id_asc`: oldest first (ids are UUIDv7).
+    IdAsc,
+    /// `order: id_desc`: newest first.
+    IdDesc,
+}
+
+impl ListOrder {
+    /// Its name, as written in the declaration (`id_asc`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::IdAsc => "id_asc",
+            Self::IdDesc => "id_desc",
+        }
+    }
 }
 
 /// Implemented by each `define_read_model!` marker.

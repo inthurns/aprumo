@@ -3,8 +3,9 @@
 //! nothing from it. It may hold the id of a row the caller cannot read
 //! (a UUIDv7 tells an id and a time), and it never shows.
 //!
-//! The associated data binds it to the root, the actor (and whom it acts
-//! for), the read model and the filters: used in any other context,
+//! The associated data (domain `aprumo/cursor/v1`) binds it to the root,
+//! the actor (and whom it acts for), the read model, its order and the
+//! filters: used in any other context,
 //! tampered with or past [`CURSOR_TTL`], it is refused, always the same way.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -61,6 +62,8 @@ pub struct Context<'a> {
     pub actor: Actor,
     /// The read model.
     pub read_model: &'a str,
+    /// Its order (`id_asc`, `id_desc`): a cursor never crosses orders.
+    pub order: &'a str,
     /// The filters, in the order given.
     pub filters: &'a [(String, String)],
 }
@@ -73,7 +76,7 @@ impl Context<'_> {
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         };
-        part(b"aprumo list cursor v1");
+        part(b"aprumo/cursor/v1");
         part(&self.root.raw().to_be_bytes());
         part(self.actor.principal.kind.as_str().as_bytes());
         part(&self.actor.principal.id.to_be_bytes());
@@ -89,6 +92,7 @@ impl Context<'_> {
             }
         }
         part(self.read_model.as_bytes());
+        part(self.order.as_bytes());
         let mut filters: Vec<&(String, String)> = self.filters.iter().collect();
         filters.sort();
         for (name, value) in filters {
@@ -215,6 +219,7 @@ mod tests {
             root: RootId::from_raw(1),
             actor: person(10),
             read_model: "folders",
+            order: "id_asc",
             filters: &none,
         };
         let cursor = seal(&key, &here, ROW, now)?;
@@ -246,6 +251,10 @@ mod tests {
                 ..here_like(&here)
             },
             Context {
+                order: "id_desc",
+                ..here_like(&here)
+            },
+            Context {
                 filters: &other_filters,
                 ..here_like(&here)
             },
@@ -271,6 +280,7 @@ mod tests {
             root: context.root,
             actor: context.actor,
             read_model: context.read_model,
+            order: context.order,
             filters: context.filters,
         }
     }
@@ -284,6 +294,7 @@ mod tests {
             root: RootId::from_raw(1),
             actor: person(10),
             read_model: "folders",
+            order: "id_asc",
             filters: &[],
         };
         let before = seal(&old, &context, ROW, now)?;
@@ -304,6 +315,7 @@ mod tests {
             root: RootId::from_raw(1),
             actor: person(10),
             read_model: "folders",
+            order: "id_asc",
             filters: &[],
         };
         let a = seal(&key, &context, ROW, now)?;

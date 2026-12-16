@@ -25,6 +25,8 @@ fn generated() -> Result<Vec<Generated>, NewError> {
             name: "widgets_list".into(),
             on: "Widget".into(),
             group: "listing".into(),
+            field: "name".into(),
+            filter: Some("name".into()),
         },
     ]
     .iter()

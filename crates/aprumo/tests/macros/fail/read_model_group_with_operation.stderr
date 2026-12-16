@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: read model `listed` needs a group of views: other read models may share it, but no Operation, permission or role_admin
+  --> tests/macros/fail/read_model_group_with_operation.rs:14:1
+   |
+14 | / catalog! {
+15 | |     types: [Account],
+16 | |     links: [],
+17 | |     operations: [account.touch],
+...  |
+20 | |     role_admin: staff,
+21 | | }
+   | |_^ evaluation of `_` failed here
