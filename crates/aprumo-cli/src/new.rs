@@ -22,6 +22,15 @@ pub enum Template {
         /// The type (or principal kind) it points to.
         to: String,
     },
+    /// `base new read_model <name> <Type> --group <g>`.
+    ReadModel {
+        /// The read model, `snake_case`.
+        name: String,
+        /// The type it lists, `CamelCase`.
+        on: String,
+        /// The group of its `<name>.view`.
+        group: String,
+    },
     /// `base new operation <type>.<op> --group <g>`.
     Operation {
         /// The type, `CamelCase`.
@@ -102,6 +111,42 @@ define_link! {{ {name}: {from} -> {to}, ref, requires: [] }}
                     format!("mod {module};"),
                     format!("pub use {module}::{name};"),
                     format!("catalog! links: [..., {name}]"),
+                ],
+            })
+        }
+        Template::ReadModel { name, on, group } => {
+            lower(name)?;
+            camel(on)?;
+            lower(group)?;
+            // The module is not the marker's name: both live in the same
+            // namespace.
+            let module = format!("read_model_{name}");
+            Ok(Generated {
+                file: format!("{module}.rs"),
+                text: format!(
+                    r#"//! Read model `{name}` (a list of `{on}`), created by `base new`.
+//! `GET /r/{{root}}/views/{name}`: calling it needs `{name}.view` (group
+//! `{group}`); each row needs `{type_module}.read`.
+
+use aprumo::define_read_model;
+
+#[allow(unused_imports)]
+use super::*;
+
+define_read_model! {{ {name} on {on}, group: {group},
+    fields: [name],
+    filters: [],
+    max_page: 50,
+    max_scan: 500,
+}}
+"#,
+                    type_module = snake(on)
+                ),
+                add: vec![
+                    format!("mod {module};"),
+                    format!("pub use {module}::{name};"),
+                    format!("catalog! read_models: [..., {name}]"),
+                    format!("define_role! that lists it: [..., {group}] (if no role has it yet)"),
                 ],
             })
         }

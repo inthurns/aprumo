@@ -52,6 +52,25 @@ fn explain_shows_who_reads_and_the_get_route() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn explain_shows_a_read_model() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = bank::catalog();
+    for name in ["accounts", "accounts.view"] {
+        let text = aprumo_cli::explain::explain(name, &bank::DECLARATIONS, &catalog, None)
+            .ok_or("no read model")?;
+        assert!(
+            text.contains("route: GET /r/{root}/views/accounts"),
+            "{text}"
+        );
+        assert!(
+            text.contains("each row: accounts.view and account.read"),
+            "{text}"
+        );
+        assert!(text.contains("at most 2 rows, 100 examined"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_bank_passes_base_check() -> Result<(), Box<dyn std::error::Error>> {
     let sources =
         aprumo_cli::check::read_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;

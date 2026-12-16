@@ -61,9 +61,9 @@ pub fn main(declarations: Declarations, catalog: Catalog) -> ExitCode {
 }
 
 /// What a usage error says.
-const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Name> <From> <To> | base new operation <type>.<op> --group <g> [--dir <src>]
+const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Name> <From> <To> | base new operation <type>.<op> --group <g> | base new read_model <name> <Type> --group <g> [--dir <src>]
        base check [--src <dir>] [--policies <file>]
-       base explain <type.op> [--policies <file>]
+       base explain <type.op | type.read | read_model> [--policies <file>]
 ";
 
 /// A command line, split: the command, its positional arguments and its
@@ -168,6 +168,11 @@ pub fn run(
             let template = match (positional, group) {
                 (["type", name], Some(group)) => new::Template::Type {
                     name: (*name).to_owned(),
+                    group: group.to_owned(),
+                },
+                (["read_model", name, on], Some(group)) => new::Template::ReadModel {
+                    name: (*name).to_owned(),
+                    on: (*on).to_owned(),
                     group: group.to_owned(),
                 },
                 (["link", name, from, to], None) => new::Template::Link {
