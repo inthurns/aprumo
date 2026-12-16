@@ -2,7 +2,7 @@
 
 > Onde este arquivo divergir de `docs/plan-leitura-execucao.md`, vale o outro, exceto nas "Decisões do dono", que vencem.
 
-Este plano leva o aprumo da 0.1 (só escrita: `POST` por Operation) até a **leitura**: um app lê, pela API, o que quem chama pode ler, com as mesmas garantias da escrita (isolamento por raiz, autorização em Cedar, "o status só depende do que quem chama já sabe"). A referência de comportamento é `docs/design.md` (§10, com §3, §7, §12, §13, B1, B2). Quando este plano e o desenho divergirem, o desenho vence; quando o desenho for ambíguo, pare e pergunte.
+Este plano leva o aprumo da 0.1 (só escrita: `POST` por Operation) até a **leitura**: um app lê, pela API, o que quem chama pode ler, com as mesmas garantias da escrita (isolamento por raiz, autorização em Cedar, "o status só depende do que quem chama já sabe"). A referência de comportamento é `docs/design.md` (§10, com §3, §7, §12, §13, B1, B2). Quando este plano e o desenho divergirem, o desenho vence; quando o desenho for ambíguo, decida pelas regras de decisão (`docs/regras-de-decisao.md`) e registre em `docs/decisoes.md`.
 
 O "Como trabalhar" de `docs/plan.md` vale aqui inteiro: regras de código, fluxo por marco (branch `l<N>-<nome>`, testes de ataque antes, revisão independente contra o desenho antes do merge), verificação padrão, Postgres 17 real.
 
@@ -71,9 +71,9 @@ Fora deste plano (planos próprios depois): feed por raiz/canal e tempo real (§
 **Entrega**
 - Migração: coluna `path ltree` em `aprumo.objects`, com rótulos em hex sem hífens (o id em 32 dígitos), gravada na criação a partir da do pai e imutável como o `parent` (AP005 cobre a troca), com índice GiST. O backfill das linhas existentes roda direto na migração; o CHANGELOG avisa que bases grandes pedem uma janela.
 - A declaração do read model, conforme a decisão 2.
-  - O padrão (`Scoped<T>` sem escopo) lista os Objects de `T` que quem chama pode ler.
+  - O escopo `scope: read` lista os Objects de `T` que quem chama pode ler (os campos obrigatórios estão no G2 de `docs/plan-leitura-execucao.md`).
   - Gera a action `<read_model>.view` num grupo próprio, e a rota `GET /r/{raiz}/views/{nome}?filtro=...&cursor=...`.
-- Filtros só por igualdade em atributos declarados como filtro (e `unique(lookup)`). Ordem por id (UUIDv7, a ordem de criação).
+- Filtros só por igualdade em atributos declarados como filtro (e `unique(lookup)`). Ordem por id (UUIDv7, a ordem de criação), declarada em `order: id_asc | id_desc` e amarrada ao cursor.
 - Tetos em constantes nomeadas ou na declaração: linhas por página, linhas examinadas por página, filtros por consulta.
 - A autorização de cada linha é a mesma do L1 (pré-filtro em SQL que só pode incluir mais; a decisão do Cedar por linha, que é a que vale).
 - `base new read_model` escreve a declaração com todos os tetos; `base check` acusa read model fora do `catalog!`; `base explain` mostra a consulta, o pré-filtro e as actions exigidas.
@@ -97,7 +97,9 @@ Fora deste plano (planos próprios depois): feed por raiz/canal e tempo real (§
 
 ---
 
-## L3 — Escopo `owner(dimensão)` (desenho §10)
+## L3 — Escopo `owner(<Link>)` (desenho §10)
+
+> A forma do escopo (`owner(<Link>)`, `own_group`, as actions `view_own` e `view`, gestor por cargo ou grant) está em `docs/plan-leitura-execucao.md`, L3.
 
 **Entrega**
 - `scope: owner(dimensão)`: cada linha pertence a um principal pela dimensão (um `cedar_attr: owner(...)` do tipo).
@@ -118,7 +120,7 @@ Fora deste plano (planos próprios depois): feed por raiz/canal e tempo real (§
 ## L4 — Escopo `aggregate` (desenho §10)
 
 **Entrega**
-- `scope: aggregate(dimensões: [...], medidas: [count, sum(attr)])`, com as combinações de dimensões permitidas escritas na declaração; qualquer outra é recusada.
+- `scope: aggregate(...)` (a forma, com `dims`, `combos`, `measures`, `k`, `dominance`, `grace` e `subject`, está em `docs/plan-leitura-execucao.md`, L4), com as combinações de dimensões permitidas escritas na declaração; qualquer outra é recusada.
 - Supressão: um grupo com menos de k titulares distintos (k ≥ 5, escrito na declaração; menor que 5 não compila) não aparece. As somas de grupos suprimidos não vazam em totais.
 - Carência de dimensão: a mudança de dimensão de um titular só vale no agregado depois do prazo escrito (padrão 30 dias, na declaração). O histórico fica numa tabela append-only por raiz, gravada na mesma transação da Operation que muda a dimensão (decisão 11), sob RLS como as outras.
 - Auditoria de cada consulta conforme a decisão 7: a leitura `aggregate` grava um Event, e por isso não é `READ ONLY`. O ruído opcional fica fora da 0.2, documentado.
