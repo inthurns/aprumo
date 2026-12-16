@@ -23,4 +23,32 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1 e a parada 4 (nada de reescrever histórico publicado); o resultado na `main` é o mesmo.
 - **Muda:** nada.
 
-<!-- Próxima: D-0004 -->
+## D-0004 — Como o `tests-guard` lê a `main` e o primeiro PR (L2, 2026-12-16)
+- **Dúvida:** o plano manda ler o script da `main` com `git show origin/main:...`; o PR que cria o script não o encontra na `main`.
+- **Opções:** falhar o job até o script existir na `main`; rodar a cópia do PR só quando a `main` não tem nenhuma; rodar sempre a do PR.
+- **Escolha:** o job faz checkout com histórico e abre a base do PR (`pull_request.base.sha`, a `main` que o PR vai receber) num worktree; roda o script de lá. Só quando a base não tem o script (este PR), roda a cópia do PR, e diz isso no log. O corpo do PR entra por variável de ambiente, nunca interpolado no shell. Conta funções `#[test]`/`#[tokio::test]` em `crates/` e `examples/` (testes de integração e módulos `#[cfg(test)]`), casos `trybuild` com `.stderr` e snapshots de autorização e OpenAPI; mudança no conteúdo de um snapshot não é bloqueada (a revisão a vê), só a remoção.
+- **Por quê:** R1 (depois do primeiro merge, nenhum PR afrouxa a própria guarda); a alternativa de falhar travaria o próprio PR que cria a guarda; a base do PR é a mesma árvore que `origin/main` no momento do teste.
+- **Muda:** CI (job novo `tests-guard`).
+
+## D-0005 — `callers`/`agents` de um read model pelo mesmo caminho das Operations (L2, 2026-12-16)
+- **Dúvida:** onde valem os `callers:` e `agents:` agora obrigatórios.
+- **Opções:** checar só no executor; gerar a action `<rm>.view` com eles, como uma Operation (forbids da base no Cedar + `callable` no executor).
+- **Escolha:** a action `view` herda os `callers` e `agents` declarados; a base gera os `forbid` por tipo de principal e para agentes (`agents: never`), e o `callable` do executor recusa antes de olhar linhas (403, G8). O banco de exemplo usa `callers: [Person]`, `agents: never`.
+- **Por quê:** R13 (nada implícito; antes a view aceitava todos os tipos de principal), R4, localidade (um só caminho para quem chama); prova por mutação nas duas guardas.
+- **Muda:** API pública do `define_read_model!` (não publicada); políticas da base do exemplo (só estreitam).
+
+## D-0006 — Arquivo gerado por `base new read_model` (L2, 2026-12-16)
+- **Dúvida:** o que o arquivo gerado traz em `fields`, `filters` e nas chaves novas.
+- **Opções:** chaves com marcadores que não compilam; valores escolhidos pelo tipo do app.
+- **Escolha:** `scope: read`, `order: id_asc`, `callers: [Person]`, `agents: never` (o mais fechado), o primeiro atributo do tipo em `fields` e o primeiro filtrável (`Text`, `Bool`, `Int`, `Qty`) em `filters` (ou `[]`), com um comentário pedindo revisão de cada linha. Tipo desconhecido ou sem atributo: erro do `base new` que nomeia o tipo.
+- **Por quê:** plano L2 item 1; R1 (padrões do gerador são os mais fechados); o arquivo compila.
+- **Muda:** CLI.
+
+## D-0007 — `catalog!` com `operations: []` (L2, 2026-12-16)
+- **Dúvida:** um app sem Operation não compilava (inferência de tipo do array vazio), o que apareceu ao escrever um caso `trybuild`.
+- **Opções:** exigir ao menos uma Operation; tipar o array.
+- **Escolha:** tipar o array no `catalog!` (mesma correção já feita para `read_models`).
+- **Por quê:** R16 (o erro tem de nomear o culpado, não a inferência); nenhuma garantia muda.
+- **Muda:** nada na API.
+
+<!-- Próxima: D-0008 -->
