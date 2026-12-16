@@ -153,3 +153,5 @@ Fora deste plano (planos próprios depois): feed por raiz/canal e tempo real (§
 - **Policies da raiz com atributos:** uma policy que libera por `access`/`cedar_attr` impede o pré-filtro de cortar por cargo ou grant. Essas listas examinam mais linhas por página, até o teto.
 - **`ltree` e migração:** o backfill roda direto na migração (decisão 9). Numa base grande, isso seria uma transação longa, o que o B1 proíbe.
   - **Pendência:** um mecanismo de migração em lotes de até 5 s, antes de uma base grande migrar.
+- **Proveniência na leitura:** o §4.1 diz que escritas de agente "chegam `Tainted` a quem as ler". O GET ainda não diz o que veio de agente, e `Tainted` não existe no código (pendência do `plan.md`).
+  - **Pendência:** a resposta precisa marcar o que veio de agente, quando `Tainted`/`by_agent` existir.
