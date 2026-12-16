@@ -113,6 +113,7 @@ fn read(meta: &TypeMeta) -> Value {
                 "additionalProperties": false,
             }}}},
             "401": error("Not authenticated."),
+            "403": error("The root cannot be read (its policies are missing or invalid), whatever the Object."),
             "404": error("No such Object, not readable, or a malformed id (the same answer)."),
             "500": error("An internal error."),
         },

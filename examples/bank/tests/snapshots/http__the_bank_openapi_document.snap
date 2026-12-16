@@ -887,6 +887,9 @@ expression: document
           "401": {
             "description": "Not authenticated."
           },
+          "403": {
+            "description": "The root cannot be read (its policies are missing or invalid), whatever the Object."
+          },
           "404": {
             "description": "No such Object, not readable, or a malformed id (the same answer)."
           },

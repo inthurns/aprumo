@@ -428,8 +428,9 @@ mod tests {
 /// An Object's attributes as a response body (`{"id", "attrs"}`), in the
 /// same JSON as the input: `Int` a JSON integer, `Money` `{minor,
 /// currency}` with `minor` in decimal text, `Qty` decimal text, `Text` and
-/// `Bool` native. Only the declared attributes, in declaration order. An
-/// `Int` beyond [`MAX_JSON_INT`] is an error, never a rounded number.
+/// `Bool` native. Only the declared attributes (in whatever key order
+/// `serde_json` keeps; JSON object order carries no meaning). An `Int`
+/// beyond [`MAX_JSON_INT`] is an error, never a rounded number.
 pub fn encode_object(
     id: u128,
     declared: &[crate::decl::AttrMeta],

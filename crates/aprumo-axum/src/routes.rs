@@ -124,6 +124,31 @@ pub fn router(api: Arc<Api>, declarations: &Declarations) -> Router {
                 },
             ),
         );
+        // A POST route that also matches `/<type>/{id}` (`/account/open`)
+        // would win the GET with a 405: there the segment is the id, which
+        // is malformed, so the GET answers like any malformed id.
+        let prefix = route.trim_end_matches("{id}");
+        let shadowing = declarations
+            .runnables
+            .iter()
+            .flatten()
+            .filter_map(|run| run.route)
+            .filter_map(|r| r.strip_prefix(prefix).map(|segment| (r, segment)))
+            .filter(|(_, segment)| !segment.contains('/') && !segment.starts_with('{'));
+        for (static_route, segment) in shadowing {
+            let segment = segment.to_owned();
+            router = router.route(
+                &format!("/r/{{root}}{static_route}"),
+                get(
+                    move |state: State<Arc<Api>>,
+                          Path(mut params): Path<Vec<(String, String)>>,
+                          headers: HeaderMap| async move {
+                        params.push(("id".to_owned(), segment.clone()));
+                        never_cached(read(state, meta, params, headers).await)
+                    },
+                ),
+            );
+        }
     }
     router
         .route("/r/{root}/grants/{id}/renounce", post(renounce))

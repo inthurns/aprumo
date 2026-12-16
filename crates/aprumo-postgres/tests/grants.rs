@@ -1288,3 +1288,35 @@ fn a_contact_reads_only_what_is_linked_to_it() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn a_grant_reads_its_subtree_until_revoked() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        let b = nest(&executor, &mut client, ANA, top).await?;
+        let a1 = nest(&executor, &mut client, ANA, a).await?;
+        share(&executor, &mut client, ANA, a, BRUNO).await?;
+        // The grant on A reaches A and what is under it; not a sibling.
+        executor
+            .read(&mut client, ROOT_A, caller(BRUNO), "Folder", a)
+            .await?;
+        executor
+            .read(&mut client, ROOT_A, caller(BRUNO), "Folder", a1)
+            .await?;
+        let sibling = executor
+            .read(&mut client, ROOT_A, caller(BRUNO), "Folder", b)
+            .await;
+        assert!(matches!(sibling, Err(ExecError::NotFound)), "{sibling:?}");
+        // Revoked: the next read is refused, under A too.
+        unshare(&executor, &mut client, ANA, a, BRUNO).await?;
+        for id in [a, a1] {
+            let gone = executor
+                .read(&mut client, ROOT_A, caller(BRUNO), "Folder", id)
+                .await;
+            assert!(matches!(gone, Err(ExecError::NotFound)), "{gone:?}");
+        }
+        db.drop().await
+    })
+}

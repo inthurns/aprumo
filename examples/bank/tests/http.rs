@@ -321,6 +321,9 @@ fn reading_an_account_over_http() -> TestResult {
             )
             .await?,
             get(&http, format!("{base}/account/not-an-id"), "teller").await?,
+            // The segment of a POST route (`/account/open`) is a malformed id
+            // too, not a 405.
+            get(&http, format!("{base}/account/open"), "teller").await?,
             get(&http, format!("{other_root}/account/{id}"), "teller").await?,
         ];
         assert_eq!(refusals[0].0, 404);

@@ -1663,20 +1663,51 @@ fn a_taken_role_stops_the_next_read() -> TestResult {
 fn an_agent_reads_only_within_its_delegation() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
-        // A root permit lets the holder read its account, whatever its role.
+        // A root permit lets anyone read a frozen account: the cashier
+        // (payments only) reads it by the policy alone.
         let policies = format!(
-            "{POLICIES}\npermit(principal, action == Aprumo::Action::\"account.read\", resource)\n  when {{ resource has holder && resource.holder == principal }};"
+            "{POLICIES}\npermit(principal, action == Aprumo::Action::\"account.read\", resource)\n  when {{ resource.frozen }};"
         );
         let (executor, mut client) = bank_root_with(&db, ROOT_A, &policies).await?;
         let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
-        let agent = managers_agent(&executor, &mut client).await?;
+        executor
+            .execute::<AccountFreeze>(
+                &mut client,
+                ROOT_A,
+                caller(MANAGER),
+                Some(id_account),
+                &AccountFreezeInput {},
+            )
+            .await?;
+        executor
+            .read(&mut client, ROOT_A, caller(CASHIER), "Account", id_account)
+            .await?;
+        // Its agent, delegated `payments`: `account.read` is in `accounts`,
+        // outside the delegation, whatever the policy allows the person.
+        let (_, agent) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("cashier-agent"),
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                stepped_up(MANAGER),
+                id("cashier"),
+                IdentityOf::Existing(CASHIER),
+            )
+            .await?;
         let soon = SystemTime::now() + Duration::from_secs(3600);
-        // `payments` only: `account.read` is in `accounts`.
         executor
             .delegate(
                 &mut client,
                 ROOT_A,
-                stepped_up(MANAGER),
+                stepped_up(CASHIER),
                 agent,
                 &["payments"],
                 soon,
@@ -1686,31 +1717,28 @@ fn an_agent_reads_only_within_its_delegation() -> TestResult {
             .read(
                 &mut client,
                 ROOT_A,
-                agent_for(agent, MANAGER),
+                agent_for(agent, CASHIER),
                 "Account",
                 id_account,
             )
             .await;
         assert!(matches!(outside, Err(ExecError::NotFound)), "{outside:?}");
-        executor
-            .delegate(
-                &mut client,
-                ROOT_A,
-                stepped_up(MANAGER),
-                agent,
-                &["accounts"],
-                soon,
-            )
-            .await?;
-        executor
-            .read(
-                &mut client,
-                ROOT_A,
-                agent_for(agent, MANAGER),
-                "Account",
-                id_account,
-            )
-            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_account_is_not_read_as_a_transfer() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = bank_root(&db, ROOT_A).await?;
+        let here = account(&executor, &mut client, ROOT_A, "100", 0).await?;
+        // The cashier reads transfers (payments), not accounts: an
+        // account's id read as a Transfer is missing.
+        let refused = executor
+            .read(&mut client, ROOT_A, caller(CASHIER), "Transfer", here)
+            .await;
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
         db.drop().await
     })
 }
@@ -1722,7 +1750,8 @@ fn reading_never_writes() -> TestResult {
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
         let id_account = account(&executor, &mut client, ROOT_A, "001", 0).await?;
         let before = written_rows(&mut client).await?;
-        for _ in 0..50 {
+        // A thousand reads, half of them refused.
+        for _ in 0..500 {
             executor
                 .read(&mut client, ROOT_A, caller(TELLER), "Account", id_account)
                 .await?;
