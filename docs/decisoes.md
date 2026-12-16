@@ -70,7 +70,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Opções:** manter; REPEATABLE READ nas leituras.
 - **Escolha:** `begin_root_read_only` abre a transação já `READ ONLY` e `REPEATABLE READ` (vale para o GET do L1 e as listas); teste confere o nível.
 - **Por quê:** R1 (uma decisão nunca combina estados que não existiram); leitura pura não sofre conflito de serialização.
-- **Muda:** comportamento interno; nenhuma API.
+- **Muda:** comportamento interno, também do GET de um Object (L1); nenhuma API.
 
 ## D-0010 — Tetos dos filtros e `cursor` (L2, 2026-12-16)
 - **Dúvida:** o plano pede teto escrito de filtros por consulta; o tamanho de um valor era limitado só pela URI; um atributo `cursor` colidia com o parâmetro da página.
@@ -86,4 +86,12 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, parada 5 (remover teste de ataque é do dono).
 - **Muda:** CI e `CODEOWNERS` (só aperta).
 
-<!-- Próxima: D-0012 -->
+## D-0012 — `tests-guard` lê os testes do compilador (L2, 2026-12-16; revê D-0011)
+- **Dúvida:** a segunda rodada da revisão de segurança mostrou que ler o texto não basta: `#![cfg(...)]` no topo do arquivo, `cfg` em várias linhas, um `mod` não mais declarado, `test = false` ou um crate fora do workspace somem com testes que o texto ainda mostra; e testes atrás de `cfg(feature)` contavam como ignorados já na `main`.
+- **Opções:** remendar o leitor de texto; usar a lista do compilador.
+- **Escolha:** os testes vêm de `cargo nextest list --workspace --all-features --run-ignored all --message-format json` em cada árvore (a base do PR num worktree com `target` próprio); chave `<binary id>::<teste>`; o `ignored` é o que o nextest diz. Casos `trybuild` e snapshots continuam lidos da árvore. O autoteste usa listas JSON (11 casos). A D-0011 continua valendo nos renomes e no CODEOWNERS; o workflow vir do PR só se fecha com revisão de code owner obrigatória (em "Para o dono").
+- **Por quê:** R1, parada 5; a verdade de "o teste roda" é do compilador.
+- **Revisores:** segurança (2ª rodada) pediu exatamente isso; correção e DX apontou os testes atrás de feature.
+- **Muda:** CI (o job compila as duas árvores).
+
+<!-- Próxima: D-0013 -->

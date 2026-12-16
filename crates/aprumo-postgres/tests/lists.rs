@@ -1365,7 +1365,13 @@ fn listing_writes_nothing() -> TestResult {
 fn a_filter_matching_only_hidden_rows_answers_like_one_matching_nothing() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
-        let (executor, mut client, top) = root(&db, "").await?;
+        // A root permit on `read` makes every folder a candidate: the hidden
+        // ones (closed) are examined and refused row by row.
+        let (executor, mut client, top) = root(
+            &db,
+            r#"permit(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#,
+        )
+        .await?;
         let mine = nest(&executor, &mut client, top, "mine").await?;
         nest(&executor, &mut client, mine, "open").await?;
         // Fewer hidden matches than `max_scan` (6): no residue at all.

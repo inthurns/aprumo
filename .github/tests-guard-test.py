@@ -1,61 +1,74 @@
 #!/usr/bin/env python3
 """Tests of tests-guard.py: each way of losing a test is caught."""
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
 
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests-guard.py")
-MAIN = {
-    "crates/a/tests/t.rs": "#[test]\nfn one() {}\n\n#[tokio::test]\nasync fn two() {}\n",
+TREE = {
     "crates/a/tests/macros/fail/case.rs": "fn main() {}\n",
     "crates/a/tests/macros/fail/case.stderr": "error\n",
+    "examples/b/tests/snapshots/authorization__policies.snap": "permit\n",
 }
+TESTS = {"a::t::one": False, "a::t::two": False}
 
 
-def guard(pr_files, body=""):
+def listing(tests):
+    """A `cargo nextest list --message-format json` with these tests."""
+    suites = {}
+    for key, ignored in tests.items():
+        binary, name = key.rsplit("::", 1)
+        suite = suites.setdefault(binary, {"testcases": {}})
+        suite["testcases"][name] = {"kind": "test", "ignored": ignored}
+    return {"rust-suites": suites}
+
+
+def guard(tests=None, tree=None, body=""):
     with tempfile.TemporaryDirectory() as root:
-        for tree, files in (("main", MAIN), ("pr", pr_files)):
+        for name, files in (("main", TREE), ("pr", TREE if tree is None else tree)):
             for path, text in files.items():
-                full = os.path.join(root, tree, path)
+                full = os.path.join(root, name, path)
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8") as handle:
                     handle.write(text)
+            os.makedirs(os.path.join(root, name), exist_ok=True)
+        lists = []
+        for name, found in (("main", TESTS), ("pr", TESTS if tests is None else tests)):
+            path = os.path.join(root, f"{name}.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(listing(found), handle)
+            lists.append(path)
         body_file = os.path.join(root, "body.txt")
         with open(body_file, "w", encoding="utf-8") as handle:
             handle.write(body)
+        args = [os.path.join(root, "main"), os.path.join(root, "pr"), body_file, *lists]
         return subprocess.run(
-            [sys.executable, GUARD, os.path.join(root, "main"), os.path.join(root, "pr"), body_file],
-            capture_output=True,
-            text=True,
-            check=False,
+            [sys.executable, GUARD, *args], capture_output=True, text=True, check=False
         ).returncode
 
 
-def changed(path, text):
-    files = dict(MAIN)
-    files[path] = text
-    return files
+def without(mapping, key):
+    return {k: v for k, v in mapping.items() if k != key}
 
 
 def main():
-    t = "crates/a/tests/t.rs"
-    rename_body = f"tests-guard: rename {t}::one -> {t}::uno\n"
+    rename = "tests-guard: rename a::t::one -> a::t::uno\n"
+    renamed = {"a::t::uno": False, "a::t::two": False}
     cases = [
-        ("unchanged", guard(MAIN), 0),
-        ("a test removed", guard(changed(t, "#[tokio::test]\nasync fn two() {}\n")), 1),
-        ("ignore added", guard(changed(t, "#[test]\n#[ignore]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\n")), 1),
-        ("cfg_attr ignore added", guard(changed(t, "#[test]\n#[cfg_attr(miri, ignore)]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\n")), 1),
-        ("test attribute dropped", guard(changed(t, "fn one() {}\n#[tokio::test]\nasync fn two() {}\n")), 1),
-        ("trybuild case removed", guard({k: v for k, v in MAIN.items() if not k.endswith(".stderr")}), 1),
-        ("rename undeclared", guard(changed(t, "#[test]\nfn uno() {}\n#[tokio::test]\nasync fn two() {}\n")), 1),
-        ("rename declared", guard(changed(t, "#[test]\nfn uno() {}\n#[tokio::test]\nasync fn two() {}\n"), rename_body), 0),
-        ("rename onto an existing test", guard(changed(t, "#[tokio::test]\nasync fn two() {}\n"), f"tests-guard: rename {t}::one -> {t}::two\n"), 1),
-        ("cfg on the test", guard(changed(t, "#[test]\n#[cfg(any())]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\n")), 1),
-        ("cfg on its module", guard(changed(t, "#[cfg(any())]\nmod off {\n#[test]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\n}\n")), 1),
-        ("cfg(test) module is fine", guard(changed(t, "#[cfg(test)]\nmod tests {\n#[test]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\n}\n")), 0),
-        ("a new test", guard(changed(t, MAIN[t] + "#[test]\nfn three() {}\n")), 0),
+        ("unchanged", guard(), 0),
+        ("a test no longer compiled in", guard(without(TESTS, "a::t::one")), 1),
+        ("a test newly ignored", guard({**TESTS, "a::t::one": True}), 1),
+        ("a trybuild case removed", guard(tree=without(TREE, "crates/a/tests/macros/fail/case.stderr")), 1),
+        ("a protected snapshot removed", guard(tree=without(TREE, "examples/b/tests/snapshots/authorization__policies.snap")), 1),
+        ("a rename not declared", guard(renamed), 1),
+        ("a rename declared", guard(renamed, body=rename), 0),
+        ("a rename onto an existing test", guard(without(TESTS, "a::t::one"), body="tests-guard: rename a::t::one -> a::t::two\n"), 1),
+        ("two renames onto one test", guard({"a::t::x": False}, body="tests-guard: rename a::t::one -> a::t::x\ntests-guard: rename a::t::two -> a::t::x\n"), 1),
+        ("a new test", guard({**TESTS, "a::t::three": False}), 0),
+        ("an ignored test un-ignored", guard({**TESTS, "a::t::one": False}), 0),
     ]
     failed = [name for name, got, want in cases if got != want]
     for name in failed:

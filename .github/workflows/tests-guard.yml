@@ -1,6 +1,10 @@
 # Actions are pinned by commit SHA (supply-chain rule of the design, Part B5).
 # Its own workflow so that editing the pull request's body (to declare a
 # rename) runs it again without a push.
+#
+# The workflow itself comes from the pull request (no pull_request_target):
+# what keeps a pull request from editing it is CODEOWNERS on
+# /.github/workflows/ with code-owner review required on `main`.
 name: tests-guard
 
 on:
@@ -11,10 +15,11 @@ permissions:
   contents: read
 
 jobs:
-  # The attack tests stay: no test function, trybuild case or authorization
-  # snapshot of `main` disappears or becomes #[ignore] in a pull request
-  # (a rename is declared in the body: `tests-guard: rename a -> b`). The
-  # guard is the copy on `main`, so a pull request cannot loosen its own.
+  # The attack tests stay: no test of `main` disappears or becomes ignored,
+  # and no trybuild case or authorization/OpenAPI snapshot disappears (a
+  # rename is declared in the body: `tests-guard: rename a -> b`). The tests
+  # come from the compiler (nextest's list, every feature on), and the guard
+  # is the copy on `main`, so a pull request cannot loosen its own.
   tests-guard:
     runs-on: ubuntu-latest
     steps:
@@ -22,6 +27,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152
       - env:
           BODY: ${{ github.event.pull_request.body }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -29,12 +40,19 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.txt"
           git worktree add --detach "$RUNNER_TEMP/main" "$BASE"
+          list() {
+            cargo nextest list --workspace --all-features --run-ignored all \
+              --message-format json --locked
+          }
+          (cd "$RUNNER_TEMP/main" && CARGO_TARGET_DIR="$RUNNER_TEMP/main-target" list) > "$RUNNER_TEMP/main.json"
+          list > "$RUNNER_TEMP/pr.json"
           guard="$RUNNER_TEMP/main/.github/tests-guard.py"
           if [ ! -f "$guard" ]; then
             # Only while `main` has no guard yet: the pull request that adds it.
             echo "main has no tests-guard yet: running this pull request's copy"
             guard=.github/tests-guard.py
           fi
-          python3 "$guard" "$RUNNER_TEMP/main" . "$RUNNER_TEMP/body.txt"
+          python3 "$guard" "$RUNNER_TEMP/main" . "$RUNNER_TEMP/body.txt" \
+            "$RUNNER_TEMP/main.json" "$RUNNER_TEMP/pr.json"
       # The pull request's own copy, tested (it becomes main's on merge).
       - run: python3 .github/tests-guard-test.py

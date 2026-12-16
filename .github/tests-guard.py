@@ -1,33 +1,30 @@
 #!/usr/bin/env python3
 """The attack tests stay (plan-leitura-execucao, L2).
 
-Compares two trees, `main` and a pull request, and fails if the pull request
-removes a test function, adds `#[ignore]` to one that ran, removes a
-trybuild case (a `tests/macros/fail/*.rs` with its `.stderr`), or removes an
-authorization or OpenAPI snapshot. A rename is accepted only when the pull
-request's body declares it on a line of its own:
+Compares `main` and a pull request, and fails if the pull request removes a
+test or ignores one that ran, removes a trybuild case (a
+`tests/macros/fail/*.rs` with its `.stderr`), or removes an authorization or
+OpenAPI snapshot. The tests come from the compiler, not from the text:
+`cargo nextest list --workspace --run-ignored all --message-format json` on
+each tree, so a test that no longer compiles in (a `cfg`, a module no longer
+declared, `test = false`, a crate out of the workspace) counts as removed,
+and one nextest reports ignored counts as ignored. A rename is accepted only
+when the pull request's body declares it on a line of its own:
 
     tests-guard: rename <old key> -> <new key>
 
-Keys are printed by this script (`path::function`, `trybuild::name`,
-`snap::path`). CI runs the copy of this script that is on `main`, never the
+Keys are printed by this script (`<binary id>::<test>`, `trybuild::<path>`,
+`snap::<path>`). CI runs the copy of this script that is on `main`, never the
 pull request's, so a pull request cannot loosen its own guard.
 
-Usage: tests-guard.py <main tree> <pull request tree> <pull request body file>
+Usage: tests-guard.py <main tree> <pr tree> <body file> <main list> <pr list>
 """
 
+import json
 import os
 import re
 import sys
 
-ATTRIBUTE = re.compile(r"^\s*#\[")
-FUNCTION = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
-TEST_ATTRIBUTE = re.compile(r"#\[\s*(?:tokio::)?test\b")
-IGNORE_ATTRIBUTE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\s*\(.*\bignore\b)")
-# A `cfg` other than `cfg(test)` can compile a test away: it counts as an
-# ignore, on the test or on any module of its file.
-GATE = re.compile(r"#\[\s*cfg\s*\((?!\s*test\s*\)\s*\])")
-MODULE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_]")
 RENAME = re.compile(r"^tests-guard: rename (\S+) -> (\S+)\s*$")
 ROOTS = ("crates", "examples")
 
@@ -44,29 +41,14 @@ def rust_files(tree):
                     yield path, os.path.relpath(path, tree)
 
 
-def tests_in(tree):
-    """Every test function: key -> ignored?"""
+def tests_in(listing):
+    """Every test nextest lists: key -> ignored?"""
+    with open(listing, encoding="utf-8") as handle:
+        data = json.load(handle)
     found = {}
-    for path, relative in rust_files(tree):
-        with open(path, encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-        attributes = []
-        gated_module = False
-        tests = {}
-        for line in lines:
-            if ATTRIBUTE.match(line):
-                attributes.append(line)
-                continue
-            if MODULE.match(line) and any(GATE.search(a) for a in attributes):
-                gated_module = True
-            match = FUNCTION.match(line)
-            if match and any(TEST_ATTRIBUTE.search(a) for a in attributes):
-                ignored = any(IGNORE_ATTRIBUTE.search(a) or GATE.search(a) for a in attributes)
-                tests[f"{relative}::{match.group(1)}"] = ignored
-            if line.strip() and not line.strip().startswith("//"):
-                attributes = []
-        for key, ignored in tests.items():
-            found[key] = ignored or gated_module
+    for binary, suite in data.get("rust-suites", {}).items():
+        for name, case in suite.get("testcases", {}).items():
+            found[f"{binary}::{name}"] = bool(case.get("ignored"))
     return found
 
 
@@ -91,10 +73,10 @@ def cases_in(tree):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 6:
         print(__doc__)
         return 2
-    main_tree, pr_tree, body_file = sys.argv[1:]
+    main_tree, pr_tree, body_file, main_list, pr_list = sys.argv[1:]
     with open(body_file, encoding="utf-8") as handle:
         body = handle.read()
     renames = {}
@@ -103,7 +85,7 @@ def main():
         if match:
             renames[match.group(1)] = match.group(2)
 
-    before, after = tests_in(main_tree), tests_in(pr_tree)
+    before, after = tests_in(main_list), tests_in(pr_list)
     cases_before, cases_after = cases_in(main_tree), cases_in(pr_tree)
     problems = []
     # A rename moves one test to a name that did not exist: never onto a

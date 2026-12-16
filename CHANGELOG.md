@@ -16,7 +16,8 @@ changed and how to move.
 - Until `Tainted` exists, a read does not mark values an agent wrote: an
   app that shows them must treat them as untrusted.
 - `aprumo_postgres::begin_root_read_only`: the read-only root transaction
-  reads open.
+  reads open. It is `REPEATABLE READ`: a read (the GET of one Object, or a
+  page of a list) sees one snapshot.
 - **Lists** (plan-leitura L2), listed in `catalog!` (`read_models: [...]`)
   and served at `GET /r/{root}/views/<name>`. Every key is required:
 
