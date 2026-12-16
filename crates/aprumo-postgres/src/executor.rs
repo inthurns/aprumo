@@ -1672,28 +1672,9 @@ impl Executor {
             .await?;
         }
         // A Link exists at most once: creating one that exists, or removing
-        // one that does not, is the generic conflict.
-        for write in &links {
-            if write.create {
-                let inserted = tx
-                    .execute(
-                        "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
-                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)
-                     ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
-                        &[
-                            &root_text,
-                            &uuid_text(new_id()?),
-                            &write.link.name,
-                            &uuid_text(write.from),
-                            &uuid_text(write.to),
-                        ],
-                    )
-                    .await?;
-                if inserted == 0 {
-                    return Err(ExecError::Conflict);
-                }
-                continue;
-            }
+        // one that does not, is the generic conflict. Removals first, so an
+        // Operation that changes an owner (unlink + link) never holds two.
+        for write in links.iter().filter(|w| !w.create) {
             let removed = tx.execute(
                 "DELETE FROM aprumo.links
                  WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid AND to_id = $4::text::uuid",
@@ -1701,6 +1682,43 @@ impl Executor {
             )
             .await?;
             if removed == 0 {
+                return Err(ExecError::Conflict);
+            }
+        }
+        for write in links.iter().filter(|w| w.create) {
+            // One owner per Object (L3): a `cedar_attr: owner` Link takes
+            // the Object's owner slot, and finds it free first (old data
+            // without the slot counts too). The root's write lock is held.
+            let owner = self.is_owner_link(write.link.name);
+            if owner {
+                let taken: i64 = tx
+                    .query_one(
+                        "SELECT count(*) FROM aprumo.links
+                         WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
+                        &[&root_text, &write.link.name, &uuid_text(write.from)],
+                    )
+                    .await?
+                    .try_get(0)?;
+                if taken > 0 {
+                    return Err(ExecError::Conflict);
+                }
+            }
+            let inserted = tx
+                .execute(
+                    "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid, $6)
+                     ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
+                    &[
+                        &root_text,
+                        &uuid_text(new_id()?),
+                        &write.link.name,
+                        &uuid_text(write.from),
+                        &uuid_text(write.to),
+                        &owner,
+                    ],
+                )
+                .await?;
+            if inserted == 0 {
                 return Err(ExecError::Conflict);
             }
         }
@@ -2217,6 +2235,14 @@ impl Executor {
             (false, _, true) if by_itself => true,
             _ => self.may_give(scope, &Gift::CedarAttr(cedar_attr.name())),
         }
+    }
+
+    /// Whether Link `name` is a `cedar_attr: owner` Link (one per Object).
+    fn is_owner_link(&self, name: &str) -> bool {
+        self.catalog
+            .links
+            .iter()
+            .any(|l| l.name == name && matches!(l.cedar_attr, Some(CedarAttr::Owner(_))))
     }
 
     /// "Do not escalate" for a grant Link on Object X: whoever creates or

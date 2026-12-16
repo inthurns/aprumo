@@ -61,6 +61,15 @@ changed and how to move.
 - **Migration 9** adds an `ltree` path to every Object (the extension in
   schema `aprumo`), filled in place for existing rows in one transaction:
   a large database needs a maintenance window.
+- **One owner per Object** (plan-leitura L3): a `cedar_attr: owner` Link
+  exists at most once per Object and Link type; a second one is the
+  generic conflict (409). An Operation that changes the owner unlinks and
+  links in one go. **Migration 10** adds `links.owner_slot` (with a unique
+  index) and an index on `(root, type, to_id)`.
+  - Old data with two owner Links of one type on one Object keeps working
+    but counts as having no owner (no owner `permit` holds) until cleaned:
+    keep one with an Operation that unlinks the others, or by hand
+    (`DELETE FROM aprumo.links WHERE ...`, as `aprumo_owner`).
 - `grants` and `views` are reserved: no type takes those names, and no
   Operation's own path starts with them.
 - CI: a `tests-guard` job fails a pull request that removes a test, a

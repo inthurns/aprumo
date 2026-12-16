@@ -35,7 +35,7 @@ pub const APP_ROLE: &str = "aprumo_app";
 pub const SHREDDER_ROLE: &str = "aprumo_shredder";
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 9] = [
+const MIGRATIONS: [(i32, &str); 10] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
@@ -48,6 +48,7 @@ const MIGRATIONS: [(i32, &str); 9] = [
     ),
     (8, include_str!("../migrations/0008_root_lock_id.sql")),
     (9, include_str!("../migrations/0009_object_path.sql")),
+    (10, include_str!("../migrations/0010_owner_slot.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.
