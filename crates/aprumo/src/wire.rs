@@ -424,3 +424,48 @@ mod tests {
         assert_eq!(parse_uuid(SRC).map(uuid_text).as_deref(), Some(SRC));
     }
 }
+
+/// An Object's attributes as a response body (`{"id", "attrs"}`), in the
+/// same JSON as the input: `Int` a JSON integer, `Money` `{minor,
+/// currency}` with `minor` in decimal text, `Qty` decimal text, `Text` and
+/// `Bool` native. Only the declared attributes, in declaration order. An
+/// `Int` beyond [`MAX_JSON_INT`] is an error, never a rounded number.
+pub fn encode_object(
+    id: u128,
+    declared: &[crate::decl::AttrMeta],
+    attrs: &std::collections::BTreeMap<String, crate::run::Value>,
+) -> Result<serde_json::Value, EncodeError> {
+    use crate::run::Value;
+    let mut out = serde_json::Map::new();
+    for attr in declared {
+        let Some(value) = attrs.get(attr.name) else {
+            continue;
+        };
+        let json = match value {
+            Value::Text(text) => serde_json::Value::String(text.clone()),
+            Value::Bool(b) => serde_json::Value::Bool(*b),
+            Value::Int(n) if n.unsigned_abs() <= MAX_JSON_INT.unsigned_abs() => {
+                serde_json::Value::from(*n)
+            }
+            Value::Int(_) => return Err(EncodeError::IntTooLarge { attr: attr.name }),
+            Value::Money(money) => {
+                let (minor, currency) = money.to_storage();
+                serde_json::json!({ "minor": minor, "currency": currency })
+            }
+            Value::Qty(qty) => serde_json::Value::String(qty.0.to_string()),
+        };
+        out.insert(attr.name.to_owned(), json);
+    }
+    Ok(serde_json::json!({ "id": uuid_text(id), "attrs": out }))
+}
+
+/// Why an Object cannot be written as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EncodeError {
+    /// An `Int` beyond [`MAX_JSON_INT`] (it would lose precision).
+    #[error("attribute `{attr}` is beyond the JSON integer ceiling")]
+    IntTooLarge {
+        /// The attribute.
+        attr: &'static str,
+    },
+}

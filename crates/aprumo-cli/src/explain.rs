@@ -18,11 +18,14 @@ pub fn explain(
     catalog: &Catalog,
     policies: Option<&RootPolicies>,
 ) -> Option<String> {
-    let run = declarations
+    let found = declarations
         .runnables
         .iter()
         .flatten()
-        .find(|r| r.meta.name == operation)?;
+        .find(|r| r.meta.name == operation);
+    let Some(run) = found else {
+        return explain_read(operation, declarations, catalog, policies);
+    };
     let decl = catalog.operations.iter().find(|o| o.name == operation)?;
     let group = run.meta.group;
     let mut out = String::new();
@@ -501,4 +504,70 @@ pub(crate) fn snake(name: &str) -> String {
         out.extend(c.to_lowercase());
     }
     out
+}
+
+/// `base explain <type>.read`: who reads one Object, and its `GET` route
+/// (plan-leitura L1).
+fn explain_read(
+    action: &str,
+    declarations: &Declarations,
+    catalog: &Catalog,
+    policies: Option<&RootPolicies>,
+) -> Option<String> {
+    let (meta, read) = declarations.types.iter().find_map(|meta| {
+        meta.permissions
+            .iter()
+            .find(|p| p.name == "read" && p.full == action)
+            .map(|p| (meta, p))
+    })?;
+    let group = read.group;
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line(format!("read {action} on {}", meta.name));
+    line(format!("  group: {group}"));
+    let roles: Vec<&str> = catalog
+        .roles
+        .iter()
+        .filter(|r| r.groups.contains(&group))
+        .map(|r| r.name)
+        .collect();
+    line(format!("  roles with it: {}", list(&roles)));
+    let grants: Vec<String> = catalog
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&group))
+        .map(|l| format!("{} (on the subtree of its {})", l.name, l.from))
+        .collect();
+    line(format!("  grants of it: {}", list(&grants)));
+    match meta.read_route {
+        Some(route) => line(format!(
+            "  route: GET /r/{{root}}{route} (no Idempotency-Key; never cached)"
+        )),
+        None => line("  route: none (add `expose: http(read)` to the type)".to_owned()),
+    }
+    line("  writes: nothing (a read-only transaction)".to_owned());
+    line("  an agent: within its delegation; a Contact: only what is linked to it".to_owned());
+    line("  refused, missing, of another type or root, malformed id: the same 404".to_owned());
+    match policies {
+        None => line("  root policies: not given (--policies <file>)".to_owned()),
+        Some(policies) => {
+            let naming = policies.naming(action);
+            if naming.is_empty() {
+                line("  root policies: none name it".to_owned());
+            }
+            for n in naming {
+                let effect = if n.permit { "permit" } else { "forbid" };
+                let reads: Vec<&str> = n.reads.iter().map(String::as_str).collect();
+                line(format!(
+                    "  root policy #{}: {effect}, reads {}",
+                    n.index,
+                    list(&reads)
+                ));
+            }
+        }
+    }
+    Some(out)
 }

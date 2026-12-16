@@ -37,6 +37,21 @@ fn explain_names_the_root_policies() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn explain_shows_who_reads_and_the_get_route() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = bank::catalog();
+    let exposed = aprumo_cli::explain::explain("account.read", &bank::DECLARATIONS, &catalog, None)
+        .ok_or("no account.read")?;
+    assert!(
+        exposed.contains("route: GET /r/{root}/account/{id}"),
+        "{exposed}"
+    );
+    let hidden = aprumo_cli::explain::explain("transfer.read", &bank::DECLARATIONS, &catalog, None)
+        .ok_or("no transfer.read")?;
+    assert!(hidden.contains("route: none"), "{hidden}");
+    Ok(())
+}
+
+#[test]
 fn the_bank_passes_base_check() -> Result<(), Box<dyn std::error::Error>> {
     let sources =
         aprumo_cli::check::read_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;

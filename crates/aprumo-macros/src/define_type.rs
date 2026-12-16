@@ -74,6 +74,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut interactions = Vec::new();
     let mut permissions: Vec<(Ident, Ident)> = Vec::new();
     let mut reservation_ttl = None;
+    let mut expose_read = false;
     for (key, value) in body {
         match key.to_string().as_str() {
             "attrs" => attrs = parse_attrs(&value)?,
@@ -83,6 +84,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "parent" => parent = Some(syn::parse2::<Ident>(value)?),
             "constraints" => uniques = parse_constraints(&value)?,
             "interaction" => interactions = parse_interaction(&value)?,
+            "expose" => expose_read = parse_expose_read(&value)?,
             "permissions" => {
                 let inner = group(
                     &value,
@@ -97,12 +99,26 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_type! yet (attrs, invariants, actions, ops, parent, constraints, interaction)"
+                        "`{other}` is not supported in define_type! yet (attrs, invariants, actions, ops, parent, constraints, interaction, permissions, expose)"
                     ),
                 ));
             }
         }
     }
+
+    // `expose: http(read)` is opt-in and needs a declared `read`.
+    let read_route = if expose_read {
+        if !permissions.iter().any(|(p, _)| p == "read") {
+            return Err(syn::Error::new(
+                name.span(),
+                "`expose: http(read)` needs `permissions: { read: <group> }`: reading is authorized by it",
+            ));
+        }
+        let route = format!("/{}/{{id}}", snake(&name.to_string()));
+        quote!(Some(#route))
+    } else {
+        quote!(None)
+    };
 
     // Every attribute an invariant, action or constraint names exists.
     let find = |attr: &Ident| attrs.iter().find(|a| a.name == *attr);
@@ -486,6 +502,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     full: #permission_full,
                     group: #permission_groups,
                 }),*],
+                read_route: #read_route,
             };
             fn decl() -> ::aprumo::catalog::TypeDecl {
                 ::aprumo::catalog::TypeDecl { name: #type_name, access: vec![#(#access),*] }
@@ -785,4 +802,31 @@ fn parse_interaction(value: &TokenStream) -> syn::Result<Vec<Interaction>> {
         out.push(Interaction { link, to });
     }
     Ok(out)
+}
+
+/// `expose: http(read)`: a `GET` of one Object, opt-in. `expose: none` is
+/// the default and needs no writing.
+fn parse_expose_read(value: &TokenStream) -> syn::Result<bool> {
+    parse_with(value.clone(), |input| {
+        let kind: Ident = input.parse()?;
+        if kind == "none" {
+            return Ok(false);
+        }
+        if kind != "http" {
+            return Err(syn::Error::new(
+                kind.span(),
+                "`expose: http(read)` or `expose: none`",
+            ));
+        }
+        let args;
+        syn::parenthesized!(args in input);
+        let what: Ident = args.parse()?;
+        if what != "read" || !args.is_empty() {
+            return Err(syn::Error::new(
+                what.span(),
+                "`expose: http(read)`: the only HTTP a type exposes is reading one Object",
+            ));
+        }
+        Ok(true)
+    })
 }

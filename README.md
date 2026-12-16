@@ -55,7 +55,10 @@ says how.
   takes strict EdDSA access tokens (`at+jwt`), mapped to principals by an
   identity table, and requires an `Idempotency-Key`. Bodies are strict JSON,
   answers are fixed and never tell what the caller may not know, and it
-  builds an OpenAPI document (`openapi::document`) for the app to serve.
+  builds an OpenAPI document (`openapi::document`) for the app to serve. A
+  type that declares `expose: http(read)` is also read one Object at a
+  time: `GET /r/{root}/<type>/{id}`, for whoever may `read` it (anything
+  else is the same 404), never cached.
 - `aprumo-cli`: the `base` command (`new`, `check`, `explain`). It never
   connects to a database.
 
@@ -68,7 +71,7 @@ theirs, customers get grants, not roles.
 
 - handlers and triggers (and `base fix`);
 - `define_agent!`;
-- read models and `GET` routes (HTTP is write-only for now);
+- read models and lists (a `GET` reads one Object at a time);
 - personal data with per-subject keys (DEK) and crypto-shredding of values;
 - import of existing data;
 - integrations (outbound calls, webhooks);

@@ -3,6 +3,17 @@
 Every `0.x` may break the API: pin the exact version. This file says what
 changed and how to move.
 
+## Unreleased
+
+- **Reading one Object** (plan-leitura L1): `Executor::read` reads an
+  Object for whoever may `<type>.read` it, by the same rules as an
+  Operation's `read` target, in a read-only transaction. A type opts in to
+  `GET /r/{root}/<type>/{id}` with `expose: http(read)` (it needs a declared
+  `read`). Refused, missing, of another type or root, or a malformed id: the
+  same 404. Responses are never cached. The OpenAPI document and
+  `base explain <type>.read` show the route.
+- `TypeMeta` has a new field, `read_route`.
+
 ## 0.1.0
 
 The first public release.

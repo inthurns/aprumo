@@ -1,6 +1,6 @@
 //! The OpenAPI 3.1 description of the routes, from the `input:` blocks.
 
-use aprumo::decl::Declarations;
+use aprumo::decl::{Declarations, TypeMeta, ValueType};
 use aprumo::run::{InputField, InputKind, Runnable};
 use aprumo::wire::MAX_JSON_INT;
 use serde_json::{Map, Value, json};
@@ -16,6 +16,17 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
             format!("/r/{{root}}{route}"),
             json!({ "post": operation(run) }),
         );
+    }
+    // `expose: http(read)`: a GET of one Object (with any POST on the
+    // same path kept).
+    for meta in declarations.types {
+        let Some(route) = meta.read_route else {
+            continue;
+        };
+        let path = paths
+            .entry(format!("/r/{{root}}{route}"))
+            .or_insert_with(|| json!({}));
+        path["get"] = read(meta);
     }
     paths.insert(
         "/r/{root}/grants/{id}/renounce".to_owned(),
@@ -75,6 +86,50 @@ fn operation(run: &Runnable) -> Value {
         },
         "responses": responses(run.creates),
     })
+}
+
+/// The GET of one Object: its declared attributes, as `wire::encode_object`
+/// writes them.
+fn read(meta: &TypeMeta) -> Value {
+    let properties: Map<String, Value> = meta
+        .attrs
+        .iter()
+        .map(|attr| (attr.name.to_owned(), value_schema(attr.ty)))
+        .collect();
+    let error = |description: &str| json!({ "description": description });
+    json!({
+        // `expose: http(read)` needs a declared `read`: its full name.
+        "operationId": meta.permissions.iter().find(|p| p.name == "read").map(|p| p.full),
+        "summary": format!("Read one {} (who may `read` it).", meta.name),
+        "parameters": [path_param("root"), path_param("id")],
+        "responses": {
+            "200": { "description": "The Object (never cached).", "content": { "application/json": { "schema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "format": "uuid" },
+                    "attrs": { "type": "object", "properties": properties, "additionalProperties": false },
+                },
+                "required": ["id", "attrs"],
+                "additionalProperties": false,
+            }}}},
+            "401": error("Not authenticated."),
+            "404": error("No such Object, not readable, or a malformed id (the same answer)."),
+            "500": error("An internal error."),
+        },
+    })
+}
+
+fn value_schema(ty: ValueType) -> Value {
+    match ty {
+        ValueType::Text => json!({ "type": "string" }),
+        ValueType::Bool => json!({ "type": "boolean" }),
+        ValueType::Int => {
+            json!({ "type": "integer", "minimum": -MAX_JSON_INT, "maximum": MAX_JSON_INT })
+        }
+        ValueType::Qty => json!({ "type": "string", "pattern": DECIMAL }),
+        ValueType::Money(code) => money(DECIMAL, Some(code)),
+        ValueType::AnyMoney => money(DECIMAL, None),
+    }
 }
 
 fn path_param(name: &str) -> Value {

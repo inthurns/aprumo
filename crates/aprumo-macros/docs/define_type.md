@@ -16,6 +16,7 @@ define_type! { Account {
                    credit: payments, debit: payments },
     ops: [open, deposit, close],          // every Operation on this type
     interaction: { src: Debit -> Account },// an interaction type writes only these ends
+    expose: http(read),                   // opt-in: GET /r/{root}/account/{id}
 }}
 ```
 
@@ -30,5 +31,8 @@ define_type! { Account {
   an `init`.
 - An action that may break an invariant needs `read` on its target (or
   `reveals availability(max: N)` with a `reservation_ttl`).
+- **`expose: http(read)`** (opt-in; the default is no `GET`) serves one
+  Object at `GET /r/{root}/<type>/{id}` to whoever may `read` it, with every
+  attribute. It needs a declared `read` permission.
 
 Listed in [`catalog!`](macro.catalog.html) under `types`.
