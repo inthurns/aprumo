@@ -1,0 +1,265 @@
+# aprumo — 0.3: reações (handlers, triggers, proveniência)
+
+**Objetivo:** um app reage a Events sem código fora do aprumo. Exemplos: notificar quem foi mencionado, escalar uma aprovação parada há dois dias úteis, fechar um pedido quando todos os itens chegarem. Tudo com a mesma autorização das Operations, e com a origem de cada valor rastreada.
+
+**Desenho:** §4 (`triggers`, Operation aninhada), §5 (handlers, proveniência, `Tainted`), §5.1 (`deliver`), B1 (workers, fila por raiz).
+
+**Fora da 0.3:**
+- confirmação humana para agentes (0.4) e agentes executados pela base (0.9);
+- `call` e `deliver` externo por e-mail (0.8);
+- rate limit geral (0.7).
+
+Vale o `docs/autonomia.md` inteiro. O prefixo de branch é `r<N>-<nome>`.
+
+> **Leia primeiro a seção "Decisões da revisão" no fim deste arquivo.** Quando ela diverge do texto das decisões e marcos, vale ela.
+
+---
+
+## Decisões já tomadas
+
+### D1. Eventos que um handler escuta
+`on:` aceita só os kinds que o executor já grava (M4b), conferidos na compilação contra o `catalog!`:
+- `<Tipo>.created`;
+- `<Tipo>.<action>`;
+- `<Link>.created`;
+- `<Link>.removed`;
+- `<tipo>.<op>` (o Event da Operation);
+- `Tick(<cron>)` (agendado).
+
+Kind inexistente não compila.
+
+### D2. Outbox na mesma transação, worker fora dela
+- A tabela `aprumo.outbox` tem as colunas `(root, id, event_seq, handler, due_at, attempts, state, last_error_code)`:
+  - RLS e FK composta `(root, ...)`;
+  - `state` vale `pending`, `running`, `done` ou `dead`.
+- O executor grava uma linha por handler cujo `on` casa com algum Event da Operation, **na mesma transação**, com `due_at = statement_timestamp() + after`.
+- O worker roda em transações de uma raiz só (`SET LOCAL app.root`, B1):
+  - pega lotes com `FOR UPDATE SKIP LOCKED`;
+  - roda o handler;
+  - marca `done`.
+- Cada transação do worker dura no máximo 5 s (B1).
+- Handler longo não existe: o `do` só chama `op!`, `deliver` e, a partir da 0.8, `call`.
+
+### D3. Entrega pelo menos uma vez, efeito uma vez só
+- Cada `op!` disparado por um handler usa uma `Idempotency-Key` determinística: `aprumo/handler/v1 ‖ raiz ‖ event_seq ‖ handler ‖ índice do op! no do`.
+- Se o worker cair e repetir, a Operation devolve a resposta guardada e não executa de novo (§11).
+- `deliver` (D9) tem a mesma chave.
+
+### D4. Tentativas, falhas e justiça entre raízes
+- Falha **transitória** (timeout, serialização, 5xx de infraestrutura) é tentada de novo com espera exponencial: `RETRY_BASE = 10s`, dobrando, até `MAX_ATTEMPTS = 10`. Depois disso a linha vira `dead`.
+- Falha **definitiva** (recusa de autorização, invariante, 409) vira `dead` na hora.
+- Toda linha `dead` grava um Event `aprumo.handler.dead` com o handler, o `event_seq` e o código do erro, sem valores.
+- O escalonamento é justo: round-robin por raiz, no máximo `MAX_BATCH_PER_ROOT = 50` linhas por raiz por volta.
+- O atraso por raiz (o `due_at` mais antigo ainda `pending`) é exposto como métrica.
+
+### D5. `after` e `Tick`
+- **`after`:**
+  - `after: 30m` usa o parser de duração comum (teto `MAX_AFTER = 365d`);
+  - `after: 2 business_days(br)` usa um calendário declarado:
+    ```rust
+    define_calendar! { br, weekend: [sat, sun], holidays: "calendars/br.txt", tz: "America/Sao_Paulo" }
+    ```
+    - O arquivo traz uma data `AAAA-MM-DD` por linha e entra por `include_str!` na compilação.
+    - `tz` é obrigatório.
+    - A conta pula fim de semana e feriado, e o horário vence à mesma hora local.
+- **`Tick(<cron>)`:**
+  - o cron usa 5 campos em UTC e é validado na compilação;
+  - a tabela `aprumo.schedules (root, handler, next_at)` guarda o próximo disparo, e o worker cria a linha no outbox e avança o `next_at` na mesma transação;
+  - disparos perdidos (worker parado) geram **um** disparo, não N;
+  - intervalo mínimo: `MIN_TICK = 1m`.
+
+### D6. O disparo relê e reautoriza
+- O handler recebe só a referência do Event (raiz, seq, kind e ids dos Objects).
+- Tudo o que ele precisa ler entra por `uses`, como numa Operation, e é lido **no momento do disparo**, com a autoridade do handler.
+- Se o Object não existe mais, ou o handler não pode lê-lo, a linha vira `done`, sem efeito, com Event `aprumo.handler.skipped`.
+
+### D7. `as:` (de quem é a autoridade)
+- **`as: causer`:** o handler age como quem causou o Event, com a autoridade dele **no momento do disparo** (cargos, grants e delegação relidos).
+  - Se ele perdeu o acesso, o efeito é recusado e a linha vira `dead`.
+  - Nunca há step-up, então um `op!` de Operation `sensitive` com `causer` não compila.
+  - Se o causer era um agente, vale a interseção da delegação (R4), e o efeito estrutural é recusado até a 0.4, que o transforma em confirmação.
+- **`as: system(owner: <cargo>, ops: [<op>, ...])`:**
+  - o principal é `System`, com a autoridade dos grupos do cargo `owner`;
+  - `ops` é o teto exato: `op!` fora da lista não compila;
+  - Operation `sensitive` na lista não compila (§5);
+  - Operation estrutural (Link estrutural, `access`) na lista também não compila na 0.3 (R1); a 0.4 reabre isso com confirmação de um membro do cargo (plan-0.4-confirmacao.md, D2).
+
+### D8. `triggers` na Operation
+- Uma Operation lista em `triggers: [...]` **exatamente** os handlers cujo `on` casa com algum Event que ela pode gerar, inclusive pelas Operations aninhadas (transitivo, §4).
+  - Faltar um handler é erro de compilação, com o nome do que falta.
+  - Sobrar um handler também é erro.
+- `base fix` reescreve o campo `triggers` no código-fonte, editando só aquela lista com `syn`, para quem acrescentou um handler novo.
+- `base check` falha se `triggers` estiver desatualizado.
+
+### D9. `deliver` na 0.3: caixa de entrada interna
+- Na 0.3, `deliver(caminho)` entrega na **caixa de entrada da base**. O caminho é o destinatário: uma Person ou um Contact, por Link.
+  - Cada entrega é um Object `aprumo.Message`, com `to` (Link para o destinatário), `subject` (o Object de origem, Link `ref`), `kind` (o nome do handler) e `body` (os `fields` declarados no handler).
+- O payload é filtrado pela leitura do destinatário: só vão os campos que ele pode ler naquele Object, no momento da entrega. Os que ele não pode ler saem do payload (§5.1).
+- A base declara o read model `inbox` (`scope: owner(aprumo.MessageTo)`). Cada pessoa lê só as próprias mensagens, pela rota `GET /r/{raiz}/views/inbox`. Marcar como lida é a Operation da base `message.read`.
+- O canal externo (e-mail) chega na 0.8, implementado como mais um destino do mesmo `deliver`.
+
+### D10. `guard!` e `check`
+- `guard!(cond)?` no `do` encerra o handler sem efeito quando a condição falha. Não é erro: a linha vira `done`, com Event `aprumo.handler.skipped` e o motivo `guard`.
+
+### D11. Proveniência por atributo
+- Cada Object guarda, por atributo, a origem e os autores da última escrita, na coluna `attr_meta jsonb`:
+  - formato: `{attr: {"origin": "direct|by_agent|system|imported", "authors": ["<id>", ...]}}`;
+  - teto `MAX_AUTHORS = 16`: passou disso, guarda `"authors": "many"`, que conta como não confiável.
+- **Regras de autoria (§5):**
+  - valor do `input` de uma pessoa: autor é ela;
+  - valor copiado de outro Object no `apply`: os autores da fonte;
+  - Link estrutural, `access` e `cedar_attr`: sempre confiáveis.
+- Os setters gerados aceitam `T` (valor do input, autoria de quem chama) ou `Authored<T>` (valor lido, que carrega os autores).
+- `GET` e listas devolvem, ao lado de `attrs`, a chave `provenance` (reservada na 0.2) só para os atributos com origem diferente de `direct` ou com autor diferente de quem escreveu: `{"provenance": {"body": {"origin": "system", "authors": 2}}}`. Só a **contagem** de autores, nunca os ids (os ids poderiam revelar principais).
+
+### D12. `Tainted<T>` e `.trust`
+- **Onde vale:** no `do` de handlers (e, na 0.9, nos agentes da base).
+- **Quando um valor lido é `Tainted<T>`:** quando algum autor dele não é o causer (em `as: causer`), ou não é confiável para `system`.
+- **O que se pode fazer com ele:**
+  - comparar em `guard!` e `check`;
+  - passar como input comum de `op!`, levando os autores junto;
+  - usar como **alvo, destinatário de `deliver` ou chave de busca** só com `.trust("motivo")`. Sem isso, não compila.
+- Cada `.trust` é listado pelo `base check`, com arquivo, linha e motivo, e o arquivo da lista (`trust.lock`) fica sob CODEOWNERS. Um `.trust` novo sem entrada no `trust.lock` faz o `base check` falhar.
+- No `apply` de uma Operation chamada por humano, os valores lidos não são `Tainted`: o humano decide. Mesmo assim, os autores continuam acompanhando o valor (D11).
+
+---
+
+## Marcos
+
+### R1 — Outbox, worker e `op!`
+
+**Entrega:**
+- `define_handler!` com `on` (sem `Tick` ainda), `as`, `do` só com `op!` e `guard!`, e o `catalog! { handlers: [...] }`.
+- `triggers` conferido (D8).
+- Migração do outbox (D2).
+- Worker no crate novo `aprumo-worker`, com binário de exemplo.
+- Idempotência (D3), tentativas e `dead` (D4), releitura (D6) e `as` (D7).
+
+**Testes de ataque:**
+- Handler `causer` depois de o causer perder o cargo: efeito recusado e `dead`.
+- Handler `system` chamando Operation fora de `ops`: não compila.
+- Handler `system` com Operation `sensitive` ou estrutural em `ops`: não compila.
+- Worker que cai depois de executar e antes de marcar `done`: a repetição não duplica o efeito.
+- Outbox da raiz A nunca é processado com `app.root` = B (RLS, teste com o worker forçado).
+- Uma raiz com 10 mil pendências não atrasa as outras mais que uma volta (justiça).
+- `triggers` faltando ou sobrando: não compila. `base check` com `triggers` desatualizado: falha.
+
+**Pronto quando:** o `examples/sales` (ou o bank) tem um handler `causer` e um `system` rodando ponta a ponta com o worker, e os testes de ataque passam.
+
+### R2 — `after`, calendários e `Tick`
+
+**Entrega:**
+- `after` com duração e `business_days`, `define_calendar!` e `Tick(cron)` com `schedules`, tudo pela D5.
+- `base explain` mostra o próximo disparo de cada handler agendado.
+
+**Testes:**
+- Cálculo de dias úteis com feriado, virada de ano e fuso, contra um modelo puro (proptest).
+- Disparos perdidos geram um disparo só.
+- `MIN_TICK`: cron mais frequente que isso não compila.
+- Envelhecer `due_at` e `next_at` pelo papel dono do banco nos testes (R27).
+
+### R3 — `deliver` interno e caixa de entrada
+
+**Entrega:**
+- D9: o tipo `aprumo.Message`, o Link `aprumo.MessageTo`, o read model `inbox` e as Operations `message.read` e `message.archive`.
+
+**Testes de ataque:**
+- Payload sem os campos que o destinatário não lê, mesmo que o handler os peça.
+- Destinatário de outra raiz: impossível (Link na mesma raiz).
+- Pessoa A não lê a caixa de B.
+- `deliver` para um destino `Tainted` sem `.trust`: não compila.
+
+### R4 — Proveniência e `Tainted`
+
+**Entrega:**
+- D11 e D12: a migração com `attr_meta` (backfill: `origin = direct`, `authors` = o ator do último Event de cada atributo, ou `"many"` se não der para saber).
+- Os setters com `Authored<T>`.
+- `provenance` nas respostas de leitura.
+- `Tainted<T>`, `.trust`, `trust.lock` e `base check`.
+
+**Testes de ataque:**
+- Texto de um Contact copiado por uma pessoa para outro Object mantém o Contact como autor.
+- Handler `causer` que usa como destinatário um valor escrito por outra pessoa: não compila sem `.trust`.
+- `.trust` sem entrada no `trust.lock`: `base check` falha.
+- A resposta de leitura nunca revela ids de autores.
+- Equivalência (proptest): os autores gravados batem com um modelo puro de cópia entre Objects.
+
+### R5 — Revisão final e preparo da 0.3
+Mesmo formato do L5 da leitura:
+- quatro revisores, com no máximo 3 rodadas;
+- CHANGELOG com a migração da 0.2 (`attr_meta`, `triggers` obrigatório quando houver handler, crate `aprumo-worker`);
+- README com um exemplo de handler;
+- versão 0.3.0;
+- parada da tag.
+
+---
+
+## Pendências que este plano deixa
+- `call` e `deliver` por e-mail: 0.8.
+- Handler `system` com Operation estrutural, que passa a ser via confirmação de um membro do cargo: 0.4 (confirmação, D2).
+- Quem lê os Events `aprumo.handler.*` pela API: feed da 0.7.
+
+---
+
+## Decisões da revisão (rodada 1)
+
+Três revisores (executor, atacante, usuário do framework) leram o plano; estas respostas valem sobre o texto acima.
+
+- **RV-1. Sintaxe única do handler.**
+  ```rust
+  define_handler! { notify_seller, on: Order.created, as: causer,
+      uses: { o: self => read, s: o.links(Seller).to => reference },
+      do: |ev, o, s| { guard!(o.total > 0)?; deliver(s, fields: [total, region], channel: inbox) } }
+  ```
+  - `self` é o Object do Event.
+  - `uses` segue as regras de Operation (cada travessia com `read`, §12).
+  - `deliver(alvo, fields: [...], channel: inbox|email)` é a única forma (`email` só a partir da 0.8).
+  - Chamadas: `op!(nome, args...)` no `do`; nos agentes da 0.9, `op!(ctx, nome, args...)`. Não existe macro como método.
+- **RV-2. Kinds.** `on:` aceita exatamente os kinds que o executor grava hoje, **incluindo `<Tipo>.updated`**.
+  - A comparação diferencia maiúsculas (`transfer.make` ≠ `Transfer.make`).
+  - O erro de kind inexistente sugere o mais próximo (distância de edição).
+  - O `explain` mostra se o kind é de Operation ou de Object.
+- **RV-3. `skipped` × `dead`:**
+  - alvo inexistente, ou ilegível para a autoridade do handler: `skipped` (um caso só, R2);
+  - efeito recusado na autorização ou na invariante: `dead`.
+  - Os Events `aprumo.handler.*` ficam num grupo da base, `aprumo.ops_view`, e não diferenciam o motivo para quem não é admin: o feed mostra só `aprumo.handler.failed`.
+- **RV-4. Outbox de `Tick`.** `event_seq` passa a ser anulável, mais a coluna `tick_at`.
+  - A chave de idempotência é `aprumo/handler/v1:` + hex(SHA-256(campos com prefixo de tamanho: raiz, `event_seq` ou `tick_at`, handler, índice estático do `op!`, iteração do laço, id do alvo)), sempre < 255 caracteres.
+  - Um laço com três `op!` faz três efeitos (teste).
+- **RV-5. `Tick` com fuso:** `Tick(cron, tz: <calendário>)`. Sem `tz`, vale UTC.
+- **RV-6. Contagem de autores como string** (R12): `"authors": "2"`, e `"many"` continua.
+  - `"many"` conta como não confiável em tudo, e na 0.9 vira rascunho.
+  - Backfill do `attr_meta`: o último Event com `act` (agente) grava `origin = by_agent`, nunca `direct`.
+- **RV-7. Confiança para `as: system`** (ataque de deputado confuso). Para `system`, um valor é confiável **só** se foi escrito:
+  - por membro humano do cargo `owner`;
+  - por System a partir de fonte confiável;
+  - ou se é Link estrutural.
+  
+  Link `ref` e ids escritos por qualquer outro principal chegam `Tainted` como alvo.
+  
+  **Teste:** usuário comum cria Link `ref` para X; o `op!` em X sem `.trust` não compila.
+- **RV-8. Handler `system` com Operation estrutural** fica proibido na 0.3 e vira confirmação na 0.4 (C2), com `agent` nulo e `owner_role` preenchido.
+- **RV-9. Caixa de entrada:**
+  - `aprumo.Message` é filha da raiz;
+  - `aprumo.MessageTo` é Link **da base**, não estrutural para o app, criado só pelo executor do `deliver` (nunca por Operation do app);
+  - o escopo `owner` do read model `inbox` vem da base.
+  - **O corpo guarda só referências** (o Object e os nomes dos campos), nunca valores. O `GET` da mensagem lê os campos **na hora**, com a autorização da hora: quem perdeu o `read` não vê mais, e o shredding não precisa apagar mensagem.
+- **RV-10. `triggers` e localidade.**
+  - O erro de compilação traz a lista pronta para colar e o comando `base fix`.
+  - Handlers da base (reverify da 0.8 e outros) ficam fora de `triggers` e aparecem só no `explain`.
+- **RV-11. Sem crate novo.** O worker é módulo e binário dentro de `aprumo-postgres` (bin `aprumo-worker`), porque crate novo exige o bootstrap de Trusted Publishing pelo dono (paradas 1 e 3).
+- **RV-12. Reprocessar:** `aprumo.handler.retry` (`role_admin`, sem `sensitive`) devolve uma linha `dead` para `pending`, uma por chamada. A lista de `dead` fica no `explain`.
+- **RV-13. `Authored<T>` não quebra apps:** `Authored<T>: Deref<Target = T> + From<T>`.
+  - O CHANGELOG lista cada mudança de sintaxe com antes e depois.
+  - O `catalog!` ganha a chave `handlers:` (e `calendars:`).
+- **RV-14. Receitas compiladas.** O R1 inclui uma suíte trybuild com as receitas do §14 do desenho; as que dependem de release futura ficam `#[ignore]`, com a release citada. Receita que não compila pelas regras atuais é corrigida no desenho no mesmo PR (R30).
+- **RV-15. Nomes da base:** toda Operation, grupo, tipo e Link da base fica sob `aprumo.` (`aprumo.message.read`, `aprumo.Message`). O `catalog!` recusa nome do app que comece com `aprumo`.
+
+## Decisões da revisão (rodada 2)
+
+- **RV-16. `by_agent` vence:** um valor escrito por agente chega `Tainted`, mesmo que seja Link estrutural, `access` ou `cedar_attr` (escrito via confirmação da 0.4). A D11 ("estruturais sempre confiáveis") vale só para escrita humana ou System.
+- **RV-17. Formato persistido do outbox já na 0.3** (R10): as colunas `authority_snapshot jsonb` e `confirmed_set jsonb`, ambas versionadas (`{"v":1,...}`) e anuláveis.
+  - Na 0.3 ficam nulas.
+  - A 0.4 grava o retrato reduzido do agente e o conjunto confirmado.
+  - A 0.9 grava L e A.
+- **RV-18. `define_agent!` (0.9)** entra em `triggers` e na cadeia de confirmação como um handler `system` do seu `owner`.
