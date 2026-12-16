@@ -1106,3 +1106,81 @@ fn callers_and_agents_decide_who_calls_a_list() -> TestResult {
         db.drop().await
     })
 }
+
+/// Every row of the root's tables, to tell that reading wrote nothing (G7).
+async fn every_row(client: &mut Client) -> Result<Vec<i64>, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let mut counts = Vec::new();
+    for table in [
+        "objects",
+        "links",
+        "events",
+        "event_values",
+        "idempotency",
+        "identities",
+    ] {
+        let row = tx
+            .query_one(&format!("SELECT count(*) FROM aprumo.{table}"), &[])
+            .await?;
+        counts.push(row.try_get(0)?);
+    }
+    tx.commit().await?;
+    Ok(counts)
+}
+
+#[test]
+fn listing_writes_nothing() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(&db, "").await?;
+        for n in 0..5 {
+            nest(&executor, &mut client, top, &format!("f{n}")).await?;
+        }
+        give(&executor, &mut client, "lister", BRUNO).await?;
+        let before = every_row(&mut client).await?;
+        let mut from = ListFrom::Start;
+        loop {
+            let page = executor
+                .list(&mut client, ROOT_A, caller(ANA), "folders", &[], from)
+                .await?;
+            match page.next {
+                Some(next) => from = ListFrom::After(next),
+                None => break,
+            }
+        }
+        // Refusals too: no view, a bad filter, a bad cursor.
+        let _ = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                caller(CARLA),
+                "folders",
+                &[],
+                ListFrom::Start,
+            )
+            .await;
+        let bad = [("nope".to_owned(), "x".to_owned())];
+        let _ = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                "folders",
+                &bad,
+                ListFrom::Start,
+            )
+            .await;
+        let _ = executor
+            .list(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                "folders",
+                &[],
+                ListFrom::BadCursor,
+            )
+            .await;
+        assert_eq!(every_row(&mut client).await?, before);
+        db.drop().await
+    })
+}
