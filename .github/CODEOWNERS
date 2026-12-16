@@ -6,4 +6,6 @@
 /.github/workflows/                               @inthurns/maintainers
 /crates/aprumo-postgres/migrations/               @inthurns/maintainers
 /crates/aprumo-macros/                            @inthurns/maintainers
+/.github/tests-guard.py                           @inthurns/maintainers
+/.github/tests-guard-test.py                      @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

@@ -1184,3 +1184,43 @@ fn listing_writes_nothing() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn a_filter_matching_only_hidden_rows_answers_like_one_matching_nothing() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(&db, "").await?;
+        let mine = nest(&executor, &mut client, top, "mine").await?;
+        nest(&executor, &mut client, mine, "open").await?;
+        // Fewer hidden matches than `max_scan` (6): no residue at all.
+        for _ in 0..5 {
+            nest(&executor, &mut client, top, "secret").await?;
+        }
+        give(&executor, &mut client, "lister", CARLA).await?;
+        grant_read(&executor, &mut client, mine, CARLA).await?;
+        let hidden = page(&executor, &mut client, CARLA, &[("name", "secret")], None).await?;
+        let nothing = page(&executor, &mut client, CARLA, &[("name", "nowhere")], None).await?;
+        assert!(hidden.rows.is_empty(), "{:?}", hidden.rows);
+        assert_eq!(hidden.next, None);
+        assert_eq!(hidden.next, nothing.next);
+        assert_eq!(hidden.rows.len(), nothing.rows.len());
+        let open = page(&executor, &mut client, CARLA, &[("name", "open")], None).await?;
+        assert_eq!(open.rows.len(), 1);
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_filter_value_past_its_ceiling_is_a_bad_filter() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, _) = root(&db, "").await?;
+        let at = "a".repeat(aprumo::decl::MAX_FILTER_VALUE_BYTES);
+        let past = "a".repeat(aprumo::decl::MAX_FILTER_VALUE_BYTES + 1);
+        let fits = page(&executor, &mut client, ANA, &[("name", &at)], None).await;
+        assert!(fits.is_ok(), "{fits:?}");
+        let refused = page(&executor, &mut client, ANA, &[("name", &past)], None).await;
+        assert!(matches!(refused, Err(ExecError::BadFilter)), "{refused:?}");
+        db.drop().await
+    })
+}

@@ -34,8 +34,18 @@ define_read_model! { accounts on Account,
   examined. Rows past the scan ceiling were not examined, so `next` also
   comes when the ceiling stopped the page. A short or empty page with `next`
   thus says "at least `max_scan` rows matched here, some of them hidden".
-  That residue is documented and bounded by `max_scan`; nothing else about
-  hidden rows shows.
+  That is the documented residue, and it has limits worth knowing:
+  - it is per page and adds up across pages: someone who may list can
+    count hidden matches roughly, in units of `max_scan`;
+  - it follows the filters (they apply before the row-by-row decision), so
+    a filter narrows what is counted;
+  - a page that examines more rows takes longer.
+
+  Below `max_scan` hidden matches, nothing shows: a filter matching only
+  hidden rows answers exactly like one matching nothing. Keep `max_scan`
+  low where hidden rows are sensitive.
+- Filters: at most `MAX_FILTERS` (8) declared, each value at most
+  `MAX_FILTER_VALUE_BYTES` (256); `cursor` is never a filter.
 - Rows and answers may gain keys in later versions (`provenance` is
   reserved): clients ignore keys they do not know.
 - Until `Tainted` exists, a list does not mark values an agent wrote:
@@ -50,8 +60,9 @@ declare `read`. With `view` and no readable row, the list is empty (200).
 
 ### `scope: owner(<Link>)` (from the 0.2, L3)
 
-Rows the caller owns (through the Link's `cedar_attr: owner`), or every row
-for a manager holding `group`. Not available yet: it is a compile error.
+Rows the caller owns (through the Link's `cedar_attr: owner`), or, for a
+manager, the rows where `group` holds: the whole root by a role, the
+subtree by a grant. Not available yet: it is a compile error.
 
 ### `scope: aggregate(...)` (from the 0.2, L4)
 

@@ -149,7 +149,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
     for role in &roles {
         let head = format!("role `{role}` names group `");
-        let tail = "`, which no Operation or permission is in";
+        let tail = "`, which no Operation, permission or read model is in";
         checks.push(quote! {
             if let Some(group) = ::aprumo::decl::role_group_unknown(TYPES, OPERATIONS, READ_MODELS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text) {
                 panic!("{}", ::aprumo::decl::Message::new().push(#head).push(group).push(#tail).as_str());
@@ -294,9 +294,18 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 ::aprumo::decl::routes_unique(&[#(#op_paths::RUNNABLE),*]),
                 "catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`)"
             );
+            // A group of views (G3): one message per reason, naming the read model.
             #(assert!(
-                ::aprumo::decl::view_group_is_own(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text),
-                concat!("catalog!: read model `", stringify!(#read_models), "` needs a group of views: other read models may share it, but no Operation, permission or role_admin")
+                !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::Operation)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its group also holds an Operation (holding the group to run it would also give the list); give the read model a group of views")
+            );
+            assert!(
+                !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::Permission)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its group also holds a permission of a type (holding the permission would also give the list); give the read model a group of views")
+            );
+            assert!(
+                !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::RoleAdmin)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its group is `role_admin` (who gives roles would also list); give the read model a group of views")
             );)*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),

@@ -24,7 +24,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         if on_kw != "on" {
             return Err(syn::Error::new(
                 on_kw.span(),
-                "`define_read_model! { name on Type, group: ..., fields: [...], filters: [...], max_page: N, max_scan: N }`",
+                "`define_read_model! { name on Type, scope: read, group: ..., order: id_asc, callers: [Person], agents: never, fields: [...], filters: [...], max_page: N, max_scan: N }`",
             ));
         }
         let on: Ident = input.parse()?;
@@ -69,6 +69,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let order = order.ok_or_else(|| missing("order: id_asc | id_desc"))?;
         let callers = callers.ok_or_else(|| missing("callers: [Person, ...]"))?;
         let agents = agents.ok_or_else(|| missing("agents: allow | never"))?;
+        if let Some(cursor) = filters.iter().find(|f| *f == "cursor") {
+            return Err(syn::Error::new(
+                cursor.span(),
+                "`cursor` cannot be a filter: the query string's `cursor` is the page cursor",
+            ));
+        }
         if fields.is_empty() {
             return Err(syn::Error::new(
                 name.span(),
@@ -81,6 +87,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let view = format!("{name_text}.view");
         let field_names: Vec<String> = fields.iter().map(ToString::to_string).collect();
         let filter_names: Vec<String> = filters.iter().map(ToString::to_string).collect();
+        let filter_count = filters.len();
+        let too_many_filters = format!(
+            "read model `{name}` declares {filter_count} filters: at most aprumo::decl::MAX_FILTERS"
+        );
         let on_meta = quote!(<#on as ::aprumo::decl::Type>::META);
         let no_read = format!(
             "read model `{name_text}`: `{on}` declares no `read` permission (every row passes `<type>.read`)"
@@ -126,6 +136,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 #(#field_checks)*
                 #(#filter_checks)*
                 assert!(::aprumo::decl::read_model_ceilings_ok(#max_page, #max_scan), #ceilings);
+                assert!(
+                    #filter_count <= ::aprumo::decl::MAX_FILTERS,
+                    #too_many_filters
+                );
             };
         })
     })

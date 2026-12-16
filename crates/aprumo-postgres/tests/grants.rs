@@ -1454,3 +1454,33 @@ fn ltree_elsewhere_stops_the_migration_with_a_clear_message() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn the_root_checks_are_on_after_the_migrations() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let client = db.connect_as(Role::Admin).await?;
+        // 0009 turns them off for its backfill: they must be back on ('O').
+        let rows = client
+            .query(
+                "SELECT tgname, tgenabled::text FROM pg_trigger
+                 WHERE tgrelid = 'aprumo.objects'::regclass
+                   AND tgname IN ('one_root_per_transaction', 'root_unchanged')
+                 ORDER BY tgname",
+                &[],
+            )
+            .await?;
+        let found: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect::<Result<_, tokio_postgres::Error>>()?;
+        assert_eq!(
+            found,
+            [
+                ("one_root_per_transaction".to_owned(), "O".to_owned()),
+                ("root_unchanged".to_owned(), "O".to_owned()),
+            ]
+        );
+        db.drop().await
+    })
+}

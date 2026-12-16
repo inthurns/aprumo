@@ -664,8 +664,10 @@ fn explain_list(
         }
     ));
     line(format!(
-        "  a page: at most {} rows, {} examined; in id order; an encrypted cursor (15 min); no total",
-        model.max_page, model.max_scan
+        "  a page: at most {} rows, {} examined; in {} order; an encrypted cursor (15 min); no total",
+        model.max_page,
+        model.max_scan,
+        model.order.name()
     ));
     line("  writes: nothing (a read-only transaction)".to_owned());
     match policies {

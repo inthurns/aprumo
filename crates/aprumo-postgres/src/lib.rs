@@ -202,10 +202,16 @@ pub async fn begin_root_read_only(
     client: &mut Client,
     root: RootId,
 ) -> Result<Transaction<'_>, Error> {
-    let tx = begin_root(client, root).await?;
-    tx.batch_execute("SET LOCAL transaction_read_only = on")
+    // One snapshot for the whole read (REPEATABLE READ): the grants, the
+    // rows and the Links read ahead are all as of the same moment, never a
+    // mix that never existed.
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
         .await?;
-    Ok(tx)
+    bind_root(tx, root).await
 }
 
 /// Opens a transaction bound to one root.
@@ -217,8 +223,14 @@ pub async fn begin_root_read_only(
 /// deferred constraint trigger refuses the commit if a written row no longer
 /// matches `app.root`.
 pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
-    let expected = uuid_text(root.raw());
     let tx = client.transaction().await?;
+    bind_root(tx, root).await
+}
+
+/// Binds an open transaction to one root and checks the session (see
+/// [`begin_root`]).
+async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>, Error> {
+    let expected = uuid_text(root.raw());
     tx.execute("SELECT set_config('app.root', $1, true)", &[&expected])
         .await?;
     // Settings can come from many places (role, database, server, startup

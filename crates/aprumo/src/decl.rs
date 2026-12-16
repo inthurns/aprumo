@@ -375,20 +375,38 @@ pub const fn role_group_unknown(
     None
 }
 
-/// Whether read model `index`'s group is a group of views (G3): other read
-/// models may share it, but no Operation, no permission of a type and not
-/// `role_admin`.
-pub const fn view_group_is_own(
+/// Why read model `index`'s group is not a group of views (G3), if it is
+/// not: other read models may share it, but no Operation, no permission of
+/// a type and not `role_admin`.
+pub const fn view_group_mix(
     types: &[TypeMeta],
     operations: &[OperationMeta],
     models: &[ReadModelMeta],
     index: usize,
     role_admin: &str,
-) -> bool {
+) -> Option<ViewGroupMix> {
     let group = models[index].group;
-    !(group_exists(operations, group)
-        || permission_group_exists(types, group)
-        || str_eq(group, role_admin))
+    if group_exists(operations, group) {
+        return Some(ViewGroupMix::Operation);
+    }
+    if permission_group_exists(types, group) {
+        return Some(ViewGroupMix::Permission);
+    }
+    if str_eq(group, role_admin) {
+        return Some(ViewGroupMix::RoleAdmin);
+    }
+    None
+}
+
+/// What a read model's group of views is mixed with (G3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewGroupMix {
+    /// An Operation is in the group.
+    Operation,
+    /// A permission of a type is in the group.
+    Permission,
+    /// The group is `role_admin`.
+    RoleAdmin,
 }
 
 /// Whether some read model's `view` is in `group`.
@@ -837,6 +855,14 @@ pub trait ReadModel {
     /// Metadata.
     const META: ReadModelMeta;
 }
+
+/// Most filters a read model may declare (and so a request may send: each
+/// at most once).
+pub const MAX_FILTERS: usize = 8;
+
+/// Longest value of one filter, in bytes: a longer one is a bad filter
+/// (400), refused before any query.
+pub const MAX_FILTER_VALUE_BYTES: usize = 256;
 
 /// Highest `max_page` a read model may write.
 pub const MAX_PAGE_CEILING: u32 = 200;

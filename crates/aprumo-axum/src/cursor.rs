@@ -64,7 +64,8 @@ pub struct Context<'a> {
     pub read_model: &'a str,
     /// Its order (`id_asc`, `id_desc`): a cursor never crosses orders.
     pub order: &'a str,
-    /// The filters, in the order given.
+    /// The filters (the associated data sorts them: their order does not
+    /// matter).
     pub filters: &'a [(String, String)],
 }
 

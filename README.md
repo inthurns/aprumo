@@ -75,8 +75,8 @@ theirs, customers get grants, not roles.
 
 - handlers and triggers (and `base fix`);
 - `define_agent!`;
-- read models scoped by owner or aggregated (only the default scope
-  exists), feeds and real time;
+- read models scoped by owner or aggregated (only `scope: read` exists),
+  feeds and real time;
 - personal data with per-subject keys (DEK) and crypto-shredding of values;
 - import of existing data;
 - integrations (outbound calls, webhooks);

@@ -3318,7 +3318,10 @@ mod tests {
 pub enum ListFrom {
     /// The first page.
     Start,
-    /// After this row (the `next` of the page before).
+    /// After this row (the `next` of the page before). Only ever from a
+    /// cursor the base sealed (`aprumo_axum::cursor`): an app that builds it
+    /// from an id a client sent gives that client a position oracle over
+    /// rows it cannot read.
     After(u128),
     /// The caller sent a cursor that was refused: the list answers
     /// `BadCursor`, but only after the `view` and the filters (a caller
@@ -3354,6 +3357,9 @@ fn list_filters(
 ) -> Result<Vec<(&'static str, String)>, ExecError> {
     let mut out: Vec<(&'static str, String)> = Vec::with_capacity(filters.len());
     for (name, value) in filters {
+        if value.len() > aprumo::decl::MAX_FILTER_VALUE_BYTES {
+            return Err(ExecError::BadFilter);
+        }
         let Some(declared) = model.filters.iter().find(|f| **f == name.as_str()) else {
             return Err(ExecError::BadFilter);
         };
