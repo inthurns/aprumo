@@ -612,20 +612,15 @@ fn equivalence(cases: u32) -> TestResult {
         .enable_all()
         .build()?;
     let db = runtime.block_on(TestDb::fresh())?;
-    let (executor, client) = runtime.block_on(async {
-        let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
-        let client = db.connect_as(Role::App).await?;
-        Ok::<_, Box<dyn Error>>((executor, client))
-    })?;
-    let client = std::cell::RefCell::new(client);
+    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
     let next_root = std::cell::Cell::new(0x10_000u128);
     let mut runner = TestRunner::new(Config::with_cases(cases));
     let outcome = runner.run(&case(), |case| {
         next_root.set(next_root.get() + 1);
         let root = aprumo::id::RootId::from_raw(next_root.get());
         let checked: TestResult = runtime.block_on(async {
-            let mut client = client.borrow_mut();
-            let client = &mut *client;
+            let mut client = db.connect_as(Role::App).await?;
+            let client = &mut client;
             let ids = build(&executor, client, root, &case).await?;
             for (person, who) in [BRUNO, CARLA].into_iter().enumerate() {
                 // The list.
@@ -663,4 +658,89 @@ fn equivalence(cases: u32) -> TestResult {
     });
     runtime.block_on(db.drop())?;
     outcome.map_err(|error| error.to_string().into())
+}
+
+// --- Performance (perf CI job) ----------------------------------------------
+
+/// Objects in the performance root.
+const PERF_OBJECTS: usize = 100_000;
+
+/// Objects inserted per transaction (each well inside the 5 s limit).
+const PERF_BATCH: usize = 10_000;
+
+/// The ceiling the whole list (every page) must stay under: well below the
+/// 5 s transaction timeout.
+const PERF_CEILING: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+#[test]
+#[ignore = "perf job: 100,000 Objects"]
+fn a_list_of_ten_among_a_hundred_thousand_stays_fast() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, _top) = root(&db, "").await?;
+        // Z and its 9 children: the 10 Carla reads (a Reader grant on Z).
+        let z = nest(&executor, &mut client, _top, "z").await?;
+        for n in 0..9 {
+            nest(&executor, &mut client, z, &format!("z{n}")).await?;
+        }
+        give(&executor, &mut client, "lister", CARLA).await?;
+        grant_read(&executor, &mut client, z, CARLA).await?;
+        // The crowd: top-level folders nobody but Ana reads, by SQL.
+        let root_text = common::uuid(ROOT_A.raw());
+        let mut inserted = 0;
+        while inserted < PERF_OBJECTS {
+            let tx = begin_root(&mut client, ROOT_A).await?;
+            let count = PERF_BATCH.min(PERF_OBJECTS - inserted) as i64;
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type, attrs)
+                 SELECT $1::text::uuid, gen_random_uuid(), 'Folder',
+                        jsonb_build_object('name', 'crowd' || n, 'open', false)
+                 FROM generate_series(1, $2::bigint) AS n",
+                &[&root_text, &count],
+            )
+            .await?;
+            tx.commit().await?;
+            inserted += count as usize;
+        }
+        // Coherent before measuring: the crowd is there, Z's subtree is
+        // under Z's path, and the grant is on Z.
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let total: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.objects WHERE type = 'Folder'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        let under_z: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.objects
+                 WHERE path OPERATOR(aprumo.<@) (SELECT path FROM aprumo.objects WHERE id = $1::text::uuid)",
+                &[&common::uuid(z)],
+            )
+            .await?
+            .try_get(0)?;
+        let grants: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.links WHERE type = 'Reader' AND from_id = $1::text::uuid",
+                &[&common::uuid(z)],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        assert!(total as usize >= PERF_OBJECTS + 10, "{total}");
+        assert_eq!((under_z, grants), (10, 1));
+
+        let started = std::time::Instant::now();
+        let (ids, pages) = all(&executor, &mut client, CARLA, &[]).await?;
+        let took = started.elapsed();
+        println!(
+            "perf: a list of {} among {total} Objects, {pages} pages, in {} ms",
+            ids.len(),
+            took.as_millis()
+        );
+        assert_eq!(ids.len(), 10);
+        assert!(took < PERF_CEILING, "the list took {took:?}");
+        db.drop().await
+    })
 }

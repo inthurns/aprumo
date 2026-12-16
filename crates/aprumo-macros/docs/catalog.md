@@ -7,12 +7,15 @@ aprumo::catalog! {
     links: [Debit, Credit, Holder, Approver],
     operations: [account.open, account.deposit, transfer.make],
     roles: [teller, manager],
+    read_models: [accounts],     // define_read_model!, optional
     role_admin: staff,
 }
 ```
 
 - Every declaration the app uses is listed; `base check` finds one that is
   not.
+- `grants` and `views` are the base's: no type is named after one, and no
+  Operation's own path starts with one.
 - **`role_admin`** (required): the group whose members give and take roles
   and manage identities; some role must include it, and no grant may give
   it.

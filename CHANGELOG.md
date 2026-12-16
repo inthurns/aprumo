@@ -17,6 +17,25 @@ changed and how to move.
   app that shows them must treat them as untrusted.
 - `aprumo_postgres::begin_root_read_only`: the read-only root transaction
   reads open.
+- **Lists** (plan-leitura L2): `define_read_model! { name on Type, group,
+  fields, filters, max_page, max_scan }`, listed in `catalog!`
+  (`read_models: [...]`), served at `GET /r/{root}/views/<name>`.
+  - Calling a list needs `<name>.view` (its own group): with no chance of
+    it anywhere, 403 before any Object, whatever is asked.
+  - Each row also needs `<type>.read` (Cedar, row by row); a `view` from a
+    grant lists that subtree only.
+  - Pages go in id order, at most `max_page` rows and `max_scan` examined,
+    with no total. The cursor is encrypted (XChaCha20-Poly1305), bound to
+    the root, the caller, the read model and the filters, and expires after
+    15 minutes.
+  - `Executor::list` is the same rules without HTTP.
+- **Breaking:** `HttpSettings` needs `cursor_key` (32 bytes, a secret) and
+  takes `previous_cursor_key` for a rotation. `executor::ListFrom`.
+- **Migration 9** adds an `ltree` path to every Object (the extension in
+  schema `aprumo`), filled in place for existing rows in one transaction:
+  a large database needs a maintenance window.
+- `grants` and `views` are reserved: no type takes those names, and no
+  Operation's own path starts with them.
 
 ## 0.1.0
 
