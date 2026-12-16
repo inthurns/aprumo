@@ -29,6 +29,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let body = parse_with(input, |input: ParseStream<'_>| entries(input))?;
     let (mut types, mut links, mut operations, mut roles) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut read_models: Vec<Ident> = Vec::new();
     let mut role_admin: Option<Ident> = None;
     for (key, value) in body {
         match key.to_string().as_str() {
@@ -36,12 +37,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "links" => links = ident_list(&value, "`links: [Link, ...]`")?,
             "operations" => operations = parse_operations(&value)?,
             "roles" => roles = ident_list(&value, "`roles: [role, ...]`")?,
+            "read_models" => read_models = ident_list(&value, "`read_models: [name, ...]`")?,
             "role_admin" => role_admin = Some(syn::parse2(value)?),
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not a catalog! list (types, links, operations, roles, role_admin)"
+                        "`{other}` is not a catalog! list (types, links, operations, roles, read_models, role_admin)"
                     ),
                 ));
             }
@@ -61,6 +63,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .iter()
         .chain(&links)
         .chain(&roles)
+        .chain(&read_models)
         .map(ToString::to_string);
     for name in items.chain(operations.iter().map(|(m, s)| format!("{m}.{s}"))) {
         if seen.contains(&name) {
@@ -209,6 +212,25 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
             operations.extend([#(#op_paths::operation_decl()),*].into_iter().flatten());
             rules.extend(OPERATIONS.iter().map(|o| (o.name, o.group)));
+            // Each read model's `<name>.view`, on its type, in its group.
+            let models: &[::aprumo::decl::ReadModelMeta] =
+                &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
+            for model in models {
+                operations.push(::aprumo::catalog::OperationDecl {
+                    name: model.view,
+                    on: model.on,
+                    callers: vec![
+                        ::aprumo::principal::PrincipalKind::Person,
+                        ::aprumo::principal::PrincipalKind::Integration,
+                        ::aprumo::principal::PrincipalKind::Contact,
+                        ::aprumo::principal::PrincipalKind::System,
+                    ],
+                    agents: true,
+                    sensitive: false,
+                    context: vec![],
+                });
+                rules.push((model.view, model.group));
+            }
             // The role_admin group may hold no Operation of its own.
             let mut groups: Vec<::aprumo::catalog::GroupDecl> = Vec::new();
             for (name, group) in rules {
@@ -236,6 +258,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             operations: &[#(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*],
             role_admin: #role_admin_text,
             runnables: &[#(#op_paths::RUNNABLE),*],
+            read_models: &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*],
         };
 
         const _: () = {
@@ -260,10 +283,22 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 ::aprumo::decl::names_unique(&[#(<#links as ::aprumo::decl::Link>::META.name),*]),
                 "catalog!: two listed Links share a name"
             );
+            #(assert!(
+                !::aprumo::decl::type_name_reserved(<#types as ::aprumo::decl::Type>::META.name),
+                concat!("catalog!: type `", stringify!(#types), "` takes a name the base serves itself (`grants`, `views`)")
+            );)*
             assert!(
                 ::aprumo::decl::routes_unique(&[#(#op_paths::RUNNABLE),*]),
-                "catalog!: two Operations share an HTTP route, or one takes a route of the base (`/grants/{{id}}/renounce`)"
+                "catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`)"
             );
+            #(assert!(
+                ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),
+                concat!("catalog!: read model `", stringify!(#read_models), "` lists a type missing from `types`")
+            );)*
+            #(assert!(
+                !::aprumo::decl::read_model_names_a_type(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.name),
+                concat!("catalog!: read model `", stringify!(#read_models), "` takes a type's name (its `view` would mix with the type's permissions)")
+            );)*
             #(#checks)*
         };
     })

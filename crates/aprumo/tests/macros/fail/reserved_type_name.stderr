@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: type `Views` takes a name the base serves itself (`grants`, `views`)
+  --> tests/macros/fail/reserved_type_name.rs:12:1
+   |
+12 | / catalog! {
+13 | |     types: [Views],
+14 | |     links: [],
+15 | |     operations: [views.touch],
+16 | |     roles: [admin],
+17 | |     role_admin: staff,
+18 | | }
+   | |_^ evaluation of `_` failed here

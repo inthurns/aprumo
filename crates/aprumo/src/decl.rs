@@ -736,14 +736,168 @@ pub struct Declarations {
     pub role_admin: &'static str,
     /// What runs each listed Operation (in the order of `operations`).
     pub runnables: &'static [Option<&'static crate::run::Runnable>],
+    /// Listed read models (`define_read_model!`).
+    pub read_models: &'static [ReadModelMeta],
 }
 
-/// The route the base serves itself (`grant.renounce`): no Operation takes
-/// it.
-pub const BASE_ROUTES: [&str; 1] = ["/grants/{id}/renounce"];
+/// A read model declared with `define_read_model!` (plan-leitura L2): a
+/// list of one type's Objects at `GET /r/{root}/views/<name>`. Calling it
+/// needs `<name>.view` (its own group); each row needs `<type>.read`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadModelMeta {
+    /// Name (`accounts`): its route and its action `<name>.view`.
+    pub name: &'static str,
+    /// The type listed, by name.
+    pub on: &'static str,
+    /// The type listed, by path (identity).
+    pub on_path: &'static str,
+    /// The group of `<name>.view`.
+    pub group: &'static str,
+    /// The Cedar action: `<name>.view`.
+    pub view: &'static str,
+    /// The attributes each row shows.
+    pub fields: &'static [&'static str],
+    /// The attributes a call may filter on (equality).
+    pub filters: &'static [&'static str],
+    /// Most rows a page returns (at most [`MAX_PAGE_CEILING`]).
+    pub max_page: u32,
+    /// Most rows a page examines (at least `max_page`, at most
+    /// [`MAX_SCAN_CEILING`]).
+    pub max_scan: u32,
+}
 
-/// Whether no two exposed Operations share a route, and none takes a route
-/// of the base.
+/// Implemented by each `define_read_model!` marker.
+pub trait ReadModel {
+    /// Metadata.
+    const META: ReadModelMeta;
+}
+
+/// Highest `max_page` a read model may write.
+pub const MAX_PAGE_CEILING: u32 = 200;
+
+/// Highest `max_scan` a read model may write: a page examines at most this
+/// many rows, whatever the caller may read.
+pub const MAX_SCAN_CEILING: u32 = 5_000;
+
+/// First path segments the base serves itself (`/r/{root}/grants/...`,
+/// `/r/{root}/views/...`): no type is named after one (its routes would
+/// start with it) and no Operation's own path starts with one.
+pub const RESERVED_PREFIXES: [&str; 2] = ["grants", "views"];
+
+/// Whether `route`'s first segment (`/views/x` → `views`) is reserved.
+pub const fn route_reserved(route: &str) -> bool {
+    let bytes = route.as_bytes();
+    let mut p = 0;
+    while p < RESERVED_PREFIXES.len() {
+        let prefix = RESERVED_PREFIXES[p].as_bytes();
+        let fits = bytes.len() > prefix.len()
+            && bytes[0] == b'/'
+            && (bytes.len() == prefix.len() + 1 || bytes[prefix.len() + 1] == b'/');
+        if fits && bytes_eq_at(bytes, 1, prefix) {
+            return true;
+        }
+        p += 1;
+    }
+    false
+}
+
+/// Whether `bytes[at..]` starts with `prefix`.
+const fn bytes_eq_at(bytes: &[u8], at: usize, prefix: &[u8]) -> bool {
+    if bytes.len() < at + prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[at + i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a type's snake-case name (`Views` → `views`) is `snake`.
+pub const fn snake_name_is(type_name: &str, snake: &str) -> bool {
+    let name = type_name.as_bytes();
+    let target = snake.as_bytes();
+    let mut i = 0;
+    let mut j = 0;
+    while i < name.len() {
+        let c = name[i];
+        if c.is_ascii_uppercase() && i > 0 {
+            if j >= target.len() || target[j] != b'_' {
+                return false;
+            }
+            j += 1;
+        }
+        if j >= target.len() || target[j] != c.to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+    j == target.len()
+}
+
+/// Whether `name` is some listed type's snake-case name.
+pub const fn read_model_names_a_type(types: &[TypeMeta], name: &str) -> bool {
+    let mut i = 0;
+    while i < types.len() {
+        if snake_name_is(types[i].name, name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a type's snake-case name is a reserved prefix.
+pub const fn type_name_reserved(type_name: &str) -> bool {
+    let mut p = 0;
+    while p < RESERVED_PREFIXES.len() {
+        if snake_name_is(type_name, RESERVED_PREFIXES[p]) {
+            return true;
+        }
+        p += 1;
+    }
+    false
+}
+
+/// Whether type `meta` has attribute `name`.
+pub const fn type_has_attr(meta: &TypeMeta, name: &str) -> bool {
+    let mut i = 0;
+    while i < meta.attrs.len() {
+        if str_eq(meta.attrs[i].name, name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether attribute `name` of `meta` may be a filter: an equality on
+/// `Text`, `Bool`, `Int` or `Qty` (never money).
+pub const fn attr_filterable(meta: &TypeMeta, name: &str) -> bool {
+    let mut i = 0;
+    while i < meta.attrs.len() {
+        if str_eq(meta.attrs[i].name, name) {
+            return matches!(
+                meta.attrs[i].ty,
+                ValueType::Text | ValueType::Bool | ValueType::Int | ValueType::Qty
+            );
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a read model's ceilings are written and bounded.
+pub const fn read_model_ceilings_ok(max_page: u32, max_scan: u32) -> bool {
+    max_page >= 1 && max_page <= MAX_PAGE_CEILING && max_scan >= max_page && max_scan <= MAX_SCAN_CEILING
+}
+
+/// Whether no two exposed Operations share a route, and none starts with a
+/// prefix of the base ([`RESERVED_PREFIXES`]).
 pub const fn routes_unique(runnables: &[Option<&crate::run::Runnable>]) -> bool {
     let mut i = 0;
     while i < runnables.len() {
@@ -754,12 +908,8 @@ pub const fn routes_unique(runnables: &[Option<&crate::run::Runnable>]) -> bool 
             i += 1;
             continue;
         };
-        let mut b = 0;
-        while b < BASE_ROUTES.len() {
-            if str_eq(route, BASE_ROUTES[b]) {
-                return false;
-            }
-            b += 1;
+        if route_reserved(route) {
+            return false;
         }
         let mut j = i + 1;
         while j < runnables.len() {

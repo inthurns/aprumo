@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `accounts`: `Account` has no attribute `numbr`
+ --> tests/macros/fail/read_model_unknown_field.rs:8:1
+  |
+8 | define_read_model! { accounts on Account, group: listing, fields: [numbr], filters: [], max_page: 50, max_scan: 500 }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

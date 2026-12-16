@@ -5,6 +5,7 @@
 //!   `grant(groups)`, `ref`).
 //! - `define_operation!`: an Operation, its group, targets and modes.
 //! - `define_role!`: a default role, made of permission groups.
+//! - `define_read_model!`: a list of one type's Objects.
 //! - `catalog!`: the explicit list of all of the above.
 //!
 //! Rules that cross declarations are checked when the app compiles; see each
@@ -25,6 +26,7 @@ mod catalog;
 mod common;
 mod define_link;
 mod define_operation;
+mod define_read_model;
 mod define_role;
 mod define_type;
 
@@ -59,6 +61,12 @@ pub fn define_operation(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn define_role(input: TokenStream) -> TokenStream {
     output(define_role::expand(input.into()))
+}
+
+#[doc = include_str!("../docs/define_read_model.md")]
+#[proc_macro]
+pub fn define_read_model(input: TokenStream) -> TokenStream {
+    output(define_read_model::expand(input.into()))
 }
 
 #[doc = include_str!("../docs/catalog.md")]
