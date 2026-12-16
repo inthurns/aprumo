@@ -43,8 +43,13 @@ impl CursorKey {
     }
 
     /// Whether two keys are the same (a rotation to the same key).
+    /// In constant time (R27): every byte is compared, whatever differs.
     pub(crate) fn same_as(&self, other: &CursorKey) -> bool {
-        self.0 == other.0
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
     }
 }
 

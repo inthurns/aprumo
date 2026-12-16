@@ -919,7 +919,8 @@ expression: document
             "required": false,
             "description": "Equality on the attribute (its canonical text).",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 256
             }
           },
           {
@@ -1010,6 +1011,9 @@ expression: document
           },
           "403": {
             "description": "No chance of the read model's view, whatever is asked."
+          },
+          "404": {
+            "description": "A malformed root, or a token of another root."
           },
           "500": {
             "description": "An internal error."

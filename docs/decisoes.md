@@ -51,4 +51,39 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R16 (o erro tem de nomear o culpado, não a inferência); nenhuma garantia muda.
 - **Muda:** nada na API.
 
-<!-- Próxima: D-0008 -->
+## D-0008 — Valores fixados no L2 antes do registro (L2, 2026-12-16)
+- **Dúvida:** valores e regras que o L2 fixou em sessões anteriores, sem entrada aqui (achado da revisão).
+- **Opções:** registrar como estão; rever cada um.
+- **Escolha:** registrar como estão:
+  - `MAX_PAGE_CEILING = 200`, `MAX_SCAN_CEILING = 2_000` (de 5.000: uma página no teto levava 1,47 s; com 2.000 e os Links lidos adiante, ~0,6 s, medido no `perf`);
+  - `CURSOR_TTL` 15 min, AEAD XChaCha20-Poly1305, chave atual e anterior (decisões do dono na sessão do L2);
+  - uma página cheia procura uma linha visível a mais antes de emitir `next` (nunca sugerir linhas ocultas);
+  - filtros só em `Text`, `Bool`, `Int`, `Qty` (igualdade em texto canônico; `Money` e datas ficam fora até haver forma canônica);
+  - o nome de um read model não pode ser o snake de um tipo (a action `view` se misturaria com as permissões do tipo);
+  - `cursor_key` obrigatório mesmo num app sem read model (R18: sem `Default`; um app que ganha um read model não sobe sem chave);
+  - `ltree` instalado em outro schema para a migração com `AP008`.
+- **Por quê:** R1, R7, R14, R18 e as decisões do dono do L2; cada um com teste.
+- **Muda:** nada além do que o PR #16 já traz.
+
+## D-0009 — Uma foto só por leitura (L2, 2026-12-16)
+- **Dúvida:** a transação de leitura em READ COMMITTED lê grants, linhas e Links em comandos separados; uma escrita concorrente pode misturar estados (revisor de segurança, M2).
+- **Opções:** manter; REPEATABLE READ nas leituras.
+- **Escolha:** `begin_root_read_only` abre a transação já `READ ONLY` e `REPEATABLE READ` (vale para o GET do L1 e as listas); teste confere o nível.
+- **Por quê:** R1 (uma decisão nunca combina estados que não existiram); leitura pura não sofre conflito de serialização.
+- **Muda:** comportamento interno; nenhuma API.
+
+## D-0010 — Tetos dos filtros e `cursor` (L2, 2026-12-16)
+- **Dúvida:** o plano pede teto escrito de filtros por consulta; o tamanho de um valor era limitado só pela URI; um atributo `cursor` colidia com o parâmetro da página.
+- **Opções:** deixar implícito; constantes nomeadas.
+- **Escolha:** `MAX_FILTERS = 8` (checado na compilação com a constante de `aprumo::decl`), `MAX_FILTER_VALUE_BYTES = 256` (400 antes da consulta), `cursor` nunca é filtro (erro de compilação). OpenAPI mostra o `maxLength` e o formato de `Bool`/`Int`/`Qty`.
+- **Por quê:** R14, R13, R16 (casos no `trybuild`).
+- **Muda:** API do `define_read_model!` (não publicada).
+
+## D-0011 — `tests-guard` mais duro (L2, 2026-12-16)
+- **Dúvida:** a revisão mostrou como contornar a guarda: renome para um teste que já existe, `cfg_attr(..., ignore)`, `#[cfg(...)]` no teste ou no módulo, e o workflow vir do próprio PR.
+- **Opções:** aceitar e confiar na revisão; endurecer.
+- **Escolha:** renome só para nome novo e um destino por renome; `cfg`/`cfg_attr` que não seja `cfg(test)` conta como ignorar; workflow próprio (`tests-guard.yml`), que roda também quando o corpo do PR é editado; teste do próprio script; os dois scripts sob CODEOWNERS e na conferência do job `vet`. O workflow vir do PR só se fecha com CODEOWNERS obrigatório em `.github/` (pedido em "Para o dono").
+- **Por quê:** R1, parada 5 (remover teste de ataque é do dono).
+- **Muda:** CI e `CODEOWNERS` (só aperta).
+
+<!-- Próxima: D-0012 -->

@@ -377,6 +377,10 @@ fn listing_accounts_over_http() -> TestResult {
             headers.contains(&("cache-control".into(), "no-store".into())),
             "{headers:?}"
         );
+        assert!(
+            headers.contains(&("vary".into(), "authorization".into())),
+            "{headers:?}"
+        );
         let first: Value = serde_json::from_slice(&bytes)?;
         let rows = first["rows"].as_array().ok_or("no rows")?;
         assert_eq!(rows.len(), 2);

@@ -403,23 +403,33 @@ const QUICK_CASES: u32 = 200;
 const FULL_CASES: u32 = 2_000;
 
 /// A random root: folders (each under an earlier one or at the top, open or
-/// not), grants of `view` (Viewer) and `read` (Reader) to Bruno or Carla,
-/// their roles, and which root policies hold.
+/// not, kept by Bruno, Carla or nobody), grants of `view` (Viewer) and
+/// `read` (Reader) to Bruno or Carla, their roles, which root policies hold,
+/// what each person delegates to an agent, and a filter on one name.
 #[derive(Clone, Debug)]
 struct Case {
     folders: Vec<(Option<usize>, bool)>,
+    /// Per folder: its keeper (a `cedar_attr: owner` Link), if any.
+    keepers: Vec<Option<usize>>,
     viewers: Vec<(usize, usize)>,
     readers: Vec<(usize, usize)>,
     /// Per person: (lister, reader).
     roles: [(bool, bool); 2],
     /// (permit read when open, permit view when open, forbid read when open).
     policies: (bool, bool, bool),
+    /// (permit read to the keeper, forbid view to the keeper).
+    keeper_policies: (bool, bool),
+    /// Per person: which of its role groups (listing, reading) it delegates
+    /// to its agent; none delegated, no agent.
+    delegations: [(bool, bool); 2],
+    /// A filter `name = f<i>`, if any.
+    filter: Option<usize>,
 }
 
 fn case() -> impl proptest::strategy::Strategy<Value = Case> {
     use proptest::prelude::*;
     use proptest::sample::Index;
-    let folders = prop::collection::vec((any::<Index>(), any::<bool>()), 1..=10);
+    let folders = prop::collection::vec((any::<Index>(), any::<bool>(), 0..3usize), 1..=10);
     let grants = || prop::collection::vec((any::<Index>(), 0..2usize), 0..4);
     (
         folders,
@@ -427,27 +437,44 @@ fn case() -> impl proptest::strategy::Strategy<Value = Case> {
         grants(),
         any::<[(bool, bool); 2]>(),
         any::<(bool, bool, bool)>(),
+        (
+            any::<(bool, bool)>(),
+            any::<[(bool, bool); 2]>(),
+            prop::option::of(any::<Index>()),
+        ),
     )
-        .prop_map(|(raw, viewers, readers, roles, policies)| {
-            let folders: Vec<(Option<usize>, bool)> = raw
-                .iter()
-                .enumerate()
-                .map(|(i, (parent, open))| {
-                    let k = parent.index(i + 1);
-                    ((k > 0).then(|| k - 1), *open)
-                })
-                .collect();
-            let n = folders.len();
-            let pick =
-                |g: Vec<(Index, usize)>| g.into_iter().map(|(f, p)| (f.index(n), p)).collect();
-            Case {
-                folders,
-                viewers: pick(viewers),
-                readers: pick(readers),
-                roles,
-                policies,
-            }
-        })
+        .prop_map(
+            |(raw, viewers, readers, roles, policies, (keeper_policies, wanted, filter))| {
+                let folders: Vec<(Option<usize>, bool)> = raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (parent, open, _))| {
+                        let k = parent.index(i + 1);
+                        ((k > 0).then(|| k - 1), *open)
+                    })
+                    .collect();
+                let keepers = raw.iter().map(|(_, _, k)| (*k < 2).then_some(*k)).collect();
+                let n = folders.len();
+                // Only groups the person holds by a role can be delegated.
+                let delegations = [0, 1].map(|p| {
+                    let (lister, reader) = roles[p];
+                    (wanted[p].0 && lister, wanted[p].1 && reader)
+                });
+                let pick =
+                    |g: Vec<(Index, usize)>| g.into_iter().map(|(f, p)| (f.index(n), p)).collect();
+                Case {
+                    folders,
+                    keepers,
+                    viewers: pick(viewers),
+                    readers: pick(readers),
+                    roles,
+                    policies,
+                    keeper_policies,
+                    delegations,
+                    filter: filter.map(|f| f.index(n)),
+                }
+            },
+        )
 }
 
 impl Case {
@@ -462,6 +489,13 @@ impl Case {
         }
         if forbid {
             text.push_str(r#"forbid(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#);
+        }
+        let (keeper_reads, keeper_blind) = self.keeper_policies;
+        if keeper_reads {
+            text.push_str(r#"permit(principal, action == Aprumo::Action::"folder.read", resource) when { resource has keeper && resource.keeper == principal };"#);
+        }
+        if keeper_blind {
+            text.push_str(r#"forbid(principal, action == Aprumo::Action::"folders.view", resource) when { resource has keeper && resource.keeper == principal };"#);
         }
         text
     }
@@ -486,16 +520,46 @@ impl Case {
     /// The rules, written out: what may `person` read / view on `folder`.
     fn reads(&self, person: usize, folder: usize) -> bool {
         let open = self.folders[folder].1;
+        let kept = self.keepers[folder] == Some(person);
         let (_, by_role) = self.roles[person];
-        let allowed =
-            by_role || self.granted(&self.readers, person, folder) || (self.policies.0 && open);
+        let allowed = by_role
+            || self.granted(&self.readers, person, folder)
+            || (self.policies.0 && open)
+            || (self.keeper_policies.0 && kept);
         allowed && !(self.policies.2 && open)
     }
 
     fn views(&self, person: usize, folder: usize) -> bool {
         let open = self.folders[folder].1;
+        let kept = self.keepers[folder] == Some(person);
         let (by_role, _) = self.roles[person];
-        by_role || self.granted(&self.viewers, person, folder) || (self.policies.1 && open)
+        let allowed =
+            by_role || self.granted(&self.viewers, person, folder) || (self.policies.1 && open);
+        allowed && !(self.keeper_policies.1 && kept)
+    }
+
+    /// For `person`'s agent: the same rules, with only the delegated groups
+    /// (design §7, R4: a root policy does not reach past the delegation).
+    fn agent_reads(&self, person: usize, folder: usize) -> bool {
+        self.delegations[person].1 && self.reads(person, folder)
+    }
+
+    fn agent_views(&self, person: usize, folder: usize) -> bool {
+        self.delegations[person].0 && self.views(person, folder)
+    }
+
+    fn agent_may_list(&self, person: usize) -> bool {
+        self.delegations[person].0 && self.may_list(person)
+    }
+
+    fn has_agent(&self, person: usize) -> bool {
+        let (listing, reading) = self.delegations[person];
+        listing || reading
+    }
+
+    /// Whether folder `i` passes the filter.
+    fn matches(&self, folder: usize) -> bool {
+        self.filter.is_none_or(|f| f == folder)
     }
 
     /// Whether `person` may view the list at all (else: refused, 403).
@@ -552,6 +616,20 @@ async fn build(
         ids.push(id);
     }
     let people = [BRUNO, CARLA];
+    for (folder, keeper) in case.keepers.iter().enumerate() {
+        let Some(person) = keeper else { continue };
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Keeper', $3::text::uuid, $4::text::uuid)",
+            &[
+                &root_text,
+                &common::uuid(aprumo_postgres::new_id()?),
+                &common::uuid(ids[folder]),
+                &common::uuid(people[*person].id),
+            ],
+        )
+        .await?;
+    }
     for (link, grants) in [("Viewer", &case.viewers), ("Reader", &case.readers)] {
         for (folder, person) in grants {
             tx.execute(
@@ -582,19 +660,83 @@ async fn build(
     Ok(ids)
 }
 
+/// Each person's agent, signed in, with the case's delegation (`None` when
+/// the person delegates nothing).
+async fn agents(
+    executor: &Executor,
+    client: &mut Client,
+    root: aprumo::id::RootId,
+    case: &Case,
+) -> Result<[Option<Caller>; 2], Box<dyn Error>> {
+    let mut out = [None, None];
+    for (person, who) in [BRUNO, CARLA].into_iter().enumerate() {
+        if !case.has_agent(person) {
+            continue;
+        }
+        let sub = format!("{:x}-{person}", root.raw());
+        executor
+            .add_identity(
+                client,
+                root,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: &sub,
+                },
+                aprumo_postgres::executor::IdentityOf::Existing(who),
+            )
+            .await?;
+        let agent_sub = format!("{sub}-agent");
+        let (_, agent) = executor
+            .add_identity(
+                client,
+                root,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: &agent_sub,
+                },
+                aprumo_postgres::executor::IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        let (listing, reading) = case.delegations[person];
+        let groups: Vec<&str> = [(listing, "listing"), (reading, "reading")]
+            .into_iter()
+            .filter_map(|(on, g)| on.then_some(g))
+            .collect();
+        let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        executor
+            .delegate(client, root, caller(who), agent, &groups, soon)
+            .await?;
+        out[person] = Some(Caller {
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(aprumo::principal::Delegator::Person(who.id)),
+            },
+            step_up_at: None,
+        });
+    }
+    Ok(out)
+}
+
 /// Every page of the list for `who` in `root`, or the refusal.
 async fn listed(
     executor: &Executor,
     client: &mut Client,
     root: aprumo::id::RootId,
-    who: Principal,
+    who: Caller,
+    filter: Option<usize>,
 ) -> Result<Vec<u128>, ExecError> {
+    let filters: Vec<(String, String)> = filter
+        .map(|f| ("name".to_owned(), format!("f{f}")))
+        .into_iter()
+        .collect();
     let mut ids = Vec::new();
     let mut after = None;
     loop {
         let from = after.map_or(ListFrom::Start, ListFrom::After);
         let got = executor
-            .list(client, root, caller(who), "folders", &[], from)
+            .list(client, root, who, "folders", &filters, from)
             .await?;
         ids.extend(got.rows.iter().map(|r| r.id));
         match got.next {
@@ -631,33 +773,63 @@ fn equivalence(cases: u32) -> TestResult {
             let mut client = db.connect_as(Role::App).await?;
             let client = &mut client;
             let ids = build(&executor, client, root, &case).await?;
+            let agents = agents(&executor, client, root, &case).await?;
             for (person, who) in [BRUNO, CARLA].into_iter().enumerate() {
-                // The list.
-                let got = listed(&executor, client, root, who).await;
-                if !case.may_list(person) {
-                    if !matches!(got, Err(ExecError::Denied)) {
-                        return Err(format!("person {person}: expected 403, got {got:?}").into());
+                // The person, then its agent (when it has one).
+                let mut askers: Vec<(&str, Caller)> = vec![("person", caller(who))];
+                if let Some(agent) = agents[person] {
+                    askers.push(("agent", agent));
+                }
+                for (kind, asker) in askers {
+                    let agent = kind == "agent";
+                    let may_list = if agent {
+                        case.agent_may_list(person)
+                    } else {
+                        case.may_list(person)
+                    };
+                    let views = |i: usize| {
+                        if agent {
+                            case.agent_views(person, i)
+                        } else {
+                            case.views(person, i)
+                        }
+                    };
+                    let reads = |i: usize| {
+                        if agent {
+                            case.agent_reads(person, i)
+                        } else {
+                            case.reads(person, i)
+                        }
+                    };
+                    let got = listed(&executor, client, root, asker, case.filter).await;
+                    if !may_list {
+                        if !matches!(got, Err(ExecError::Denied)) {
+                            return Err(
+                                format!("{kind} of {person}: expected 403, got {got:?}").into()
+                            );
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let mut expected: Vec<u128> = (0..ids.len())
-                    .filter(|i| case.views(person, *i) && case.reads(person, *i))
-                    .map(|i| ids[i])
-                    .collect();
-                expected.sort_unstable();
-                let got = got?;
-                if got != expected {
-                    return Err(
-                        format!("person {person}: listed {got:?}, expected {expected:?}").into(),
-                    );
-                }
-                // The GET of each folder agrees with the rules too.
-                for (i, id) in ids.iter().enumerate() {
-                    let read = executor
-                        .read(client, root, caller(who), "Folder", *id)
-                        .await;
-                    if read.is_ok() != case.reads(person, i) {
-                        return Err(format!("person {person}, folder {i}: read {read:?}").into());
+                    let mut expected: Vec<u128> = (0..ids.len())
+                        .filter(|i| case.matches(*i) && views(*i) && reads(*i))
+                        .map(|i| ids[i])
+                        .collect();
+                    expected.sort_unstable();
+                    let got = got?;
+                    if got != expected {
+                        return Err(format!(
+                            "{kind} of {person}: listed {got:?}, expected {expected:?}"
+                        )
+                        .into());
+                    }
+                    // The GET of each folder agrees with the rules too.
+                    for (i, id) in ids.iter().enumerate() {
+                        let read = executor.read(client, root, asker, "Folder", *id).await;
+                        if read.is_ok() != reads(i) {
+                            return Err(
+                                format!("{kind} of {person}, folder {i}: read {read:?}").into()
+                            );
+                        }
                     }
                 }
             }
@@ -903,10 +1075,14 @@ fn a_list_never_shows_another_roots_rows() -> TestResult {
         let other = aprumo::id::RootId::from_raw(0xb);
         let case = Case {
             folders: vec![(None, true)],
+            keepers: vec![None],
             viewers: vec![],
             readers: vec![],
             roles: [(true, true), (true, true)],
             policies: (false, false, false),
+            keeper_policies: (false, false),
+            delegations: [(false, false), (false, false)],
+            filter: None,
         };
         let there = build(&executor, &mut client, other, &case).await?;
         let (ids, _) = all(&executor, &mut client, ANA, &[]).await?;

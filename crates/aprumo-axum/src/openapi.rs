@@ -140,10 +140,23 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
         .collect();
     let mut parameters = vec![path_param("root")];
     for filter in model.filters {
+        let ty = meta.attrs.iter().find(|a| a.name == *filter).map(|a| a.ty);
+        let schema = match ty {
+            Some(ValueType::Bool) => json!({ "type": "string", "enum": ["true", "false"] }),
+            Some(ValueType::Int) => {
+                json!({ "type": "string", "pattern": "^-?(0|[1-9][0-9]*)$", "description": "A 64-bit integer, canonical decimal." })
+            }
+            Some(ValueType::Qty) => {
+                json!({ "type": "string", "pattern": "^-?(0|[1-9][0-9]*)$", "description": "An integer, canonical decimal." })
+            }
+            _ => json!({ "type": "string" }),
+        };
+        let mut schema = schema;
+        schema["maxLength"] = json!(aprumo::decl::MAX_FILTER_VALUE_BYTES);
         parameters.push(json!({
             "name": filter, "in": "query", "required": false,
             "description": "Equality on the attribute (its canonical text).",
-            "schema": { "type": "string" },
+            "schema": schema,
         }));
     }
     parameters.push(json!({
@@ -180,6 +193,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
             "400": error("A filter not declared, repeated or malformed, or a cursor refused."),
             "401": error("Not authenticated."),
             "403": error("No chance of the read model's view, whatever is asked."),
+            "404": error("A malformed root, or a token of another root."),
             "500": error("An internal error."),
         },
     })

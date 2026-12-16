@@ -121,14 +121,28 @@ pub enum ConfigError {
     },
     /// A cursor key that is all zeros (a placeholder, not a secret), or a
     /// previous key equal to the current one.
-    #[error("a cursor key is all zeros, or the previous key is the current one")]
-    WeakCursorKey,
+    #[error("{0}")]
+    WeakCursorKey(WeakKey),
     /// An issuer's JWKS URL is not HTTPS.
     #[error("the JWKS of issuer `{iss}` is not an https URL")]
     JwksNotHttps {
         /// The issuer.
         iss: String,
     },
+}
+
+/// Which cursor key is weak, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WeakKey {
+    /// `cursor_key` is all zeros (a placeholder, not a secret).
+    #[error("cursor_key is all zeros (a placeholder, not a secret)")]
+    CurrentZero,
+    /// `previous_cursor_key` is all zeros.
+    #[error("previous_cursor_key is all zeros (a placeholder, not a secret)")]
+    PreviousZero,
+    /// `previous_cursor_key` is `cursor_key`: no rotation happened.
+    #[error("previous_cursor_key is the same as cursor_key (rotate to a new key)")]
+    PreviousIsCurrent,
 }
 
 /// The egress proxy is a valid `http(s)://` URL with a host (it is used only
@@ -200,15 +214,16 @@ impl HttpConfig {
         {
             return Err(ConfigError::TokenLifetime);
         }
-        let weak = settings.cursor_key.is_zero()
-            || settings
-                .previous_cursor_key
-                .as_ref()
-                .is_some_and(|previous| {
-                    previous.is_zero() || previous.same_as(&settings.cursor_key)
-                });
-        if weak {
-            return Err(ConfigError::WeakCursorKey);
+        if settings.cursor_key.is_zero() {
+            return Err(ConfigError::WeakCursorKey(WeakKey::CurrentZero));
+        }
+        if let Some(previous) = &settings.previous_cursor_key {
+            if previous.is_zero() {
+                return Err(ConfigError::WeakCursorKey(WeakKey::PreviousZero));
+            }
+            if previous.same_as(&settings.cursor_key) {
+                return Err(ConfigError::WeakCursorKey(WeakKey::PreviousIsCurrent));
+            }
         }
         if let Some(proxy) = &settings.egress_proxy {
             check_proxy(proxy)?;
