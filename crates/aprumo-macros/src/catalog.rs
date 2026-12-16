@@ -82,6 +82,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     };
     let op_paths: Vec<TokenStream> = operations.iter().map(write).collect();
     let op_names: Vec<String> = operations.iter().map(|(m, s)| format!("{m}.{s}")).collect();
+    let op_count = op_paths.len();
 
     // Checks, each with a message naming the item.
     let mut checks = Vec::new();
@@ -211,7 +212,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     rules.push((permission.full, permission.group));
                 }
             }
-            operations.extend([#(#op_paths::operation_decl()),*].into_iter().flatten());
+            // Typed: an app with no Operation (`operations: []`) also compiles.
+            let declared: [::core::option::Option<::aprumo::catalog::OperationDecl>; #op_count] =
+                [#(#op_paths::operation_decl()),*];
+            operations.extend(declared.into_iter().flatten());
             rules.extend(OPERATIONS.iter().map(|o| (o.name, o.group)));
             // Each read model's `<name>.view`, on its type, in its group.
             let models: &[::aprumo::decl::ReadModelMeta] =
