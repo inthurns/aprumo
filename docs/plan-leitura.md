@@ -1,5 +1,7 @@
 # aprumo — plano de construção da leitura (read models e GET)
 
+> Onde este arquivo divergir de `docs/plan-leitura-execucao.md`, vale o outro, exceto nas "Decisões do dono", que vencem.
+
 Este plano leva o aprumo da 0.1 (só escrita: `POST` por Operation) até a **leitura**: um app lê, pela API, o que quem chama pode ler, com as mesmas garantias da escrita (isolamento por raiz, autorização em Cedar, "o status só depende do que quem chama já sabe"). A referência de comportamento é `docs/design.md` (§10, com §3, §7, §12, §13, B1, B2). Quando este plano e o desenho divergirem, o desenho vence; quando o desenho for ambíguo, pare e pergunte.
 
 O "Como trabalhar" de `docs/plan.md` vale aqui inteiro: regras de código, fluxo por marco (branch `l<N>-<nome>`, testes de ataque antes, revisão independente contra o desenho antes do merge), verificação padrão, Postgres 17 real.
@@ -70,7 +72,7 @@ Fora deste plano (planos próprios depois): feed por raiz/canal e tempo real (§
 - Migração: coluna `path ltree` em `aprumo.objects`, com rótulos em hex sem hífens (o id em 32 dígitos), gravada na criação a partir da do pai e imutável como o `parent` (AP005 cobre a troca), com índice GiST. O backfill das linhas existentes roda direto na migração; o CHANGELOG avisa que bases grandes pedem uma janela.
 - A declaração do read model, conforme a decisão 2.
   - O padrão (`Scoped<T>` sem escopo) lista os Objects de `T` que quem chama pode ler.
-  - Gera a action `<read_model>.view` num grupo próprio, e a rota `GET /r/{raiz}/{read_model}?filtro=...&cursor=...`.
+  - Gera a action `<read_model>.view` num grupo próprio, e a rota `GET /r/{raiz}/views/{nome}?filtro=...&cursor=...`.
 - Filtros só por igualdade em atributos declarados como filtro (e `unique(lookup)`). Ordem por id (UUIDv7, a ordem de criação).
 - Tetos em constantes nomeadas ou na declaração: linhas por página, linhas examinadas por página, filtros por consulta.
 - A autorização de cada linha é a mesma do L1 (pré-filtro em SQL que só pode incluir mais; a decisão do Cedar por linha, que é a que vale).
