@@ -18,7 +18,7 @@ jobs:
   # The attack tests stay: no test of `main` disappears or becomes ignored,
   # and no trybuild case or authorization/OpenAPI snapshot disappears (a
   # rename is declared in the body: `tests-guard: rename a -> b`). The tests
-  # come from the compiler (nextest's list, every feature on), and the guard
+  # come from the compiler (nextest's list, as the CI runs them), and the guard
   # is the copy on `main`, so a pull request cannot loosen its own.
   tests-guard:
     runs-on: ubuntu-latest
@@ -40,12 +40,16 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.txt"
           git worktree add --detach "$RUNNER_TEMP/main" "$BASE"
+          # Exactly the CI's invocations (jobs `test` and `cli`), default
+          # features: a test the CI does not run is not counted.
           list() {
-            cargo nextest list --workspace --all-features --run-ignored all \
-              --message-format json --locked
+            cargo nextest list --workspace --exclude aprumo-cli --run-ignored all \
+              --message-format json --locked > "$1-workspace.json"
+            cargo nextest list -p aprumo-cli --run-ignored all \
+              --message-format json --locked > "$1-cli.json"
           }
-          (cd "$RUNNER_TEMP/main" && CARGO_TARGET_DIR="$RUNNER_TEMP/main-target" list) > "$RUNNER_TEMP/main.json"
-          list > "$RUNNER_TEMP/pr.json"
+          (cd "$RUNNER_TEMP/main" && CARGO_TARGET_DIR="$RUNNER_TEMP/main-target" list "$RUNNER_TEMP/main")
+          list "$RUNNER_TEMP/pr"
           guard="$RUNNER_TEMP/main/.github/tests-guard.py"
           if [ ! -f "$guard" ]; then
             # Only while `main` has no guard yet: the pull request that adds it.
@@ -53,6 +57,8 @@ jobs:
             guard=.github/tests-guard.py
           fi
           python3 "$guard" "$RUNNER_TEMP/main" . "$RUNNER_TEMP/body.txt" \
-            "$RUNNER_TEMP/main.json" "$RUNNER_TEMP/pr.json"
+            "$RUNNER_TEMP/main-workspace.json,$RUNNER_TEMP/main-cli.json" \
+            "$RUNNER_TEMP/pr-workspace.json,$RUNNER_TEMP/pr-cli.json"
+      # Keep the two `list` calls above equal to the CI's `nextest run`s.
       # The pull request's own copy, tested (it becomes main's on merge).
       - run: python3 .github/tests-guard-test.py

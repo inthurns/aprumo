@@ -488,6 +488,7 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - o bank mostra só um cargo amplo listando; falta uma pessoa que veja parte das contas;
   - a foto da leitura (REPEATABLE READ) nasce antes do `lock_memberships` compartilhado: uma troca de cargo que termina durante a espera não é vista (estado de milissegundos antes, nunca uma mistura);
   - a 0009 sem teste de backfill com várias raízes nem de falha no meio (a transação única já desfaz tudo).
+  - o `tests-guard` não vê os doctests (`cargo test --doc` não entra na lista do nextest).
 
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.

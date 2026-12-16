@@ -13,7 +13,7 @@ TREE = {
     "crates/a/tests/macros/fail/case.stderr": "error\n",
     "examples/b/tests/snapshots/authorization__policies.snap": "permit\n",
 }
-TESTS = {"a::t::one": False, "a::t::two": False}
+TESTS = {"a::t::one": False, "a::t::two": False, "cli::new::three": False}
 
 
 def listing(tests):
@@ -37,10 +37,14 @@ def guard(tests=None, tree=None, body=""):
             os.makedirs(os.path.join(root, name), exist_ok=True)
         lists = []
         for name, found in (("main", TESTS), ("pr", TESTS if tests is None else tests)):
-            path = os.path.join(root, f"{name}.json")
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump(listing(found), handle)
-            lists.append(path)
+            # Two listings per tree, as the CI's two invocations.
+            paths = []
+            for part, keep in (("one", lambda k: k.startswith("a::")), ("two", lambda k: not k.startswith("a::"))):
+                path = os.path.join(root, f"{name}-{part}.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(listing({k: v for k, v in found.items() if keep(k)}), handle)
+                paths.append(path)
+            lists.append(",".join(paths))
         body_file = os.path.join(root, "body.txt")
         with open(body_file, "w", encoding="utf-8") as handle:
             handle.write(body)
@@ -56,7 +60,7 @@ def without(mapping, key):
 
 def main():
     rename = "tests-guard: rename a::t::one -> a::t::uno\n"
-    renamed = {"a::t::uno": False, "a::t::two": False}
+    renamed = {"a::t::uno": False, "a::t::two": False, "cli::new::three": False}
     cases = [
         ("unchanged", guard(), 0),
         ("a test no longer compiled in", guard(without(TESTS, "a::t::one")), 1),
@@ -66,8 +70,9 @@ def main():
         ("a rename not declared", guard(renamed), 1),
         ("a rename declared", guard(renamed, body=rename), 0),
         ("a rename onto an existing test", guard(without(TESTS, "a::t::one"), body="tests-guard: rename a::t::one -> a::t::two\n"), 1),
-        ("two renames onto one test", guard({"a::t::x": False}, body="tests-guard: rename a::t::one -> a::t::x\ntests-guard: rename a::t::two -> a::t::x\n"), 1),
-        ("a new test", guard({**TESTS, "a::t::three": False}), 0),
+        ("two renames onto one test", guard({"a::t::x": False, "cli::new::three": False}, body="tests-guard: rename a::t::one -> a::t::x\ntests-guard: rename a::t::two -> a::t::x\n"), 1),
+        ("a new test", guard({**TESTS, "a::t::four": False}), 0),
+        ("a test of the second invocation gone", guard(without(TESTS, "cli::new::three")), 1),
         ("an ignored test un-ignored", guard({**TESTS, "a::t::one": False}), 0),
     ]
     failed = [name for name, got, want in cases if got != want]

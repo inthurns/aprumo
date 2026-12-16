@@ -5,10 +5,13 @@ Compares `main` and a pull request, and fails if the pull request removes a
 test or ignores one that ran, removes a trybuild case (a
 `tests/macros/fail/*.rs` with its `.stderr`), or removes an authorization or
 OpenAPI snapshot. The tests come from the compiler, not from the text:
-`cargo nextest list --workspace --run-ignored all --message-format json` on
-each tree, so a test that no longer compiles in (a `cfg`, a module no longer
-declared, `test = false`, a crate out of the workspace) counts as removed,
-and one nextest reports ignored counts as ignored. A rename is accepted only
+`cargo nextest list --run-ignored all --message-format json` on each tree,
+with exactly the packages and features the CI runs them with (never
+`--all-features`: a test behind a feature the CI does not turn on does not
+run), so a test that no longer compiles in (a `cfg`, a feature, a module no
+longer declared, `test = false`, a crate out of the workspace) counts as
+removed, and one nextest reports ignored counts as ignored. Renaming a test
+file changes its binary id: declare it as a rename. A rename is accepted only
 when the pull request's body declares it on a line of its own:
 
     tests-guard: rename <old key> -> <new key>
@@ -17,7 +20,8 @@ Keys are printed by this script (`<binary id>::<test>`, `trybuild::<path>`,
 `snap::<path>`). CI runs the copy of this script that is on `main`, never the
 pull request's, so a pull request cannot loosen its own guard.
 
-Usage: tests-guard.py <main tree> <pr tree> <body file> <main list> <pr list>
+Usage: tests-guard.py <main tree> <pr tree> <body file> <main lists> <pr lists>
+(lists: comma-separated JSON files, one per CI invocation)
 """
 
 import json
@@ -41,14 +45,16 @@ def rust_files(tree):
                     yield path, os.path.relpath(path, tree)
 
 
-def tests_in(listing):
-    """Every test nextest lists: key -> ignored?"""
-    with open(listing, encoding="utf-8") as handle:
-        data = json.load(handle)
+def tests_in(listings):
+    """Every test the nextest lists name (comma-separated files, one per
+    CI invocation): key -> ignored?"""
     found = {}
-    for binary, suite in data.get("rust-suites", {}).items():
-        for name, case in suite.get("testcases", {}).items():
-            found[f"{binary}::{name}"] = bool(case.get("ignored"))
+    for listing in listings.split(","):
+        with open(listing, encoding="utf-8") as handle:
+            data = json.load(handle)
+        for binary, suite in data.get("rust-suites", {}).items():
+            for name, case in suite.get("testcases", {}).items():
+                found[f"{binary}::{name}"] = bool(case.get("ignored"))
     return found
 
 

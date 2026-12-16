@@ -10,8 +10,8 @@
 
 ## 2026-12-16 — L2: listas (PR #16)
 - **Entrou:** `define_read_model!` com `scope: read`, `order`, `callers`, `agents` obrigatórios; grupos de views (G3); cursor `aprumo/cursor/v1` amarrado à ordem; `next: null`; tetos de filtro; leitura em REPEATABLE READ; job `tests-guard`; `perf` roda todos os testes ignorados; desenho v19 (§10).
-- **Revisão:** dois revisores com os prompts fixos, sem bloqueador. Corrigidos os importantes: guarda contornável (D-0011), equivalência sem agente/`cedar_attr`/filtro (estendida, com 3 provas por mutação), mensagens do G3, resíduo do `next` documentado e testado, CHANGELOG, decisões registradas (D-0004 a D-0011). Segunda rodada: guarda passa a ler os testes do compilador (D-0012); menores viraram pendências no plano.
-- **Decisões:** D-0004 a D-0012.
+- **Revisão:** dois revisores com os prompts fixos, sem bloqueador. Corrigidos os importantes: guarda contornável (D-0011), equivalência sem agente/`cedar_attr`/filtro (estendida, com 3 provas por mutação), mensagens do G3, resíduo do `next` documentado e testado, CHANGELOG, decisões registradas (D-0004 a D-0011). Segunda rodada: guarda passa a ler os testes do compilador (D-0012). Terceira (última): a lista segue as invocações da CI, sem `--all-features` (D-0013). Menores viraram pendências no plano.
+- **Decisões:** D-0004 a D-0013.
 - **Pendências novas:** nenhuma.
 - **Dono precisa:** os itens de "Para o dono" (ruleset: `perf`, `tests-guard`, CODEOWNERS).
 

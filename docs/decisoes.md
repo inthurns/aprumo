@@ -94,4 +94,12 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** segurança (2ª rodada) pediu exatamente isso; correção e DX apontou os testes atrás de feature.
 - **Muda:** CI (o job compila as duas árvores).
 
-<!-- Próxima: D-0013 -->
+## D-0013 — `tests-guard` lista como a CI roda (L2, 2026-12-16; revê D-0012)
+- **Dúvida:** a terceira rodada da revisão de segurança mostrou que `--all-features` vê testes que a CI não roda: um teste posto atrás de uma feature fora do padrão (ou `cfg_attr(not(feature), ignore)`) passava na guarda e parava de rodar.
+- **Opções:** manter `--all-features`; listar exatamente com as invocações da CI.
+- **Escolha:** duas listas por árvore, as mesmas dos jobs `test` (`--workspace --exclude aprumo-cli`) e `cli` (`-p aprumo-cli`), com as features padrão, juntadas pelo script. Um comentário no `ci.yml` e no `tests-guard.yml` diz que as duas mudam juntas (ambos sob CODEOWNERS). Os testes do `jwks-http` seguem contados, porque é feature padrão. Era a última rodada permitida (máximo 3): vale a opção mais restritiva (R1).
+- **Por quê:** R1, parada 5.
+- **Revisores:** segurança (3ª rodada) pediu exatamente isso.
+- **Muda:** CI.
+
+<!-- Próxima: D-0014 -->
