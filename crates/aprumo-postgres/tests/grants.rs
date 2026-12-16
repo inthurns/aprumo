@@ -1320,3 +1320,106 @@ fn a_grant_reads_its_subtree_until_revoked() -> TestResult {
         db.drop().await
     })
 }
+
+/// Every Object's path, by id, as text (`a.b.c`, ids in hex).
+async fn paths(client: &mut Client) -> Result<Vec<(u128, Option<u128>, String)>, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let rows = tx
+        .query(
+            "SELECT id::text, parent::text, path::text FROM aprumo.objects ORDER BY id",
+            &[],
+        )
+        .await?;
+    tx.commit().await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let id: String = row.try_get(0)?;
+        let parent: Option<String> = row.try_get(1)?;
+        let path: String = row.try_get(2)?;
+        let id = aprumo::wire::parse_uuid(&id).ok_or("id")?;
+        let parent = parent.and_then(|p| aprumo::wire::parse_uuid(&p));
+        out.push((id, parent, path));
+    }
+    Ok(out)
+}
+
+/// Each path is the parent's plus the Object's own id in 32 hex digits.
+fn coherent(rows: &[(u128, Option<u128>, String)]) -> Result<(), String> {
+    for (id, parent, path) in rows {
+        let own = format!("{id:032x}");
+        let expected = match parent {
+            None => own,
+            Some(p) => {
+                let parent_path = rows
+                    .iter()
+                    .find(|(i, _, _)| i == p)
+                    .map(|(_, _, path)| path.clone())
+                    .ok_or("parent missing")?;
+                format!("{parent_path}.{own}")
+            }
+        };
+        if *path != expected {
+            return Err(format!("{id:032x}: {path} != {expected}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_path_is_the_parents_plus_its_own_id_and_never_changes() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        let a1 = nest(&executor, &mut client, ANA, a).await?;
+        let rows = paths(&mut client).await?;
+        coherent(&rows)?;
+        let deep = rows.iter().find(|(id, _, _)| *id == a1).ok_or("a1")?;
+        assert_eq!(deep.2, format!("{top:032x}.{a:032x}.{a1:032x}"));
+        // The path never changes (it is the subtree of every grant above).
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        let moved = tx
+            .execute(
+                "UPDATE aprumo.objects SET path = path WHERE id = $1::text::uuid",
+                &[&common::uuid(a1)],
+            )
+            .await;
+        assert!(moved.is_ok(), "an unchanged path may be written back");
+        let changed = tx
+            .execute(
+                "UPDATE aprumo.objects SET path = 'x' WHERE id = $1::text::uuid",
+                &[&common::uuid(a1)],
+            )
+            .await;
+        let error = changed.err().ok_or("a path changed")?;
+        assert_eq!(sqlstate(&error), Some("AP007"));
+        db.drop().await
+    })
+}
+
+#[test]
+fn the_path_migration_fills_existing_objects() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        let a = nest(&executor, &mut client, ANA, top).await?;
+        nest(&executor, &mut client, ANA, a).await?;
+        // As before migration 9: no path; then migrate again.
+        let mut admin = db.connect_as(Role::Admin).await?;
+        admin
+            .batch_execute(
+                "DROP TRIGGER object_path ON aprumo.objects;
+                 DROP TRIGGER object_path_kept ON aprumo.objects;
+                 DROP FUNCTION aprumo.object_path();
+                 DROP FUNCTION aprumo.object_path_kept();
+                 ALTER TABLE aprumo.objects DROP COLUMN path;
+                 DELETE FROM aprumo.migrations WHERE version = 9;",
+            )
+            .await?;
+        aprumo_postgres::migrate(&mut admin).await?;
+        let rows = paths(&mut client).await?;
+        assert!(rows.len() >= 3, "{rows:?}");
+        coherent(&rows)?;
+        db.drop().await
+    })
+}
