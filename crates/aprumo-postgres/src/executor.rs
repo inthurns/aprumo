@@ -47,7 +47,7 @@ use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
 use crate::roles::Identity;
-use crate::{Error, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
+use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 
 /// Most Objects and Links one execution may write (design §4).
 pub const MAX_WRITES: usize = 500;
@@ -376,6 +376,9 @@ impl Executor {
     ///
     /// Refused, missing, of another type or of another root: the same
     /// `NotFound` (design §12: the caller learns nothing it did not know).
+    ///
+    /// Until `Tainted` exists (design §4.1), the result does not mark values
+    /// an agent wrote: whoever shows them must treat them as untrusted.
     pub async fn read(
         &self,
         client: &mut Client,
@@ -387,11 +390,8 @@ impl Executor {
         let Some(meta) = self.type_meta(type_name) else {
             return Err(ExecError::NotFound);
         };
-        let tx = begin_root(client, root).await?;
-        // Read-only from here to the end of the transaction: a bug below
-        // cannot write.
-        tx.batch_execute("SET LOCAL transaction_read_only = on")
-            .await?;
+        // Read-only to the end of the transaction: a bug below cannot write.
+        let tx = begin_root_read_only(client, root).await?;
         roles::lock_memberships(&tx, root, false).await?;
         let policies = self.policies(&tx, root).await?;
         let authority = self.authority(&tx, root, caller).await?;

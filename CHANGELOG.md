@@ -13,6 +13,10 @@ changed and how to move.
   same 404. Responses are never cached. The OpenAPI document and
   `base explain <type>.read` show the route.
 - `TypeMeta` has a new field, `read_route`.
+- Until `Tainted` exists, a read does not mark values an agent wrote: an
+  app that shows them must treat them as untrusted.
+- `aprumo_postgres::begin_root_read_only`: the read-only root transaction
+  reads open.
 
 ## 0.1.0
 

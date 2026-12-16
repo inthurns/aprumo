@@ -267,6 +267,8 @@ async fn run_call(
 /// `GET` of one Object (plan-leitura L1): root, token, identity, then the
 /// executor's read. Refused, missing, malformed or under another root: the
 /// same 404, byte for byte. No `Idempotency-Key`: nothing is written.
+/// Until `Tainted` exists (design §4.1), the answer does not mark values an
+/// agent wrote: whoever shows them must treat them as untrusted.
 async fn read(
     State(api): State<Arc<Api>>,
     meta: &'static TypeMeta,

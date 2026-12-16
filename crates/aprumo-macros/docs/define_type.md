@@ -33,6 +33,8 @@ define_type! { Account {
   `reveals availability(max: N)` with a `reservation_ttl`).
 - **`expose: http(read)`** (opt-in; the default is no `GET`) serves one
   Object at `GET /r/{root}/<type>/{id}` to whoever may `read` it, with every
-  attribute. It needs a declared `read` permission.
+  attribute. It needs a declared `read` permission. Until `Tainted` exists
+  (design §4.1), the answer does not mark values an agent wrote: whoever
+  shows this content must treat it as untrusted.
 
 Listed in [`catalog!`](macro.catalog.html) under `types`.
