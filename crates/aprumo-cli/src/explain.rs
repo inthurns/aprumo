@@ -24,7 +24,8 @@ pub fn explain(
         .flatten()
         .find(|r| r.meta.name == operation);
     let Some(run) = found else {
-        return explain_read(operation, declarations, catalog, policies);
+        return explain_read(operation, declarations, catalog, policies)
+            .or_else(|| explain_list(operation, declarations, catalog, policies));
     };
     let decl = catalog.operations.iter().find(|o| o.name == operation)?;
     let group = run.meta.group;
@@ -566,6 +567,122 @@ fn explain_read(
                     n.index,
                     list(&reads)
                 ));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `base explain <read model>` (or `<read model>.view`): who lists it, what
+/// each row needs, its route, filters and ceilings (plan-leitura L2).
+fn explain_list(
+    name: &str,
+    declarations: &Declarations,
+    catalog: &Catalog,
+    policies: Option<&RootPolicies>,
+) -> Option<String> {
+    let model = declarations
+        .read_models
+        .iter()
+        .find(|m| m.name == name || m.view == name)?;
+    let read = declarations
+        .types
+        .iter()
+        .find(|t| t.path == model.on_path)?
+        .permissions
+        .iter()
+        .find(|p| p.name == "read")?;
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line(format!("read model {} on {}", model.name, model.on));
+    line(format!(
+        "  route: GET /r/{{root}}/views/{} (no Idempotency-Key; never cached)",
+        model.name
+    ));
+    line(format!(
+        "  calling it: {} (group {})",
+        model.view, model.group
+    ));
+    let callers: Vec<String> = model.callers.iter().map(|k| format!("{k:?}")).collect();
+    line(format!(
+        "    callers: {}; agents: {}",
+        callers.join(", "),
+        if model.agents {
+            "allow (within their delegation)"
+        } else {
+            "never"
+        }
+    ));
+    line(format!(
+        "  scope: read (each row also needs {}); order: {}",
+        read.full,
+        model.order.name()
+    ));
+    let roles: Vec<&str> = catalog
+        .roles
+        .iter()
+        .filter(|r| r.groups.contains(&model.group))
+        .map(|r| r.name)
+        .collect();
+    line(format!("    roles with it: {}", list(&roles)));
+    let grants: Vec<String> = catalog
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&model.group))
+        .map(|l| format!("{} (lists only the subtree of its {})", l.name, l.from))
+        .collect();
+    line(format!("    grants of it: {}", list(&grants)));
+    line("    no chance of it anywhere: 403 before any Object, whatever is asked".to_owned());
+    let read_grants: Vec<String> = catalog
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&read.group))
+        .map(|l| format!("{} (rows under its {})", l.name, l.from))
+        .collect();
+    line(format!(
+        "    grants of the rows' read: {}",
+        list(&read_grants)
+    ));
+    line(format!(
+        "  each row: {} and {} (group {}), Cedar row by row; with the view and no readable row, an empty list",
+        model.view, read.full, read.group
+    ));
+    line(
+        "  candidates: a role or a root permit, the whole type; a grant, its subtree (by path)"
+            .to_owned(),
+    );
+    line(format!("  fields: {}", list(model.fields)));
+    line(format!(
+        "  filters (equality): {}",
+        if model.filters.is_empty() {
+            "none".to_owned()
+        } else {
+            model.filters.join(", ")
+        }
+    ));
+    line(format!(
+        "  a page: at most {} rows, {} examined; in {} order; an encrypted cursor (15 min); no total",
+        model.max_page,
+        model.max_scan,
+        model.order.name()
+    ));
+    line("  writes: nothing (a read-only transaction)".to_owned());
+    match policies {
+        None => line("  root policies: not given (--policies <file>)".to_owned()),
+        Some(policies) => {
+            for action in [model.view, read.full] {
+                for n in policies.naming(action) {
+                    let effect = if n.permit { "permit" } else { "forbid" };
+                    let reads: Vec<&str> = n.reads.iter().map(String::as_str).collect();
+                    line(format!(
+                        "  root policy #{}: {effect} {action}, reads {}",
+                        n.index,
+                        list(&reads)
+                    ));
+                }
             }
         }
     }

@@ -89,6 +89,23 @@ fn a_declaration_outside_the_catalog_is_found() {
 }
 
 #[test]
+fn a_read_model_outside_the_catalog_is_found() {
+    let sources = [source(
+        "src/lists.rs",
+        "aprumo::define_read_model! { notes on Note, scope: read, order: id_asc, callers: [Person], agents: never, group: listing, fields: [body], filters: [], max_page: 10, max_scan: 100 }",
+    )];
+    let findings = check_sources(&sources, &app::DECLARATIONS, &app::catalog(), None);
+    assert!(
+        findings.contains(&Finding::NotListed {
+            file: "src/lists.rs".into(),
+            macro_name: "define_read_model".into(),
+            name: "notes".into(),
+        }),
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn a_declaration_below_module_level_is_found() {
     let sources = [
         source("src/a.rs", "fn f() { define_link! { L: A -> B, ref } }"),

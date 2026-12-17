@@ -480,6 +480,16 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
 
 ## Pendências registradas (não entram na 0.2)
 
+- **Menores da revisão do L2** (podem entrar no L5, endurecimento):
+  - a equivalência dá ao agente só grupos que a pessoa tem por cargo; falta agente cujo `view`/`read` vem só de grant numa subárvore;
+  - `ExecError::BadFilter` não diz qual filtro (o corpo do 400 continua fixo; o log poderia dizer);
+  - `base explain <read_model>` descreve o pré-filtro, mas não mostra a consulta;
+  - o teste de `base new read_model` não exercita um tipo sem atributo filtrável (`filters: []`);
+  - o bank mostra só um cargo amplo listando; falta uma pessoa que veja parte das contas;
+  - a foto da leitura (REPEATABLE READ) nasce antes do `lock_memberships` compartilhado: uma troca de cargo que termina durante a espera não é vista (estado de milissegundos antes, nunca uma mistura);
+  - a 0009 sem teste de backfill com várias raízes nem de falha no meio (a transação única já desfaz tudo).
+  - o `tests-guard` não vê os doctests (`cargo test --doc` não entra na lista do nextest).
+
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.
 - **Histórico de atributos que ainda não são dimensão:** um `aggregate` novo sobre um atributo antigo começa a carência no deploy, não antes. Fica como resíduo documentado; gravar todo atributo elegível é uma possibilidade futura.

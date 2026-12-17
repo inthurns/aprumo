@@ -21,6 +21,13 @@ fn generated() -> Result<Vec<Generated>, NewError> {
             short: "ping".into(),
             group: "widgets".into(),
         },
+        Template::ReadModel {
+            name: "widgets_list".into(),
+            on: "Widget".into(),
+            group: "listing".into(),
+            field: "name".into(),
+            filter: Some("name".into()),
+        },
     ]
     .iter()
     .map(render)
@@ -58,13 +65,14 @@ fn generated_files_compile_and_pass_check() -> Result<(), Box<dyn std::error::Er
     let mut app = format!(
         r#"mod model {{
 {model}
-aprumo::define_role! {{ keeper: [widgets, admin] }}
+aprumo::define_role! {{ keeper: [widgets, admin, listing] }}
 
 aprumo::catalog! {{
     types: [Widget],
     links: [WidgetTag],
     operations: [widget.ping],
     roles: [keeper],
+    read_models: [widgets_list],
     role_admin: admin,
 }}
 }}

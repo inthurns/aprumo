@@ -1,0 +1,5 @@
+error: `cursor` cannot be a filter: the query string's `cursor` is the page cursor
+ --> tests/macros/fail/read_model_cursor_filter.rs:8:146
+  |
+8 | ...], agents: never, group: listing, fields: [cursor], filters: [cursor], max_page: 10, max_scan: 100 }
+  |                                                                  ^^^^^^

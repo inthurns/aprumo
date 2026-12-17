@@ -590,6 +590,12 @@ fn the_read_transaction_is_read_only() -> TestResult {
             .await?
             .try_get(0)?;
         assert_eq!(mode, "on");
+        // One snapshot for the whole read.
+        let level: String = tx
+            .query_one("SELECT current_setting('transaction_isolation')", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(level, "repeatable read");
         let insert = tx
             .execute(
                 "INSERT INTO aprumo.roots (id) VALUES ($1::text::uuid)",

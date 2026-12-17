@@ -3,9 +3,17 @@
 ## Para o dono
 - [ ] Ruleset da `main` (Settings → Rules → Rulesets → `main`): desligar *Require extra approval for unattributed changes* (em *Require a pull request before merging* → *Additional settings*), para o merge autônomo não travar.
 - [ ] Depois do merge do L2: no mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
+- [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011).
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
+
+## 2026-12-16 — L2: listas (PR #16)
+- **Entrou:** `define_read_model!` com `scope: read`, `order`, `callers`, `agents` obrigatórios; grupos de views (G3); cursor `aprumo/cursor/v1` amarrado à ordem; `next: null`; tetos de filtro; leitura em REPEATABLE READ; job `tests-guard`; `perf` roda todos os testes ignorados; desenho v19 (§10).
+- **Revisão:** dois revisores com os prompts fixos, sem bloqueador. Corrigidos os importantes: guarda contornável (D-0011), equivalência sem agente/`cedar_attr`/filtro (estendida, com 3 provas por mutação), mensagens do G3, resíduo do `next` documentado e testado, CHANGELOG, decisões registradas (D-0004 a D-0011). Segunda rodada: guarda passa a ler os testes do compilador (D-0012). Terceira (última): a lista segue as invocações da CI, sem `--all-features` (D-0013). Menores viraram pendências no plano.
+- **Decisões:** D-0004 a D-0013.
+- **Pendências novas:** nenhuma.
+- **Dono precisa:** os itens de "Para o dono" (ruleset: `perf`, `tests-guard`, CODEOWNERS).
 
 ## 2026-12-16 — Plano da leitura (PR #14)
 - **Entrou:** nota de precedência no `plan-leitura.md` (vale o `plan-leitura-execucao.md`, salvo as decisões do dono), rota `/r/{raiz}/views/{nome}`, termos alinhados com a execução.

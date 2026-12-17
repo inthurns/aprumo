@@ -33,12 +33,21 @@ const PROTECTED: &str = r#"(?:"?app"?{O}\.{O}"?root"?|"?aprumo"?{O}\.{O}"?tx_roo
 const SEPARATOR: &str = r"(?:\s|/\*.*?\*/|--[^\n]*)";
 
 const MIGRATION: &str = "crates/aprumo-postgres/migrations/0001_root_isolation.sql";
+const MIGRATION_9: &str = "crates/aprumo-postgres/migrations/0009_object_path.sql";
 const LIB: &str = "crates/aprumo-postgres/src/lib.rs";
 
 /// The only statements allowed to touch protected settings: each one in one
 /// file, exactly that many times. They are removed from that file's text
 /// before the rules run.
-const SANCTIONED: [(&str, &str, usize); 5] = [
+const SANCTIONED: [(&str, &str, usize); 6] = [
+    // The 0009 backfill writes `path` with the root checks off, in the
+    // migration's one transaction (a failure rolls the switch back too);
+    // nowhere else turns a trigger off.
+    (
+        MIGRATION_9,
+        r"alter table aprumo\.objects disable trigger (one_root_per_transaction|root_unchanged);",
+        2,
+    ),
     // begin_root: app.root for one transaction.
     (LIB, r"set_config\('app\.root', \$1, true\)", 1),
     // one_root_per_transaction: first root written by the transaction.
@@ -67,7 +76,11 @@ const SANCTIONED: [(&str, &str, usize); 5] = [
 
 /// Each forbidden pattern with the reason it is forbidden. `{P}` stands for
 /// [`PROTECTED`]; `{S}`/`{O}` for [`SEPARATOR`].
-const RULES: [(&str, &str); 7] = [
+const RULES: [(&str, &str); 8] = [
+    (
+        r"\bdisable{S}trigger\b",
+        "DISABLE TRIGGER (the root checks are triggers)",
+    ),
     (
         r"\bset{S}(session{S}|local{S})?{P}",
         "SET of a protected setting (also in ALTER ROLE/DATABASE/SYSTEM and CREATE FUNCTION)",
@@ -235,6 +248,8 @@ fn lint_catches_each_planted_pattern() -> Result<(), Box<dyn Error>> {
         "SELECT set_config('transaction_timeout', '0', false)",
         "SET transaction_timeout = 0",
         "SET LOCAL idle_in_transaction_session_timeout = 0",
+        "ALTER TABLE aprumo.objects DISABLE TRIGGER root_unchanged;",
+        "alter table aprumo.links disable  trigger all",
         "set statement_timeout to 0",
         "SET session_replication_role = replica",
         "SET row_security = off",

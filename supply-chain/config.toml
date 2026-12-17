@@ -31,6 +31,10 @@ audit-as-crates-io = false
 [policy.aprumo-postgres]
 audit-as-crates-io = false
 
+[[exemptions.aead]]
+version = "0.6.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.aho-corasick]]
 version = "1.1.5"
 criteria = "safe-to-deploy"
@@ -65,10 +69,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.axum-core]]
 version = "0.5.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.base64]]
-version = "0.23.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.bit-vec]]
@@ -131,8 +131,16 @@ criteria = "safe-to-deploy"
 version = "0.10.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.chacha20poly1305]]
+version = "0.11.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.chrono]]
 version = "0.4.45"
+criteria = "safe-to-deploy"
+
+[[exemptions.cipher]]
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cmov]]
@@ -371,6 +379,10 @@ criteria = "safe-to-deploy"
 version = "2.14.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.inout]]
+version = "0.2.6"
+criteria = "safe-to-deploy"
+
 [[exemptions.insta]]
 version = "1.49.0"
 criteria = "safe-to-run"
@@ -565,6 +577,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
 version = "0.2.19"
+criteria = "safe-to-deploy"
+
+[[exemptions.poly1305]]
+version = "0.9.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.portable-atomic]]
@@ -949,6 +965,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.unicode-width]]
 version = "0.2.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.universal-hash]]
+version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.untrusted]]

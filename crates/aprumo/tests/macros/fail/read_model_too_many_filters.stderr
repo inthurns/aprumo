@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `listed` declares 9 filters: at most aprumo::decl::MAX_FILTERS
+ --> tests/macros/fail/read_model_too_many_filters.rs:8:1
+  |
+8 | define_read_model! { listed on Folder, scope: read, order: id_asc, callers: [Person], agents: never, group: listing, fields: [a], filters: [a, b, c, d, e, f, g, h, i], max_page: 10, max_scan: 100 }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

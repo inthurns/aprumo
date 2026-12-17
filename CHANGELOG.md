@@ -16,7 +16,56 @@ changed and how to move.
 - Until `Tainted` exists, a read does not mark values an agent wrote: an
   app that shows them must treat them as untrusted.
 - `aprumo_postgres::begin_root_read_only`: the read-only root transaction
-  reads open.
+  reads open. It is `REPEATABLE READ`: a read (the GET of one Object, or a
+  page of a list) sees one snapshot.
+- **Lists** (plan-leitura L2), listed in `catalog!` (`read_models: [...]`)
+  and served at `GET /r/{root}/views/<name>`. Every key is required:
+
+  ```rust
+  define_read_model! { accounts on Account,
+      scope: read, group: listing, order: id_asc,
+      callers: [Person], agents: never,
+      fields: [number, balance], filters: [number],
+      max_page: 50, max_scan: 500,
+  }
+  ```
+
+  - Calling a list needs `<name>.view`, in a group of views (other read
+    models may share it; no Operation, permission or `role_admin`), and a
+    caller kind in `callers` (agents: `agents: allow` and the group
+    delegated): with no chance of it anywhere, 403 before any Object,
+    whatever is asked. `scope: owner(...)` and `scope: aggregate(...)` come
+    later in the 0.2 (today a compile error).
+  - Each row also needs `<type>.read` (Cedar, row by row); a `view` from a
+    grant lists that subtree only.
+  - Pages go in the declared order, at most `max_page` rows (ceiling 200)
+    and `max_scan` examined (ceiling 2,000), with no total. The answer is
+    `{"rows": [...], "next": <cursor> | null}`; rows and page may gain keys
+    later (`provenance` is reserved). The cursor is encrypted
+    (XChaCha20-Poly1305, domain `aprumo/cursor/v1`), bound to the root, the
+    caller, the read model, its order and the filters, and expires after
+    15 minutes.
+  - `base new read_model <name> <Type> --group <g>` writes a full
+    declaration; `base explain <name>` shows who calls, scope and order.
+  - `Executor::list` is the same rules without HTTP.
+- **Breaking:**
+  - `HttpSettings` needs `cursor_key` (32 bytes, a secret), even in an app
+    with no read model, and takes `previous_cursor_key` for a rotation.
+  - `ExecError` has two new variants, `BadFilter` and `BadCursor` (a
+    `match` on it needs the arms).
+  - `aprumo_axum::BASE_ROUTES` is gone: `aprumo::decl::RESERVED_PREFIXES`
+    lists the reserved prefixes.
+  - `decl::role_groups_exist` and `decl::role_group_unknown` take the read
+    models too.
+  - `catalog!` now compiles with `operations: []`.
+- **Migration 9** adds an `ltree` path to every Object (the extension in
+  schema `aprumo`), filled in place for existing rows in one transaction:
+  a large database needs a maintenance window.
+- `grants` and `views` are reserved: no type takes those names, and no
+  Operation's own path starts with them.
+- CI: a `tests-guard` job fails a pull request that removes a test, a
+  trybuild case or an authorization/OpenAPI snapshot of `main`, or newly
+  ignores a test (a rename is declared in the body).
 
 ## 0.1.0
 

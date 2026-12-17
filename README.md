@@ -58,9 +58,11 @@ says how.
   builds an OpenAPI document (`openapi::document`) for the app to serve. A
   type that declares `expose: http(read)` is also read one Object at a
   time: `GET /r/{root}/<type>/{id}`, for whoever may `read` it (anything
-  else is the same 404), never cached. The answer does not yet mark values
-  an agent wrote (`Tainted` does not exist): an app that shows them must
-  treat them as untrusted.
+  else is the same 404), never cached. A read model (`define_read_model!`)
+  is a list at `GET /r/{root}/views/<name>`: calling it needs its own
+  `<name>.view`, each row its `read`, pages carry an encrypted cursor and
+  no total. The answer does not yet mark values an agent wrote (`Tainted`
+  does not exist): an app that shows them must treat them as untrusted.
 - `aprumo-cli`: the `base` command (`new`, `check`, `explain`). It never
   connects to a database.
 
@@ -73,7 +75,8 @@ theirs, customers get grants, not roles.
 
 - handlers and triggers (and `base fix`);
 - `define_agent!`;
-- read models and lists (a `GET` reads one Object at a time);
+- read models scoped by owner or aggregated (only `scope: read` exists),
+  feeds and real time;
 - personal data with per-subject keys (DEK) and crypto-shredding of values;
 - import of existing data;
 - integrations (outbound calls, webhooks);

@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: read model `listed`: its group also holds an Operation (holding the group to run it would also give the list); give the read model a group of views
+  --> tests/macros/fail/read_model_group_with_operation.rs:14:1
+   |
+14 | / catalog! {
+15 | |     types: [Account],
+16 | |     links: [],
+17 | |     operations: [account.touch],
+...  |
+20 | |     role_admin: staff,
+21 | | }
+   | |_^ evaluation of `_` failed here

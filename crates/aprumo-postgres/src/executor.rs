@@ -33,7 +33,8 @@ use std::time::{Duration, SystemTime};
 use aprumo::authz::{self, Authorizer, Decision, Gift, Request, RootPolicies};
 use aprumo::catalog::{Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkSide};
 use aprumo::decl::{
-    Declarations, Direction, Init, LinkMeta, ShadowedLink, TypeMeta, ValueType, holds,
+    Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ShadowedLink, TypeMeta,
+    ValueType, holds,
 };
 use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
@@ -125,6 +126,14 @@ pub enum ExecError {
     /// The `Idempotency-Key` is empty, too long or not printable ASCII.
     #[error("bad idempotency key")]
     BadIdempotencyKey,
+    /// A list's filter is not declared by the read model, repeated, or not
+    /// a value of its attribute's type.
+    #[error("bad filter")]
+    BadFilter,
+    /// A list's cursor was refused (tampered, expired or of another
+    /// context): checked after the `view` and the filters.
+    #[error("bad cursor")]
+    BadCursor,
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -306,6 +315,10 @@ struct Scope<'a, 't> {
     policies: RootPolicies,
     /// Grants the caller holds on each Object (from it or its ancestors).
     held: BTreeMap<u128, Vec<GrantHeld>>,
+    /// The `cedar_attr` Links from each Object, read ahead (a list reads
+    /// them for every row at once): (Link name, `to`). An Object absent here
+    /// has its Links read when authorized.
+    cedar_links: BTreeMap<u128, Vec<(String, u128)>>,
 }
 
 /// A group held through a grant Link given on Object `at`.
@@ -420,6 +433,7 @@ impl Executor {
             agent: authority.agent,
             policies,
             held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
         };
         let ancestry = ancestors(&tx, root, id).await?;
         let held = self.grants_on(&tx, root, holder, &ancestry).await?;
@@ -438,6 +452,234 @@ impl Executor {
         drop(scope);
         tx.commit().await?;
         Ok(object)
+    }
+
+    /// One page of read model `read_model` as `caller` (plan-leitura L2):
+    /// calling needs `<name>.view`; each row needs `<name>.view` and
+    /// `<type>.read` on it (Cedar, row by row), so a `view` from a grant
+    /// lists the grant's subtree only. Rows go in id order after `after`;
+    /// a page stops at `max_page` rows or `max_scan` examined rows, and
+    /// `next` is the last row examined when more remain. Read-only.
+    ///
+    /// With no chance of `view` anywhere (no role, no grant, no root
+    /// policy naming it): `Denied`, before any Object and whatever the
+    /// filters or `after`. A filter not declared, repeated or malformed:
+    /// `BadFilter`.
+    pub async fn list(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        read_model: &str,
+        filters: &[(String, String)],
+        from: ListFrom,
+    ) -> Result<Page, ExecError> {
+        let Some(model) = self
+            .declarations
+            .read_models
+            .iter()
+            .find(|m| m.name == read_model)
+        else {
+            return Err(ExecError::NotFound);
+        };
+        let Some(meta) = self.type_meta(model.on) else {
+            return Err(ExecError::NotFound);
+        };
+        let tx = begin_root_read_only(client, root).await?;
+        roles::lock_memberships(&tx, root, false).await?;
+        let policies = self.policies(&tx, root).await?;
+        let authority = self.authority(&tx, root, caller).await?;
+        // 1. The view, before any Object (and before reading the filters:
+        //    the refusal is the same whatever is asked).
+        if !self
+            .callable(&tx, root, &authority, &policies, caller, model.view)
+            .await?
+        {
+            return Err(ExecError::Denied);
+        }
+        let filters = list_filters(model, meta, filters)?;
+        let after = match from {
+            ListFrom::Start => None,
+            ListFrom::After(id) => Some(id),
+            ListFrom::BadCursor => return Err(ExecError::BadCursor),
+        };
+
+        // 2. Candidates, by a SQL pre-filter that may only include more
+        //    than allowed: a role or a root permit gives the whole type; a
+        //    grant, the subtrees of where it was given.
+        let read = format!("{}.read", snake(meta.name));
+        let view_paths = self
+            .reach(&tx, root, &authority, &policies, model.view)
+            .await?;
+        let read_paths = self.reach(&tx, root, &authority, &policies, &read).await?;
+        let candidates = list_candidates(
+            &tx,
+            meta,
+            model,
+            &filters,
+            after,
+            view_paths.as_deref(),
+            read_paths.as_deref(),
+        )
+        .await?;
+        let more = candidates.len() > model.max_scan as usize;
+        let examined = &candidates[..candidates.len().min(model.max_scan as usize)];
+
+        // 3. Each row, as an Operation's target would be authorized: grants
+        //    on its ancestors (from its path), then Cedar.
+        let holder = authority.holder;
+        let mut scope = Scope {
+            tx: &tx,
+            root,
+            caller: authz::Caller {
+                principal: if authority.agent.is_some() {
+                    holder
+                } else {
+                    caller.actor.principal
+                },
+                root,
+                roles: authority.roles,
+                delegated: authority.delegated,
+            },
+            agent: authority.agent,
+            policies,
+            held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
+        };
+        let everyone: Vec<u128> = examined
+            .iter()
+            .flat_map(|c| c.chain.iter().copied())
+            .collect::<BTreeSet<u128>>()
+            .into_iter()
+            .collect();
+        let all_held = self.grants_on(&tx, root, holder, &everyone).await?;
+        for candidate in examined {
+            let held = all_held
+                .iter()
+                .filter(|h| candidate.chain.contains(&h.at))
+                .copied()
+                .collect();
+            scope.held.insert(candidate.id, held);
+        }
+        // A full page looks on for one more visible row: `next` tells that
+        // more may be seen, never that hidden rows follow (only that some
+        // rows were not examined, when the scan ceiling stopped it).
+        // The `cedar_attr` Links of every examined row, in one query.
+        let cedar_names: Vec<&str> = self
+            .catalog
+            .links
+            .iter()
+            .filter(|l| l.from == meta.name && l.cedar_attr.is_some())
+            .map(|l| l.name)
+            .collect();
+        let examined_ids: Vec<String> = examined.iter().map(|c| uuid_text(c.id)).collect();
+        for candidate in examined {
+            scope.cedar_links.insert(candidate.id, Vec::new());
+        }
+        if !cedar_names.is_empty() {
+            let links = tx
+                .query(
+                    "SELECT from_id::text, type, to_id::text FROM aprumo.links
+                     WHERE root = $1::text::uuid AND from_id = ANY($2::text[]::uuid[])
+                       AND type = ANY($3::text[])",
+                    &[&uuid_text(root.raw()), &examined_ids, &cedar_names],
+                )
+                .await?;
+            for row in &links {
+                let from: String = row.try_get(0)?;
+                let name: String = row.try_get(1)?;
+                let to: String = row.try_get(2)?;
+                let (Some(from), Some(to)) = (parse_uuid(&from), parse_uuid(&to)) else {
+                    continue;
+                };
+                if let Some(read_ahead) = scope.cedar_links.get_mut(&from) {
+                    read_ahead.push((name, to));
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        let mut boundary = None;
+        let mut overflow = false;
+        for candidate in examined {
+            let object = Loaded {
+                id: candidate.id,
+                attrs: decode_attrs(meta, &candidate.attrs),
+            };
+            let shown = self
+                .allows(&scope, model.view, meta, &object, &[], BTreeMap::new())
+                .await?
+                && self
+                    .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
+                    .await?;
+            if !shown {
+                continue;
+            }
+            if rows.len() == model.max_page as usize {
+                overflow = true;
+                break;
+            }
+            rows.push(object);
+            if rows.len() == model.max_page as usize {
+                boundary = Some(candidate.id);
+            }
+        }
+        let next = match (overflow, more) {
+            (true, _) => boundary,
+            (false, true) => examined.last().map(|c| c.id),
+            (false, false) => None,
+        };
+        drop(scope);
+        tx.commit().await?;
+        Ok(Page { rows, next })
+    }
+
+    /// Where `action` may hold for the caller: everywhere (`None`: a role
+    /// with its group, or a root policy naming it), or under the Objects
+    /// where a grant of its group was given to whom the caller acts for
+    /// (their paths).
+    async fn reach(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        authority: &Authority,
+        policies: &RootPolicies,
+        action: &str,
+    ) -> Result<Option<Vec<String>>, ExecError> {
+        let Some(group) = self.catalog.group_of(action) else {
+            return Ok(Some(Vec::new()));
+        };
+        let by_role = authority
+            .roles
+            .iter()
+            .any(|r| self.catalog.groups_of_role(r).contains(&group));
+        if by_role || policies.may_permit(action) {
+            return Ok(None);
+        }
+        let grant_links: Vec<&str> = self
+            .declarations
+            .links
+            .iter()
+            .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&group))
+            .map(|l| l.name)
+            .collect();
+        let rows = tx
+            .query(
+                "SELECT DISTINCT o.path::text FROM aprumo.links l
+                 JOIN aprumo.objects o ON o.root = l.root AND o.id = l.from_id
+                 WHERE l.root = $1::text::uuid AND l.to_id = $2::text::uuid
+                   AND l.type = ANY($3::text[])",
+                &[
+                    &uuid_text(root.raw()),
+                    &uuid_text(authority.holder.id),
+                    &grant_links,
+                ],
+            )
+            .await?;
+        let mut paths = Vec::with_capacity(rows.len());
+        for row in &rows {
+            paths.push(row.try_get::<_, String>(0)?);
+        }
+        Ok(Some(paths))
     }
 
     /// The principal `identity` signs in as, in `root` (none: not
@@ -995,6 +1237,7 @@ impl Executor {
             agent: authority.agent,
             policies,
             held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
         };
         let draft_self = match (run.creates, this) {
             (true, None) => Loaded {
@@ -2154,22 +2397,30 @@ impl Executor {
             let (Some(cedar_attr), LinkEnd::Principal(kind)) = (link.cedar_attr, link.to) else {
                 continue;
             };
-            let rows = scope
-                .tx
-                .query(
-                    "SELECT to_id::text FROM aprumo.links
-                     WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
-                    &[
-                        &uuid_text(scope.root.raw()),
-                        &link.name,
-                        &uuid_text(object.id),
-                    ],
-                )
-                .await?;
-            let stored = rows
-                .iter()
-                .filter_map(|row| row.try_get::<_, String>(0).ok())
-                .filter_map(|id| parse_uuid(&id));
+            let stored: Vec<u128> = match scope.cedar_links.get(&object.id) {
+                Some(read_ahead) => read_ahead
+                    .iter()
+                    .filter(|(name, _)| name == link.name)
+                    .map(|(_, to)| *to)
+                    .collect(),
+                None => scope
+                    .tx
+                    .query(
+                        "SELECT to_id::text FROM aprumo.links
+                         WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
+                        &[
+                            &uuid_text(scope.root.raw()),
+                            &link.name,
+                            &uuid_text(object.id),
+                        ],
+                    )
+                    .await?
+                    .iter()
+                    .filter_map(|row| row.try_get::<_, String>(0).ok())
+                    .filter_map(|id| parse_uuid(&id))
+                    .collect(),
+            };
+            let stored = stored.into_iter();
             let added = new_links
                 .iter()
                 .filter(|(name, _)| *name == link.name)
@@ -3060,4 +3311,147 @@ mod tests {
             prop_assert_eq!(lock_order(&reversed), order);
         }
     }
+}
+
+/// Where a page of a list starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFrom {
+    /// The first page.
+    Start,
+    /// After this row (the `next` of the page before). Only ever from a
+    /// cursor the base sealed (`aprumo_axum::cursor`): an app that builds it
+    /// from an id a client sent gives that client a position oracle over
+    /// rows it cannot read.
+    After(u128),
+    /// The caller sent a cursor that was refused: the list answers
+    /// `BadCursor`, but only after the `view` and the filters (a caller
+    /// without `view` gets the same `Denied` whatever it sends).
+    BadCursor,
+}
+
+/// A page of a read model's list (plan-leitura L2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// The rows the caller may see, in id order (every attribute; the HTTP
+    /// layer shows the read model's `fields`).
+    pub rows: Vec<Loaded>,
+    /// Where the next page starts (the last row examined), when more rows
+    /// remain to examine.
+    pub next: Option<u128>,
+}
+
+/// A row a list examines: its id, attributes and ancestor chain (from its
+/// path, itself included).
+struct Candidate {
+    id: u128,
+    attrs: Json,
+    chain: Vec<u128>,
+}
+
+/// The filters of a call, checked against the read model: declared, once
+/// each, and in the canonical text of the attribute's stored value.
+fn list_filters(
+    model: &ReadModelMeta,
+    meta: &TypeMeta,
+    filters: &[(String, String)],
+) -> Result<Vec<(&'static str, String)>, ExecError> {
+    let mut out: Vec<(&'static str, String)> = Vec::with_capacity(filters.len());
+    for (name, value) in filters {
+        if value.len() > aprumo::decl::MAX_FILTER_VALUE_BYTES {
+            return Err(ExecError::BadFilter);
+        }
+        let Some(declared) = model.filters.iter().find(|f| **f == name.as_str()) else {
+            return Err(ExecError::BadFilter);
+        };
+        if out.iter().any(|(n, _)| n == declared) {
+            return Err(ExecError::BadFilter);
+        }
+        let Some(attr) = meta.attrs.iter().find(|a| a.name == *declared) else {
+            return Err(ExecError::BadFilter);
+        };
+        let canonical = match attr.ty {
+            ValueType::Text => Some(value.clone()),
+            ValueType::Bool if value == "true" || value == "false" => Some(value.clone()),
+            ValueType::Int => aprumo::wire::canonical(value)
+                .filter(|n| i64::try_from(*n).is_ok())
+                .map(|n| n.to_string()),
+            ValueType::Qty => aprumo::wire::canonical(value).map(|n| n.to_string()),
+            _ => None,
+        };
+        let Some(canonical) = canonical else {
+            return Err(ExecError::BadFilter);
+        };
+        out.push((declared, canonical));
+    }
+    Ok(out)
+}
+
+/// The candidate rows of a page: of the read model's type, past `after` in
+/// the declared order, matching the filters, under `view_paths` and
+/// `read_paths` when they are limited, at most `max_scan + 1` (the last one
+/// only tells that more remain).
+#[allow(clippy::too_many_arguments)]
+async fn list_candidates(
+    tx: &Transaction<'_>,
+    meta: &TypeMeta,
+    model: &ReadModelMeta,
+    filters: &[(&'static str, String)],
+    after: Option<u128>,
+    view_paths: Option<&[String]>,
+    read_paths: Option<&[String]>,
+) -> Result<Vec<Candidate>, ExecError> {
+    let type_name = meta.name.to_owned();
+    let after = after.map(uuid_text);
+    let limit = i64::from(model.max_scan) + 1;
+    // The declared order; `after` is the last row of the page before.
+    let (past, direction) = match model.order {
+        ListOrder::IdAsc => (">", "ASC"),
+        ListOrder::IdDesc => ("<", "DESC"),
+    };
+    let mut sql = format!(
+        "SELECT id::text, attrs, path::text FROM aprumo.objects
+         WHERE type = $1 AND ($2::text IS NULL OR id {past} $2::text::uuid)"
+    );
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&type_name, &after];
+    let names: Vec<String> = filters.iter().map(|(n, _)| (*n).to_owned()).collect();
+    for ((_, value), name) in filters.iter().zip(&names) {
+        sql.push_str(&format!(
+            " AND attrs ->> ${} = ${}",
+            params.len() + 1,
+            params.len() + 2
+        ));
+        params.push(name);
+        params.push(value);
+    }
+    let view_paths = view_paths.map(<[String]>::to_vec);
+    let read_paths = read_paths.map(<[String]>::to_vec);
+    for paths in [&view_paths, &read_paths].into_iter().flatten() {
+        sql.push_str(&format!(
+            // `<@ ANY(...)`: the form the path's GiST index serves.
+            " AND path OPERATOR(aprumo.<@) ANY(${}::text[]::aprumo.ltree[])",
+            params.len() + 1
+        ));
+        params.push(paths);
+    }
+    sql.push_str(&format!(
+        " ORDER BY id {direction} LIMIT ${}",
+        params.len() + 1
+    ));
+    params.push(&limit);
+    let rows = tx.query(&sql, &params).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.try_get(0)?;
+        let attrs: Json = row.try_get(1)?;
+        let path: String = row.try_get(2)?;
+        let Some(id) = parse_uuid(&id) else {
+            continue;
+        };
+        let chain = path
+            .split('.')
+            .filter_map(|label| u128::from_str_radix(label, 16).ok())
+            .collect();
+        out.push(Candidate { id, attrs, chain });
+    }
+    Ok(out)
 }

@@ -454,11 +454,12 @@ fn warning(warning: &CatalogWarning) -> String {
     }
 }
 
-const DEFINES: [&str; 4] = [
+const DEFINES: [&str; 5] = [
     "define_type",
     "define_link",
     "define_operation",
     "define_role",
+    "define_read_model",
 ];
 
 /// A `define_*!` at module level.
@@ -628,6 +629,7 @@ fn listed(declared: &Declared, declarations: &Declarations, catalog: &Catalog) -
             .any(|l| l.name == name && here(l.path)),
         "define_operation" => declarations.operations.iter().any(|o| o.name == name),
         "define_role" => catalog.roles.iter().any(|r| r.name == name),
+        "define_read_model" => declarations.read_models.iter().any(|m| m.name == name),
         _ => true,
     }
 }

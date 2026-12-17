@@ -14,6 +14,7 @@
 //! export BANK_ISSUER=https://idp.example          # `iss` of the tokens
 //! export BANK_JWKS=https://idp.example/jwks.json  # its final URL (no redirects)
 //! export BANK_AUDIENCE=https://bank.example       # this API, in every `aud`
+//! export BANK_CURSOR_KEY=<64 hex digits>          # seals list cursors (a secret)
 //!
 //! # Once: migrate and create a root with its first admin (an identity of
 //! # the issuer); prints the root's id.
@@ -36,6 +37,7 @@ use aprumo::id::RootId;
 use aprumo::principal::{Principal, PrincipalKind};
 use aprumo::wire::{parse_uuid, uuid_text};
 use aprumo_axum::config::{HttpConfig, HttpSettings, Issuer, IssuerKeys, RootSource};
+use aprumo_axum::cursor::CursorKey;
 use aprumo_axum::pool::Pool;
 use aprumo_axum::routes::{Api, router};
 use aprumo_postgres::executor::{Executor, sweep_idempotency};
@@ -53,6 +55,20 @@ const POLICIES: &str = include_str!("../policies.cedar");
 
 fn var(name: &str) -> Result<String, Box<dyn Error>> {
     std::env::var(name).map_err(|_| format!("{name} is not set").into())
+}
+
+/// A 32-byte key written as 64 hex digits.
+fn hex_key(text: &str) -> Result<[u8; 32], Box<dyn Error>> {
+    let digits = text.trim().as_bytes();
+    if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err("a cursor key is 64 hex digits".into());
+    }
+    let value = |d: u8| (d as char).to_digit(16).unwrap_or_default() as u8;
+    let mut key = [0u8; 32];
+    for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
+        *byte = (value(pair[0]) << 4) | value(pair[1]);
+    }
+    Ok(key)
 }
 
 async fn connect(url: &str) -> Result<Client, Box<dyn Error>> {
@@ -121,6 +137,13 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         max_token_lifetime: Duration::from_secs(60 * 60),
         // In production, the egress proxy (design B5).
         egress_proxy: std::env::var("BANK_EGRESS_PROXY").ok(),
+        // 64 hex digits each, from the secret store; the previous one only
+        // during a rotation.
+        cursor_key: CursorKey::new(hex_key(&var("BANK_CURSOR_KEY")?)?),
+        previous_cursor_key: match std::env::var("BANK_PREVIOUS_CURSOR_KEY") {
+            Ok(text) => Some(CursorKey::new(hex_key(&text)?)),
+            Err(_) => None,
+        },
     })?;
     let app_config: Config = var("BANK_APP_URL")?.parse()?;
     // The client gets fixed answers; the reasons go to the app's logs.

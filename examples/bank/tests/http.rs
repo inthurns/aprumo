@@ -136,6 +136,8 @@ async fn serve(db: &TestDb) -> Result<String, Box<dyn Error>> {
         clock_skew: Duration::from_secs(30),
         max_token_lifetime: Duration::from_secs(3600),
         egress_proxy: None,
+        cursor_key: aprumo_axum::cursor::CursorKey::new([7; 32]),
+        previous_cursor_key: None,
     })?;
     let api = Arc::new(Api::new(executor, config, Pool::new(db.app_config())));
     let app = router(api, &bank::DECLARATIONS);
@@ -333,6 +335,115 @@ fn reading_an_account_over_http() -> TestResult {
         // A type that does not expose reading has no GET route.
         let (status, _, _) = get(&http, format!("{base}/transfer/{id}"), "teller").await?;
         assert_eq!(status, 404);
+        db.drop().await
+    })
+}
+
+/// A whole GET answer to `url` with `query` (already encoded).
+async fn list_page(
+    http: &reqwest::Client,
+    base: &str,
+    query: &str,
+    who: &str,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), Box<dyn Error>> {
+    get(http, format!("{base}/views/accounts{query}"), who).await
+}
+
+#[test]
+fn listing_accounts_over_http() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let db = TestDb::fresh().await?;
+        let base = serve(&db).await?;
+        let http = reqwest::Client::new();
+        for (n, number) in ["001", "002", "003"].into_iter().enumerate() {
+            let (status, body) = post(
+                &http,
+                format!("{base}/account/open"),
+                "manager",
+                &format!("open-{n}"),
+                json!({ "number": number, "holder": uuid_text(MANAGER.id) }),
+            )
+            .await?;
+            assert_eq!(status, 200, "{body}");
+        }
+
+        // The teller: two pages (max_page 2), the fields only, no total.
+        let (status, headers, bytes) = list_page(&http, &base, "", "teller").await?;
+        assert_eq!(status, 200);
+        assert!(
+            headers.contains(&("cache-control".into(), "no-store".into())),
+            "{headers:?}"
+        );
+        assert!(
+            headers.contains(&("vary".into(), "authorization".into())),
+            "{headers:?}"
+        );
+        let first: Value = serde_json::from_slice(&bytes)?;
+        let rows = first["rows"].as_array().ok_or("no rows")?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0]["attrs"],
+            json!({ "number": "001", "balance": { "minor": "0", "currency": "BRL" } })
+        );
+        let next = first["next"].as_str().ok_or("no next")?.to_owned();
+        let (status, _, bytes) =
+            list_page(&http, &base, &format!("?cursor={next}"), "teller").await?;
+        assert_eq!(status, 200);
+        let second: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(second["rows"].as_array().map(Vec::len), Some(1));
+        assert_eq!(second["next"], serde_json::Value::Null, "{second}");
+        assert!(
+            second.as_object().is_some_and(|o| o.contains_key("next")),
+            "{second}"
+        );
+        let (_, _, bytes) = list_page(&http, &base, "?number=002", "teller").await?;
+        let filtered: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(filtered["rows"][0]["attrs"]["number"], "002");
+
+        // The cashier may not view the list: the same 403 whatever it asks.
+        let refusals = [
+            list_page(&http, &base, "", "cashier").await?,
+            list_page(&http, &base, "?number=002", "cashier").await?,
+            list_page(&http, &base, "?nope=1", "cashier").await?,
+            list_page(&http, &base, &format!("?cursor={next}"), "cashier").await?,
+            list_page(&http, &base, "?cursor=garbage", "cashier").await?,
+        ];
+        assert_eq!(refusals[0].0, 403);
+        for refused in &refusals {
+            assert_eq!(refused, &refusals[0]);
+        }
+
+        // The teller's cursor used by another person, with other filters,
+        // tampered or not a cursor: the same 400.
+        let mut tampered = next.clone();
+        let last = tampered.pop().ok_or("empty cursor")?;
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        let bad = [
+            list_page(&http, &base, &format!("?cursor={next}"), "manager").await?,
+            list_page(
+                &http,
+                &base,
+                &format!("?cursor={next}&number=002"),
+                "teller",
+            )
+            .await?,
+            list_page(&http, &base, &format!("?cursor={tampered}"), "teller").await?,
+            list_page(&http, &base, "?cursor=garbage", "teller").await?,
+            list_page(
+                &http,
+                &base,
+                &format!("?cursor={next}&cursor={next}"),
+                "teller",
+            )
+            .await?,
+        ];
+        assert_eq!(bad[0].0, 400);
+        for refused in &bad {
+            assert_eq!(refused, &bad[0]);
+        }
         db.drop().await
     })
 }

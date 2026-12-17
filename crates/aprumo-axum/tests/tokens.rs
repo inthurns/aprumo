@@ -67,6 +67,8 @@ fn settings(keys: Value, fetches: Arc<AtomicUsize>) -> HttpSettings {
         clock_skew: Duration::from_secs(30),
         max_token_lifetime: Duration::from_secs(3600),
         egress_proxy: None,
+        cursor_key: aprumo_axum::cursor::CursorKey::new([7; 32]),
+        previous_cursor_key: None,
     }
 }
 
@@ -398,6 +400,31 @@ fn the_reference_fetcher_and_its_proxy_are_checked_at_startup() {
             "{proxy}"
         );
     }
+    // A cursor key that is all zeros, or a rotation to the same key.
+    let mut zero = settings(json!({"keys": []}), fetches.clone());
+    zero.cursor_key = aprumo_axum::cursor::CursorKey::new([0; 32]);
+    assert_eq!(
+        HttpConfig::new(zero).err(),
+        Some(ConfigError::WeakCursorKey(
+            aprumo_axum::config::WeakKey::CurrentZero
+        ))
+    );
+    let mut zero_before = settings(json!({"keys": []}), fetches.clone());
+    zero_before.previous_cursor_key = Some(aprumo_axum::cursor::CursorKey::new([0; 32]));
+    assert_eq!(
+        HttpConfig::new(zero_before).err(),
+        Some(ConfigError::WeakCursorKey(
+            aprumo_axum::config::WeakKey::PreviousZero
+        ))
+    );
+    let mut same = settings(json!({"keys": []}), fetches.clone());
+    same.previous_cursor_key = Some(aprumo_axum::cursor::CursorKey::new([7; 32]));
+    assert_eq!(
+        HttpConfig::new(same).err(),
+        Some(ConfigError::WeakCursorKey(
+            aprumo_axum::config::WeakKey::PreviousIsCurrent
+        ))
+    );
     // Credentials in a refused proxy never reach the error (or a log).
     assert_eq!(
         with(

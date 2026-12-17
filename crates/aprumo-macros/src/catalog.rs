@@ -29,6 +29,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let body = parse_with(input, |input: ParseStream<'_>| entries(input))?;
     let (mut types, mut links, mut operations, mut roles) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut read_models: Vec<Ident> = Vec::new();
     let mut role_admin: Option<Ident> = None;
     for (key, value) in body {
         match key.to_string().as_str() {
@@ -36,12 +37,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "links" => links = ident_list(&value, "`links: [Link, ...]`")?,
             "operations" => operations = parse_operations(&value)?,
             "roles" => roles = ident_list(&value, "`roles: [role, ...]`")?,
+            "read_models" => read_models = ident_list(&value, "`read_models: [name, ...]`")?,
             "role_admin" => role_admin = Some(syn::parse2(value)?),
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not a catalog! list (types, links, operations, roles, role_admin)"
+                        "`{other}` is not a catalog! list (types, links, operations, roles, read_models, role_admin)"
                     ),
                 ));
             }
@@ -61,6 +63,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .iter()
         .chain(&links)
         .chain(&roles)
+        .chain(&read_models)
         .map(ToString::to_string);
     for name in items.chain(operations.iter().map(|(m, s)| format!("{m}.{s}"))) {
         if seen.contains(&name) {
@@ -79,6 +82,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     };
     let op_paths: Vec<TokenStream> = operations.iter().map(write).collect();
     let op_names: Vec<String> = operations.iter().map(|(m, s)| format!("{m}.{s}")).collect();
+    let op_count = op_paths.len();
 
     // Checks, each with a message naming the item.
     let mut checks = Vec::new();
@@ -128,7 +132,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         checks.push(quote! {
             assert!(::aprumo::decl::type_listed(TYPES, LINKS[#i].from), #from_missing);
             assert!(!LINKS[#i].to_type || ::aprumo::decl::type_listed(TYPES, LINKS[#i].to), #to_missing);
-            assert!(::aprumo::decl::role_groups_exist(TYPES, OPERATIONS, LINKS[#i].grants, #role_admin_text), #no_group);
+            assert!(::aprumo::decl::role_groups_exist(TYPES, OPERATIONS, READ_MODELS, LINKS[#i].grants, #role_admin_text), #no_group);
             assert!(::aprumo::decl::operations_listed(LINKS[#i].requires, OPERATIONS), #requires);
             assert!(!::aprumo::decl::grants_group(&LINKS[#i], #role_admin_text), #root_power);
             assert!(::aprumo::decl::contact_grant_callable(&LINKS[#i], OPERATIONS), #contact);
@@ -145,9 +149,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
     for role in &roles {
         let head = format!("role `{role}` names group `");
-        let tail = "`, which no Operation or permission is in";
+        let tail = "`, which no Operation, permission or read model is in";
         checks.push(quote! {
-            if let Some(group) = ::aprumo::decl::role_group_unknown(TYPES, OPERATIONS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text) {
+            if let Some(group) = ::aprumo::decl::role_group_unknown(TYPES, OPERATIONS, READ_MODELS, <#role as ::aprumo::decl::Role>::META.groups, #role_admin_text) {
                 panic!("{}", ::aprumo::decl::Message::new().push(#head).push(group).push(#tail).as_str());
             }
         });
@@ -177,6 +181,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         });
     }
 
+    let model_indexes: Vec<usize> = (0..read_models.len()).collect();
     Ok(quote! {
         /// Everything this app declares, as listed in `catalog!`.
         pub fn catalog() -> ::aprumo::catalog::Catalog {
@@ -207,8 +212,26 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     rules.push((permission.full, permission.group));
                 }
             }
-            operations.extend([#(#op_paths::operation_decl()),*].into_iter().flatten());
+            // Typed: an app with no Operation (`operations: []`) also compiles.
+            let declared: [::core::option::Option<::aprumo::catalog::OperationDecl>; #op_count] =
+                [#(#op_paths::operation_decl()),*];
+            operations.extend(declared.into_iter().flatten());
             rules.extend(OPERATIONS.iter().map(|o| (o.name, o.group)));
+            // Each read model's `<name>.view`, on its type, in its group.
+            let models: &[::aprumo::decl::ReadModelMeta] =
+                &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
+            for model in models {
+                // As declared: `callers:` and `agents:` decide who calls.
+                operations.push(::aprumo::catalog::OperationDecl {
+                    name: model.view,
+                    on: model.on,
+                    callers: model.callers.to_vec(),
+                    agents: model.agents,
+                    sensitive: false,
+                    context: vec![],
+                });
+                rules.push((model.view, model.group));
+            }
             // The role_admin group may hold no Operation of its own.
             let mut groups: Vec<::aprumo::catalog::GroupDecl> = Vec::new();
             for (name, group) in rules {
@@ -236,10 +259,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             operations: &[#(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*],
             role_admin: #role_admin_text,
             runnables: &[#(#op_paths::RUNNABLE),*],
+            read_models: &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*],
         };
 
         const _: () = {
             const TYPES: &[::aprumo::decl::TypeMeta] = &[#(<#types as ::aprumo::decl::Type>::META),*];
+            const READ_MODELS: &[::aprumo::decl::ReadModelMeta] =
+                &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
             const LINKS: &[::aprumo::decl::LinkMeta] = &[#(<#links as ::aprumo::decl::Link>::META),*];
             const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
                 #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
@@ -260,10 +286,35 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 ::aprumo::decl::names_unique(&[#(<#links as ::aprumo::decl::Link>::META.name),*]),
                 "catalog!: two listed Links share a name"
             );
+            #(assert!(
+                !::aprumo::decl::type_name_reserved(<#types as ::aprumo::decl::Type>::META.name),
+                concat!("catalog!: type `", stringify!(#types), "` takes a name the base serves itself (`grants`, `views`)")
+            );)*
             assert!(
                 ::aprumo::decl::routes_unique(&[#(#op_paths::RUNNABLE),*]),
-                "catalog!: two Operations share an HTTP route, or one takes a route of the base (`/grants/{{id}}/renounce`)"
+                "catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`)"
             );
+            // A group of views (G3): one message per reason, naming the read model.
+            #(assert!(
+                !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::Operation)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its group also holds an Operation (holding the group to run it would also give the list); give the read model a group of views")
+            );
+            assert!(
+                !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::Permission)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its group also holds a permission of a type (holding the permission would also give the list); give the read model a group of views")
+            );
+            assert!(
+                !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::RoleAdmin)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its group is `role_admin` (who gives roles would also list); give the read model a group of views")
+            );)*
+            #(assert!(
+                ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),
+                concat!("catalog!: read model `", stringify!(#read_models), "` lists a type missing from `types`")
+            );)*
+            #(assert!(
+                !::aprumo::decl::read_model_names_a_type(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.name),
+                concat!("catalog!: read model `", stringify!(#read_models), "` takes a type's name (its `view` would mix with the type's permissions)")
+            );)*
             #(#checks)*
         };
     })

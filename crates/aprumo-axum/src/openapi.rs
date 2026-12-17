@@ -1,6 +1,6 @@
 //! The OpenAPI 3.1 description of the routes, from the `input:` blocks.
 
-use aprumo::decl::{Declarations, TypeMeta, ValueType};
+use aprumo::decl::{Declarations, ReadModelMeta, TypeMeta, ValueType};
 use aprumo::run::{InputField, InputKind, Runnable};
 use aprumo::wire::MAX_JSON_INT;
 use serde_json::{Map, Value, json};
@@ -27,6 +27,16 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
             .entry(format!("/r/{{root}}{route}"))
             .or_insert_with(|| json!({}));
         path["get"] = read(meta);
+    }
+    // Read models: one GET each.
+    for model in declarations.read_models {
+        let Some(meta) = declarations.types.iter().find(|t| t.path == model.on_path) else {
+            continue;
+        };
+        paths.insert(
+            format!("/r/{{root}}/views/{}", model.name),
+            json!({ "get": list(model, meta) }),
+        );
     }
     paths.insert(
         "/r/{root}/grants/{id}/renounce".to_owned(),
@@ -115,6 +125,75 @@ fn read(meta: &TypeMeta) -> Value {
             "401": error("Not authenticated."),
             "403": error("The root cannot be read (its policies are missing or invalid), whatever the Object."),
             "404": error("No such Object, not readable, or a malformed id (the same answer)."),
+            "500": error("An internal error."),
+        },
+    })
+}
+
+/// The GET of a read model: a page of rows with its `fields`.
+fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
+    let properties: Map<String, Value> = meta
+        .attrs
+        .iter()
+        .filter(|a| model.fields.contains(&a.name))
+        .map(|attr| (attr.name.to_owned(), value_schema(attr.ty)))
+        .collect();
+    let mut parameters = vec![path_param("root")];
+    for filter in model.filters {
+        let ty = meta.attrs.iter().find(|a| a.name == *filter).map(|a| a.ty);
+        let schema = match ty {
+            Some(ValueType::Bool) => json!({ "type": "string", "enum": ["true", "false"] }),
+            Some(ValueType::Int) => {
+                json!({ "type": "string", "pattern": "^-?(0|[1-9][0-9]*)$", "description": "A 64-bit integer, canonical decimal." })
+            }
+            Some(ValueType::Qty) => {
+                json!({ "type": "string", "pattern": "^-?(0|[1-9][0-9]*)$", "description": "An integer, canonical decimal." })
+            }
+            _ => json!({ "type": "string" }),
+        };
+        let mut schema = schema;
+        schema["maxLength"] = json!(aprumo::decl::MAX_FILTER_VALUE_BYTES);
+        parameters.push(json!({
+            "name": filter, "in": "query", "required": false,
+            "description": "Equality on the attribute (its canonical text).",
+            "schema": schema,
+        }));
+    }
+    parameters.push(json!({
+        "name": "cursor", "in": "query", "required": false,
+        "description": "The `next` of the page before (opaque; bound to the caller, the read model, its order and the filters; expires).",
+        "schema": { "type": "string" },
+    }));
+    let error = |description: &str| json!({ "description": description });
+    json!({
+        "operationId": model.view,
+        "summary": format!(
+            "List {} (who may `{}`; each row needs its `read`). At most {} rows a page, {} examined.",
+            meta.name, model.view, model.max_page, model.max_scan
+        ),
+        "parameters": parameters,
+        "responses": {
+            "200": { "description": "A page (never cached). `next` is null when no more remain; no total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.", "content": { "application/json": { "schema": {
+                "type": "object",
+                "properties": {
+                    "rows": { "type": "array", "maxItems": model.max_page, "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "format": "uuid" },
+                            "attrs": { "type": "object", "properties": properties, "additionalProperties": false },
+                        },
+                        "required": ["id", "attrs"],
+                        "additionalProperties": true,
+                    }},
+                    "next": { "type": ["string", "null"] },
+                },
+                "required": ["rows", "next"],
+                "additionalProperties": true,
+            }}}},
+            "400": error("A filter not declared, repeated or malformed, or a cursor refused."),
+            "401": error("Not authenticated."),
+            "403": error("No chance of the read model's view, whatever is asked."),
+            "404": error("A malformed root, or a token of another root."),
             "500": error("An internal error."),
         },
     })

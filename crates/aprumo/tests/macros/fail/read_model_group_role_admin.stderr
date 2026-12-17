@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: read model `listed`: its group is `role_admin` (who gives roles would also list); give the read model a group of views
+  --> tests/macros/fail/read_model_group_role_admin.rs:12:1
+   |
+12 | / catalog! {
+13 | |     types: [Account],
+14 | |     links: [],
+15 | |     operations: [],
+...  |
+18 | |     role_admin: staff,
+19 | | }
+   | |_^ evaluation of `_` failed here

@@ -1,4 +1,4 @@
-# aprumo — desenho (v18)
+# aprumo — desenho (v19)
 
 Framework público (MIT), todo em Rust, para sistemas de negócio (CRUD com permissões, auditoria e integrações). Não é para simuladores. Postgres 17+ (ltree, btree_gist), base dedicada; Cedar.
 
@@ -181,7 +181,12 @@ define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br)
 - `personal` com `filter(exact)` de baixa cardinalidade (gênero, faixa etária) exige `low_cardinality: accepted` explícito, porque o índice revela a distribuição.
 
 ## 10. Leitura entre tipos, feed, tempo real
-- Read models com `Scoped<T>`: padrão, `owner(dimensão)` (gestor via `grant` do grupo da Operation `<read_model>.view`, que fica num grupo próprio, válido na subárvore onde foi concedido) e `aggregate` (k ≥ 5 titulares distintos, supressão; mudança de dimensão só vale no agregado depois de carência, padrão 30 dias, escrita no arquivo).
+- Read models (`define_read_model!`), servidos em `GET /r/<raiz>/views/<nome>`, com o escopo escrito em `scope:` e todas as chaves obrigatórias (`scope`, `group`, `order: id_asc | id_desc`, `callers`, `agents: allow | never`, `fields`, `filters`, `max_page`, `max_scan`, com tetos nomeados). Escopos: `read` (cada linha exige `<tipo>.read`), `owner(<Link>)` (gestor por cargo ou `grant`, válido na subárvore onde foi concedido) e `aggregate` (k ≥ 5 titulares distintos, supressão; mudança de dimensão só vale no agregado depois de carência, padrão 30 dias, escrita no arquivo).
+  - Chamar exige a action `<read_model>.view`, num **grupo de views**: vários read models podem dividi-lo, mas nenhuma Operation, permissão de tipo ou `role_admin` fica nele. Sem chance de `view` em lugar nenhum: 403 antes de olhar qualquer Object, igual para quaisquer filtros e cursor (ordem view → parâmetros → cursor). Com `view` e nenhuma linha legível: 200 com lista vazia.
+  - Cada linha é decidida no Cedar (`<read_model>.view` e o escopo); o pré-filtro em SQL só pode incluir mais, nunca excluir o que o Cedar permitiria. Um `view` vindo de `grant` lista só a subárvore do grant.
+  - Páginas na ordem declarada, sem contagem total, com cursor opaco cifrado com AEAD (XChaCha20-Poly1305, chave em `HttpSettings`, domínio `aprumo/cursor/v1`, amarrado à raiz, a quem chama e por quem age, ao read model, à ordem e aos filtros; expira em 15 min; chave atual e anterior para rotação). `max_page` e `max_scan` limitam cada página; o resíduo sobre linhas ocultas (um `next` quando o teto de varredura parou a página) é documentado e limitado por `max_scan`.
+  - A resposta é `{"rows": [...], "next": <cursor> | null}`; linhas e página podem ganhar chaves (`provenance` reservada).
+  - Rotas novas ficam sob `/r/<raiz>/` com prefixos em `RESERVED_PREFIXES` (`grants`, `views`), que nenhum tipo pode usar.
 - Feed por raiz/canal, filtrado na entrega.
 - Efêmeros: `POST /r/<raiz>/ephemeral/<tipo>`, autorizados pela action `<tipo>.emit` sobre o recurso; payload enum/booleano/número/ref (o emissor precisa de `reference` sobre cada ref); fora da cadeia; não são gatilho; rate limit.
 - `aggregate`: só combinações de dimensões declaradas no arquivo; consultas auditadas; residual de diferenciação entre consultas e no tempo documentado (ruído opcional).

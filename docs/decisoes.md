@@ -23,4 +23,83 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1 e a parada 4 (nada de reescrever histórico publicado); o resultado na `main` é o mesmo.
 - **Muda:** nada.
 
-<!-- Próxima: D-0004 -->
+## D-0004 — Como o `tests-guard` lê a `main` e o primeiro PR (L2, 2026-12-16)
+- **Dúvida:** o plano manda ler o script da `main` com `git show origin/main:...`; o PR que cria o script não o encontra na `main`.
+- **Opções:** falhar o job até o script existir na `main`; rodar a cópia do PR só quando a `main` não tem nenhuma; rodar sempre a do PR.
+- **Escolha:** o job faz checkout com histórico e abre a base do PR (`pull_request.base.sha`, a `main` que o PR vai receber) num worktree; roda o script de lá. Só quando a base não tem o script (este PR), roda a cópia do PR, e diz isso no log. O corpo do PR entra por variável de ambiente, nunca interpolado no shell. Conta funções `#[test]`/`#[tokio::test]` em `crates/` e `examples/` (testes de integração e módulos `#[cfg(test)]`), casos `trybuild` com `.stderr` e snapshots de autorização e OpenAPI; mudança no conteúdo de um snapshot não é bloqueada (a revisão a vê), só a remoção.
+- **Por quê:** R1 (depois do primeiro merge, nenhum PR afrouxa a própria guarda); a alternativa de falhar travaria o próprio PR que cria a guarda; a base do PR é a mesma árvore que `origin/main` no momento do teste.
+- **Muda:** CI (job novo `tests-guard`).
+
+## D-0005 — `callers`/`agents` de um read model pelo mesmo caminho das Operations (L2, 2026-12-16)
+- **Dúvida:** onde valem os `callers:` e `agents:` agora obrigatórios.
+- **Opções:** checar só no executor; gerar a action `<rm>.view` com eles, como uma Operation (forbids da base no Cedar + `callable` no executor).
+- **Escolha:** a action `view` herda os `callers` e `agents` declarados; a base gera os `forbid` por tipo de principal e para agentes (`agents: never`), e o `callable` do executor recusa antes de olhar linhas (403, G8). O banco de exemplo usa `callers: [Person]`, `agents: never`.
+- **Por quê:** R13 (nada implícito; antes a view aceitava todos os tipos de principal), R4, localidade (um só caminho para quem chama); prova por mutação nas duas guardas.
+- **Muda:** API pública do `define_read_model!` (não publicada); políticas da base do exemplo (só estreitam).
+
+## D-0006 — Arquivo gerado por `base new read_model` (L2, 2026-12-16)
+- **Dúvida:** o que o arquivo gerado traz em `fields`, `filters` e nas chaves novas.
+- **Opções:** chaves com marcadores que não compilam; valores escolhidos pelo tipo do app.
+- **Escolha:** `scope: read`, `order: id_asc`, `callers: [Person]`, `agents: never` (o mais fechado), o primeiro atributo do tipo em `fields` e o primeiro filtrável (`Text`, `Bool`, `Int`, `Qty`) em `filters` (ou `[]`), com um comentário pedindo revisão de cada linha. Tipo desconhecido ou sem atributo: erro do `base new` que nomeia o tipo.
+- **Por quê:** plano L2 item 1; R1 (padrões do gerador são os mais fechados); o arquivo compila.
+- **Muda:** CLI.
+
+## D-0007 — `catalog!` com `operations: []` (L2, 2026-12-16)
+- **Dúvida:** um app sem Operation não compilava (inferência de tipo do array vazio), o que apareceu ao escrever um caso `trybuild`.
+- **Opções:** exigir ao menos uma Operation; tipar o array.
+- **Escolha:** tipar o array no `catalog!` (mesma correção já feita para `read_models`).
+- **Por quê:** R16 (o erro tem de nomear o culpado, não a inferência); nenhuma garantia muda.
+- **Muda:** nada na API.
+
+## D-0008 — Valores fixados no L2 antes do registro (L2, 2026-12-16)
+- **Dúvida:** valores e regras que o L2 fixou em sessões anteriores, sem entrada aqui (achado da revisão).
+- **Opções:** registrar como estão; rever cada um.
+- **Escolha:** registrar como estão:
+  - `MAX_PAGE_CEILING = 200`, `MAX_SCAN_CEILING = 2_000` (de 5.000: uma página no teto levava 1,47 s; com 2.000 e os Links lidos adiante, ~0,6 s, medido no `perf`);
+  - `CURSOR_TTL` 15 min, AEAD XChaCha20-Poly1305, chave atual e anterior (decisões do dono na sessão do L2);
+  - uma página cheia procura uma linha visível a mais antes de emitir `next` (nunca sugerir linhas ocultas);
+  - filtros só em `Text`, `Bool`, `Int`, `Qty` (igualdade em texto canônico; `Money` e datas ficam fora até haver forma canônica);
+  - o nome de um read model não pode ser o snake de um tipo (a action `view` se misturaria com as permissões do tipo);
+  - `cursor_key` obrigatório mesmo num app sem read model (R18: sem `Default`; um app que ganha um read model não sobe sem chave);
+  - `ltree` instalado em outro schema para a migração com `AP008`.
+- **Por quê:** R1, R7, R14, R18 e as decisões do dono do L2; cada um com teste.
+- **Muda:** nada além do que o PR #16 já traz.
+
+## D-0009 — Uma foto só por leitura (L2, 2026-12-16)
+- **Dúvida:** a transação de leitura em READ COMMITTED lê grants, linhas e Links em comandos separados; uma escrita concorrente pode misturar estados (revisor de segurança, M2).
+- **Opções:** manter; REPEATABLE READ nas leituras.
+- **Escolha:** `begin_root_read_only` abre a transação já `READ ONLY` e `REPEATABLE READ` (vale para o GET do L1 e as listas); teste confere o nível.
+- **Por quê:** R1 (uma decisão nunca combina estados que não existiram); leitura pura não sofre conflito de serialização.
+- **Muda:** comportamento interno, também do GET de um Object (L1); nenhuma API.
+
+## D-0010 — Tetos dos filtros e `cursor` (L2, 2026-12-16)
+- **Dúvida:** o plano pede teto escrito de filtros por consulta; o tamanho de um valor era limitado só pela URI; um atributo `cursor` colidia com o parâmetro da página.
+- **Opções:** deixar implícito; constantes nomeadas.
+- **Escolha:** `MAX_FILTERS = 8` (checado na compilação com a constante de `aprumo::decl`), `MAX_FILTER_VALUE_BYTES = 256` (400 antes da consulta), `cursor` nunca é filtro (erro de compilação). OpenAPI mostra o `maxLength` e o formato de `Bool`/`Int`/`Qty`.
+- **Por quê:** R14, R13, R16 (casos no `trybuild`).
+- **Muda:** API do `define_read_model!` (não publicada).
+
+## D-0011 — `tests-guard` mais duro (L2, 2026-12-16)
+- **Dúvida:** a revisão mostrou como contornar a guarda: renome para um teste que já existe, `cfg_attr(..., ignore)`, `#[cfg(...)]` no teste ou no módulo, e o workflow vir do próprio PR.
+- **Opções:** aceitar e confiar na revisão; endurecer.
+- **Escolha:** renome só para nome novo e um destino por renome; `cfg`/`cfg_attr` que não seja `cfg(test)` conta como ignorar; workflow próprio (`tests-guard.yml`), que roda também quando o corpo do PR é editado; teste do próprio script; os dois scripts sob CODEOWNERS e na conferência do job `vet`. O workflow vir do PR só se fecha com CODEOWNERS obrigatório em `.github/` (pedido em "Para o dono").
+- **Por quê:** R1, parada 5 (remover teste de ataque é do dono).
+- **Muda:** CI e `CODEOWNERS` (só aperta).
+
+## D-0012 — `tests-guard` lê os testes do compilador (L2, 2026-12-16; revê D-0011)
+- **Dúvida:** a segunda rodada da revisão de segurança mostrou que ler o texto não basta: `#![cfg(...)]` no topo do arquivo, `cfg` em várias linhas, um `mod` não mais declarado, `test = false` ou um crate fora do workspace somem com testes que o texto ainda mostra; e testes atrás de `cfg(feature)` contavam como ignorados já na `main`.
+- **Opções:** remendar o leitor de texto; usar a lista do compilador.
+- **Escolha:** os testes vêm de `cargo nextest list --workspace --all-features --run-ignored all --message-format json` em cada árvore (a base do PR num worktree com `target` próprio); chave `<binary id>::<teste>`; o `ignored` é o que o nextest diz. Casos `trybuild` e snapshots continuam lidos da árvore. O autoteste usa listas JSON (11 casos). A D-0011 continua valendo nos renomes e no CODEOWNERS; o workflow vir do PR só se fecha com revisão de code owner obrigatória (em "Para o dono").
+- **Por quê:** R1, parada 5; a verdade de "o teste roda" é do compilador.
+- **Revisores:** segurança (2ª rodada) pediu exatamente isso; correção e DX apontou os testes atrás de feature.
+- **Muda:** CI (o job compila as duas árvores).
+
+## D-0013 — `tests-guard` lista como a CI roda (L2, 2026-12-16; revê D-0012)
+- **Dúvida:** a terceira rodada da revisão de segurança mostrou que `--all-features` vê testes que a CI não roda: um teste posto atrás de uma feature fora do padrão (ou `cfg_attr(not(feature), ignore)`) passava na guarda e parava de rodar.
+- **Opções:** manter `--all-features`; listar exatamente com as invocações da CI.
+- **Escolha:** duas listas por árvore, as mesmas dos jobs `test` (`--workspace --exclude aprumo-cli`) e `cli` (`-p aprumo-cli`), com as features padrão, juntadas pelo script. Um comentário no `ci.yml` e no `tests-guard.yml` diz que as duas mudam juntas (ambos sob CODEOWNERS). Os testes do `jwks-http` seguem contados, porque é feature padrão. Era a última rodada permitida (máximo 3): vale a opção mais restritiva (R1).
+- **Por quê:** R1, parada 5.
+- **Revisores:** segurança (3ª rodada) pediu exatamente isso.
+- **Muda:** CI.
+
+<!-- Próxima: D-0014 -->
