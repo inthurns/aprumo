@@ -1053,6 +1053,10 @@ pub const MAX_AGG_SCOPES_PER_QUERY: usize = 50;
 /// 422 as `max_rows`. Measured in the perf job like `MAX_AGG_ROWS_CEILING`
 /// (D-0036).
 pub const MAX_AGG_FORBID_EVALUATIONS: usize = 5_000;
+/// The most recorded changes of `cedar_attr` Links an aggregate query reads
+/// to rebuild its rows as they were `grace` ago (D-0040): past it, the same
+/// 422 as `max_rows`.
+pub const MAX_AGG_LINK_CHANGES: usize = 5_000;
 /// Aggregate queries per person per hour, in a root (with its agents).
 pub const MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR: u32 = 60;
 

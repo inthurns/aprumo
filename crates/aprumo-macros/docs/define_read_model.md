@@ -199,23 +199,30 @@ error:
   a sum; a sum's weight is the sum of absolute values, so entries of
   opposite sign never hide a dominant subject. Dominance, like `k`, leaves
   out whoever asks: rows of one's own never dilute another's weight.
-- A row without a subject counts for nothing: none, two from old data, or
-  removed within `grace` with none put back.
-- A row a root `forbid` on `<type>.read` denies counts for nothing either
-  (Cedar, row by row; rows Cedar sees alike, with the same `access`
-  attributes and `cedar_attr` Links, share one evaluation, unless a forbid
-  names an Object of the type).
+- A row without a subject counts for nothing: none, or two from old data.
+  A subject removed within `grace` with none put back still counts for the
+  old one until `grace` passes.
+- A row a root `forbid` on `<type>.read` denies counts for nothing either,
+  whether it denies the row now or as it was `grace` ago (Cedar, row by
+  row; rows Cedar sees alike, with the same `access` attributes and
+  `cedar_attr` Links, share one evaluation, unless a forbid names an Object
+  of the type or the row changed what a forbid reads within `grace`).
+- **Sealing:** a row a `forbid` denies now but not `grace` ago (sealed
+  within the grace) never counts, and its whole scope answers no group,
+  in every combo (`"groups": []`, `"truncated": false`), until `grace`
+  passes. So comparing two queries across the sealing, within `grace`,
+  never gives the row's values, not even through another combo.
 - A summed value that does not read as its type (or past what a stored
   value reaches) is an error (500), never a zero.
-- **Grace:** a change of a dimension or of the subject, on a row that
-  already existed, counts only after `grace`. Until then the row counts
+- **Grace:** a change of a dimension, a summed value, the subject, an
+  `access` attribute or a `cedar_attr` Link, on a row that already existed,
+  counts only after `grace`. Until then the row counts
   with its value before the first change in the window. The change is
   recorded in the same transaction, dated by the database. A row created
   in someone else's name (its subject is not the person behind whoever
   creates it) waits `grace` too, outside every group; one's own new row
   counts at once. So a row an integration, a handler or the system creates
   for a person waits `grace` too (an import counts after it).
-- Summed values have no grace: a sum counts each row's value now.
 - `dominance: 100` never hides a group (no subject passes 100%): it is
   the same as `accepted`, written as a share.
 - Moving a row's subject (creating or removing the subject Link for
@@ -223,8 +230,10 @@ error:
 - Past `max_groups` visible groups (after hiding), the first ones in order,
   with `"truncated": true`.
 - A scope with more than `max_rows` rows, a shown group's sum past 128
-  bits, or a root `forbid` on `<type>.read` that must weigh more than
-  `MAX_AGG_FORBID_EVALUATIONS` (5 000) rows apart: 422
+  bits, a root `forbid` on `<type>.read` that must weigh more than
+  `MAX_AGG_FORBID_EVALUATIONS` (5 000) rows apart, or more than
+  `MAX_AGG_LINK_CHANGES` (5 000) recorded `cedar_attr` Link changes within
+  `grace` to undo: 422
   `{"error": "aggregate_too_large"}`. The two ceilings also hold for the
   query as a whole: rows read across its scopes past
   `MAX_AGG_ROWS_CEILING`, Cedar evaluations past
@@ -250,12 +259,16 @@ error:
 - **The size ceiling is a signal:** a 422 tells that a scope holds more
   than `max_rows` rows, or, with a root `forbid` on `<type>.read`, how
   varied its rows are to that forbid.
-- **Leaving a row out, or editing a sum, takes effect at once:** removing
-  a row's subject with none put back, or changing what a root `forbid` on
-  `<type>.read` reads (an `access` attribute, a `cedar_attr` Link), takes
-  the row out of its group at once; a summed value counts as it is now. Whoever may do that and ask can compare two
-  queries and learn that row's values: give those Operations only to whom
-  may read the rows.
+- **Grace delays, it never erases:** a change counts after `grace`; two
+  queries across that moment tell the row apart, exactly in a group no
+  other row enters or leaves. The write and both queries are Events.
+- **Sealing shows as an empty scope:** a scope with rows that answers no
+  group tells that a row of it was sealed within `grace`, and when;
+  whoever may seal (and unseal) may keep a whole scope's report hidden.
+  Give those Operations only to whom may read the rows.
+- **What is not recorded counts at once:** a root policy edited (a new
+  `forbid` naming a row takes it out at once), and the asker's own roles,
+  grants or agent (a `forbid` on the principal).
 - **Every query writes an Event:** do not poll an aggregate; the ceiling of
   use and the chain both grow with each call.
 

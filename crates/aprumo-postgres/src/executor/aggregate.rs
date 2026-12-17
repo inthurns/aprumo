@@ -14,8 +14,8 @@ use aprumo::authz::{self, Decision, Request};
 use aprumo::catalog::LinkKind;
 use aprumo::decl::{
     AggDim, AggMeasure, AggregateMeta, Dominance, Granularity, MAX_AGG_FORBID_EVALUATIONS,
-    MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
-    ReadModelMeta, ReadScope, TypeMeta, ValueType,
+    MAX_AGG_LINK_CHANGES, MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope, TypeMeta, ValueType,
 };
 use aprumo::event::Origin;
 use aprumo::id::RootId;
@@ -124,6 +124,17 @@ struct Row {
     dims: Vec<DimValue>,
     sums: Vec<i128>,
 }
+
+/// The rows of a scope as they count, and whether a row of it was sealed
+/// within the grace (then the whole block is hidden, D-0040).
+struct Counted {
+    rows: Vec<Row>,
+    sealed: bool,
+}
+
+/// Changes of `cedar_attr` Links per row, newest first: (Link, old end,
+/// new end).
+type LinkHistory = BTreeMap<u128, Vec<(String, Option<u128>, Option<u128>)>>;
 
 /// A scope the caller reaches, with the path its rows sit under.
 struct Reached {
@@ -259,7 +270,7 @@ impl Executor {
                     &mut spent,
                 )
                 .await?;
-            let Some(rows) = rows else {
+            let Some(counted) = rows else {
                 let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
                 chain::append(&tx, root, draft(caller, event)).await?;
                 tx.commit().await?;
@@ -271,7 +282,7 @@ impl Executor {
                 aggregate,
                 &combo,
                 &filters,
-                &rows,
+                &counted,
                 person.id,
             ) else {
                 let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
@@ -421,11 +432,11 @@ impl Executor {
         scope: &Reached,
         row_forbids: bool,
         spent: &mut Spent,
-    ) -> Result<Option<Vec<Row>>, ExecError> {
+    ) -> Result<Option<Counted>, ExecError> {
         // Only what counts, as text: each attribute dimension, each summed
         // attribute (a Money's minor units), the subject Links, and the
         // whole row only when a forbid must see it.
-        let dim_attrs: Vec<&str> = aggregate
+        let dim_attrs: Vec<&'static str> = aggregate
             .dims
             .iter()
             .filter_map(|d| match d {
@@ -539,7 +550,20 @@ impl Executor {
         // of each row gives its value then.
         // Only of the rows fetched (at most `max_rows`); at one instant, a
         // removal (it has the old value) before a creation.
+        // Summed values too, and, for a forbid, the `access` attributes
+        // (D-0030).
+        let access_attrs: Vec<&str> = match row_forbids {
+            true => meta
+                .attrs
+                .iter()
+                .filter(|a| a.access)
+                .map(|a| a.name)
+                .collect(),
+            false => Vec::new(),
+        };
         let mut watched = dim_attrs.clone();
+        watched.extend(sum_attrs.iter().copied());
+        watched.extend(access_attrs.iter().copied());
         watched.push(aggregate.subject);
         let grace = i64::try_from(aggregate.grace_secs).unwrap_or(i64::MAX);
         let changes = tx
@@ -553,11 +577,57 @@ impl Executor {
                 &[&watched, &grace, &ids, &root_text],
             )
             .await?;
+        // For a forbid, every change of a `cedar_attr` Link within `grace`,
+        // newest first: undone from the Links of now, they give the Links
+        // of then (D-0030).
+        let mut link_history: LinkHistory = BTreeMap::new();
+        if row_forbids {
+            let link_limit = i64::try_from(MAX_AGG_LINK_CHANGES + 1).unwrap_or(i64::MAX);
+            let names: Vec<&str> = self
+                .catalog
+                .links
+                .iter()
+                .filter(|l| l.from == meta.name && l.cedar_attr.is_some())
+                .map(|l| l.name)
+                .collect();
+            let history = tx
+                .query(
+                    "SELECT object_id::text, attr, old_value, new_value
+                     FROM aprumo.dimension_changes
+                     WHERE root = $4::text::uuid AND attr = ANY($1::text[])
+                       AND object_id = ANY($3::text[]::uuid[])
+                       AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
+                     ORDER BY object_id, changed_at DESC, old_value IS NOT NULL
+                     LIMIT $5",
+                    &[&names, &grace, &ids, &root_text, &link_limit],
+                )
+                .await?;
+            spent.link_changes += history.len();
+            if spent.link_changes > MAX_AGG_LINK_CHANGES {
+                return Ok(None);
+            }
+            for change in &history {
+                let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
+                    continue;
+                };
+                let end = |json: Option<Json>| {
+                    json.as_ref()
+                        .and_then(json_text)
+                        .as_deref()
+                        .and_then(parse_uuid)
+                };
+                link_history.entry(id).or_default().push((
+                    change.try_get(1)?,
+                    end(change.try_get(2)?),
+                    end(change.try_get(3)?),
+                ));
+            }
+        }
         // The caller as Cedar sees it on `<type>.read` (the person behind an
         // agent, with the agent's delegation), and the agent as itself:
         // built once for every row.
         let read = format!("{}.read", snake(meta.name));
-        let row_scope = super::Scope {
+        let mut row_scope = super::Scope {
             tx,
             root,
             caller: authz::Caller {
@@ -591,16 +661,14 @@ impl Executor {
             )),
             false => None,
         };
-        // Per row: (attribute, its value as text then).
-        let mut then: BTreeMap<u128, Vec<(String, Option<String>)>> = BTreeMap::new();
+        // Per row: (attribute, its value then).
+        let mut then: BTreeMap<u128, Vec<(String, Option<Json>)>> = BTreeMap::new();
         for change in &changes {
             let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
                 continue;
             };
             let old: Option<Json> = change.try_get(2)?;
-            then.entry(id)
-                .or_default()
-                .push((change.try_get(1)?, old.as_ref().and_then(json_text)));
+            then.entry(id).or_default().push((change.try_get(1)?, old));
         }
         let dim_types: Vec<Option<ValueType>> =
             dim_attrs.iter().map(|a| attr_type(meta, a)).collect();
@@ -608,20 +676,24 @@ impl Executor {
         let mut periods = Periods::default();
         let mut alike: BTreeMap<String, bool> = BTreeMap::new();
         let mut rows = Vec::with_capacity(fetched.len());
+        // A row sealed within the grace hides the whole block (D-0040).
+        let mut sealed = false;
         for row in &fetched {
             let Some(id) = parse_uuid(row.try_get::<_, &str>(0)?) else {
                 continue;
             };
             let owners = owners_of.get(&id).map_or(&[][..], Vec::as_slice);
             let changed = then.get(&id);
-            let old_of = |attr: &str| -> Option<&Option<String>> {
-                changed?.iter().find(|(a, _)| a == attr).map(|(_, old)| old)
+            let old_of = |attr: &str| -> Option<Option<String>> {
+                changed?
+                    .iter()
+                    .find(|(a, _)| a == attr)
+                    .map(|(_, old)| old.as_ref().and_then(json_text))
             };
             // The subject: one owner (two, from old data, count as none),
-            // or its value `grace` ago; removed within the grace and none
-            // put back, nobody (plan-leitura L4).
+            // or its value `grace` ago, also when removed since and none
+            // put back (D-0030).
             let subject = match (old_of(aggregate.subject), owners) {
-                (Some(_), []) => None,
                 (Some(old), _) => old.as_deref().and_then(parse_uuid),
                 (None, [one]) => Some(*one),
                 (None, _) => None,
@@ -629,15 +701,32 @@ impl Executor {
             let Some(subject) = subject else {
                 continue;
             };
+            // Sealed within the grace (D-0030): forbidden now, not then.
+            let mut sealed_lately = false;
             if let Some((as_caller, as_agent)) = &mut checks {
+                // What a forbid reads that changed within the grace: its
+                // `access` attributes then, and whether a `cedar_attr` Link
+                // changed.
+                let access_then: Vec<(&str, Json)> = access_attrs
+                    .iter()
+                    .filter_map(|attr| {
+                        changed?
+                            .iter()
+                            .find(|(a, _)| a == attr)
+                            .map(|(_, old)| (*attr, old.clone().unwrap_or(Json::Null)))
+                    })
+                    .collect();
+                let links_moved = link_history.get(&id);
+                let moved = !access_then.is_empty() || links_moved.is_some();
                 // Rows alike to Cedar (the same `access` attributes, as
                 // canonical jsonb text, and `cedar_attr` Links) share one
-                // answer, unless a forbid names an Object of the type. This
+                // answer, unless a forbid names an Object of the type or
+                // the row changed what a forbid reads within the grace. This
                 // key skips building the request; `ForbidChecks` keeps its
                 // own on what the request holds (it serves any caller).
                 let access: Option<&str> = row.try_get(1)?;
                 let named = as_caller.as_ref().is_none_or(|c| c.names_type(meta.name));
-                let key = (!named).then(|| {
+                let key = (!named && !moved).then(|| {
                     format!(
                         "{}{:?}",
                         access.unwrap_or(""),
@@ -648,39 +737,61 @@ impl Executor {
                 let forbidden = match known {
                     Some(answer) => answer,
                     None => {
-                        // A row that does not read: forbidden (R1).
-                        let attrs: Option<Json> = match access {
-                            Some(text) => serde_json::from_str(text).ok(),
-                            None => Some(Json::Null),
-                        };
-                        let Some(attrs) = attrs else {
-                            continue;
-                        };
-                        let object = super::Loaded {
+                        self.row_forbidden(
+                            &row_scope,
+                            &read,
+                            meta,
                             id,
-                            attrs: super::decode_attrs(meta, &attrs),
-                        };
-                        // Two owners (old data), or a check that does not
-                        // build: forbidden (as `Executor::forbids`).
-                        let request = self
-                            .target_request(&row_scope, &read, meta, &object, &[], BTreeMap::new())
-                            .await?;
-                        match request {
-                            None => true,
-                            Some(request) => {
-                                as_caller
-                                    .as_mut()
-                                    .is_none_or(|c| c.forbidden(&request.target))
-                                    || as_agent.as_mut().is_some_and(|agent| {
-                                        agent.as_mut().is_none_or(|c| c.forbidden(&request.target))
-                                    })
-                            }
-                        }
+                            access,
+                            &[],
+                            as_caller,
+                            as_agent,
+                        )
+                        .await?
                     }
                 };
                 if let Some(key) = key {
                     alike.insert(key, forbidden);
                 }
+                // The row as it was `grace` ago: its `access` attributes
+                // then and its Links then (those of now, with each change
+                // since undone, newest first).
+                let forbidden_then = match moved {
+                    false => forbidden,
+                    true => {
+                        let mut links = row_scope.cedar_links.get(&id).cloned().unwrap_or_default();
+                        for (name, old, new) in links_moved.into_iter().flatten() {
+                            let undone = new.and_then(|to| {
+                                links.iter().position(|(n, t)| n == name && *t == to)
+                            });
+                            if let Some(at) = undone {
+                                links.remove(at);
+                            }
+                            if let Some(to) = old {
+                                links.push((name.clone(), *to));
+                            }
+                        }
+                        links.sort();
+                        let now = row_scope.cedar_links.insert(id, links);
+                        let answer = self
+                            .row_forbidden(
+                                &row_scope,
+                                &read,
+                                meta,
+                                id,
+                                access,
+                                &access_then,
+                                as_caller,
+                                as_agent,
+                            )
+                            .await;
+                        match now {
+                            Some(links) => row_scope.cedar_links.insert(id, links),
+                            None => row_scope.cedar_links.remove(&id),
+                        };
+                        answer?
+                    }
+                };
                 // Rows Cedar sees apart, past the ceiling: the same 422.
                 let evaluations = as_caller.as_ref().map_or(0, |c| c.evaluations())
                     + as_agent
@@ -690,9 +801,13 @@ impl Executor {
                 if spent.evaluations + evaluations > MAX_AGG_FORBID_EVALUATIONS {
                     return Ok(None);
                 }
-                if forbidden {
+                // Forbidden then (unsealed within the grace, or still
+                // sealed): out. Forbidden now only: it never counts, and its
+                // groups are hidden below.
+                if forbidden_then {
                     continue;
                 }
+                sealed_lately = forbidden;
             }
             let mut position = 0;
             let mut dims = Vec::with_capacity(aggregate.dims.len());
@@ -704,11 +819,13 @@ impl Executor {
                     continue;
                 };
                 let text = match old_of(attr) {
-                    Some(old) => old.as_deref(),
-                    None => row.try_get::<_, Option<&str>>(2 + position)?,
+                    Some(old) => old,
+                    None => row
+                        .try_get::<_, Option<&str>>(2 + position)?
+                        .map(str::to_owned),
                 };
                 // A value that does not read is an error, never `null`.
-                let value = dim_value(dim_types.get(position).copied().flatten(), text)
+                let value = dim_value(dim_types.get(position).copied().flatten(), text.as_deref())
                     .ok_or(ExecError::StoredValue { attr })?;
                 dims.push(value);
                 position += 1;
@@ -717,7 +834,17 @@ impl Executor {
             // (or past what a stored value reaches) is an error, never 0.
             let mut sums = Vec::with_capacity(sum_attrs.len());
             for (i, attr) in sum_attrs.iter().enumerate() {
-                let text: Option<&str> = row.try_get(first_sum + i)?;
+                // Its value `grace` ago when it changed since (D-0030): a
+                // Money's minor units, as the query gives them.
+                let then_sum = changed
+                    .and_then(|c| c.iter().find(|(a, _)| a == attr))
+                    .map(|(_, old)| old.as_ref().and_then(sum_text));
+                let text: Option<String> = match then_sum {
+                    Some(old) => old,
+                    None => row
+                        .try_get::<_, Option<&str>>(first_sum + i)?
+                        .map(str::to_owned),
+                };
                 let Some(text) = text else {
                     sums.push(0);
                     continue;
@@ -728,6 +855,10 @@ impl Executor {
                     .filter(|v| v.unsigned_abs() <= REACHABLE.unsigned_abs())
                     .ok_or(ExecError::StoredValue { attr })?;
                 sums.push(value);
+            }
+            if sealed_lately {
+                sealed = true;
+                continue;
             }
             rows.push(Row {
                 subject,
@@ -742,7 +873,54 @@ impl Executor {
                     .and_then(Option::as_ref)
                     .map_or(0, |c| c.evaluations());
         }
-        Ok(Some(rows))
+        Ok(Some(Counted { rows, sealed }))
+    }
+
+    /// Whether a root `forbid` on `<type>.read` denies row `id` (its
+    /// `access` attributes as canonical jsonb text, with `access_then`
+    /// written over them), for the caller or for the agent as itself. A row
+    /// that does not read, two owners (old data), or a check that does not
+    /// build: forbidden (R1, as `Executor::forbids`).
+    #[allow(clippy::too_many_arguments)]
+    async fn row_forbidden(
+        &self,
+        row_scope: &super::Scope<'_, '_>,
+        read: &str,
+        meta: &'static TypeMeta,
+        id: u128,
+        access: Option<&str>,
+        access_then: &[(&str, Json)],
+        as_caller: &mut Option<authz::ForbidChecks<'_>>,
+        as_agent: &mut Option<Option<authz::ForbidChecks<'_>>>,
+    ) -> Result<bool, ExecError> {
+        let attrs: Option<Json> = match access {
+            Some(text) => serde_json::from_str(text).ok(),
+            None => Some(Json::Null),
+        };
+        let Some(mut attrs) = attrs else {
+            return Ok(true);
+        };
+        if let Some(object) = attrs.as_object_mut() {
+            for (attr, value) in access_then {
+                object.insert((*attr).to_owned(), value.clone());
+            }
+        }
+        let object = super::Loaded {
+            id,
+            attrs: super::decode_attrs(meta, &attrs),
+        };
+        let request = self
+            .target_request(row_scope, read, meta, &object, &[], BTreeMap::new())
+            .await?;
+        let Some(request) = request else {
+            return Ok(true);
+        };
+        Ok(as_caller
+            .as_mut()
+            .is_none_or(|c| c.forbidden(&request.target))
+            || as_agent
+                .as_mut()
+                .is_some_and(|agent| agent.as_mut().is_none_or(|c| c.forbidden(&request.target))))
     }
 }
 
@@ -797,25 +975,56 @@ impl Executor {
 }
 
 impl Executor {
-    /// The attributes of `type_name` that are a dimension of some
-    /// aggregate: a change to one is recorded (its grace).
-    pub(super) fn dimension_attrs(&self, type_name: &str) -> BTreeSet<&'static str> {
+    /// The attributes of `type_name` whose changes wait the grace: each
+    /// dimension and summed attribute of some aggregate on it, and, when it
+    /// has one, every `access` attribute (a root `forbid` may read any).
+    pub(super) fn graced_attrs(&self, type_name: &str) -> BTreeSet<&'static str> {
         let Some(meta) = self.type_meta(type_name) else {
             return BTreeSet::new();
         };
-        self.aggregates_on(meta.path)
-            .flat_map(|a| a.dims.iter())
-            .filter_map(|d| match d {
+        let mut attrs: BTreeSet<&'static str> = BTreeSet::new();
+        for aggregate in self.aggregates_on(meta.path) {
+            attrs.extend(aggregate.dims.iter().filter_map(|d| match d {
                 AggDim::Attr(attr) => Some(*attr),
                 AggDim::Created(_) => None,
-            })
-            .collect()
+            }));
+            attrs.extend(aggregate.measures.iter().filter_map(|m| match m {
+                AggMeasure::Sum(attr) => Some(*attr),
+                AggMeasure::Count => None,
+            }));
+        }
+        if self.aggregates_on(meta.path).next().is_none() {
+            return attrs;
+        }
+        attrs.extend(meta.attrs.iter().filter(|a| a.access).map(|a| a.name));
+        attrs
     }
 
     /// Whether Link `link` from the type at `type_path` is the subject of
     /// some aggregate: creating or removing it is recorded (its grace).
     pub(super) fn is_subject(&self, type_path: &str, link: &str) -> bool {
         self.aggregates_on(type_path).any(|a| a.subject == link)
+    }
+
+    /// Whether Link `link` from the type at `type_path` waits the grace: the
+    /// subject, or any `cedar_attr` Link of a type with an aggregate (a root
+    /// `forbid` may read it, D-0030).
+    pub(super) fn is_graced_link(&self, type_path: &str, link: &str) -> bool {
+        let on = self
+            .declarations
+            .read_models
+            .iter()
+            .find(|m| m.on_path == type_path && matches!(m.scope, ReadScope::Aggregate(_)))
+            .map(|m| m.on);
+        let Some(on) = on else {
+            return false;
+        };
+        self.is_subject(type_path, link)
+            || self
+                .catalog
+                .links
+                .iter()
+                .any(|l| l.name == link && l.from == on && l.cedar_attr.is_some())
     }
 
     /// The aggregates on the type at `type_path`.
@@ -989,6 +1198,15 @@ fn dim_value(ty: Option<ValueType>, text: Option<&str>) -> Option<DimValue> {
     }
 }
 
+/// A summed value as the query gives it: a Money's minor units, or the
+/// value itself.
+fn sum_text(json: &Json) -> Option<String> {
+    match json.get("minor") {
+        Some(minor) => json_text(minor),
+        None => json_text(json),
+    }
+}
+
 /// A stored value as `->>` would give it (a recorded `old_value`).
 fn json_text(json: &Json) -> Option<String> {
     match json {
@@ -1052,6 +1270,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 struct Spent {
     rows: usize,
     evaluations: usize,
+    link_changes: usize,
 }
 
 /// Per group: rows, subjects' weight (rows, sum of absolute values),
@@ -1072,9 +1291,20 @@ fn block(
     aggregate: &AggregateMeta,
     combo: &[&'static str],
     filters: &BTreeMap<&'static str, DimValue>,
-    rows: &[Row],
+    counted: &Counted,
     me: u128,
 ) -> Option<ScopeBlock> {
+    let Counted { rows, sealed } = counted;
+    // A row sealed within the grace: every group hidden, in every combo
+    // (D-0040). Hiding only its groups would let the combos, crossed, give
+    // its dimensions.
+    if *sealed {
+        return Some(ScopeBlock {
+            scope,
+            groups: Vec::new(),
+            truncated: false,
+        });
+    }
     let positions: Vec<usize> = combo
         .iter()
         .filter_map(|c| aggregate.dims.iter().position(|d| d.name() == *c))
