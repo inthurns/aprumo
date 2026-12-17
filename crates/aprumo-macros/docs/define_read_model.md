@@ -210,8 +210,8 @@ error:
 - **Sealing:** a row a `forbid` denies now but not `grace` ago (sealed
   within the grace) never counts, and its whole scope answers no group,
   in every combo (`"groups": []`, `"truncated": false`), until `grace`
-  passes. So comparing two queries across the sealing never gives the
-  row's values, not even through another combo.
+  passes. So comparing two queries across the sealing, within `grace`,
+  never gives the row's values, not even through another combo.
 - A summed value that does not read as its type (or past what a stored
   value reaches) is an error (500), never a zero.
 - **Grace:** a change of a dimension, a summed value, the subject, an

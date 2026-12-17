@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
 use aprumo::decl::{
-    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS,
+    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS, MAX_AGG_LINK_CHANGES,
     MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
     ReadModelMeta, ReadScope,
 };
@@ -823,7 +823,7 @@ fn explain_aggregate(
         aggregate.max_groups, aggregate.max_rows, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR
     ));
     line(format!(
-        "  rows a root forbid on the type's read denies, now or as they were before the grace: left out, Cedar row by row (rows it sees alike share one evaluation; past {MAX_AGG_FORBID_EVALUATIONS}, 422); a row sealed within the grace hides its whole scope (no group, in every combo) until the grace passes"
+        "  rows a root forbid on the type's read denies, now or as they were before the grace: left out, Cedar row by row (rows it sees alike share one evaluation; past {MAX_AGG_FORBID_EVALUATIONS}, 422); a row sealed within the grace hides its whole scope (no group, in every combo: groups [], truncated false) until the grace passes; past {MAX_AGG_LINK_CHANGES} cedar_attr Link changes within the grace to undo, 422"
     ));
     line("  sums: exact (128 bits; past them, 422 aggregate_too_large)".to_owned());
     line(format!(
