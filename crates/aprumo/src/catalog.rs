@@ -182,6 +182,25 @@ pub struct Catalog {
     pub groups: Vec<GroupDecl>,
     /// Roles.
     pub roles: Vec<RoleDecl>,
+    /// The two actions of each read model `scope: owner(<Link>)`.
+    pub owned_views: Vec<OwnedViewDecl>,
+}
+
+/// The two actions of a read model `scope: owner(<Link>)` (plan-leitura
+/// L3): `view_own` for the rows the caller owns (its group, and the base
+/// forbids it on any other row), `view` for a manager (its group, by a role
+/// or a grant). Root policies never `permit` either, and a root policy that
+/// names one names both (a `forbid` always holds on both paths).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedViewDecl {
+    /// `<rm>.view_own`.
+    pub view_own: &'static str,
+    /// `<rm>.view`.
+    pub view: &'static str,
+    /// The Object type listed.
+    pub on: &'static str,
+    /// The `cedar_attr: owner(...)` attribute that names the owner.
+    pub owner_attr: &'static str,
 }
 
 /// A catalog that cannot be used.
@@ -253,6 +272,31 @@ pub enum CatalogError {
         /// What is wrong.
         reason: &'static str,
     },
+    /// A read model `scope: owner(...)` whose owner attribute is no
+    /// `cedar_attr: owner` Link from its type.
+    #[error(
+        "read model `{view}`: no `cedar_attr: owner(\"{owner_attr}\")` Link from `{on}` in the catalog"
+    )]
+    OwnedViewWithoutOwner {
+        /// The read model's `<rm>.view`.
+        view: String,
+        /// The type it lists.
+        on: String,
+        /// The owner attribute it names.
+        owner_attr: String,
+    },
+    /// The group of an owned view's `view_own` is given by a `grant` Link,
+    /// or holds another action (the owner's group comes by a role only and
+    /// shows only the owner's rows).
+    #[error(
+        "read model `{view}`: its own group `{group}` is given by a grant or holds more than owners' views"
+    )]
+    OwnGroupReach {
+        /// The read model's `<rm>.view`.
+        view: String,
+        /// The group.
+        group: String,
+    },
     /// Two attributes with the same name on one type, or a base attribute.
     #[error("type `{type_name}` has attribute `{attr}` twice or reserved")]
     AttributeClash {
@@ -298,6 +342,7 @@ impl Catalog {
         for decl in &self.types {
             attrs.insert(decl.name, BTreeSet::new());
         }
+
         let cedar_attrs = self
             .links
             .iter()
@@ -411,6 +456,53 @@ impl Catalog {
                 used.insert(*group);
             }
         }
+
+        // 6. Owned views: both actions are Operations on the type, and the
+        // owner attribute is a `cedar_attr: owner` of a Link from it.
+        for owned in &self.owned_views {
+            for action in [owned.view_own, owned.view] {
+                let on_type = self
+                    .operations
+                    .iter()
+                    .any(|o| o.name == action && o.on == owned.on);
+                if !on_type {
+                    return Err(CatalogError::UnknownOperation {
+                        name: action.into(),
+                    });
+                }
+            }
+            let owner = self.links.iter().any(|l| {
+                l.from == owned.on
+                    && matches!(l.cedar_attr, Some(CedarAttr::Owner(a)) if a == owned.owner_attr)
+            });
+            if !owner {
+                return Err(CatalogError::OwnedViewWithoutOwner {
+                    view: owned.view.into(),
+                    on: owned.on.into(),
+                    owner_attr: owned.owner_attr.into(),
+                });
+            }
+            // The owner's group (D-0020): by a role only, and holding
+            // nothing but owners' views (never a manager's `view`).
+            let own_groups = self
+                .groups
+                .iter()
+                .filter(|g| g.operations.contains(&owned.view_own));
+            for group in own_groups {
+                let granted = self.links.iter().any(|l| l.grants.contains(&group.name));
+                let only_own = group
+                    .operations
+                    .iter()
+                    .all(|a| self.owned_views.iter().any(|o| o.view_own == *a));
+                if granted || !only_own {
+                    return Err(CatalogError::OwnGroupReach {
+                        view: owned.view.into(),
+                        group: group.name.into(),
+                    });
+                }
+            }
+        }
+
         Ok(self
             .groups
             .iter()

@@ -220,6 +220,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             // Each read model's `<name>.view`, on its type, in its group.
             let models: &[::aprumo::decl::ReadModelMeta] =
                 &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
+            let mut owned_views: Vec<::aprumo::catalog::OwnedViewDecl> = Vec::new();
             for model in models {
                 // As declared: `callers:` and `agents:` decide who calls.
                 operations.push(::aprumo::catalog::OperationDecl {
@@ -231,6 +232,24 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     context: vec![],
                 });
                 rules.push((model.view, model.group));
+                // An owner read model: `view_own` too, in its own group.
+                if let ::aprumo::decl::ReadScope::Owner { owner_attr, own_group, view_own, .. } = model.scope {
+                    operations.push(::aprumo::catalog::OperationDecl {
+                        name: view_own,
+                        on: model.on,
+                        callers: model.callers.to_vec(),
+                        agents: model.agents,
+                        sensitive: false,
+                        context: vec![],
+                    });
+                    rules.push((view_own, own_group));
+                    owned_views.push(::aprumo::catalog::OwnedViewDecl {
+                        view_own,
+                        view: model.view,
+                        on: model.on,
+                        owner_attr,
+                    });
+                }
             }
             // The role_admin group may hold no Operation of its own.
             let mut groups: Vec<::aprumo::catalog::GroupDecl> = Vec::new();
@@ -249,6 +268,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 operations,
                 groups,
                 roles: vec![#(<#roles as ::aprumo::decl::Role>::decl()),*],
+                owned_views,
             }
         }
 
@@ -306,6 +326,18 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             assert!(
                 !matches!(::aprumo::decl::view_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text), Some(::aprumo::decl::ViewGroupMix::RoleAdmin)),
                 concat!("catalog!: read model `", stringify!(#read_models), "`: its group is `role_admin` (who gives roles would also list); give the read model a group of views")
+            );
+            assert!(
+                ::aprumo::decl::own_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text).is_none(),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its `own_group` holds an Operation or a permission, or is `role_admin`; give it a group of views")
+            );
+            assert!(
+                !matches!(::aprumo::decl::own_group_reach(LINKS, READ_MODELS, #model_indexes), Some(::aprumo::decl::OwnGroupReach::Granted)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: a `grant` Link gives its `own_group`; the owner's group comes by a role only")
+            );
+            assert!(
+                !matches!(::aprumo::decl::own_group_reach(LINKS, READ_MODELS, #model_indexes), Some(::aprumo::decl::OwnGroupReach::Manages)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its `own_group` is the `group` of a read model (who sees its own rows would see every row there); give it a group of its own")
             );)*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),

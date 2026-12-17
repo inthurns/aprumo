@@ -1,0 +1,37 @@
+[package]
+name = "sales"
+description = "Example aprumo app: stores, orders and who sees each sale."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The `base` command (a development tool: `cargo run -p sales --features base
+# --bin base -- check`); the app itself does not depend on it.
+base = ["dep:aprumo-cli"]
+
+[[bin]]
+name = "base"
+path = "src/bin/base.rs"
+required-features = ["base"]
+
+[dependencies]
+aprumo.workspace = true
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.1.0", optional = true }
+
+[dev-dependencies]
+aprumo-cli = { path = "../../crates/aprumo-cli", version = "0.1.0" }
+aprumo-postgres.workspace = true
+aprumo-axum = { path = "../../crates/aprumo-axum", version = "0.1.0" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+ed25519-dalek = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time", "net"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+
+[lints]
+workspace = true

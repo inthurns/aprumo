@@ -230,6 +230,28 @@ pub enum PolicyError {
         /// The entity type.
         entity_type: String,
     },
+    /// A `permit` on an owned view's action (`<rm>.view_own` or
+    /// `<rm>.view`): only the owner and the read model's groups list it.
+    #[error(
+        "policy {policy} permits `{action}`: an owner read model lists only by its owner and its groups"
+    )]
+    PermitOnOwnedView {
+        /// Position in the text.
+        policy: usize,
+        /// The action.
+        action: String,
+    },
+    /// The policy names one action of an owned view but not the other: a
+    /// `forbid` must hold on both paths to the rows.
+    #[error("policy {policy} names `{named}` but not `{missing}`: name both")]
+    HalfOwnedView {
+        /// Position in the text.
+        policy: usize,
+        /// The action named.
+        named: String,
+        /// The one missing.
+        missing: String,
+    },
     /// The Cedar validator refuses it against the schema.
     #[error("policies do not validate: {messages:?}")]
     Invalid {
@@ -419,6 +441,28 @@ impl Authorizer {
                 });
             }
             let permit = policy.effect() == cedar_policy::Effect::Permit;
+            // 4. Owned views (L3): never a permit, and both actions or none.
+            for owned in &self.catalog.owned_views {
+                let pair = [(owned.view_own, owned.view), (owned.view, owned.view_own)];
+                for (named, other) in pair {
+                    if !actions.contains(named) {
+                        continue;
+                    }
+                    if permit {
+                        return Err(PolicyError::PermitOnOwnedView {
+                            policy: index,
+                            action: named.to_owned(),
+                        });
+                    }
+                    if !actions.contains(other) {
+                        return Err(PolicyError::HalfOwnedView {
+                            policy: index,
+                            named: named.to_owned(),
+                            missing: other.to_owned(),
+                        });
+                    }
+                }
+            }
             if permit {
                 permits.extend(actions.iter().cloned());
             }
@@ -434,7 +478,7 @@ impl Authorizer {
             })?;
         }
 
-        // 4. The Cedar validator, against the schema.
+        // 5. The Cedar validator, against the schema.
         let validation = Validator::new(self.schema.clone()).validate(&set, ValidationMode::Strict);
         if !validation.validation_passed() {
             return Err(PolicyError::Invalid {
@@ -481,6 +525,41 @@ impl Authorizer {
             cedar_policy::Decision::Allow => Decision::Allow(grounds),
             cedar_policy::Decision::Deny => Decision::Deny(grounds),
         }
+    }
+
+    /// Whether some `forbid`, of the base or of the root, denies `request`,
+    /// leaving out every `permit`: a read model `scope: owner(...)` replaces
+    /// `<type>.read`'s permits, never its forbids (plan-leitura L3, the
+    /// owner's decision 10). Anything malformed, or a policy that fails to
+    /// evaluate, counts as forbidden.
+    pub fn forbidden(&self, request: &Request, policies: &RootPolicies) -> bool {
+        if policies.root != request.target.root {
+            return true;
+        }
+        let Some((cedar_request, entities)) = self.cedar_inputs(request) else {
+            return true;
+        };
+        let mut set = PolicySet::new();
+        for policy in policies.set.policies() {
+            if policy.effect() == cedar_policy::Effect::Forbid && set.add(policy.clone()).is_err() {
+                return true;
+            }
+        }
+        let Ok(everything) = cedar_policy::Policy::parse(
+            Some(PolicyId::new("forbids:allow")),
+            "permit(principal, action, resource);",
+        ) else {
+            return true;
+        };
+        if set.add(everything).is_err() {
+            return true;
+        }
+        let response =
+            cedar_policy::Authorizer::new().is_authorized(&cedar_request, &set, &entities);
+        if response.diagnostics().errors().next().is_some() {
+            return true;
+        }
+        response.decision() == cedar_policy::Decision::Deny
     }
 
     /// "Do not escalate": whoever gives a role, a grant or a `cedar_attr`
@@ -797,6 +876,10 @@ fn schema_text(catalog: &Catalog) -> String {
     out
 }
 
+/// Prefix of the base forbid that keeps an owned view's `view_own` to the
+/// rows the caller owns (`base:owner:<rm>.view_own`).
+pub const BASE_OWNER_PREFIX: &str = "base:owner:";
+
 /// The base policies for a catalog, each with an `@id`.
 fn base_text(catalog: &Catalog) -> String {
     let action = |name: &str| format!("{NAMESPACE}::Action::\"{name}\"");
@@ -812,6 +895,16 @@ fn base_text(catalog: &Catalog) -> String {
             "@id(\"rule:{}\")\npermit(principal in {NAMESPACE}::Group::\"{group}\", action == {}, resource);\n\n",
             decl.name,
             action(decl.name)
+        ));
+    }
+
+    // An owned view's `view_own` reaches only the rows the caller owns.
+    for owned in &catalog.owned_views {
+        out.push_str(&format!(
+            "@id(\"{BASE_OWNER_PREFIX}{}\")\nforbid(principal, action == {}, resource)\n  unless {{ resource has {attr} && resource.{attr} == principal }};\n\n",
+            owned.view_own,
+            action(owned.view_own),
+            attr = owned.owner_attr
         ));
     }
 

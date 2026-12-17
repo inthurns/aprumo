@@ -2,11 +2,21 @@
 
 ## Para o dono
 - [ ] Ruleset da `main` (Settings → Rules → Rulesets → `main`): desligar *Require extra approval for unattributed changes* (em *Require a pull request before merging* → *Additional settings*), para o merge autônomo não travar.
-- [ ] Depois do merge do L2: no mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
+- [ ] L2 já está na `main`: no mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011).
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
+
+## 2026-12-16 — L3: escopo `owner` (PR #19)
+- **Entrou:** um Link dono por Object (migração 0010, `owner_slot`); `scope: owner(<Link>)` com `own_group` (actions `view_own` e `view`, `forbid` da base do dono, policies da raiz sem `permit` nelas e nomeando as duas); a lista pelo dono ou pelo gestor (cargo = raiz, grant = subárvore), sem os `permit` de `<tipo>.read` e com os `forbid` dele; quem escreve o Link dono (para si só num Object novo; o resto exige o gestor naquele Object); `Caller.root` conferido em toda entrada; `LIMIT MAX_READS + 1` em `children`/`links`; agente de cargo recebe 403 em lista `owner`; `examples/sales` (três personas por HTTP); `base explain` do escopo `owner`; desenho v20.
+- **Revisão:** três rodadas.
+  - Rodada 1: um bloqueador (lista `owner` vazia em tipo sem `read`); importantes: dois donos antigos desligavam `forbid`, `execute_call` conferia a raiz depois da trava, faltavam testes de ataque e casos de `trybuild`.
+  - Rodadas 2 e 3: só menores e o corpo do PR.
+  - Tudo fechado com teste que falhava antes e prova por mutação, salvo D-0021.
+- **Decisões:** D-0014 a D-0022.
+- **Pendências novas:** a passagem do agente com erro de avaliação (D-0021) e um teste de que o pré-filtro do dono corta (L5).
+- **Dono precisa:** nada novo.
 
 ## 2026-12-16 — L2: listas (PR #16)
 - **Entrou:** `define_read_model!` com `scope: read`, `order`, `callers`, `agents` obrigatórios; grupos de views (G3); cursor `aprumo/cursor/v1` amarrado à ordem; `next: null`; tetos de filtro; leitura em REPEATABLE READ; job `tests-guard`; `perf` roda todos os testes ignorados; desenho v19 (§10).

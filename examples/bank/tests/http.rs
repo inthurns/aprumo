@@ -83,6 +83,7 @@ async fn serve(db: &TestDb) -> Result<String, Box<dyn Error>> {
         )
         .await?;
     let manager = Caller {
+        root: ROOT_A,
         actor: Actor {
             principal: MANAGER,
             on_behalf_of: None,

@@ -85,7 +85,7 @@ jobs:
       - run: cargo nextest run -p aprumo-postgres --run-ignored only --locked --no-capture
 
   # The base command, in parallel: its tests (trybuild compiles a generated
-  # app) and `base check` on the example app (no database, no network).
+  # app) and `base check` on the example apps (no database, no network).
   cli:
     runs-on: ubuntu-latest
     steps:
@@ -100,9 +100,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo clippy -p bank --features base --bin base --locked -- -D warnings
+      - run: cargo clippy -p sales --features base --bin base --locked -- -D warnings
       # tests-guard.yml lists the tests with this same invocation: change both.
       - run: cargo nextest run -p aprumo-cli --locked
       - run: cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
+      - run: cargo run -p sales --features base --bin base --locked -- check --src examples/sales/src --policies examples/sales/policies.cedar
 
   # Every dependency is audited (imported public audits) or exempted in
   # supply-chain/config.toml; a new exemption is justified in its PR.

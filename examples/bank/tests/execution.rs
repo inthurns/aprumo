@@ -49,7 +49,13 @@ const fn person(id: u128) -> Principal {
 }
 
 fn caller(principal: Principal) -> Caller {
+    caller_in(ROOT_A, principal)
+}
+
+/// `principal` signed in to `root`.
+fn caller_in(root: aprumo::id::RootId, principal: Principal) -> Caller {
     Caller {
+        root,
         actor: Actor {
             principal,
             on_behalf_of: None,
@@ -59,9 +65,14 @@ fn caller(principal: Principal) -> Caller {
 }
 
 fn stepped_up(principal: Principal) -> Caller {
+    stepped_up_in(ROOT_A, principal)
+}
+
+/// `principal` signed in to `root`, just stepped up.
+fn stepped_up_in(root: RootId, principal: Principal) -> Caller {
     Caller {
         step_up_at: Some(SystemTime::now()),
-        ..caller(principal)
+        ..caller_in(root, principal)
     }
 }
 
@@ -97,16 +108,28 @@ async fn bank_root_with(
         )
         .await?;
     executor
-        .give_role(&mut client, root, stepped_up(MANAGER), "teller", TELLER)
-        .await?;
-    executor
-        .give_role(&mut client, root, stepped_up(MANAGER), "cashier", CASHIER)
+        .give_role(
+            &mut client,
+            root,
+            stepped_up_in(root, MANAGER),
+            "teller",
+            TELLER,
+        )
         .await?;
     executor
         .give_role(
             &mut client,
             root,
-            stepped_up(MANAGER),
+            stepped_up_in(root, MANAGER),
+            "cashier",
+            CASHIER,
+        )
+        .await?;
+    executor
+        .give_role(
+            &mut client,
+            root,
+            stepped_up_in(root, MANAGER),
             "supervisor",
             SUPERVISOR,
         )
@@ -116,7 +139,7 @@ async fn bank_root_with(
         .add_identity(
             &mut client,
             root,
-            stepped_up(MANAGER),
+            stepped_up_in(root, MANAGER),
             Identity {
                 iss: ISSUER,
                 sub: "supervisor",
@@ -140,7 +163,7 @@ async fn account(
         holder: Id(MANAGER.id),
     };
     let opened = executor
-        .execute::<AccountOpen>(client, root, caller(MANAGER), None, &input)
+        .execute::<AccountOpen>(client, root, caller_in(root, MANAGER), None, &input)
         .await?;
     let id = opened.created.ok_or("no account created")?;
     if balance > 0 {
@@ -148,7 +171,7 @@ async fn account(
             amount: brl(balance)?,
         };
         executor
-            .execute::<AccountDeposit>(client, root, caller(MANAGER), Some(id), &input)
+            .execute::<AccountDeposit>(client, root, caller_in(root, MANAGER), Some(id), &input)
             .await?;
     }
     Ok(id)
@@ -380,6 +403,7 @@ fn only_people_give_roles_and_only_once() -> TestResult {
         let (executor, mut client) = bank_root(&db, ROOT_A).await?;
         for kind in [PrincipalKind::Agent, PrincipalKind::Integration] {
             let other = Caller {
+                root: ROOT_A,
                 actor: Actor {
                     principal: Principal {
                         kind,
@@ -738,6 +762,7 @@ fn an_agent_never_names_an_approver() -> TestResult {
         };
         // For a role: no human behind it, so never.
         let for_role = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("manager"))),
@@ -773,6 +798,7 @@ fn an_agent_never_names_an_approver() -> TestResult {
             )
             .await?;
         let for_person = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(Delegator::Person(MANAGER.id)),
@@ -823,6 +849,7 @@ fn a_root_permit_on_a_target_does_not_widen_a_delegation() -> TestResult {
             )
             .await?;
         let for_manager = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(Delegator::Person(MANAGER.id)),
@@ -873,6 +900,7 @@ fn an_agent_never_links_a_holder_nor_gives_a_role() -> TestResult {
         // Link: an agent acting for the manager may not, even holding it for
         // the manager (design §4.1, until human confirmation exists).
         let for_manager = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(Delegator::Person(MANAGER.id)),
@@ -1125,7 +1153,7 @@ async fn session(
         };
         let input = transfer(*src, &format!("{dst:03}"), *amount)?;
         let result = executor
-            .execute::<TransferMake>(&mut client, root, caller(TELLER), None, &input)
+            .execute::<TransferMake>(&mut client, root, caller_in(root, TELLER), None, &input)
             .await;
         match result {
             Ok(_) | Err(ExecError::InvariantViolated { .. }) => {}
@@ -1243,7 +1271,7 @@ fn a_unique_value_being_written_in_one_root_never_holds_another() -> TestResult 
                 executor.execute::<AccountOpen>(
                     &mut b_client,
                     ROOT_B,
-                    caller(MANAGER),
+                    caller_in(ROOT_B, MANAGER),
                     None,
                     &open("777"),
                 ),
@@ -1283,7 +1311,7 @@ fn roots_that_collide_under_a_32_bit_hash_share_no_lock() -> TestResult {
         };
         let in_y = tokio::time::timeout(
             BLOCKED,
-            executor.execute::<AccountOpen>(&mut y_client, y, caller(MANAGER), None, &input),
+            executor.execute::<AccountOpen>(&mut y_client, y, caller_in(y, MANAGER), None, &input),
         )
         .await;
         hold.commit().await?;
@@ -1413,6 +1441,7 @@ async fn managers_agent(
 
 fn agent_for(agent: Principal, person: Principal) -> Caller {
     Caller {
+        root: ROOT_A,
         actor: Actor {
             principal: agent,
             on_behalf_of: Some(Delegator::Person(person.id)),

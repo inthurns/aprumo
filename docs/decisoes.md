@@ -102,4 +102,67 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** segurança (3ª rodada) pediu exatamente isso.
 - **Muda:** CI.
 
-<!-- Próxima: D-0014 -->
+## D-0014 — `view_own` por `forbid` da base, não por `permit` (L3, 2026-12-16)
+- **Dúvida:** o plano diz que a base gera o `permit` "o principal é o dono" para `<rm>.view_own`, e também que a linha do dono exige ser dono **e** ter `own_group`. No Cedar os `permit` se somam por OU: um `permit` da base mostraria a linha ao dono sem o grupo.
+- **Opções:** `permit` da base (OU, contradiz a regra 1 do plano); a regra do grupo como único `permit` e um `forbid` da base `unless { resource has <attr> && resource.<attr> == principal }` (E).
+- **Escolha:** o `forbid` (`base:owner:<rm>.view_own`). Para agente, o dono é conferido como a pessoa; na segunda avaliação, como o agente, esse `forbid` não conta (o agente nunca é dono de nada), os outros da base contam.
+- **Por quê:** R1 (o mais restritivo), a regra 1 do plano.
+- **Muda:** a base gerada (só em apps com read model `owner`).
+
+## D-0015 — Raiz no `Caller` (L3, 2026-12-16)
+- **Dúvida:** "o `Caller` passa a carregar a raiz" quebra a struct pública `aprumo_postgres::executor::Caller` (0.1.0 publicada).
+- **Opções:** um tipo novo ao lado; um campo `root` e a conferência em toda entrada.
+- **Escolha:** campo `root`; toda entrada pública do executor que recebe um `Caller` (inclusive `execute_call`) (e `authority`) devolvem `Denied` antes de qualquer leitura se ele não for a raiz em que se age. O `aprumo-axum` o preenche; o CHANGELOG mostra a migração (acrescentar `root`).
+- **Por quê:** R1; parada 6 não se aplica (há caminho de migração escrito, e a 0.2 já quebra por outras razões listadas).
+- **Muda:** API do `aprumo-postgres` (com migração no CHANGELOG).
+
+## D-0016 — Quem escreve o Link dono (L3, 2026-12-16)
+- **Dúvida:** o algoritmo do plano (para si só com o `from` criado na mesma Operation; o resto exige o `group` de gestor valendo no Object e o `gift_groups`) também alcança remover o próprio Link dono, que a regra antiga (design §3) sempre permitia.
+- **Opções:** manter "remover o próprio sempre"; seguir o plano.
+- **Escolha:** seguir o plano: renunciar a um Object também exige o gestor (é dar a linha para ninguém, e um `forbid` que dependa do dono deixaria de valer). Um agente nunca escreve o Link dono (estrutural, §4.1), nem para a pessoa dele.
+- **Por quê:** R1, plano L3 ("qualquer outro caso ... remover"). O desenho v19 dizia o contrário e o desenho vence o plano; mas aqui o plano aperta uma garantia (um `forbid` como "o vendedor não estorna a própria venda" deixaria de valer se ele renunciasse ao pedido), e apertar não é parada (a 5 é afrouxar). Por isso o desenho muda junto (v20, R30), em vez de o plano ceder.
+- **Muda:** desenho §3 (v20) e o comportamento de apps 0.1 que deixavam o dono renunciar (CHANGELOG).
+
+## D-0017 — `examples/sales`: `requires` e o cargo do gerente regional (L3, 2026-12-16)
+- **Dúvida:** o plano escreve `Seller` com `requires: [place(from), reassign(from)]`, mas `requires` exige **todas** as Operations listadas no `from` (desenho §3): o vendedor, sem `reassign`, não venderia. E o gerente regional sem grupo nenhum não passaria no `requires` do `reassign`.
+- **Opções:** `requires: []` (o `base check` avisa); `requires: [place(from)]` e dar `sales` ao `regional_manager`.
+- **Escolha:** a segunda. O `regional_manager` segue sem grupo de visão (vê pelo grant `Manages`), como o plano pede. `sales_report` entra no L4, com o escopo `aggregate`: um grupo sem nenhuma action é erro de compilação.
+- **Por quê:** R16 (sem aviso no exemplo), plano L3.
+- **Muda:** só o exemplo.
+
+## D-0018 — Agente de cargo e listas `owner` (L3, 2026-12-16)
+- **Dúvida:** o plano pede 403 para agente de cargo num read model `owner`; pelas regras gerais ele chamaria pelo `group` (um cargo de diretor veria tudo).
+- **Opções:** só o `view_own` recusado; a lista inteira recusada.
+- **Escolha:** a lista inteira: agente de cargo recebe 403 em read model `owner`, antes de qualquer Object (o dono e o gestor são pessoas).
+- **Por quê:** R1, R4, plano L3.
+- **Muda:** comportamento novo (L3).
+
+## D-0019 — Dois donos vindos de dados antigos (L3, 2026-12-16)
+- **Dúvida:** a 0010 não recusa dados da 0.1 com dois Links dono num Object; deixar o atributo de fora (o que o L3 fazia) faz cair todo `forbid` que lê o dono (`resource has seller && ...`), e o plano pede que "um segundo Link `owner` desliga um `forbid`" fique fechado também para esses dados (achado da revisão do PR #19).
+- **Opções:** a migração recusar ou limpar os duplicados; deixar o atributo de fora; nada valer no Object até a limpeza.
+- **Escolha:** nada vale no Object: nenhuma leitura, nenhuma Operation, nenhuma linha em lista (`allows` falso, `forbids` verdadeiro). A limpeza é por SQL, como `aprumo_owner`, com o texto no CHANGELOG.
+- **Por quê:** R1 (falhar fechado) e o plano L3; recusar na migração quebraria o deploy de quem tem esses dados, e limpar sozinho escolheria um dono por eles.
+- **Muda:** desenho §3 (v20: "nada vale no Object", em vez de "contam como nenhum") e o CHANGELOG.
+
+## D-0020 — `own_group` só por cargo (L3, 2026-12-16)
+- **Dúvida:** o plano diz "`p` tem `own_group` (por cargo)", mas nada impedia um Link `grant(...)` de dar o `own_group`, nem um `own_group` igual ao `group` de outro read model (quem tem o grupo de dono seria gestor de tudo no outro). Achados da revisão do PR #19.
+- **Opções:** restringir na avaliação (ignorar grant do `own_group`); recusar na compilação.
+- **Escolha:** recusar no `catalog!`, com caso no `trybuild` para cada um: nenhum Link `grant` dá um `own_group`, e um `own_group` nunca é o `group` de um read model.
+- **Por quê:** R1, R12 (erro cedo e explícito, em vez de um grant que existe e não vale).
+- **Muda:** conferências novas do `catalog!` (L3, ainda não publicado).
+
+## D-0021 — Passagem do agente com erro de avaliação (L3, 2026-12-16)
+- **Dúvida:** em `allows`, a segunda avaliação (como o próprio agente, só para os `forbid` da base) conta `Deny` sem fundamento como "não proibido"; um erro de avaliação também dá `Deny` sem fundamento. Achado menor da revisão do PR #19, anterior ao L3.
+- **Opções:** distinguir erro de negação padrão na API do `Authorizer`; registrar como pendência.
+- **Escolha:** pendência do L5 (endurecimento). A avaliação como a pessoa vem antes e já nega com qualquer erro; os insumos das duas diferem só no principal, que não tem atributos, e as policies da base não leem nada dele que possa falhar.
+- **Por quê:** R7 (resíduo medido e escrito), R25 (fora do escopo do marco).
+- **Muda:** pendência no plano de execução.
+
+## D-0022 — "Vê a raiz inteira" no `base explain` (L3, 2026-12-16)
+- **Dúvida:** o plano pede que o `base explain` **do cargo** diga, numa linha, que um cargo com os dois grupos de um read model `owner` vê a raiz inteira; não existe `base explain` de cargo (o comando explica Operations, `<tipo>.read` e read models).
+- **Opções:** criar o explain de cargo no L3; pôr a linha no explain do read model.
+- **Escolha:** a linha fica no explain do read model ("roles with both groups: ... (they see the whole root by <group>)"), com asserção no teste do `examples/sales`. O explain de cargo fica para quando houver mais a dizer sobre um cargo.
+- **Por quê:** R25 (o marco não cria um comando novo para uma linha), e quem lê o read model é quem decide a visibilidade.
+- **Muda:** nada além do texto do explain.
+
+<!-- Próxima: D-0023 -->

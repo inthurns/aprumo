@@ -587,6 +587,7 @@ async fn caller(
         .ok_or(Answer::Unauthenticated)?;
     let Some((act_iss, act_sub)) = &token.act else {
         return Ok(Caller {
+            root,
             actor: Actor {
                 principal: subject,
                 on_behalf_of: None,
@@ -611,6 +612,7 @@ async fn caller(
         return Err(Answer::Unauthenticated);
     }
     Ok(Caller {
+        root,
         actor: Actor {
             principal: agent,
             on_behalf_of: Some(Delegator::Person(subject.id)),

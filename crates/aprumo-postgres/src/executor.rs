@@ -33,8 +33,8 @@ use std::time::{Duration, SystemTime};
 use aprumo::authz::{self, Authorizer, Decision, Gift, Request, RootPolicies};
 use aprumo::catalog::{Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkSide};
 use aprumo::decl::{
-    Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ShadowedLink, TypeMeta,
-    ValueType, holds,
+    Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ReadScope, ShadowedLink,
+    TypeMeta, ValueType, holds,
 };
 use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
@@ -90,6 +90,9 @@ const UNIQUE_LOCK_LOW_BITS: i64 = 0xffff_ffff;
 /// hand with `step_up_at: Some(now)` skips the step-up: tests only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
+    /// The root the actor signed in to. Every call checks it is the root
+    /// it acts on: a `Caller` from one root never acts in another.
+    pub root: RootId,
     /// The actor (and on whose behalf).
     pub actor: Actor,
     /// When the human behind the actor last stepped up, if ever (from a
@@ -389,6 +392,8 @@ impl Executor {
     ///
     /// Refused, missing, of another type or of another root: the same
     /// `NotFound` (design §12: the caller learns nothing it did not know).
+    /// A `Caller` signed in to another root is `Denied` first, before any
+    /// Object is looked at (it depends on no Object).
     ///
     /// Until `Tainted` exists (design §4.1), the result does not mark values
     /// an agent wrote: whoever shows them must treat them as untrusted.
@@ -400,6 +405,7 @@ impl Executor {
         type_name: &str,
         id: u128,
     ) -> Result<Loaded, ExecError> {
+        same_root(root, caller)?;
         let Some(meta) = self.type_meta(type_name) else {
             return Err(ExecError::NotFound);
         };
@@ -465,6 +471,12 @@ impl Executor {
     /// policy naming it): `Denied`, before any Object and whatever the
     /// filters or `after`. A filter not declared, repeated or malformed:
     /// `BadFilter`.
+    ///
+    /// A read model `scope: owner(<Link>)` (plan-leitura L3) shows a row
+    /// to its owner by `<name>.view_own` (its `own_group`) or to a manager
+    /// by `<name>.view` (its `group`, by a role or a grant), and never by
+    /// `<type>.read`'s permits; any `forbid` on `<type>.read` still hides
+    /// the row.
     pub async fn list(
         &self,
         client: &mut Client,
@@ -474,6 +486,7 @@ impl Executor {
         filters: &[(String, String)],
         from: ListFrom,
     ) -> Result<Page, ExecError> {
+        same_root(root, caller)?;
         let Some(model) = self
             .declarations
             .read_models
@@ -490,11 +503,30 @@ impl Executor {
         let policies = self.policies(&tx, root).await?;
         let authority = self.authority(&tx, root, caller).await?;
         // 1. The view, before any Object (and before reading the filters:
-        //    the refusal is the same whatever is asked).
-        if !self
+        //    the refusal is the same whatever is asked). An owner read
+        //    model: `view_own` or `view`.
+        let view_own = match model.scope {
+            ReadScope::Owner { view_own, .. } => Some(view_own),
+            ReadScope::Read => None,
+        };
+        // An agent acting for a role has no person behind it: it owns
+        // nothing and manages nothing in an owner read model (R1, R4).
+        let role_agent =
+            caller.actor.principal.kind == PrincipalKind::Agent && authority.agent.is_none();
+        if view_own.is_some() && role_agent {
+            return Err(ExecError::Denied);
+        }
+        let by_view = self
             .callable(&tx, root, &authority, &policies, caller, model.view)
-            .await?
-        {
+            .await?;
+        let by_own = match view_own {
+            Some(action) => {
+                self.callable(&tx, root, &authority, &policies, caller, action)
+                    .await?
+            }
+            None => false,
+        };
+        if !by_view && !by_own {
             return Err(ExecError::Denied);
         }
         let filters = list_filters(model, meta, filters)?;
@@ -507,21 +539,34 @@ impl Executor {
         // 2. Candidates, by a SQL pre-filter that may only include more
         //    than allowed: a role or a root permit gives the whole type; a
         //    grant, the subtrees of where it was given.
+        //    An owner read model: the rows the holder owns (where `view_own`
+        //    may hold), or those where `view` may hold.
         let read = format!("{}.read", snake(meta.name));
         let view_paths = self
             .reach(&tx, root, &authority, &policies, model.view)
             .await?;
-        let read_paths = self.reach(&tx, root, &authority, &policies, &read).await?;
-        let candidates = list_candidates(
-            &tx,
-            meta,
-            model,
-            &filters,
-            after,
-            view_paths.as_deref(),
-            read_paths.as_deref(),
-        )
-        .await?;
+        let reach = match model.scope {
+            ReadScope::Read => ListReach::Read {
+                view: view_paths,
+                read: self.reach(&tx, root, &authority, &policies, &read).await?,
+            },
+            ReadScope::Owner { link, view_own, .. } => ListReach::Owner {
+                link,
+                holder: authority.holder.id,
+                own: match by_own {
+                    true => Some(
+                        self.reach(&tx, root, &authority, &policies, view_own)
+                            .await?,
+                    ),
+                    false => None,
+                },
+                view: match by_view {
+                    true => Some(view_paths),
+                    false => None,
+                },
+            },
+        };
+        let candidates = list_candidates(&tx, meta, model, &filters, after, &reach).await?;
         let more = candidates.len() > model.max_scan as usize;
         let examined = &candidates[..candidates.len().min(model.max_scan as usize)];
 
@@ -605,12 +650,28 @@ impl Executor {
                 id: candidate.id,
                 attrs: decode_attrs(meta, &candidate.attrs),
             };
-            let shown = self
-                .allows(&scope, model.view, meta, &object, &[], BTreeMap::new())
-                .await?
-                && self
-                    .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
-                    .await?;
+            let shown = match view_own {
+                None => {
+                    self.allows(&scope, model.view, meta, &object, &[], BTreeMap::new())
+                        .await?
+                        && self
+                            .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
+                            .await?
+                }
+                Some(own) => {
+                    let seen = self
+                        .allows(&scope, own, meta, &object, &[], BTreeMap::new())
+                        .await?
+                        || self
+                            .allows(&scope, model.view, meta, &object, &[], BTreeMap::new())
+                            .await?;
+                    // A type without `read` has no such action, and no
+                    // forbid names it (the scope replaces it, L3).
+                    let read_forbids = aprumo::decl::has_permission(meta.permissions, "read")
+                        && self.forbids(&scope, &read, meta, &object).await?;
+                    seen && !read_forbids
+                }
+            };
             if !shown {
                 continue;
             }
@@ -710,6 +771,7 @@ impl Executor {
         identity: Identity<'_>,
         of: IdentityOf,
     ) -> Result<(u64, Principal), ExecError> {
+        same_root(root, caller)?;
         let kind = match of {
             IdentityOf::New(kind) => kind,
             IdentityOf::Existing(principal) => principal.kind,
@@ -782,6 +844,7 @@ impl Executor {
         caller: Caller,
         identity: Identity<'_>,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let tx = self.structural(client, root, caller).await?;
         // Removing someone else's identity does not escalate (design §12.1).
         let Some(owner) = roles::identity(&tx, root, identity).await? else {
@@ -833,6 +896,7 @@ impl Executor {
         groups: &[&str],
         until: SystemTime,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let person = caller.actor.principal;
         if person.kind != PrincipalKind::Person
             || caller.actor.on_behalf_of.is_some()
@@ -882,6 +946,7 @@ impl Executor {
         caller: Caller,
         agent: Principal,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let person = caller.actor.principal;
         if person.kind != PrincipalKind::Person || caller.actor.on_behalf_of.is_some() {
             return Err(ExecError::Denied);
@@ -914,6 +979,7 @@ impl Executor {
         caller: Caller,
         link: u128,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let me = caller.actor.principal;
         let human = matches!(me.kind, PrincipalKind::Person | PrincipalKind::Contact);
         if !human || caller.actor.on_behalf_of.is_some() {
@@ -1131,6 +1197,7 @@ impl Executor {
         this: Option<u128>,
         input: &O::Input,
     ) -> Result<Outcome, ExecError> {
+        same_root(root, caller)?;
         let values = input.values()?;
         self.run(client, root, caller, this, &O::RUN, values, None)
             .await
@@ -1148,6 +1215,7 @@ impl Executor {
         input: &O::Input,
         once: Once<'_>,
     ) -> Result<Outcome, ExecError> {
+        same_root(root, caller)?;
         let values = input.values()?;
         self.run(client, root, caller, this, &O::RUN, values, Some(once))
             .await
@@ -1160,6 +1228,7 @@ impl Executor {
         client: &mut Client,
         call: Call<'_>,
     ) -> Result<Outcome, ExecError> {
+        same_root(call.root, call.caller)?;
         self.run(
             client,
             call.root,
@@ -1587,7 +1656,7 @@ impl Executor {
         // principal follows "do not escalate" (design §3.2).
         for write in &links {
             if !self.structural_allowed(caller.actor, write)
-                || !self.cedar_attr_allowed(&scope, caller.actor, write)
+                || !self.cedar_attr_allowed(&scope, caller.actor, write, created)
                 || !self.grant_allowed(&scope, caller.actor, write)
             {
                 return Err(ExecError::Denied);
@@ -1672,28 +1741,9 @@ impl Executor {
             .await?;
         }
         // A Link exists at most once: creating one that exists, or removing
-        // one that does not, is the generic conflict.
-        for write in &links {
-            if write.create {
-                let inserted = tx
-                    .execute(
-                        "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
-                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)
-                     ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
-                        &[
-                            &root_text,
-                            &uuid_text(new_id()?),
-                            &write.link.name,
-                            &uuid_text(write.from),
-                            &uuid_text(write.to),
-                        ],
-                    )
-                    .await?;
-                if inserted == 0 {
-                    return Err(ExecError::Conflict);
-                }
-                continue;
-            }
+        // one that does not, is the generic conflict. Removals first, so an
+        // Operation that changes an owner (unlink + link) never holds two.
+        for write in links.iter().filter(|w| !w.create) {
             let removed = tx.execute(
                 "DELETE FROM aprumo.links
                  WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid AND to_id = $4::text::uuid",
@@ -1701,6 +1751,51 @@ impl Executor {
             )
             .await?;
             if removed == 0 {
+                return Err(ExecError::Conflict);
+            }
+        }
+        for write in links.iter().filter(|w| w.create) {
+            // One owner per Object (L3): a `cedar_attr: owner` Link takes
+            // the Object's owner slot, and finds it free first (old data
+            // without the slot counts too). An owner Link goes to a Person,
+            // so its `from` is `self`, held under a write lock: two calls
+            // never both find the slot free.
+            let owner = self.is_owner_link(write.link.name);
+            if owner {
+                let taken: i64 = tx
+                    .query_one(
+                        "SELECT count(*) FROM aprumo.links
+                         WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
+                        &[&root_text, &write.link.name, &uuid_text(write.from)],
+                    )
+                    .await?
+                    .try_get(0)?;
+                if taken > 0 {
+                    return Err(ExecError::Conflict);
+                }
+            }
+            let inserted = tx
+                .execute(
+                    "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid, $6)
+                     ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
+                    &[
+                        &root_text,
+                        &uuid_text(new_id()?),
+                        &write.link.name,
+                        &uuid_text(write.from),
+                        &uuid_text(write.to),
+                        &owner,
+                    ],
+                )
+                .await
+                .map_err(|e| match e.as_db_error().and_then(|d| d.constraint()) {
+                    // The last barrier, should the check above ever miss:
+                    // the same generic 409.
+                    Some("link_one_owner") => ExecError::Conflict,
+                    _ => ExecError::from(e),
+                })?;
+            if inserted == 0 {
                 return Err(ExecError::Conflict);
             }
         }
@@ -1806,6 +1901,7 @@ impl Executor {
         role: &str,
         principal: Principal,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         self.change_role(client, root, caller, role, principal, true)
             .await
     }
@@ -1821,6 +1917,7 @@ impl Executor {
         role: &str,
         principal: Principal,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         self.change_role(client, root, caller, role, principal, false)
             .await
     }
@@ -2063,6 +2160,7 @@ impl Executor {
         root: RootId,
         caller: Caller,
     ) -> Result<Authority, ExecError> {
+        same_root(root, caller)?;
         let actor = caller.actor;
         let agent = actor.principal.kind == PrincipalKind::Agent;
         match (agent, actor.on_behalf_of) {
@@ -2190,10 +2288,16 @@ impl Executor {
     }
 
     /// Whether creating or removing `write` respects its `cedar_attr`:
-    /// `owner(...)` may point at oneself, `role(...)` never; pointing at
-    /// someone else needs the groups the attribute unlocks (`may_give`).
-    /// Removing one's own is always allowed.
-    fn cedar_attr_allowed(&self, scope: &Scope<'_, '_>, actor: Actor, write: &LinkWrite) -> bool {
+    /// `role(...)` never points at oneself, and pointing at someone else
+    /// needs the groups the attribute unlocks (`may_give`); removing one's
+    /// own is always allowed. `owner(...)`: see [`Self::owner_allowed`].
+    fn cedar_attr_allowed(
+        &self,
+        scope: &Scope<'_, '_>,
+        actor: Actor,
+        write: &LinkWrite,
+        created: Option<u128>,
+    ) -> bool {
         let Some(decl) = self
             .catalog
             .links
@@ -2212,11 +2316,57 @@ impl Executor {
         let is_self = target == human_behind(actor);
         let by_itself = actor.on_behalf_of.is_none();
         match (write.create, cedar_attr, is_self) {
+            (_, CedarAttr::Owner(attr), _) => {
+                let own_new = write.create && is_self && created == Some(write.from);
+                own_new || self.owner_allowed(scope, write, attr)
+            }
             (true, CedarAttr::Role(_), true) => false,
-            (true, CedarAttr::Owner(_), true) => true,
             (false, _, true) if by_itself => true,
             _ => self.may_give(scope, &Gift::CedarAttr(cedar_attr.name())),
         }
+    }
+
+    /// Creating or removing an owner Link other than for oneself on an
+    /// Object this Operation creates (plan-leitura L3: becoming the owner of
+    /// someone else's row, giving a row away, renouncing it): whoever does
+    /// it holds, valid on that Object (by a role, or by a grant on it or on
+    /// an ancestor), the manager group of every read model
+    /// `scope: owner(<that Link>)` and every group root policies unlock
+    /// through the attribute.
+    fn owner_allowed(&self, scope: &Scope<'_, '_>, write: &LinkWrite, attr: &str) -> bool {
+        let Ok(mut needed) = self
+            .authorizer
+            .gift_groups(&Gift::CedarAttr(attr), &scope.policies)
+        else {
+            return false;
+        };
+        for model in self.declarations.read_models {
+            if let ReadScope::Owner { link, .. } = model.scope
+                && link == write.link.name
+            {
+                needed.insert(model.group.to_owned());
+            }
+        }
+        let by_role: BTreeSet<&str> = scope
+            .caller
+            .roles
+            .iter()
+            .flat_map(|r| self.catalog.groups_of_role(r))
+            .collect();
+        let on_x = scope.held.get(&write.from);
+        needed.iter().all(|group| {
+            let held = by_role.contains(group.as_str())
+                || on_x.into_iter().flatten().any(|h| h.group == group);
+            held && scope.caller.may_use(group)
+        })
+    }
+
+    /// Whether Link `name` is a `cedar_attr: owner` Link (one per Object).
+    fn is_owner_link(&self, name: &str) -> bool {
+        self.catalog
+            .links
+            .iter()
+            .any(|l| l.name == name && matches!(l.cedar_attr, Some(CedarAttr::Owner(_))))
     }
 
     /// "Do not escalate" for a grant Link on Object X: whoever creates or
@@ -2383,6 +2533,96 @@ impl Executor {
                 return Ok(false);
             }
         }
+        // Two owners (old data): nothing on the Object is allowed.
+        let Some(request) = self
+            .target_request(scope, action, meta, object, new_links, context)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.authorizer.authorize(&request, &scope.policies),
+            Decision::Allow(_)
+        ) {
+            return Ok(false);
+        }
+        // An agent acting for a person: the same request as the agent, only
+        // for the base forbids (agents outside `agents: allow`, sensitive
+        // Operations, across roots). The decision is the intersection. The
+        // owner of a row is checked as the person (`base:owner:*`): the
+        // agent's own principal never owns anything.
+        let Some(agent) = scope.agent else {
+            return Ok(true);
+        };
+        let as_agent = Request {
+            caller: authz::Caller {
+                principal: agent,
+                root: scope.root,
+                roles: Vec::new(),
+                delegated: None,
+            },
+            ..request
+        };
+        let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
+            Decision::Deny(grounds) => grounds.iter().any(|g| {
+                matches!(g, authz::Grounds::Base(id) if !id.starts_with(authz::BASE_OWNER_PREFIX))
+            }),
+            Decision::Allow(_) => false,
+        };
+        Ok(!forbidden)
+    }
+
+    /// Whether some `forbid` (of the base or of the root) denies `action` on
+    /// `object`, whatever any `permit` says; for an agent, as its person and
+    /// as itself. A read model `scope: owner(...)` keeps `<type>.read`'s
+    /// forbids this way, without its permits (plan-leitura L3).
+    async fn forbids(
+        &self,
+        scope: &Scope<'_, '_>,
+        action: &str,
+        meta: &'static TypeMeta,
+        object: &Loaded,
+    ) -> Result<bool, ExecError> {
+        // Two owners (old data): forbidden, whatever the policies say.
+        let Some(request) = self
+            .target_request(scope, action, meta, object, &[], BTreeMap::new())
+            .await?
+        else {
+            return Ok(true);
+        };
+        if self.authorizer.forbidden(&request, &scope.policies) {
+            return Ok(true);
+        }
+        let Some(agent) = scope.agent else {
+            return Ok(false);
+        };
+        let as_agent = Request {
+            caller: authz::Caller {
+                principal: agent,
+                root: scope.root,
+                roles: Vec::new(),
+                delegated: None,
+            },
+            ..request
+        };
+        Ok(self.authorizer.forbidden(&as_agent, &scope.policies))
+    }
+
+    /// The Cedar request for `action` on `object`: its `access` attributes,
+    /// the principals its `cedar_attr` Links point to (stored ones plus
+    /// `new_links`, for a new Object), its contacts and the grants held on
+    /// its ancestors. `None` when an owner attribute points to more than
+    /// one principal (data from before the one-owner rule): a `forbid` that
+    /// reads the owner would not fire, so nothing on the Object is allowed.
+    async fn target_request(
+        &self,
+        scope: &Scope<'_, '_>,
+        action: &str,
+        meta: &'static TypeMeta,
+        object: &Loaded,
+        new_links: &[(&str, u128)],
+        context: BTreeMap<String, authz::Value>,
+    ) -> Result<Option<Request>, ExecError> {
         let mut attrs = BTreeMap::new();
         for attr in meta.attrs.iter().filter(|a| a.access) {
             let value = match object.attrs.get(attr.name) {
@@ -2430,13 +2670,13 @@ impl Executor {
                 .map(|id| Principal { kind, id })
                 .collect();
             let value = match cedar_attr {
-                // An owner is one principal; two or none leave the
-                // attribute out, and a policy that needs it fails closed.
-                CedarAttr::Owner(_) if principals.len() == 1 => match principals.first() {
+                // An owner is one principal; none leaves the attribute out
+                // (a policy reads it after `has`); two fail closed.
+                CedarAttr::Owner(_) if principals.len() > 1 => return Ok(None),
+                CedarAttr::Owner(_) => match principals.first() {
                     Some(p) => authz::Value::Principal(*p),
                     None => continue,
                 },
-                CedarAttr::Owner(_) => continue,
                 CedarAttr::Role(_) => authz::Value::Principals(principals),
             };
             attrs.insert(cedar_attr.name().to_owned(), value);
@@ -2465,32 +2705,7 @@ impl Executor {
             },
             context,
         };
-        if !matches!(
-            self.authorizer.authorize(&request, &scope.policies),
-            Decision::Allow(_)
-        ) {
-            return Ok(false);
-        }
-        // An agent acting for a person: the same request as the agent, only
-        // for the base forbids (agents outside `agents: allow`, sensitive
-        // Operations, across roots). The decision is the intersection.
-        let Some(agent) = scope.agent else {
-            return Ok(true);
-        };
-        let as_agent = Request {
-            caller: authz::Caller {
-                principal: agent,
-                root: scope.root,
-                roles: Vec::new(),
-                delegated: None,
-            },
-            ..request
-        };
-        let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
-            Decision::Deny(grounds) => grounds.iter().any(|g| matches!(g, authz::Grounds::Base(_))),
-            Decision::Allow(_) => false,
-        };
-        Ok(!forbidden)
+        Ok(Some(request))
     }
 
     /// A Link's `requires`: the actor holds each required Operation on the
@@ -2722,6 +2937,8 @@ async fn resolve(
         },
     };
     let mut through = BTreeSet::new();
+    // One row past the ceiling tells it is passed, without reading the rest.
+    let ceiling = i64::try_from(MAX_READS + 1).map_err(|_| ExecError::TooManyReads)?;
     for step in target.steps {
         if !matches!(step, PathStep::To) {
             through.extend(ids.iter().copied());
@@ -2741,20 +2958,25 @@ async fn resolve(
             PathStep::Children(type_name) => {
                 tx.query(
                     "SELECT id::text FROM aprumo.objects
-                     WHERE root = $1::text::uuid AND parent = ANY($2::text[]::uuid[]) AND type = $3",
-                    &[&root_text, &current, type_name],
+                     WHERE root = $1::text::uuid AND parent = ANY($2::text[]::uuid[]) AND type = $3
+                     LIMIT $4",
+                    &[&root_text, &current, type_name, &ceiling],
                 )
                 .await?
             }
             PathStep::Links(link) => {
                 tx.query(
                     "SELECT to_id::text FROM aprumo.links
-                     WHERE root = $1::text::uuid AND from_id = ANY($2::text[]::uuid[]) AND type = $3",
-                    &[&root_text, &current, &link.name],
+                     WHERE root = $1::text::uuid AND from_id = ANY($2::text[]::uuid[]) AND type = $3
+                     LIMIT $4",
+                    &[&root_text, &current, &link.name, &ceiling],
                 )
                 .await?
             }
         };
+        if rows.len() > MAX_READS {
+            return Err(ExecError::TooManyReads);
+        }
         ids = uuids(&rows)
             .into_iter()
             .collect::<BTreeSet<u128>>()
@@ -3386,19 +3608,45 @@ fn list_filters(
     Ok(out)
 }
 
+/// Where the rows of a page may be, for the SQL pre-filter (it may include
+/// more than allowed, never less). Paths: `None` is everywhere, `Some` the
+/// subtrees under them.
+enum ListReach {
+    /// `scope: read`: under the `view` paths and the `read` paths.
+    Read {
+        view: Option<Vec<String>>,
+        read: Option<Vec<String>>,
+    },
+    /// `scope: owner(<Link>)`: owned by `holder` (through `link`) under the
+    /// `own` paths, or under the `view` paths. The outer `None`: that
+    /// action is not callable at all.
+    Owner {
+        link: &'static str,
+        holder: u128,
+        own: Option<Option<Vec<String>>>,
+        view: Option<Option<Vec<String>>>,
+    },
+}
+
+/// A caller acts only in the root it signed in to: anything else is
+/// `Denied`, before any read.
+fn same_root(root: RootId, caller: Caller) -> Result<(), ExecError> {
+    if caller.root != root {
+        return Err(ExecError::Denied);
+    }
+    Ok(())
+}
+
 /// The candidate rows of a page: of the read model's type, past `after` in
-/// the declared order, matching the filters, under `view_paths` and
-/// `read_paths` when they are limited, at most `max_scan + 1` (the last one
-/// only tells that more remain).
-#[allow(clippy::too_many_arguments)]
+/// the declared order, matching the filters, where `reach` says they may
+/// be, at most `max_scan + 1` (the last one only tells that more remain).
 async fn list_candidates(
     tx: &Transaction<'_>,
     meta: &TypeMeta,
     model: &ReadModelMeta,
     filters: &[(&'static str, String)],
     after: Option<u128>,
-    view_paths: Option<&[String]>,
-    read_paths: Option<&[String]>,
+    reach: &ListReach,
 ) -> Result<Vec<Candidate>, ExecError> {
     let type_name = meta.name.to_owned();
     let after = after.map(uuid_text);
@@ -3423,15 +3671,49 @@ async fn list_candidates(
         params.push(name);
         params.push(value);
     }
-    let view_paths = view_paths.map(<[String]>::to_vec);
-    let read_paths = read_paths.map(<[String]>::to_vec);
-    for paths in [&view_paths, &read_paths].into_iter().flatten() {
-        sql.push_str(&format!(
-            // `<@ ANY(...)`: the form the path's GiST index serves.
-            " AND path OPERATOR(aprumo.<@) ANY(${}::text[]::aprumo.ltree[])",
-            params.len() + 1
-        ));
-        params.push(paths);
+    // `<@ ANY(...)`: the form the path's GiST index serves.
+    let under = |n: usize| format!("path OPERATOR(aprumo.<@) ANY(${n}::text[]::aprumo.ltree[])");
+    let (owner_link, owner) = match reach {
+        ListReach::Owner { link, holder, .. } => (link.to_string(), uuid_text(*holder)),
+        ListReach::Read { .. } => (String::new(), String::new()),
+    };
+    match reach {
+        ListReach::Read { view, read } => {
+            for paths in [view, read].into_iter().flatten() {
+                sql.push_str(&format!(" AND {}", under(params.len() + 1)));
+                params.push(paths);
+            }
+        }
+        // Everywhere by `view`: no condition.
+        ListReach::Owner {
+            view: Some(None), ..
+        } => {}
+        ListReach::Owner { own, view, .. } => {
+            let mut either = Vec::new();
+            if let Some(own) = own {
+                let mut owned = format!(
+                    "EXISTS (SELECT 1 FROM aprumo.links l WHERE l.root = objects.root
+                       AND l.type = ${} AND l.to_id = ${}::text::uuid AND l.from_id = objects.id)",
+                    params.len() + 1,
+                    params.len() + 2
+                );
+                params.push(&owner_link);
+                params.push(&owner);
+                if let Some(paths) = own {
+                    owned.push_str(&format!(" AND {}", under(params.len() + 1)));
+                    params.push(paths);
+                }
+                either.push(format!("({owned})"));
+            }
+            if let Some(Some(paths)) = view {
+                either.push(under(params.len() + 1));
+                params.push(paths);
+            }
+            match either.is_empty() {
+                true => sql.push_str(" AND false"),
+                false => sql.push_str(&format!(" AND ({})", either.join(" OR "))),
+            }
+        }
     }
     sql.push_str(&format!(
         " ORDER BY id {direction} LIMIT ${}",

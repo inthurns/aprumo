@@ -1,0 +1,5 @@
+error: define_read_model! needs `own_group: <group> (who sees the rows they own)`: nothing is implicit
+  --> tests/macros/fail/read_model_owner_without_own_group.rs:15:22
+   |
+15 | define_read_model! { mine on Order, scope: owner(Seller), group: sales_view, order: id_desc, callers: [Person], agents: never, field...
+   |                      ^^^^

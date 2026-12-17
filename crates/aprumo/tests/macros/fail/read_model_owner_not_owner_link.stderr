@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `mine`: `Helper` is not a `cedar_attr: owner(...)` Link from `Order` to Person
+  --> tests/macros/fail/read_model_owner_not_owner_link.rs:15:1
+   |
+15 | define_read_model! { mine on Order, scope: owner(Helper), own_group: selling, group: sales_view, order: id_desc, callers: [Person], agents: never, fields: [note], filters: [], max_page: 10, max_scan: 100 }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

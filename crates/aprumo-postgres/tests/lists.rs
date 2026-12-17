@@ -87,7 +87,13 @@ const fn person(id: u128) -> Principal {
 }
 
 fn caller(principal: Principal) -> Caller {
+    caller_in(ROOT_A, principal)
+}
+
+/// `principal` signed in to `root`.
+fn caller_in(root: aprumo::id::RootId, principal: Principal) -> Caller {
     Caller {
+        root,
         actor: Actor {
             principal,
             on_behalf_of: None,
@@ -652,7 +658,7 @@ async fn build(
         for (holds, role) in [(*lister, "lister"), (*reader, "reader")] {
             if holds {
                 executor
-                    .give_role(client, root, caller(ANA), role, people[person])
+                    .give_role(client, root, caller_in(root, ANA), role, people[person])
                     .await?;
             }
         }
@@ -678,7 +684,7 @@ async fn agents(
             .add_identity(
                 client,
                 root,
-                caller(ANA),
+                caller_in(root, ANA),
                 Identity {
                     iss: ISSUER,
                     sub: &sub,
@@ -691,7 +697,7 @@ async fn agents(
             .add_identity(
                 client,
                 root,
-                caller(ANA),
+                caller_in(root, ANA),
                 Identity {
                     iss: ISSUER,
                     sub: &agent_sub,
@@ -706,9 +712,10 @@ async fn agents(
             .collect();
         let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
         executor
-            .delegate(client, root, caller(who), agent, &groups, soon)
+            .delegate(client, root, caller_in(root, who), agent, &groups, soon)
             .await?;
         out[person] = Some(Caller {
+            root,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(aprumo::principal::Delegator::Person(who.id)),
@@ -776,7 +783,7 @@ fn equivalence(cases: u32) -> TestResult {
             let agents = agents(&executor, client, root, &case).await?;
             for (person, who) in [BRUNO, CARLA].into_iter().enumerate() {
                 // The person, then its agent (when it has one).
-                let mut askers: Vec<(&str, Caller)> = vec![("person", caller(who))];
+                let mut askers: Vec<(&str, Caller)> = vec![("person", caller_in(root, who))];
                 if let Some(agent) = agents[person] {
                     askers.push(("agent", agent));
                 }
@@ -1010,6 +1017,7 @@ fn an_agent_lists_only_within_its_delegation() -> TestResult {
             )
             .await?;
         let for_bruno = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(aprumo::principal::Delegator::Person(BRUNO.id)),
@@ -1250,6 +1258,7 @@ fn callers_and_agents_decide_who_calls_a_list() -> TestResult {
             )
             .await?;
         let for_bruno = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(aprumo::principal::Delegator::Person(BRUNO.id)),

@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: read model `mine`: a `grant` Link gives its `own_group`; the owner's group comes by a role only
+  --> tests/macros/fail/read_model_own_group_granted.rs:18:1
+   |
+18 | / catalog! {
+19 | |     types: [Store, Order],
+20 | |     links: [Seller, Staffs],
+21 | |     operations: [],
+...  |
+24 | |     role_admin: staff,
+25 | | }
+   | |_^ evaluation of `_` failed here
