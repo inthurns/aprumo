@@ -578,7 +578,7 @@ fn expand_aggregate(
         ("Dominance", "`dominance` is a percent from MIN_DOMINANCE (50) to MAX_DOMINANCE (100), or `accepted`"),
         ("Grace", "`grace` is from MIN_GRACE_SECS (1d) to MAX_GRACE_SECS (365d)"),
         ("MaxGroups", "`max_groups` is from 1 to MAX_GROUPS_CEILING (1000)"),
-        ("MaxRows", "`max_rows` is from 1 to MAX_AGG_ROWS_CEILING (100000)"),
+        ("MaxRows", "`max_rows` is from 1 to MAX_AGG_ROWS_CEILING (50000)"),
     ]
     .into_iter()
     .map(|(bound, why)| {

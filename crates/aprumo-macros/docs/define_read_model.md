@@ -129,7 +129,7 @@ define_read_model! { sales_report on Order,
         grace: 30d,                   // a change counts after this (1d to 365d)
         differencing: accepted,       // required with more than one combo (see residues)
         max_groups: 500,              // groups a block shows (at most MAX_GROUPS_CEILING)
-        max_rows: 100_000,            // rows a scope may hold (at most MAX_AGG_ROWS_CEILING)
+        max_rows: 50_000,             // rows a scope may hold (at most MAX_AGG_ROWS_CEILING)
     ),
     group: sales_report,
     order: dims,                      // the only order of an aggregate
@@ -219,7 +219,7 @@ error:
   with `"truncated": true`.
 - A scope with more than `max_rows` rows, a shown group's sum past 128
   bits, or a root `forbid` on `<type>.read` that must weigh more than
-  `MAX_AGG_FORBID_EVALUATIONS` (10 000) rows apart: 422
+  `MAX_AGG_FORBID_EVALUATIONS` (5 000) rows apart: 422
   `{"error": "aggregate_too_large"}`. The two ceilings also hold for the
   query as a whole: rows read across its scopes past
   `MAX_AGG_ROWS_CEILING`, Cedar evaluations past

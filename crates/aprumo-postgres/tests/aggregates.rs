@@ -124,7 +124,7 @@ mod app {
             grace: 30d,
             differencing: accepted,
             max_groups: 1_000,
-            max_rows: 100_000,
+            max_rows: 50_000,
         ),
         group: report,
         order: dims,
@@ -2086,21 +2086,22 @@ fn aggregate_equivalence(cases: u32) -> TestResult {
 
 // --- Performance (plan-leitura L4, the `perf` job) --------------------------
 
-/// Rows in the one scope of the perf test: `max_rows` of `big_sales`.
-const PERF_ROWS: i32 = 100_000;
+/// Rows in the one scope of the perf test: `max_rows` of `big_sales`, the
+/// ceiling itself.
+const PERF_ROWS: i32 = 50_000;
 /// Rows written per transaction while seeding.
 const PERF_BATCH: i32 = 10_000;
 /// An aggregate over `PERF_ROWS` rows stays under this.
 const AGGREGATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 #[test]
-#[ignore = "perf job: an aggregate over 100 000 rows"]
+#[ignore = "perf job: an aggregate over max_rows rows"]
 fn an_aggregate_over_max_rows_stays_fast() -> TestResult {
     run(over_max_rows("", "no forbid"))
 }
 
 #[test]
-#[ignore = "perf job: an aggregate over 100 000 rows, each through a forbid"]
+#[ignore = "perf job: an aggregate over max_rows rows, each through a forbid"]
 fn an_aggregate_whose_rows_pass_a_forbid_stays_fast() -> TestResult {
     // Every row through Cedar, its `cedar_attr` Links read in one query.
     run(over_max_rows(

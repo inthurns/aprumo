@@ -308,6 +308,8 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
   - baixar `MAX_AGG_ROWS_CEILING`, como o plano manda se o teto não couber.
 - **Escolha:** rodar um teste de cada vez (`--test-threads 1` no job `perf`). Se ainda passar de 1,5 s, baixar `MAX_AGG_ROWS_CEILING` e as linhas dos testes de `perf` juntos, como o plano manda ("esse teste define o valor final").
 - **Por quê:** R14, e o plano L4 ("Desempenho").
-- **Muda:** `ci.yml`.
+- **Resultado:** rodando um de cada vez, o agregado sem `forbid` levou 1230 ms e o com `forbid` em cada linha 1722 ms. Então, como o plano manda, `MAX_AGG_ROWS_CEILING` baixou de 100 000 para 50 000, e com ele o `max_rows` do `big_sales` e do `sales` e as linhas dos testes de `perf`. A 17 µs por linha no CI, 50 000 linhas dão cerca de 0,9 s, com folga para a variação do runner. Um `max_rows` acima de 50 000 passa a ser erro de compilação; o `aggregate` é novo na 0.2, então nada publicado quebra.
+- **O mesmo para as avaliações:** localmente, 10 000 avaliações distintas no Cedar levaram 1054 ms. O CI tem sido cerca de 1,45 vez mais lento, o que daria uns 1,5 s. `MAX_AGG_FORBID_EVALUATIONS` baixou para 5 000 (o valor era escolha de D-0029, e baixar só aperta).
+- **Muda:** `ci.yml`, `MAX_AGG_ROWS_CEILING`, `MAX_AGG_FORBID_EVALUATIONS`, o exemplo `sales`, a doc da macro, os testes.
 
 <!-- Próxima: D-0037 -->

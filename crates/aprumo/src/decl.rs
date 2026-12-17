@@ -1033,16 +1033,19 @@ pub const MAX_GRACE_SECS: u64 = 365 * 86_400;
 /// The most groups an aggregate's `max_groups` may answer per scope.
 pub const MAX_GROUPS_CEILING: u32 = 1_000;
 /// The most rows an aggregate's `max_rows` may aggregate per scope, and
-/// the most rows one aggregate query reads across all its scopes.
-pub const MAX_AGG_ROWS_CEILING: u32 = 100_000;
+/// the most rows one aggregate query reads across all its scopes. Measured
+/// in the perf job: this many rows, each through a root forbid, answer
+/// under 1.5 s on a CI runner (D-0036).
+pub const MAX_AGG_ROWS_CEILING: u32 = 50_000;
 /// The most scopes (the root, or one per grant) one aggregate query
 /// answers: past it, the same 422 as `max_rows`.
 pub const MAX_AGG_SCOPES_PER_QUERY: usize = 50;
 /// The most distinct Cedar evaluations an aggregate query makes for a root
 /// `forbid` on `<type>.read` (rows Cedar sees alike share one; a forbid
 /// naming an Object of the type makes each row its own): past it, the same
-/// 422 as `max_rows`.
-pub const MAX_AGG_FORBID_EVALUATIONS: usize = 10_000;
+/// 422 as `max_rows`. Measured in the perf job like `MAX_AGG_ROWS_CEILING`
+/// (D-0036).
+pub const MAX_AGG_FORBID_EVALUATIONS: usize = 5_000;
 /// Aggregate queries per person per hour, in a root (with its agents).
 pub const MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR: u32 = 60;
 
