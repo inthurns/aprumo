@@ -172,11 +172,28 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
         "schema": { "type": "string" },
     }));
     let error = |description: &str| json!({ "description": description });
+    // Who may list, and what each row needs, by scope.
+    let (who, refused) = match model.scope {
+        ReadScope::Owner { view_own, .. } => (
+            format!(
+                "the owner of each row by `{view_own}`, a manager by `{}`; no row needs its `read`, and a forbid on the type's `read` hides it",
+                model.view
+            ),
+            format!(
+                "No chance of `{view_own}` nor of `{}`, whatever is asked.",
+                model.view
+            ),
+        ),
+        _ => (
+            format!("who may `{}`; each row needs its `read`", model.view),
+            "No chance of the read model's view, whatever is asked.".to_owned(),
+        ),
+    };
     json!({
         "operationId": model.view,
         "summary": format!(
-            "List {} (who may `{}`; each row needs its `read`). At most {} rows a page, {} examined.",
-            meta.name, model.view, model.max_page, model.max_scan
+            "List {} ({who}). At most {} rows a page, {} examined.",
+            meta.name, model.max_page, model.max_scan
         ),
         "parameters": parameters,
         "responses": {
@@ -199,7 +216,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
             }}}},
             "400": error("A filter not declared, repeated or malformed, or a cursor refused."),
             "401": error("Not authenticated."),
-            "403": error("No chance of the read model's view, whatever is asked."),
+            "403": error(&refused),
             "404": error("A malformed root, or a token of another root."),
             "500": error("An internal error."),
         },
