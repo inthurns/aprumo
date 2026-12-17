@@ -36,7 +36,7 @@ mod app {
         },
         parent: Store,
         permissions: { read: reading, create: placing },
-        ops: [place_for, relocate, reassign, release],
+        ops: [place_for, relocate, reassign, release, seal, unseal, retotal],
     }}
     define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [] }
     // A store's manager: the report of that store.
@@ -73,6 +73,20 @@ mod app {
         input: { from: Id },
         uses: { from: input.from => reference + unlink(Seller) },
         apply: |_order, _input, from| from.unlink_seller(),
+    }
+    // What a forbid reads, and a summed value (D-0030: each waits the
+    // grace too).
+    define_operation! { seal on Order, group: managing,
+        input: {},
+        apply: |order, _input| order.set_sealed(true),
+    }
+    define_operation! { unseal on Order, group: managing,
+        input: {},
+        apply: |order, _input| order.set_sealed(false),
+    }
+    define_operation! { retotal on Order, group: managing,
+        input: { total: Money(BRL) },
+        apply: |order, input| order.set_total(input.total),
     }
     define_operation! { relocate on Order, group: managing,
         input: { region: Text max 20 },
@@ -163,7 +177,7 @@ mod app {
         links: [Seller, Manages],
         operations: [
             store.open, store.entrust, order.place_for, order.relocate, order.reassign,
-            order.release,
+            order.release, order.seal, order.unseal, order.retotal,
         ],
         roles: [owner, analyst, clerk],
         read_models: [sales, big_sales, units_sales],
@@ -370,6 +384,44 @@ impl Shop {
         self.executor
             .aggregate(&mut self.client, ROOT_A, who, "sales", &by, &filters)
             .await
+    }
+
+    /// Order `id` sealed (`true`) or unsealed by Ana (a clerk), through the
+    /// executor: the change is recorded (D-0030).
+    async fn set_sealed(&mut self, id: u128, sealed: bool) -> TestResult {
+        let input = app::OrderSealInput {};
+        if sealed {
+            self.executor
+                .execute::<app::OrderSeal>(&mut self.client, ROOT_A, caller(ANA), Some(id), &input)
+                .await?;
+            return Ok(());
+        }
+        let input = app::OrderUnsealInput {};
+        self.executor
+            .execute::<app::OrderUnseal>(&mut self.client, ROOT_A, caller(ANA), Some(id), &input)
+            .await?;
+        Ok(())
+    }
+
+    /// Order `id`'s total set to `minor` by Ana, through the executor.
+    async fn retotal(&mut self, id: u128, minor: i128) -> TestResult {
+        let input = app::OrderRetotalInput {
+            total: aprumo::money::Money {
+                minor,
+                currency: aprumo::money::Currency::from_code("BRL").ok_or("BRL")?,
+            },
+        };
+        self.executor
+            .execute::<app::OrderRetotal>(&mut self.client, ROOT_A, caller(ANA), Some(id), &input)
+            .await?;
+        Ok(())
+    }
+
+    /// The groups of combo `by` shown in the root's block, as (the first
+    /// dimension, count).
+    async fn groups_by(&mut self, by: &[&str]) -> Result<Vec<(String, u64)>, Box<dyn Error>> {
+        let answer = self.ask(caller(ANA), by, &[]).await?;
+        Ok(answer.scopes.first().map(shown).unwrap_or_default())
     }
 
     /// The regions shown in the root's block, by region, with their count.
@@ -642,19 +694,17 @@ fn a_row_sold_by_someone_else_waits_the_grace() -> TestResult {
     })
 }
 
+/// D-0030 (the owner's decision): a seller taken away, none put back,
+/// still counts for that seller during the grace; past it, the row is out.
 #[test]
-fn a_row_whose_seller_left_counts_for_nobody_during_the_grace() -> TestResult {
+fn a_row_whose_seller_left_counts_for_her_during_the_grace() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut shop = shop(&db, "").await?;
         let north = shop.north;
         shop.give("clerk", ANA).await?;
         let ids = shop.orders(north, "sul", 0..5).await?;
-        assert_eq!(
-            shop.regions(caller(ANA)).await?,
-            vec![("sul".to_owned(), 5)]
-        );
-        // Seller 4 taken away, none put back: the row is out at once.
+        let before = shop.total_of("sul").await?;
         let input = app::OrderReleaseInput {
             from: Id(seller(4).id),
         };
@@ -667,7 +717,16 @@ fn a_row_whose_seller_left_counts_for_nobody_during_the_grace() -> TestResult {
                 &input,
             )
             .await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)],
+            "within the grace the row still counts for its old seller"
+        );
+        assert_eq!(shop.total_of("sul").await?, before);
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
         assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        drop(admin);
         db.drop().await
     })
 }
@@ -1279,39 +1338,171 @@ fn a_forbid_on_one_seller_hides_her_rows_alone() -> TestResult {
     })
 }
 
+const SEALED: &str = r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource.sealed };"#;
+
+/// D-0030: a summed value edited counts as it was during the grace.
 #[test]
-fn residue_sealing_a_row_or_editing_a_sum_counts_at_once() -> TestResult {
+fn editing_a_sum_counts_only_after_the_grace() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
-        let mut shop = shop(
-            &db,
-            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource.sealed };"#,
-        )
-        .await?;
+        let mut shop = shop(&db, "").await?;
         let north = shop.north;
-        // Six sellers: sealing one row leaves five, still shown.
+        shop.give("clerk", ANA).await?;
         let ids = shop.orders(north, "sul", 0..6).await?;
         let before = shop.total_of("sul").await?;
-        let tx = begin_root(&mut shop.client, ROOT_A).await?;
-        tx.execute(
-            "UPDATE aprumo.objects SET attrs = jsonb_set(attrs, '{sealed}', 'true') WHERE id = $1::text::uuid",
-            &[&common::uuid(ids[0])],
-        )
-        .await?;
-        tx.commit().await?;
-        // Measured: the difference is that row's total, at once (no grace
-        // on what a forbid reads; documented in the macro's residues).
-        let sealed = shop.total_of("sul").await?;
-        assert_eq!(before - sealed, 100);
-        // A summed value counts as it is now (no grace on sums).
-        let tx = begin_root(&mut shop.client, ROOT_A).await?;
-        tx.execute(
-            "UPDATE aprumo.objects SET attrs = jsonb_set(attrs, '{total,minor}', '\"7\"') WHERE id = $1::text::uuid",
-            &[&common::uuid(ids[1])],
-        )
-        .await?;
-        tx.commit().await?;
-        assert_eq!(sealed - shop.total_of("sul").await?, 93);
+        shop.retotal(ids[1], 7).await?;
+        assert_eq!(shop.total_of("sul").await?, before, "within the grace");
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        assert_eq!(shop.total_of("sul").await?, before - 93, "past the grace");
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0030: a row sealed never counts again (the forbid holds at once), and
+/// during the grace every group it counted in is hidden, in every combo:
+/// no comparison across the sealing gives the row's values.
+#[test]
+fn sealing_a_row_hides_its_groups_during_the_grace() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, SEALED).await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        // Six sellers in `sul`, six in `norte`, all on the web: sealing one
+        // row of `sul` would leave five, still shown.
+        let ids = shop.orders(north, "sul", 0..6).await?;
+        shop.orders(north, "norte", 10..16).await?;
+        let before = shop.total_of("sul").await?;
+        shop.set_sealed(ids[0], true).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("norte".to_owned(), 6)],
+            "`sul` is hidden, `norte` untouched"
+        );
+        assert_eq!(shop.groups_by(&["channel"]).await?, vec![], "`web` hidden");
+        assert_eq!(shop.groups_by(&[]).await?, vec![], "the total hidden");
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        // Past the grace: shown without the row (the residue at the end of
+        // the grace, as for any change).
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("norte".to_owned(), 6), ("sul".to_owned(), 5)]
+        );
+        assert_eq!(shop.total_of("sul").await?, before - 100);
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0030, from the review: a row moved, then sealed just before the move
+/// leaves the grace. Hiding only the group the row was in `grace` ago would
+/// bring the old group back without it an hour later; every value it had
+/// stays hidden.
+#[test]
+fn a_move_then_a_seal_never_isolates_a_row() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, SEALED).await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        let ids = shop.orders(north, "sul", 0..6).await?;
+        shop.orders(north, "norte", 10..16).await?;
+        let input = app::OrderRelocateInput {
+            region: "norte".into(),
+        };
+        shop.executor
+            .execute::<app::OrderRelocate>(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Some(ids[0]),
+                &input,
+            )
+            .await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS - 1).await?;
+        shop.set_sealed(ids[0], true).await?;
+        assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        // The move leaves the grace; the seal does not.
+        age_changes(&mut admin, ROOT_A, 2).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![],
+            "`sul` stays hidden while the seal is within the grace"
+        );
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0030: unsealing waits the grace too (a row forbidden then or now is
+/// out).
+#[test]
+fn unsealing_counts_only_after_the_grace() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, SEALED).await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        let ids = shop.orders(north, "sul", 0..6).await?;
+        shop.set_sealed(ids[0], true).await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
+        shop.set_sealed(ids[0], false).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)],
+            "within the grace the row stays out"
+        );
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 6)]
+        );
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0030: a row that waits its seller's grace (D-0027) never counted, so
+/// sealing it hides nothing.
+#[test]
+fn sealing_a_row_that_never_counted_hides_nothing() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, SEALED).await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        shop.orders(north, "sul", 0..5).await?;
+        let input = app::OrderPlaceForInput {
+            store: Id(north),
+            region: "sul".into(),
+            channel: "web".into(),
+            total: aprumo::money::Money {
+                minor: 100,
+                currency: aprumo::money::Currency::from_code("BRL").ok_or("BRL")?,
+            },
+            units: aprumo::money::Qty(1),
+            items: 1,
+            who: Id(seller(9).id),
+        };
+        let placed = shop
+            .executor
+            .execute::<app::OrderPlaceFor>(&mut shop.client, ROOT_A, caller(ANA), None, &input)
+            .await?;
+        let id = placed.created.ok_or("no order")?;
+        shop.set_sealed(id, true).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
         db.drop().await
     })
 }
