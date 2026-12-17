@@ -362,4 +362,46 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Rodadas:** esta é a terceira e última (`docs/roadmap.md`). O que sobrar vira achado de marco, não nova rodada.
 - **Muda:** só o plano. O desenho muda no PR de cada marco (R30), com dois revisores onde tocar papel, `GRANT` ou policy.
 
-<!-- Próxima: D-0042 -->
+## D-0042 — `triggers` omitido vale `[]`; exatidão conferida no `catalog!` (2026-12-17)
+- **Dúvida:** o plano pede `triggers` exato e transitivo. Exigir `triggers: []` em toda Operation sem handler? Conferir onde: no `define_operation!` ou no `catalog!`?
+- **Opções:** (a) obrigatório sempre; (b) omitido vale `[]`, e o `catalog!` acusa o que falta; conferir (c) na Operation, que não conhece os handlers listados, ou (d) no `catalog!`, que conhece todos.
+- **Escolha:** (b) e (d). Omitido é `[]`; o `catalog!` acusa handler faltando, sobrando ou não listado, com a lista a colar e "run `base fix`", e o erro aponta a Operation na lista `operations:`. A ordem não importa. A Operation só confere, localmente, que cada nome é um handler (`<h as Handler>::META`).
+- **Por quê:** R1 (a omissão não esconde nada: o `catalog!` a recusa quando há handler); exigir `[]` em todo app sem handlers só faria barulho (bank inteiro). Localidade (o erro diz o que escrever na Operation).
+- **Muda:** `define_operation.rs`, `catalog.rs`, `handler.rs` (`triggers_mismatch`), desenho v25 §5.
+
+## D-0043 — Tipos de Event que uma Operation gera: aproximação por cima, com aninhadas (2026-12-17)
+- **Dúvida:** o executor grava `<tipo>.<op>`, e por Object `<Tipo>.created`, `<Tipo>.<mudança>` ou `<Tipo>.updated`, e por Link `<L>.created/removed`. Qual conjunto a macro usa para `triggers`, `on` desconhecido e ciclos, sem rodar o `apply`?
+- **Opções:** (a) o conjunto exato (impossível sem rodar); (b) por cima: o próprio Event; `created` ou `updated` de `self`; cada escrita nomeada `m.s` como `M.s` e `M.updated`; `link(L)`/`unlink(L)`; e, até `MAX_NESTING_DEPTH = 4`, o que as Operations aninhadas geram (sem o Event próprio delas, RV-24).
+- **Escolha:** (b). `on` é sensível a maiúsculas; minúscula é Operation. O `self` do handler é o Object da Operation, o Object mudado, ou a ponta `from` do Link (trait `Subject`). Um `on` que nenhuma Operation listada gera recusa, sugerindo o mais próximo (Levenshtein). Ciclo: busca em largura de Operation a handler a `op!`, com o caminho na mensagem.
+- **Por quê:** R1 (por cima: um handler pode ficar em `triggers` sem acordar, nunca acordar sem estar). R16 (ciclo com o caminho). O `explain` mostra a lista, marcada como aproximação.
+- **Prova por mutação:** cortar a recursão nas aninhadas não derruba teste: hoje uma Operation aninhada não tem `uses` nem `create` (`nestable`), então só gera `<Tipo>.<op>` e `<Tipo>.updated`, que a de fora já conta pelo modo de escrita. Mutante equivalente; a recursão fica para quando a aninhada puder mais.
+- **Muda:** `decl.rs` (`EventKind`, `OperationMeta.kinds/event`), `handler.rs`, `define_operation.rs`, `define_type.rs`, `define_link.rs`, `explain.rs`.
+
+## D-0044 — `system`: `ops` exato, sem estrutural nem `sensitive`, com `System` em `callers` (2026-12-17)
+- **Dúvida:** o que é "estrutural" para o teto de um handler `system`, e o que mais o teto exige?
+- **Opções:** estrutural só por Link estrutural criado/removido; ou também quem escreve Object com atributo `access` e quem escreve por Operation aninhada estrutural.
+- **Escolha:** a segunda (por cima). Cada entrada de `ops` é chamada por algum `op!` e cada `op!` está em `ops` (exato nos dois sentidos); nenhuma é `sensitive` nem estrutural; cada uma tem `System` em `callers`; `owner` é cargo listado. `causer` não chama Operation `sensitive`. `op!` sem `input` usa `<Tipo><Op>Input {}`; o tipo do alvo é conferido contra o da Operation (`HandlerTarget<Object = T>`).
+- **Por quê:** R1 (um `system` nunca muda quem pode o quê na 0.3); RV-25.
+- **Muda:** `define_handler.rs`, `define_operation.rs` (`structural`, `system`), `define_link.rs` (`structural`).
+
+## D-0045 — Alvos do handler e o que o `do` aceita (2026-12-17)
+- **Dúvida:** sem `Tainted` (R4), que caminhos um handler lê? E como garantir que todo `op!` é visto na compilação?
+- **Opções:** caminhos do `define_operation!`; ou só `self` e `self.links(L).to` por Link estrutural (`parent`, `member_of`, `grant`, `cedar_attr`), com `read`/`reference`.
+- **Escolha:** a segunda. `o.links(L).to` com `o` sendo o alvo `self` vale como `self.links(L).to`. `read` numa ponta principal não compila. O `do` só aceita `guard!(cond)?` e `op!(...)`; outra macro (que poderia esconder chamadas) e nomes `__aprumo*` não compilam. `guard!` falso termina sem efeito (`skipped`, não é erro).
+- **Por quê:** R1 (valor limpo só de `self` e de Links estruturais, RV-14/RV-27); outros caminhos chegam com `Tainted` no R4.
+- **Muda:** `define_handler.rs`, `handler.rs`; desenho v25 §5 e receitas §14 (sintaxe com `uses` e `|ev, ...|`; `send_sefaz` em `invoice.issue`, pois `Invoice.issued` não é tipo que a base gere).
+
+## D-0046 — Nomes da base reservados (2026-12-17)
+- **Dúvida:** quais nomes o app não pode usar?
+- **Escolha:** qualquer nome que comece com `aprumo` (sem distinguir maiúsculas) em tipos, Links, Operations, cargos e grupos, read models e grupos, handlers e grupos de permissões e grants; e as Operations da base (`role.give`, `role.take`, `grant.renounce`, `identity.add`, `identity.remove`, `delegation.give`, `delegation.take`). `on: aprumo.*` e `Tick` (R2) não compilam no handler.
+- **Por quê:** R1; os Events `aprumo.*` e a fila de handlers são da base.
+- **Muda:** `decl.rs` (`BASE_OPERATIONS`, `base_name_taken`), `catalog.rs`, `define_handler.rs`.
+
+## D-0047 — `base fix` lê só o fonte, e há um binário `base-fix` (2026-12-17)
+- **Dúvida:** com `triggers` desatualizado o app não compila, e com ele o binário `base` do app. Como o `base fix` roda?
+- **Opções:** (a) só `base fix` no binário do app; (b) também um binário `base-fix` no `aprumo-cli`, que não depende do app.
+- **Escolha:** (b). `aprumo_cli::fix` lê o fonte com `syn` (feature `span-locations` do `proc-macro2`, já dependência: nenhuma dependência nova, R24), refaz a mesma aproximação da D-0043 sintaticamente, pega os handlers na ordem do `catalog!`, e troca só o `[...]` de `triggers` (ou insere a entrada antes do primeiro `check`/`apply`, ou depois do cabeçalho). Comentários e código fora da lista ficam. Arquivo que não é Rust é relatado e não muda; módulos `#[cfg(test)]` são ignorados. Conferido no `examples/sales`: apagar os `triggers`, o build falha; `base-fix` os reescreve idênticos.
+- **Por quê:** RV-34; localidade (o erro diz `run base fix`).
+- **Muda:** `aprumo-cli` (`fix.rs`, `src/bin/base-fix.rs`, `lib.rs`, `Cargo.toml`).
+
+<!-- Próxima: D-0048 -->

@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as `System`: `order.flag` in its `ops` needs `System` in its `callers`
+  --> tests/macros/fail/handler_system_not_a_caller.rs:18:1
+   |
+18 | / define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.flag]),
+19 | |     uses: { o: self => reference },
+20 | |     do: |_ev, o| op!(order.flag, o),
+21 | | }
+   | |_^ evaluation of `_` failed here

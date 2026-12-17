@@ -19,7 +19,7 @@
 //! required.
 
 use proc_macro2::{Delimiter, TokenStream};
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::parse::ParseStream;
 use syn::{Ident, Token};
 
@@ -30,6 +30,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let (mut types, mut links, mut operations, mut roles) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut read_models: Vec<Ident> = Vec::new();
+    let mut handlers: Vec<Ident> = Vec::new();
     let mut role_admin: Option<Ident> = None;
     for (key, value) in body {
         match key.to_string().as_str() {
@@ -38,12 +39,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "operations" => operations = parse_operations(&value)?,
             "roles" => roles = ident_list(&value, "`roles: [role, ...]`")?,
             "read_models" => read_models = ident_list(&value, "`read_models: [name, ...]`")?,
+            "handlers" => handlers = ident_list(&value, "`handlers: [name, ...]`")?,
             "role_admin" => role_admin = Some(syn::parse2(value)?),
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not a catalog! list (types, links, operations, roles, read_models, role_admin)"
+                        "`{other}` is not a catalog! list (types, links, operations, roles, read_models, handlers, role_admin)"
                     ),
                 ));
             }
@@ -64,6 +66,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .chain(&links)
         .chain(&roles)
         .chain(&read_models)
+        .chain(&handlers)
         .map(ToString::to_string);
     for name in items.chain(operations.iter().map(|(m, s)| format!("{m}.{s}"))) {
         if seen.contains(&name) {
@@ -113,6 +116,33 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     || OPERATIONS[#i].sensitive,
                 #grant
             );
+        });
+    }
+    // `triggers` (plan 0.3, D8): each Operation lists exactly the handlers
+    // it wakes. The error points at the Operation in this list.
+    for (i, (module, _)) in operations.iter().enumerate() {
+        checks.push(quote_spanned! {module.span()=>
+            const _: () = if let Some(message) = ::aprumo::handler::triggers_mismatch(OPERATIONS, #i, HANDLERS) {
+                panic!("{}", message.as_str());
+            };
+        });
+    }
+    for (i, handler) in handlers.iter().enumerate() {
+        let alias =
+            format!("catalog!: list handler `{handler}` by its declared name, not an alias");
+        checks.push(quote! {
+            const _: () = {
+                assert!(::aprumo::decl::same_name(HANDLERS[#i].name, stringify!(#handler)), #alias);
+                if let Some(message) = ::aprumo::handler::unknown_kind(OPERATIONS, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
+                if let Some(message) = ::aprumo::handler::calls_unlisted(OPERATIONS, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
+                if let Some(message) = ::aprumo::handler::owner_unlisted(ROLES, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
+            };
         });
     }
     for (i, link) in links.iter().enumerate() {
@@ -285,6 +315,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             role_admin: #role_admin_text,
             runnables: &[#(#op_paths::RUNNABLE),*],
             read_models: &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*],
+            handlers: &[#(<#handlers as ::aprumo::handler::Handler>::RUN),*],
         };
 
         const _: () = {
@@ -295,6 +326,24 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const OPERATIONS: &[::aprumo::decl::OperationMeta] = &[
                 #(::aprumo::decl::operation_or_placeholder(#op_paths::OPERATION)),*
             ];
+            const HANDLERS: &[::aprumo::handler::HandlerMeta] =
+                &[#(<#handlers as ::aprumo::handler::Handler>::META),*];
+            const ROLES: &[::aprumo::decl::RoleMeta] = &[#(<#roles as ::aprumo::decl::Role>::META),*];
+            assert!(
+                ::aprumo::decl::names_unique(&[#(<#handlers as ::aprumo::handler::Handler>::META.name),*]),
+                "catalog!: two listed handlers share a name"
+            );
+            if let Some(name) = ::aprumo::decl::base_name_taken(&DECLARATIONS, ROLES, HANDLERS) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push("catalog!: `")
+                    .push(name)
+                    .push("` is a name of the base (it starts with `aprumo`, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it")
+                    .as_str());
+            }
+            // Handlers that wake each other in a circle (plan 0.3, RV-22).
+            if let Some(message) = ::aprumo::handler::handler_cycle::<#op_count>(OPERATIONS, HANDLERS) {
+                panic!("{}", message.as_str());
+            }
             #(assert!(
                 ::aprumo::decl::same_name(<#types as ::aprumo::decl::Type>::META.name, stringify!(#types)),
                 concat!("catalog!: list `", stringify!(#types), "` by its declared name, not an alias")

@@ -1,0 +1,5 @@
+error: `format!` in a handler's `do`: only `guard!(cond)?` and `op!(<type>.<op>, target[, input])` are allowed, so that every call is seen when the app compiles
+  --> tests/macros/fail/handler_other_macro.rs:30:28
+   |
+30 |     do: |_ev, o| { let _ = format!("{}", 1); op!(order.flag, o) },
+   |                            ^^^^^^

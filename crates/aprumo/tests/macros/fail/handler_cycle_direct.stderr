@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handlers form a cycle: `order.flag` → handler `again` (on `Order.updated`) → `order.flag`; a handler may not lead back to an Operation that wakes it
+  --> tests/macros/fail/handler_cycle_direct.rs:28:1
+   |
+28 | / catalog! {
+29 | |     types: [Order],
+30 | |     links: [],
+31 | |     operations: [order.place, order.flag, order.mark],
+...  |
+34 | |     role_admin: staff,
+35 | | }
+   | |_^ evaluation of `_` failed here

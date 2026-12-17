@@ -1,0 +1,15 @@
+error[E0271]: type mismatch resolving `<&HS<'_> as HandlerTarget>::Object == Order`
+  --> tests/macros/fail/handler_op_on_another_type.rs:11:18
+   |
+11 |     do: |_ev, s| op!(order.pay, s),
+   |                  ^^ expected `Order`, found `Shop`
+   |
+note: required by a bound in `Calls::call`
+  --> src/handler.rs
+   |
+   | impl Calls {
+...
+   |     pub fn call<T, const K: u64, H>(
+...
+   |         H: HandlerTarget<Object = T> + ?Sized,
+   |                          ^^^^^^^^^^ required by this bound in `Calls::call`

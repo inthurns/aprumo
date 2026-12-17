@@ -7,3 +7,35 @@ fn declarations() {
     cases.pass("tests/macros/pass/*.rs");
     cases.compile_fail("tests/macros/fail/*.rs");
 }
+
+// The recipes of the design (§5 and §14) that concern handlers (plan 0.3,
+// RV-14). Those that need a later release are ignored, with the release.
+
+#[test]
+fn recipe_approval_escalation() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/approval_escalation.rs");
+}
+
+#[test]
+#[ignore = "needs `after` and `define_calendar!` (0.3, milestone R2)"]
+fn recipe_escalate_sla() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/escalate_sla.rs");
+}
+
+#[test]
+#[ignore = "needs `deliver` (0.3, milestone R3) and `Tainted` targets (0.3, milestone R4)"]
+fn recipe_notify_mention() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/notify_mention.rs");
+}
+
+#[test]
+#[ignore = "needs `call` (0.8)"]
+fn recipe_send_sefaz() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/send_sefaz.rs");
+}
+
+#[test]
+#[ignore = "needs numbering (`n.void`, no release plans it yet) and `call` (0.8)"]
+fn recipe_abandon_invoice() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/abandon_invoice.rs");
+}

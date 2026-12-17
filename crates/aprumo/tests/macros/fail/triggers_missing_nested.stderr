@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: catalog!: `triggers` of Operation `order.pay` misses handler `after_give`, which listens to `Shop.give`; write `triggers: [after_give]`, or run `base fix`
+  --> tests/macros/fail/triggers_missing_nested.rs:25:40
+   |
+25 |     operations: [shop.give, shop.tidy, order.pay],
+   |                                        ^^^^^ evaluation of `_::_` failed here

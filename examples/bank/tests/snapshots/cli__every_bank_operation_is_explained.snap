@@ -35,6 +35,8 @@ operation account.open on Account
     Account (new)
     Holder to holder: created
     Events: account.open; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): account.open (Operation), Account.created (Object), Holder.created (Link)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation account.deposit on Account
   group: accounts
@@ -64,6 +66,8 @@ operation account.deposit on Account
     Account self: attributes, if apply sets them
     Account this: credit
     Events: account.deposit; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): account.deposit (Operation), Account.updated (Object), Account.credit (Object)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation account.freeze on Account
   group: accounts
@@ -90,6 +94,8 @@ operation account.freeze on Account
   possible writes (at most 500 Objects and Links):
     Account self: attributes, if apply sets them
     Events: account.freeze; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): account.freeze (Operation), Account.updated (Object)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation account.close on Account
   group: closing
@@ -115,6 +121,8 @@ operation account.close on Account
   possible writes (at most 500 Objects and Links):
     Account self: attributes, if apply sets them
     Events: account.close; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): account.close (Operation), Account.updated (Object)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation transfer.make on Transfer
   group: payments
@@ -158,6 +166,8 @@ operation transfer.make on Transfer
     Account dst: credit
     Credit to dst: created
     Events: transfer.make; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): transfer.make (Operation), Transfer.created (Object), Account.debit (Object), Account.updated (Object), Account.credit (Object), Debit.created (Link), Credit.created (Link)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation transfer.appoint on Transfer
   group: payments
@@ -189,6 +199,8 @@ operation transfer.appoint on Transfer
     Transfer self: attributes, if apply sets them
     Approver to who: created
     Events: transfer.appoint; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): transfer.appoint (Operation), Transfer.updated (Object), Approver.created (Link)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation transfer.dismiss on Transfer
   group: payments
@@ -220,6 +232,8 @@ operation transfer.dismiss on Transfer
     Transfer self: attributes, if apply sets them
     Approver to who: removed
     Events: transfer.dismiss; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): transfer.dismiss (Operation), Transfer.updated (Object), Approver.removed (Link)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none
 
 operation transfer.approve on Transfer
   group: approving
@@ -245,3 +259,5 @@ operation transfer.approve on Transfer
   possible writes (at most 500 Objects and Links):
     Transfer self: attributes, if apply sets them
     Events: transfer.approve; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): transfer.approve (Operation), Transfer.updated (Object)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none

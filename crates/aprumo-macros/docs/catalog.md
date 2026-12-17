@@ -8,6 +8,7 @@ aprumo::catalog! {
     operations: [account.open, account.deposit, transfer.make],
     roles: [teller, manager],
     read_models: [accounts],     // define_read_model!, optional
+    handlers: [notify_large],    // define_handler!, optional (since 0.3)
     role_admin: staff,
 }
 ```
@@ -16,6 +17,10 @@ aprumo::catalog! {
   not.
 - `grants` and `views` are the base's: no type is named after one, and no
   Operation's own path starts with one.
+- No name starts with `aprumo` (in any case), and no Operation takes a
+  name of the base's (`role.give`, `role.take`, `grant.renounce`,
+  `identity.add`, `identity.remove`, `delegation.give`,
+  `delegation.take`).
 - **`role_admin`** (required): the group whose members give and take roles
   and manage identities; some role must include it, and no grant may give
   it.
@@ -24,6 +29,11 @@ aprumo::catalog! {
   Operation that gives a grant of a group with a sensitive Operation is
   itself `sensitive: true`; a grant to a Contact covers only Operations
   Contacts may call.
+- Handlers, also at compile time: each listens to a kind some listed
+  Operation generates (else the closest is named); each `op!` names a
+  listed Operation; a `system` owner is a listed role; each Operation's
+  `triggers` is exact; and no handler leads back to an Operation that
+  wakes it (the cycle is shown).
 - Read models, also at compile time:
   - a read model's `group` (and an `own_group`) is a group of views: no
     Operation, type permission or `role_admin` is in it;

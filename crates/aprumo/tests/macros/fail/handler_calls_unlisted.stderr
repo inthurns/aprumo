@@ -1,0 +1,23 @@
+error[E0080]: evaluation panicked: catalog!: type `Order` lists `flag` in `ops`, but `operations` does not list it
+  --> tests/macros/fail/handler_calls_unlisted.rs:22:1
+   |
+22 | / catalog! {
+23 | |     types: [Order],
+24 | |     links: [],
+25 | |     operations: [order.place],
+...  |
+28 | |     role_admin: staff,
+29 | | }
+   | |_^ evaluation of `_` failed here
+
+error[E0080]: evaluation panicked: catalog!: handler `h` calls Operation `flag` of type `Order`, which `operations` does not list
+  --> tests/macros/fail/handler_calls_unlisted.rs:22:1
+   |
+22 | / catalog! {
+23 | |     types: [Order],
+24 | |     links: [],
+25 | |     operations: [order.place],
+...  |
+28 | |     role_admin: staff,
+29 | | }
+   | |_^ evaluation of `_::_` failed here

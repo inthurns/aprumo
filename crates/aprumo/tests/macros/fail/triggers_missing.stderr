@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: catalog!: `triggers` of Operation `order.place` misses handler `flag_new`, which listens to `Order.created`; write `triggers: [flag_new, note_place]`, or run `base fix`
+  --> tests/macros/fail/triggers_missing.rs:33:18
+   |
+33 |     operations: [order.place, order.flag, order.mark],
+   |                  ^^^^^ evaluation of `_::_` failed here

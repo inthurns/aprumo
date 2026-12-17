@@ -15,8 +15,16 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. PR #27 `d0030-grace`: carência também para selar linha, editar valor somado e remover titular. Revisado e verde no resto; espera o dono por causa do `tests-guard` ("Para o dono").
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36).
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a no branch `r1a-handlers`.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-17 — 0.3 R1a: handlers declarados (branch `r1a-handlers`)
+- **Entrou:** `define_handler!` (tipos de Event, `as: causer | system(owner, ops)`, `uses` só `self` e Links estruturais, `do` só com `guard!`/`op!`), `catalog! { handlers }` com as conferências de compilação (tipo gerado por alguma Operation, com sugestão; `op!` listado; dono listado; ciclo com caminho; nomes da base), `triggers` exato e transitivo, `base fix` e o binário `base-fix` (só fonte), `base explain` com tipos gerados e handlers, e um handler `causer` e um `system` no `examples/sales`. Nada roda handlers ainda (R1b).
+- **Decisões:** D-0042 a D-0047.
+- **Testes de ataque:** 24 casos `compile_fail` novos (`handler_*`, `triggers_*`, `catalog_name_*`, `catalog_group_aprumo`), `pass/handlers.rs`, receitas do §5/§14 (as de releases futuras `#[ignore]` com a release) e 8 testes do `base fix`.
+- **Prova por mutação:** cada conferência desligada derruba ao menos um caso (24 mutações). A exceção é a recursão nas aninhadas, mutante equivalente (D-0043).
+- **Desenho:** v25 (§4 `handlers` no `catalog!`; §5 tipos, `triggers`, `uses`, `do`, teto do `system`; §14 receitas na sintaxe real).
+- **Dono precisa:** nada.
 
 ## 2026-12-17 — 0.3: revisão do plano, rodada 3 (PR `plan03-r3`)
 - **Entrou:** RV-19 a RV-36 no plano da 0.3 (worker como função de biblioteca, uma transação por linha do outbox, `aprumo.work_index` sem payload para o worker achar raízes, grafo de handlers sem ciclo, `Tainted` estático, `Authored<T>` sem `From<T>`, `deliver` que não vira oráculo, R1 dividido em R1a/R1b e a ordem R1a → R1b → R2 → R4 → R3).

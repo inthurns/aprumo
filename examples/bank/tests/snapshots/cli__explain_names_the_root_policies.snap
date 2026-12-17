@@ -35,3 +35,5 @@ operation account.open on Account
     Account (new)
     Holder to holder: created
     Events: account.open; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): account.open (Operation), Account.created (Object), Holder.created (Link)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): none

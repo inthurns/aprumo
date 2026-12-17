@@ -106,6 +106,23 @@ fn a_read_model_outside_the_catalog_is_found() {
 }
 
 #[test]
+fn a_handler_outside_the_catalog_is_found() {
+    let sources = [source(
+        "src/reactions.rs",
+        "aprumo::define_handler! { tidy, on: Note.updated, as: causer, uses: { n: self => reference }, do: |_ev, n| op!(note.touch, n) }",
+    )];
+    let findings = check_sources(&sources, &app::DECLARATIONS, &app::catalog(), None);
+    assert!(
+        findings.contains(&Finding::NotListed {
+            file: "src/reactions.rs".into(),
+            macro_name: "define_handler".into(),
+            name: "tidy".into(),
+        }),
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn a_declaration_below_module_level_is_found() {
     let sources = [
         source("src/a.rs", "fn f() { define_link! { L: A -> B, ref } }"),

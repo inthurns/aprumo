@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handler `h` listens to `Order.creatd`, which no listed Operation generates (kinds are case-sensitive); the closest is `Order.created`
+  --> tests/macros/fail/handler_unknown_kind.rs:32:1
+   |
+32 | / catalog! {
+33 | |     types: [Order],
+34 | |     links: [Seller],
+35 | |     operations: [order.place, order.flag, order.purge, order.reassign],
+...  |
+38 | |     role_admin: staff,
+39 | | }
+   | |_^ evaluation of `_::_` failed here
