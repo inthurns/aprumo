@@ -84,7 +84,9 @@ jobs:
       # Every ignored test of the crate is a perf test (G11). One at a time:
       # a test loading 100 000 rows must not run beside another one timing
       # its query on the same runner (D-0036).
-      - run: cargo nextest run -p aprumo-postgres --run-ignored only --locked --no-capture --test-threads 1
+      # In release: the ceilings measure the build that ships; a dev build
+      # leaves the framework unoptimized and drifts past them (D-0049).
+      - run: cargo nextest run -p aprumo-postgres --run-ignored only --release --locked --no-capture --test-threads 1
 
   # The base command, in parallel: its tests (trybuild compiles a generated
   # app) and `base check` on the example apps (no database, no network).
