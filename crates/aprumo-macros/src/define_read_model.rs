@@ -33,6 +33,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let (mut group, mut fields, mut filters, mut max_page, mut max_scan) =
             (None, None, None, None, None);
         let (mut scope, mut order, mut callers, mut agents) = (None, None, None, None);
+        let mut own_group: Option<Ident> = None;
         for (key, value) in body {
             match key.to_string().as_str() {
                 "group" => group = Some(syn::parse2::<Ident>(value)?),
@@ -44,11 +45,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 "order" => order = Some(parse_order(&value)?),
                 "callers" => callers = Some(parse_callers(&value)?),
                 "agents" => agents = Some(parse_agents(&value)?),
+                "own_group" => own_group = Some(syn::parse2::<Ident>(value)?),
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
-                            "`{other}` is not a define_read_model! key (scope, group, order, callers, agents, fields, filters, max_page, max_scan)"
+                            "`{other}` is not a define_read_model! key (scope, own_group, group, order, callers, agents, fields, filters, max_page, max_scan)"
                         ),
                     ));
                 }
@@ -95,6 +97,50 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let no_read = format!(
             "read model `{name_text}`: `{on}` declares no `read` permission (every row passes `<type>.read`)"
         );
+        // The scope: `read` needs the type's `read`; `owner(<Link>)` needs
+        // `own_group` (a group of its own) and an owner Link from the type
+        // to a Person, and replaces `read`.
+        let (scope_meta, scope_checks) = match (&scope, &own_group) {
+            (Scope::Read, None) => (
+                quote!(::aprumo::decl::ReadScope::Read),
+                quote!(assert!(::aprumo::decl::has_permission(#on_meta.permissions, "read"), #no_read);),
+            ),
+            (Scope::Read, Some(extra)) => {
+                return Err(syn::Error::new(
+                    extra.span(),
+                    "`own_group` belongs to `scope: owner(<Link>)` only",
+                ));
+            }
+            (Scope::Owner(_), None) => {
+                return Err(missing("own_group: <group> (who sees the rows they own)"));
+            }
+            (Scope::Owner(link), Some(own)) => {
+                if *own == group {
+                    return Err(syn::Error::new(
+                        own.span(),
+                        "`own_group` and `group` differ: the owner's group and the manager's",
+                    ));
+                }
+                let own_text = own.to_string();
+                let view_own = format!("{name_text}.view_own");
+                let link_meta = quote!(<#link as ::aprumo::decl::Link>::META);
+                let not_owner = format!(
+                    "read model `{name_text}`: `{link}` is not a `cedar_attr: owner(...)` Link from `{on}` to Person"
+                );
+                (
+                    quote!(::aprumo::decl::ReadScope::Owner {
+                        link: #link_meta.name,
+                        owner_attr: ::aprumo::decl::owner_attr_of(&#link_meta),
+                        own_group: #own_text,
+                        view_own: #view_own,
+                    }),
+                    quote!(assert!(
+                        ::aprumo::decl::owner_link_of(&#link_meta, <#on as ::aprumo::decl::Type>::PATH),
+                        #not_owner
+                    );),
+                )
+            }
+        };
         let field_checks = field_names.iter().map(|f| {
             let message = format!("read model `{name_text}`: `{on}` has no attribute `{f}`");
             quote!(assert!(::aprumo::decl::type_has_attr(&#on_meta, #f), #message);)
@@ -124,7 +170,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     filters: &[#(#filter_names),*],
                     max_page: #max_page,
                     max_scan: #max_scan,
-                    scope: #scope,
+                    scope: #scope_meta,
                     order: #order,
                     callers: &[#(#callers),*],
                     agents: #agents,
@@ -132,7 +178,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
 
             const _: () = {
-                assert!(::aprumo::decl::has_permission(#on_meta.permissions, "read"), #no_read);
+                #scope_checks
                 #(#field_checks)*
                 #(#filter_checks)*
                 assert!(::aprumo::decl::read_model_ceilings_ok(#max_page, #max_scan), #ceilings);
@@ -145,23 +191,40 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     })
 }
 
-/// `scope: read` (the only scope before L3/L4: `owner(...)` and
-/// `aggregate(...)` come later in the 0.2).
-fn parse_scope(value: &TokenStream) -> syn::Result<TokenStream> {
+/// The scope as written.
+enum Scope {
+    /// `scope: read`.
+    Read,
+    /// `scope: owner(<Link>)`.
+    Owner(Ident),
+}
+
+/// `scope: read` or `scope: owner(<Link>)` (`aggregate(...)` comes later in
+/// the 0.2, L4).
+fn parse_scope(value: &TokenStream) -> syn::Result<Scope> {
     parse_with(value.clone(), |input: ParseStream<'_>| {
         let word: Ident = input.parse()?;
-        let rest: TokenStream = input.parse()?;
         match word.to_string().as_str() {
-            "read" if rest.is_empty() => Ok(quote!(::aprumo::decl::ReadScope::Read)),
-            "owner" | "aggregate" => Err(syn::Error::new(
+            "read" if input.is_empty() => Ok(Scope::Read),
+            "owner" => {
+                let args;
+                syn::parenthesized!(args in input);
+                let link: Ident = args.parse()?;
+                if !args.is_empty() || !input.is_empty() {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        "write `scope: owner(<Link>)`, the Rust name of the owner Link",
+                    ));
+                }
+                Ok(Scope::Owner(link))
+            }
+            "aggregate" => Err(syn::Error::new(
                 word.span(),
-                format!(
-                    "`scope: {word}(...)` arrives in the 0.2 (L3 for owner, L4 for aggregate); today write `scope: read`"
-                ),
+                "`scope: aggregate(...)` arrives in the 0.2 (L4); today write `scope: read` or `scope: owner(<Link>)`",
             )),
             _ => Err(syn::Error::new(
                 word.span(),
-                "write `scope: read` (each row needs `<type>.read`)",
+                "write `scope: read` (each row needs `<type>.read`) or `scope: owner(<Link>)`",
             )),
         }
     })

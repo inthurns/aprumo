@@ -65,6 +65,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let mut requirement_checks = Vec::new();
         let mut required = Vec::new();
         let mut cedar_attr = quote!(None);
+        let mut owner_attr = quote!(None);
         let mut reshare = true;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -161,6 +162,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         }
                     };
                     cedar_attr = quote!(Some(::aprumo::catalog::CedarAttr::#variant(#attr)));
+                    if form == "owner" {
+                        owner_attr = quote!(Some(#attr));
+                    }
                 }
                 "reshare" => {
                     if grants.is_empty() {
@@ -229,6 +233,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     grants: &[#(#grant_names),*],
                     reshare: #reshare,
                     requires: &[#(#required),*],
+                    owner_attr: #owner_attr,
                 };
                 fn decl() -> ::aprumo::catalog::LinkDecl {
                     ::aprumo::catalog::LinkDecl {

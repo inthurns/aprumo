@@ -1,0 +1,5 @@
+error: `own_group` and `group` differ: the owner's group and the manager's
+  --> tests/macros/fail/read_model_owner_same_groups.rs:15:70
+   |
+15 | define_read_model! { mine on Order, scope: owner(Seller), own_group: selling, group: selling, order: id_desc, callers: [Person], age...
+   |                                                                      ^^^^^^^

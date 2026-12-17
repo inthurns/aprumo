@@ -9,7 +9,7 @@ use aprumo::authz::{
 };
 use aprumo::catalog::{
     Attr, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, GroupDecl, LinkDecl, LinkEnd,
-    LinkKind, OperationDecl, RoleDecl, TypeDecl,
+    LinkKind, OperationDecl, OwnedViewDecl, RoleDecl, TypeDecl,
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Principal, PrincipalKind};
@@ -98,6 +98,9 @@ fn catalog() -> Catalog {
             ),
             transfer,
             op("transfer.view", "Transfer", &[Person, Contact], true, false),
+            // A read model `scope: owner(Holder)` (plan-leitura L3).
+            op("mine.view_own", "Account", &[Person], true, false),
+            op("mine.view", "Account", &[Person], true, false),
         ],
         groups: vec![
             GroupDecl {
@@ -112,6 +115,14 @@ fn catalog() -> Catalog {
                 name: "viewing",
                 operations: vec!["transfer.view"],
             },
+            GroupDecl {
+                name: "holding",
+                operations: vec!["mine.view_own"],
+            },
+            GroupDecl {
+                name: "branch",
+                operations: vec!["mine.view"],
+            },
         ],
         roles: vec![
             RoleDecl {
@@ -124,9 +135,19 @@ fn catalog() -> Catalog {
             },
             RoleDecl {
                 name: "customer",
-                groups: vec!["viewing"],
+                groups: vec!["viewing", "holding"],
+            },
+            RoleDecl {
+                name: "branch_head",
+                groups: vec!["branch"],
             },
         ],
+        owned_views: vec![OwnedViewDecl {
+            view_own: "mine.view_own",
+            view: "mine.view",
+            on: "Account",
+            owner_attr: "holder",
+        }],
     }
 }
 
@@ -958,5 +979,112 @@ fn target_attributes_cannot_overwrite_base_attributes() -> Result<(), Box<dyn st
     );
     let decision = authz.authorize(&request(customer, "transfer.view", forged), &none);
     assert!(matches!(decision, Decision::Deny(_)), "{decision:?}");
+    Ok(())
+}
+
+// --- Owner read models (plan-leitura L3) ------------------------------------
+
+fn held_by(holder: u128) -> Target {
+    let mut account = target("Account", ROOT_A);
+    account.attrs.insert(
+        "holder".to_string(),
+        Value::Principal(Principal {
+            kind: PrincipalKind::Person,
+            id: holder,
+        }),
+    );
+    account
+}
+
+#[test]
+fn view_own_shows_only_the_rows_one_owns() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let policies = authz.root_policies(ROOT_A, "")?;
+    let customer = caller(PrincipalKind::Person, ROOT_A, &["customer"]);
+    let own = authz.authorize(
+        &request(customer.clone(), "mine.view_own", held_by(1)),
+        &policies,
+    );
+    assert!(matches!(own, Decision::Allow(_)), "{own:?}");
+    let other = authz.authorize(
+        &request(customer.clone(), "mine.view_own", held_by(2)),
+        &policies,
+    );
+    assert!(denied_by(&other, "base:owner:mine.view_own"), "{other:?}");
+    let nobody = authz.authorize(
+        &request(customer, "mine.view_own", target("Account", ROOT_A)),
+        &policies,
+    );
+    assert!(matches!(nobody, Decision::Deny(_)), "{nobody:?}");
+    // Owning is not enough: `view_own` needs its group.
+    let no_group = caller(PrincipalKind::Person, ROOT_A, &["teller"]);
+    let owner_only = authz.authorize(&request(no_group, "mine.view_own", held_by(1)), &policies);
+    assert!(matches!(owner_only, Decision::Deny(_)), "{owner_only:?}");
+    // The manager's `view` needs no ownership.
+    let head = caller(PrincipalKind::Person, ROOT_A, &["branch_head"]);
+    let managed = authz.authorize(&request(head, "mine.view", held_by(2)), &policies);
+    assert!(matches!(managed, Decision::Allow(_)), "{managed:?}");
+    Ok(())
+}
+
+#[test]
+fn a_root_policy_never_permits_an_owned_view() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    for text in [
+        r#"permit(principal, action == Aprumo::Action::"mine.view_own", resource);"#,
+        r#"permit(principal, action in [Aprumo::Action::"mine.view", Aprumo::Action::"mine.view_own"], resource);"#,
+    ] {
+        let refused = authz.root_policies(ROOT_A, text).err();
+        assert!(
+            matches!(
+                refused,
+                Some(PolicyError::PermitOnOwnedView { policy: 0, .. })
+            ),
+            "{text}: {refused:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_root_forbid_on_an_owned_view_names_both_actions() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let half = r#"forbid(principal, action == Aprumo::Action::"mine.view", resource) when { resource.frozen };"#;
+    let refused = authz.root_policies(ROOT_A, half).err();
+    assert!(
+        matches!(&refused, Some(PolicyError::HalfOwnedView { policy: 0, missing, .. }) if missing == "mine.view_own"),
+        "{refused:?}"
+    );
+    let both = r#"forbid(principal, action in [Aprumo::Action::"mine.view", Aprumo::Action::"mine.view_own"], resource) when { resource.frozen };"#;
+    let policies = authz.root_policies(ROOT_A, both)?;
+    let mut frozen = held_by(1);
+    frozen.attrs.insert("frozen".to_string(), Value::Bool(true));
+    let customer = caller(PrincipalKind::Person, ROOT_A, &["customer"]);
+    let blocked = authz.authorize(&request(customer, "mine.view_own", frozen), &policies);
+    assert!(matches!(blocked, Decision::Deny(_)), "{blocked:?}");
+    Ok(())
+}
+
+#[test]
+fn forbidden_sees_the_forbids_and_never_the_permits() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let text = r#"permit(principal, action == Aprumo::Action::"account.open", resource);
+forbid(principal, action == Aprumo::Action::"account.open", resource) when { resource.frozen };"#;
+    let policies = authz.root_policies(ROOT_A, text)?;
+    // No role: the permit would allow; forbidden ignores it.
+    let nobody = caller(PrincipalKind::Person, ROOT_A, &[]);
+    let open = request(nobody.clone(), "account.open", target("Account", ROOT_A));
+    assert!(!authz.forbidden(&open, &policies));
+    let mut frozen = target("Account", ROOT_A);
+    frozen.attrs.insert("frozen".to_string(), Value::Bool(true));
+    let blocked = request(nobody.clone(), "account.open", frozen);
+    assert!(authz.forbidden(&blocked, &policies));
+    // The base's forbids count too: a System never calls `account.open`.
+    let system = caller(PrincipalKind::System, ROOT_A, &[]);
+    let base = request(system, "account.open", target("Account", ROOT_A));
+    assert!(authz.forbidden(&base, &policies));
+    // Another root's policies, or a malformed request: forbidden.
+    let elsewhere = request(nobody, "account.open", target("Account", ROOT_B));
+    assert!(authz.forbidden(&elsewhere, &policies));
     Ok(())
 }

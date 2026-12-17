@@ -182,6 +182,25 @@ pub struct Catalog {
     pub groups: Vec<GroupDecl>,
     /// Roles.
     pub roles: Vec<RoleDecl>,
+    /// The two actions of each read model `scope: owner(<Link>)`.
+    pub owned_views: Vec<OwnedViewDecl>,
+}
+
+/// The two actions of a read model `scope: owner(<Link>)` (plan-leitura
+/// L3): `view_own` for the rows the caller owns (its group, and the base
+/// forbids it on any other row), `view` for a manager (its group, by a role
+/// or a grant). Root policies never `permit` either, and a root policy that
+/// names one names both (a `forbid` always holds on both paths).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedViewDecl {
+    /// `<rm>.view_own`.
+    pub view_own: &'static str,
+    /// `<rm>.view`.
+    pub view: &'static str,
+    /// The Object type listed.
+    pub on: &'static str,
+    /// The `cedar_attr: owner(...)` attribute that names the owner.
+    pub owner_attr: &'static str,
 }
 
 /// A catalog that cannot be used.
@@ -298,6 +317,7 @@ impl Catalog {
         for decl in &self.types {
             attrs.insert(decl.name, BTreeSet::new());
         }
+
         let cedar_attrs = self
             .links
             .iter()
@@ -411,6 +431,33 @@ impl Catalog {
                 used.insert(*group);
             }
         }
+
+        // 6. Owned views: both actions are Operations on the type, and the
+        // owner attribute is a `cedar_attr: owner` of a Link from it.
+        for owned in &self.owned_views {
+            for action in [owned.view_own, owned.view] {
+                let on_type = self
+                    .operations
+                    .iter()
+                    .any(|o| o.name == action && o.on == owned.on);
+                if !on_type {
+                    return Err(CatalogError::UnknownOperation {
+                        name: action.into(),
+                    });
+                }
+            }
+            let owner = self.links.iter().any(|l| {
+                l.from == owned.on
+                    && matches!(l.cedar_attr, Some(CedarAttr::Owner(a)) if a == owned.owner_attr)
+            });
+            if !owner {
+                return Err(CatalogError::InvalidLink {
+                    link: owned.owner_attr.into(),
+                    reason: "an owned view names a `cedar_attr: owner` of its type",
+                });
+            }
+        }
+
         Ok(self
             .groups
             .iter()

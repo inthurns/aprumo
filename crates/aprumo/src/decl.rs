@@ -183,6 +183,8 @@ pub struct LinkMeta {
     pub reshare: bool,
     /// Operations creating or removing it requires: (type path, short name).
     pub requires: &'static [(&'static str, &'static str)],
+    /// The attribute of `cedar_attr: owner("...")`, if it is an owner Link.
+    pub owner_attr: Option<&'static str>,
 }
 
 /// A write target of an Operation: an action, or an Operation of that type.
@@ -385,7 +387,31 @@ pub const fn view_group_mix(
     index: usize,
     role_admin: &str,
 ) -> Option<ViewGroupMix> {
-    let group = models[index].group;
+    group_mix(types, operations, models[index].group, role_admin)
+}
+
+/// Like [`view_group_mix`], for the `own_group` of a read model
+/// `scope: owner(...)` (`None` for any other scope).
+pub const fn own_group_mix(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+    role_admin: &str,
+) -> Option<ViewGroupMix> {
+    match models[index].scope {
+        ReadScope::Owner { own_group, .. } => group_mix(types, operations, own_group, role_admin),
+        ReadScope::Read => None,
+    }
+}
+
+/// What `group` is mixed with, for a group of views.
+const fn group_mix(
+    types: &[TypeMeta],
+    operations: &[OperationMeta],
+    group: &str,
+    role_admin: &str,
+) -> Option<ViewGroupMix> {
     if group_exists(operations, group) {
         return Some(ViewGroupMix::Operation);
     }
@@ -414,6 +440,11 @@ const fn view_group_exists(models: &[ReadModelMeta], group: &str) -> bool {
     let mut i = 0;
     while i < models.len() {
         if str_eq(models[i].group, group) {
+            return true;
+        }
+        if let ReadScope::Owner { own_group, .. } = models[i].scope
+            && str_eq(own_group, group)
+        {
             return true;
         }
         i += 1;
@@ -824,11 +855,41 @@ pub struct ReadModelMeta {
     pub agents: bool,
 }
 
+/// The `cedar_attr: owner(...)` attribute of a Link ("" if it is not an
+/// owner Link: [`owner_link_of`] refuses it at compile time).
+pub const fn owner_attr_of(link: &LinkMeta) -> &'static str {
+    match link.owner_attr {
+        Some(attr) => attr,
+        None => "",
+    }
+}
+
+/// Whether `link` is an owner Link from the type at `type_path` to a Person.
+pub const fn owner_link_of(link: &LinkMeta, type_path: &str) -> bool {
+    link.owner_attr.is_some()
+        && !link.to_type
+        && str_eq(link.from, type_path)
+        && str_eq(link.to, "Person")
+}
+
 /// Who decides each row of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadScope {
     /// `scope: read`: each row needs `<type>.read`.
     Read,
+    /// `scope: owner(<Link>)`: a row shows to its owner (by `own_group`,
+    /// action `view_own`) or to a manager (by `group`, action `view`),
+    /// never by `<type>.read`'s permits (its forbids still hold).
+    Owner {
+        /// The Link (its Rust name).
+        link: &'static str,
+        /// Its `cedar_attr: owner(...)` attribute.
+        owner_attr: &'static str,
+        /// The group of `view_own`.
+        own_group: &'static str,
+        /// `<name>.view_own`.
+        view_own: &'static str,
+    },
 }
 
 /// The order of a list's rows.
