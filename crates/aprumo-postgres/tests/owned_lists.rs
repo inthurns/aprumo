@@ -1105,11 +1105,7 @@ fn a_sellers_list_among_100_000_orders_stays_fast() -> TestResult {
                     true
              FROM aprumo.objects
              WHERE type = 'Order' AND attrs ->> 'note' LIKE 'n%'",
-            &[
-                &OWNED,
-                &common::uuid(BRUNO.id),
-                &common::uuid(CARLA.id),
-            ],
+            &[&OWNED, &common::uuid(BRUNO.id), &common::uuid(CARLA.id)],
         )
         .await?;
         tx.commit().await?;

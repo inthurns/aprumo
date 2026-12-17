@@ -102,4 +102,39 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** segurança (3ª rodada) pediu exatamente isso.
 - **Muda:** CI.
 
-<!-- Próxima: D-0014 -->
+## D-0014 — `view_own` por `forbid` da base, não por `permit` (L3, 2026-12-16)
+- **Dúvida:** o plano diz que a base gera o `permit` "o principal é o dono" para `<rm>.view_own`, e também que a linha do dono exige ser dono **e** ter `own_group`. No Cedar os `permit` se somam por OU: um `permit` da base mostraria a linha ao dono sem o grupo.
+- **Opções:** `permit` da base (OU, contradiz a regra 1 do plano); a regra do grupo como único `permit` e um `forbid` da base `unless { resource has <attr> && resource.<attr> == principal }` (E).
+- **Escolha:** o `forbid` (`base:owner:<rm>.view_own`). Para agente, o dono é conferido como a pessoa; na segunda avaliação, como o agente, esse `forbid` não conta (o agente nunca é dono de nada), os outros da base contam.
+- **Por quê:** R1 (o mais restritivo), a regra 1 do plano.
+- **Muda:** a base gerada (só em apps com read model `owner`).
+
+## D-0015 — Raiz no `Caller` (L3, 2026-12-16)
+- **Dúvida:** "o `Caller` passa a carregar a raiz" quebra a struct pública `aprumo_postgres::executor::Caller` (0.1.0 publicada).
+- **Opções:** um tipo novo ao lado; um campo `root` e a conferência em toda entrada.
+- **Escolha:** campo `root`; as 11 entradas do executor (e `authority`) devolvem `Denied` antes de qualquer leitura se ele não for a raiz em que se age. O `aprumo-axum` o preenche; o CHANGELOG mostra a migração (acrescentar `root`).
+- **Por quê:** R1; parada 6 não se aplica (há caminho de migração escrito, e a 0.2 já quebra por outras razões listadas).
+- **Muda:** API do `aprumo-postgres` (com migração no CHANGELOG).
+
+## D-0016 — Quem escreve o Link dono (L3, 2026-12-16)
+- **Dúvida:** o algoritmo do plano (para si só com o `from` criado na mesma Operation; o resto exige o `group` de gestor valendo no Object e o `gift_groups`) também alcança remover o próprio Link dono, que a regra antiga (design §3) sempre permitia.
+- **Opções:** manter "remover o próprio sempre"; seguir o plano.
+- **Escolha:** seguir o plano: renunciar a um Object também exige o gestor (é dar a linha para ninguém, e um `forbid` que dependa do dono deixaria de valer). Um agente nunca escreve o Link dono (estrutural, §4.1), nem para a pessoa dele.
+- **Por quê:** R1, plano L3 ("qualquer outro caso ... remover"). O desenho v19 dizia o contrário e o desenho vence o plano; mas aqui o plano aperta uma garantia (um `forbid` como "o vendedor não estorna a própria venda" deixaria de valer se ele renunciasse ao pedido), e apertar não é parada (a 5 é afrouxar). Por isso o desenho muda junto (v20, R30), em vez de o plano ceder.
+- **Muda:** desenho §3 (v20) e o comportamento de apps 0.1 que deixavam o dono renunciar (CHANGELOG).
+
+## D-0017 — `examples/sales`: `requires` e o cargo do gerente regional (L3, 2026-12-16)
+- **Dúvida:** o plano escreve `Seller` com `requires: [place(from), reassign(from)]`, mas `requires` exige **todas** as Operations listadas no `from` (desenho §3): o vendedor, sem `reassign`, não venderia. E o gerente regional sem grupo nenhum não passaria no `requires` do `reassign`.
+- **Opções:** `requires: []` (o `base check` avisa); `requires: [place(from)]` e dar `sales` ao `regional_manager`.
+- **Escolha:** a segunda. O `regional_manager` segue sem grupo de visão (vê pelo grant `Manages`), como o plano pede. `sales_report` entra no L4, com o escopo `aggregate`: um grupo sem nenhuma action é erro de compilação.
+- **Por quê:** R16 (sem aviso no exemplo), plano L3.
+- **Muda:** só o exemplo.
+
+## D-0018 — Agente de cargo e listas `owner` (L3, 2026-12-16)
+- **Dúvida:** o plano pede 403 para agente de cargo num read model `owner`; pelas regras gerais ele chamaria pelo `group` (um cargo de diretor veria tudo).
+- **Opções:** só o `view_own` recusado; a lista inteira recusada.
+- **Escolha:** a lista inteira: agente de cargo recebe 403 em read model `owner`, antes de qualquer Object (o dono e o gestor são pessoas).
+- **Por quê:** R1, R4, plano L3.
+- **Muda:** comportamento novo (L3).
+
+<!-- Próxima: D-0019 -->
