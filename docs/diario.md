@@ -5,7 +5,7 @@
 - [ ] No mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011), e a isenção da D-0024 fica sem o dono no meio.
 - [ ] No crates.io, a 0.1.0 dos cinco crates está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa. Conferir se foi de propósito (yank é seu, parada 1).
-- [ ] Release 0.2.0: daqui não deu para rodar `gh attestation verify` (a rede da sessão não alcança `tuf-repo-cdn.sigstore.dev`) nem abrir o docs.rs. Se quiser a conferência completa: `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` nos cinco `.crate` e `https://docs.rs/crate/<nome>/0.2.0`.
+- [ ] Release 0.2.0: daqui não deu para rodar `gh attestation verify` (a rede da sessão não alcança `tuf-repo-cdn.sigstore.dev`). Se quiser a conferência completa: `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` nos cinco `.crate`. (O docs.rs já foi conferido: a doc da 0.2.0 dos cinco crates compilou, `doc_status: true`.)
 
 ---
 
