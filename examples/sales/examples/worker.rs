@@ -1,5 +1,5 @@
 //! The worker of the sales app (plan 0.3, R1b), end to end: a large order
-//! wakes `mark_large_orders` (as its seller), a reassignment wakes
+//! wakes `mark_large_orders` (as the director who placed it), a reassignment wakes
 //! `review_reassigned` (as the base, with the director's groups), and the
 //! worker of the root's partition runs both.
 //!
@@ -165,11 +165,15 @@ async fn demo(admin_config: &Config, name: &str) -> Result<(), Box<dyn Error>> {
     let read = executor
         .read(&mut app, ROOT, director, "Order", order)
         .await?;
+    let large = read.attrs.get("large").cloned();
+    if large != Some(aprumo::run::Value::Bool(true)) {
+        return Err(format!("expected the order marked large, got {large:?}").into());
+    }
     let review = read.attrs.get("needs_review").cloned();
     if review != Some(aprumo::run::Value::Bool(true)) {
         return Err(format!("expected the order back in review, got {review:?}").into());
     }
-    println!("order marked large by mark_large_orders, as its seller");
+    println!("order marked large by mark_large_orders, as the director who placed it");
     println!("order back in review by review_reassigned, as the base");
     Ok(())
 }

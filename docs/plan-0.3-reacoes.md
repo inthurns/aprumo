@@ -195,6 +195,12 @@ Mesmo formato do L5 da leitura:
 ---
 
 ## Pendências que este plano deixa
+- **Revisão R1b, rodada 2 (menores):**
+  - `dead_handler_rows` mostra só as 100 mais novas, sem cursor: linhas nascidas mortas (sem teto, R5) podem esconder as que ainda podem voltar. Paginar por `(finished_at, id)` ou filtrar `born_dead = false`; pôr `malformed_row` em `BORN_DEAD`; índice parcial para `state = 'dead'` (R5).
+  - `dead_handler_rows` passa por `structural()` e toma a trava exclusiva de associação só para ler: um portão de leitura com trava compartilhada (R5).
+  - `STUCK` é global no processo: com `cargo test` (mesmo processo) um teste de execução presa pode dar `TooManyStuck` a outro; hoje só o nextest isola. Contador por instância de worker ou nota no teste (R5).
+  - Os motivos de `skipped`/`dead` distinguem `target_missing` de `target_unreadable` e `not_found` de `denied` (a RV-3 dizia "um caso só"): hoje só admin vê. O feed da 0.7 nunca expõe o `code` a quem não é admin (oráculo de existência).
+  - `aprumo.handler`/`aprumo.cause` ficam em `event_values`, que o shredding pode apagar: decidir se o elo de auditoria sai do que é redigível (0.6, shredding).
 - **R5, teto de desempenho em release** (D-0051): o job `perf` mede em release e a folga até 1,5 s cresceu; na revisão final, decidir tetos próprios mais apertados a partir da linha de base da D-0051.
 - `call` e `deliver` por e-mail: 0.8.
 - Handler `system` com Operation estrutural, que passa a ser via confirmação de um membro do cargo: 0.4 (confirmação, D2).

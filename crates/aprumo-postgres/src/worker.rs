@@ -88,7 +88,9 @@ pub const DO_TIME_LIMIT: Duration = Duration::from_secs(1);
 /// Most `do` runs left behind past [`DO_TIME_LIMIT`] (a thread cannot be
 /// stopped from outside): at it the worker leases nothing more and stops
 /// with [`WorkerError::TooManyStuck`], for its process to be restarted. No
-/// row is marked for it: the rows wait for a healthy worker.
+/// row is marked for it: the rows wait for a healthy worker. The count is
+/// per process: run one worker process per partition, so the stuck runs of
+/// one partition never stop another.
 pub const MAX_STUCK_RUNS: usize = 4;
 /// Most roots one round visits.
 pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;

@@ -91,6 +91,8 @@ Handlers, run (0.3, milestone R1b).
   it (`forbid ... when { context.via == "handler" }`). An Operation can no
   longer declare a `context` attribute named `via` (compile error;
   `CatalogError::Reserved` for a hand-built catalog).
+  The generated Cedar schema changes with it: every action's `context`
+  now has a required `via: String` (existing policies keep working).
 - The Event of an Operation a handler runs carries `aprumo.handler` and
   `aprumo.cause` (the `seq` of the Event that woke it).
 - At `MAX_STUCK_RUNS` stuck `do` runs the worker stops (`TooManyStuck`)

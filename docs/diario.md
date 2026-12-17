@@ -24,6 +24,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 - **Testes de ataque:** `more_hand_written_runs_die_with_their_precise_reason` (`call_unlisted`, `call_creates`, `call_target`, `call_input`, `too_many_effects`, `target_shape` ×2, `do_panicked`), grant e cargo ganhos depois do Event, delegação mudada (agente), `skipped` (guard, alvo sumido, ilegível), `system` com `owner` sem o grupo, `context.via` (handler e direto), campos de causa, presas sem matar linha alheia, linha malformada, leitura das mortas; RLS forçado no teste de `app.root` alheio; `worker_partition` em toda tabela com `root_isolation`; `via` no `Authorizer` e no `Catalog::check`.
 - **Prova por mutação:** 20 guardas novas mutadas; 17 derrubam um teste sozinhas (o `via` padrão do `Authorizer` só pelo teste próprio no `aprumo`, porque no executor o `Scope` sempre diz); três sobrevivem sozinhas por serem camadas duplas (presa no meio da linha × antes do arrendamento; teto do `op!` × teto do worker) e caem com as duas desligadas.
 
+## 2026-12-17 — 0.3 R1b, revisão (PR #30)
+- **Rodada 1:** segurança e DX não aprovaram (presas matando linhas de outras raízes; testes de ataque da RV-25/RV-26 e do `skipped`; `context.via`; exemplo sem `system`; linhas mortas sem leitura). Corrigido em `fafde4e` (D-0058 a D-0060; D-0053 e D-0056 emendadas).
+- **Rodada 2:** as duas aprovaram. Menores feitos aqui: o exemplo confere `large` e diz quem é o causer; nota de um processo por partição em `MAX_STUCK_RUNS`; CHANGELOG avisa da mudança no schema Cedar gerado. O resto como pendência no plano.
+- **Pendências novas:** as menores da rodada 2, em `plan-0.3-reacoes.md`.
+- **Dono precisa:** nada.
+
 ## 2026-12-17 — 0.3 R1b, parte 2: retry, exemplo do worker e policy por consulta (branch `r1b-worker`)
 - **Entrou:** `Executor::retry_handler` (`aprumo.handler.retry`), `examples/sales/examples/worker.rs` no job `test` da CI, passo "rodar o worker" no README; a policy de partição passa a conferir o `app.root` uma vez por consulta (a rodada de justiça caiu de ~10 s para ~2 s em debug).
 - **Decisões:** D-0057.
