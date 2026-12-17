@@ -25,9 +25,11 @@ Postgres enforces it, not application code:
   authenticated user, whatever role it switched to) can get around
   row-level security — it reaches a superuser, `BYPASSRLS` or
   `REPLICATION` role or one of `ESCAPING_ROLES` (`aprumo_owner` and the
-  server file and program roles), holds a table privilege on `aprumo.*`
-  its base role lacks or `CREATE` on the schema, or belongs to both
-  `aprumo_app` and `aprumo_shredder`; and,
+  server file and program roles); it can use a grant on the `aprumo`
+  schema, its tables, sequences or columns that is not in `BASE_GRANTS`
+  (the migrations' own grants: its own, a role's it can become even
+  without inheriting, `PUBLIC`'s, or one added to its base role later); or
+  it belongs to both or neither of `aprumo_app` and `aprumo_shredder`; and,
   wherever the setting came from (role, database, startup options, an
   earlier `SET`), triggers turned off by `session_replication_role` or
   transaction/idle limits missing or above 5 s. Writes are
@@ -126,7 +128,7 @@ never migrate two databases of one server at the same time.
 | `aprumo_shredder` | yes | The only role that deletes redactable Event values. |
 
 Log in as `aprumo_app` or `aprumo_shredder`, or as a role that is a member
-of one of them and of nothing else: `begin_root` refuses any other login
+of one of them and reaches nothing above: `begin_root` refuses any other login
 (see above), a superuser that switched to `aprumo_app` included. Migrate
 with a separate login.
 

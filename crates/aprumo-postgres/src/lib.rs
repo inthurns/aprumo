@@ -44,18 +44,50 @@ pub const ESCAPING_ROLES: &[&str] = &[
 ];
 /// The schema of the base tables.
 pub const BASE_SCHEMA: &str = "aprumo";
-/// Table privileges `begin_root` compares: the login may hold one on a
-/// relation of [`BASE_SCHEMA`] only if its base role (`aprumo_app` or
-/// `aprumo_shredder`) holds it too.
-pub const TABLE_PRIVILEGES: &[&str] = &[
-    "SELECT",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "TRUNCATE",
-    "REFERENCES",
-    "TRIGGER",
-    "MAINTAIN",
+/// Every privilege the migrations grant on [`BASE_SCHEMA`] to a role other
+/// than its owner: (role, relation, or `schema` for the schema itself,
+/// privilege). `begin_root` refuses a login that reaches any other grant on
+/// it (to itself, to a role it can become, to `PUBLIC`, or to its base role
+/// after the migrations), on a relation, a sequence, a column or the
+/// schema. A migration that grants more changes this list too.
+pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
+    (APP_ROLE, "aggregate_queries", "INSERT"),
+    (APP_ROLE, "aggregate_queries", "SELECT"),
+    (APP_ROLE, "aggregate_queries", "UPDATE"),
+    (APP_ROLE, "dimension_changes", "INSERT"),
+    (APP_ROLE, "dimension_changes", "SELECT"),
+    (APP_ROLE, "erasures", "SELECT"),
+    (APP_ROLE, "event_commitments", "INSERT"),
+    (APP_ROLE, "event_commitments", "SELECT"),
+    (APP_ROLE, "event_values", "INSERT"),
+    (APP_ROLE, "event_values", "SELECT"),
+    (APP_ROLE, "events", "INSERT"),
+    (APP_ROLE, "events", "SELECT"),
+    (APP_ROLE, "idempotency", "INSERT"),
+    (APP_ROLE, "idempotency", "SELECT"),
+    (APP_ROLE, "idempotency", "UPDATE"),
+    (APP_ROLE, "identities", "DELETE"),
+    (APP_ROLE, "identities", "INSERT"),
+    (APP_ROLE, "identities", "SELECT"),
+    (APP_ROLE, "links", "DELETE"),
+    (APP_ROLE, "links", "INSERT"),
+    (APP_ROLE, "links", "SELECT"),
+    (APP_ROLE, "links", "UPDATE"),
+    (APP_ROLE, "objects", "DELETE"),
+    (APP_ROLE, "objects", "INSERT"),
+    (APP_ROLE, "objects", "SELECT"),
+    (APP_ROLE, "objects", "UPDATE"),
+    (APP_ROLE, "roots", "INSERT"),
+    (APP_ROLE, "roots", "SELECT"),
+    (APP_ROLE, "schema", "USAGE"),
+    (SHREDDER_ROLE, "erasures", "INSERT"),
+    (SHREDDER_ROLE, "erasures", "SELECT"),
+    (SHREDDER_ROLE, "event_commitments", "SELECT"),
+    (SHREDDER_ROLE, "event_values", "DELETE"),
+    (SHREDDER_ROLE, "event_values", "SELECT"),
+    (SHREDDER_ROLE, "idempotency", "DELETE"),
+    (SHREDDER_ROLE, "idempotency", "SELECT"),
+    (SHREDDER_ROLE, "schema", "USAGE"),
 ];
 /// The most culprits [`UnsafeReason::PrivilegedLogin`] lists (a superuser
 /// login reaches every privilege).
@@ -258,15 +290,19 @@ pub enum UnsafeReason {
     /// - `role <name>`: a role it reaches, directly or inherited, that is a
     ///   superuser, has `BYPASSRLS` or `REPLICATION`, or is one of
     ///   [`ESCAPING_ROLES`];
-    /// - `<PRIVILEGE> on <relation>`: one of [`TABLE_PRIVILEGES`] on a
-    ///   relation of [`BASE_SCHEMA`] that its base role lacks (`TRUNCATE`
-    ///   skips RLS, `TRIGGER` runs code in other roots' writes,
-    ///   `REFERENCES` tells whether an id exists in another root);
-    /// - `CREATE on schema aprumo`;
-    /// - `member of aprumo_app and aprumo_shredder`.
+    /// - `<PRIVILEGE> on <relation>` (a sequence too), `<PRIVILEGE> on
+    ///   column <relation>.<column>`, `<PRIVILEGE> on schema aprumo`: a
+    ///   grant on [`BASE_SCHEMA`] it can use (its own, a role's it can
+    ///   become even without inheriting, `PUBLIC`'s) that is not in
+    ///   [`BASE_GRANTS`] (`TRUNCATE` skips RLS, `TRIGGER` runs code in other
+    ///   roots' writes, `REFERENCES` tells whether an id exists in another
+    ///   root);
+    /// - `member of aprumo_app and aprumo_shredder`, or `not a member of
+    ///   aprumo_app or aprumo_shredder`;
+    /// - `and <n> more`, past [`MAX_REPORTED_CULPRITS`].
     ///
     /// Log in as `aprumo_app` (or `aprumo_shredder`), or as a role that is a
-    /// member of it and of nothing else; migrate with another login.
+    /// member of it and reaches nothing above; migrate with another login.
     #[error("the login {login} can get around row-level security: {}", via.join("; "))]
     PrivilegedLogin {
         /// The authenticated user.
@@ -316,6 +352,9 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
         .await?;
     // Settings can come from many places (role, database, server, startup
     // options, an earlier SET), so the effective values are checked here.
+    let grant_roles: Vec<&str> = BASE_GRANTS.iter().map(|g| g.0).collect();
+    let grant_objects: Vec<&str> = BASE_GRANTS.iter().map(|g| g.1).collect();
+    let grant_privileges: Vec<&str> = BASE_GRANTS.iter().map(|g| g.2).collect();
     // Every catalog name is qualified: a temporary view named like one
     // would otherwise shadow it.
     // - Superusers and BYPASSRLS roles ignore row-level security even with
@@ -325,11 +364,36 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
     //   to, and every session user it can take, is reached through it (only
     //   a superuser changes the session user, and `pg_has_role` counts a
     //   superuser as a member of everything). It must reach no role that
-    //   escapes RLS, hold no table privilege its base role lacks, no CREATE
-    //   on the schema, and belong to one base role only.
+    //   escapes RLS, belong to exactly one base role, and reach no grant on
+    //   the base beyond BASE_GRANTS. Grants are read from the ACLs, not
+    //   through has_table_privilege, which counts only inherited
+    //   privileges, whole-table ones, and whatever the base role holds now.
     let row = tx
         .query_one(
-            "WITH me AS (
+            "WITH acl AS (
+                 -- Grants on the base, the owner's own left out: on
+                 -- relations and sequences, on columns, on the schema.
+                 -- `object` is how BASE_GRANTS names it (NULL for columns:
+                 -- the migrations grant none, so none matches).
+                 SELECT a.grantee, a.privilege_type AS privilege, c.relname::text AS object,
+                        n.nspname || '.' || c.relname AS what
+                 FROM pg_catalog.pg_class c
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace,
+                      pg_catalog.aclexplode(c.relacl) a
+                 WHERE n.nspname = $3 AND a.grantee <> c.relowner
+                 UNION ALL
+                 SELECT a.grantee, a.privilege_type, NULL,
+                        'column ' || n.nspname || '.' || c.relname || '.' || t.attname
+                 FROM pg_catalog.pg_attribute t
+                      JOIN pg_catalog.pg_class c ON c.oid = t.attrelid
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace,
+                      pg_catalog.aclexplode(t.attacl) a
+                 WHERE n.nspname = $3 AND a.grantee <> c.relowner
+                 UNION ALL
+                 SELECT a.grantee, a.privilege_type, 'schema', 'schema ' || n.nspname
+                 FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+                 WHERE n.nspname = $3 AND a.grantee <> n.nspowner
+             ), me AS (
                  SELECT a.usesysid AS login
                  FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid()) a
                  WHERE a.usesysid IS NOT NULL
@@ -344,21 +408,21 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
                  WHERE pg_catalog.pg_has_role(me.login, $4, 'MEMBER')
                    AND pg_catalog.pg_has_role(me.login, $5, 'MEMBER')
                  UNION ALL
-                 SELECT 2, 'CREATE on schema ' || $3
-                 FROM me
-                 WHERE pg_catalog.has_schema_privilege(me.login, $3, 'CREATE')
-                 UNION ALL
-                 SELECT 3, p.privilege || ' on ' || n.nspname || '.' || c.relname
-                 FROM me, pg_catalog.pg_class c
-                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace,
-                      unnest($6::text[]) AS p(privilege)
-                 WHERE n.nspname = $3
-                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-                   AND pg_catalog.has_table_privilege(me.login, c.oid, p.privilege)
+                 SELECT 2, acl.privilege || ' on ' || acl.what
+                 FROM me, acl
+                 WHERE CASE WHEN acl.grantee = 0 THEN true
+                            ELSE pg_catalog.pg_has_role(me.login, acl.grantee, 'MEMBER') END
                    AND NOT EXISTS (
-                       SELECT 1 FROM unnest(ARRAY[$4, $5]) AS base(name)
-                       WHERE pg_catalog.pg_has_role(me.login, base.name, 'MEMBER')
-                         AND pg_catalog.has_table_privilege(base.name, c.oid, p.privilege))
+                       SELECT 1
+                       FROM unnest($6::text[], $7::text[], $8::text[]) AS g(role, object, privilege)
+                       WHERE g.object = acl.object
+                         AND g.privilege = acl.privilege
+                         AND acl.grantee = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = g.role))
+                 UNION ALL
+                 SELECT 3, 'not a member of ' || $4 || ' or ' || $5
+                 FROM me
+                 WHERE NOT pg_catalog.pg_has_role(me.login, $4, 'MEMBER')
+                   AND NOT pg_catalog.pg_has_role(me.login, $5, 'MEMBER')
              )
              SELECT pg_catalog.current_setting('app.root', true),
                     pg_catalog.current_setting('session_replication_role') = 'origin',
@@ -368,14 +432,17 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
                     (SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r
                      WHERE r.rolname = current_user),
                     (SELECT r.rolname::text FROM me JOIN pg_catalog.pg_roles r ON r.oid = me.login),
-                    ARRAY(SELECT culprit FROM culprits ORDER BY rank, culprit LIMIT $7)",
+                    ARRAY(SELECT culprit FROM culprits ORDER BY rank, culprit LIMIT $9),
+                    (SELECT count(*) FROM culprits)",
             &[
                 &TRANSACTION_LIMIT_MS,
                 &ESCAPING_ROLES,
                 &BASE_SCHEMA,
                 &APP_ROLE,
                 &SHREDDER_ROLE,
-                &TABLE_PRIVILEGES,
+                &grant_roles,
+                &grant_objects,
+                &grant_privileges,
                 &MAX_REPORTED_CULPRITS,
             ],
         )
@@ -385,7 +452,12 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
     let limited: bool = row.try_get(2)?;
     let bypasses_rls: bool = row.try_get(3)?;
     let login: Option<String> = row.try_get(4)?;
-    let via: Vec<String> = row.try_get(5)?;
+    let mut via: Vec<String> = row.try_get(5)?;
+    let culprits: i64 = row.try_get(6)?;
+    let shown = i64::try_from(via.len()).unwrap_or(i64::MAX);
+    if culprits > shown {
+        via.push(format!("and {} more", culprits - shown));
+    }
     if found.as_deref() != Some(expected.as_str()) {
         return Err(Error::RootNotApplied);
     }

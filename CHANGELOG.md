@@ -11,18 +11,20 @@ changed and how to move.
   - it reaches, directly or through another role, a superuser, a
     `BYPASSRLS` or `REPLICATION` role, or one of `ESCAPING_ROLES`
     (`aprumo_owner` and the server file and program roles);
-  - it holds a table privilege on `aprumo.*` (`TABLE_PRIVILEGES`) that its
-    base role (`aprumo_app` or `aprumo_shredder`) lacks, or `CREATE` on the
-    schema;
-  - it belongs to both `aprumo_app` and `aprumo_shredder`.
+  - it can use a grant on the `aprumo` schema, its tables, sequences or
+    columns that is not one of the migrations' own (`BASE_GRANTS`): its
+    own, a role's it can become even without inheriting, `PUBLIC`'s, or one
+    added to its base role later (a `GRANT ALL ... TO aprumo_app` is
+    refused);
+  - it belongs to both, or neither, of `aprumo_app` and `aprumo_shredder`.
 
   How to move: log in as `aprumo_app` (or `aprumo_shredder`), or as a role
-  that is a member of it and of nothing else, and migrate with a separate
+  that is a member of it and reaches nothing above, and migrate with a separate
   login (step 1 of "Getting started" in the README). A single superuser URL
   with `SET ROLE aprumo_app` is now refused.
 - **Breaking:** `Error::UnsafeSession` carries `reason: UnsafeReason`
   (`#[non_exhaustive]`: `BypassesRls`, `PrivilegedLogin { login, via }`
-  naming each culprit, `UnknownLogin`, `TriggersOff`,
+  naming each culprit (up to `MAX_REPORTED_CULPRITS`, then `and N more`), `UnknownLogin`, `TriggersOff`,
   `NoTimeLimits { limit_ms }`), and its message says it. Match it as
   `Error::UnsafeSession { .. }`.
 

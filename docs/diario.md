@@ -24,6 +24,7 @@
   - o caso do superusuário no teste passava por acaso (sem os prazos);
   - o erro não dizia o motivo.
 - **Revisão, rodada 2:** um importante de segurança (privilégios de tabela concedidos ao login passavam: `TRUNCATE` apagava outras raízes, `TRIGGER` vazava as escritas delas) e três de DX (dois nomes sem teste, docs antigas, erro sem culpado), corrigidos com teste antes e prova por mutação.
+- **Revisão, rodada 3 (última):** os dois revisores reproduziram que comparar com o papel base deixava passar um papel com `INHERIT FALSE`, grants a `PUBLIC` ou ao próprio app, `REFERENCES` por coluna e sequências. Agora o login é comparado com o mapa escrito dos grants das migrações (`BASE_GRANTS`), lido das ACLs, com teste antes e prova por mutação. Os menores restantes (dono de objetos do schema, `EXECUTE` em funções) viraram pendências.
 - **Diferença do plano:** a checagem olha o login autenticado e tudo o que contorna o RLS, não só `aprumo_owner` no `session_user`/`current_user`. É mais estrita (D-0035).
 - **Decisões:** D-0035.
 - **Dono precisa:** conferir o yank da 0.1.0 (item em "Para o dono").

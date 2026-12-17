@@ -498,6 +498,8 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - o passo de `cargo package` do CI usa o toolchain `stable`, e o release fixa `RUST_TOOLCHAIN`; o CI também não reempacota com `--no-verify` contra o `SHA256SUMS`;
   - "mude os dois" (`ci.yml` e `release.yml`) é só um comentário: uma checagem que compare as exclusões, ou que as tire de `publish = false` via `cargo metadata`;
   - defesa no banco, além do `begin_root`: `BEFORE TRUNCATE` nas tabelas de raiz que não têm (`objects`, `links`, `identities`, `idempotency`, `dimension_changes`, `aggregate_queries`, `roots`) e `refuse_change` em `UPDATE`/`DELETE` de `dimension_changes`. O teste de aggregates que envelhece com `TRUNCATE` (D-0024) precisa de outro caminho;
+  - o `begin_root` não confere o dono dos objetos do schema (funções, tipos, sequências) além de `aprumo_owner`: o dono de uma função de gatilho poderia mudar o `search_path` dela. Recusar o login que alcança o dono de qualquer objeto de `aprumo`;
+  - os grants em funções do schema (`EXECUTE`) ficam fora do mapa `BASE_GRANTS`;
   - os testes de `perf` do agregado têm pouca folga no CI (1,2 s a 1,7 s contra o teto de 1,5 s; o PR #21 precisou rodar o job de novo): medir o melhor de algumas execuções ou compilar o teste em release.
 
 - **Do L4** (decisão do dono):
