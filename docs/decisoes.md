@@ -333,4 +333,13 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R14 (o plano e o desenho decidem), R19 e R20.
 - **Muda:** `executor.rs`, `executor/aggregate.rs`, `authz.rs`, `define_read_model.rs`, `routes.rs`, `openapi.rs`, `tests-guard.py`, `release.yml`, `ci.yml`, `CODEOWNERS`, `supply-chain/config.toml`, as docs e o CHANGELOG.
 
-<!-- Próxima: D-0038 -->
+## D-0038 — Decisões do dono depois da 0.2.0 (2026-12-17)
+- **Dúvida:** três pendências estavam com o dono: D-0001 (registrar no B1 a exceção da 0009), D-0024 (a janela da carência sem prova por mutação) e D-0030 (as três mudanças que valem na hora no agregado).
+- **Decisões do dono, na sessão de 2026-12-17:**
+  - **D-0001:** registrar a exceção da migração 0009 no B1 do desenho. Entra no desenho v24, como exceção nomeada, válida só para a 0009.
+  - **D-0024:** aprovada uma exceção nomeada na lint para `tests/aggregates.rs`, sob CODEOWNERS, para os testes envelhecerem `changed_at` e a janela ganhar prova por mutação. Entra num PR próprio.
+  - **D-0030:** estender a carência às três mudanças (selar linha, editar valor somado, remover titular), num PR próprio antes da 0.3.
+- **Ordem:** este PR (verificação da 0.2.0, data do CHANGELOG, D-0001), depois D-0024, depois D-0030, depois a revisão do plano da 0.3.
+- **Muda:** desenho v24 (B1); CHANGELOG (data da 0.2.0).
+
+<!-- Próxima: D-0039 -->

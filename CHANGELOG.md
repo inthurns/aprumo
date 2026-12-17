@@ -3,7 +3,7 @@
 Every `0.x` may break the API: pin the exact version. This file says what
 changed and how to move.
 
-## 0.2.0
+## 0.2.0 — 2026-12-17
 
 Reading: one Object (`GET`), lists (`scope: read` and `scope: owner`) and
 aggregate reports (`scope: aggregate`), plus a harder session check.
