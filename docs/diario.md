@@ -2,29 +2,27 @@
 
 ## Para o dono
 - [ ] Ruleset da `main` (Settings → Rules → Rulesets → `main`): desligar *Require extra approval for unattributed changes* (em *Require a pull request before merging* → *Additional settings*), para o merge autônomo não travar.
-- [ ] L2 já está na `main`: no mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
-- [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011).
-- [ ] D-0024: a carência do agregado (L4) tem o limite da janela sem prova por mutação; decidir se a lint isenta `tests/aggregates.rs` (ou sanciona um `UPDATE` de envelhecer) para o teste envelhecer `changed_at`.
-- [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
-- [ ] No crates.io, a 0.1.0 dos cinco crates (`aprumo-macros`, `aprumo`, `aprumo-postgres`, `aprumo-axum`, `aprumo-cli`) está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa (yank da 0.0.1 depois da 0.1.0). Conferir se foi de propósito (yank é seu, parada 1).
-- [ ] **Release 0.2.0 (parada 1, a tag é sua):** quando o PR `l5-release-0.2` estiver mergeado com CI verde, a `main` está em 0.2.0. Então:
-  - [ ] `git fetch origin && git tag -s v0.2.0 <commit do merge do PR l5-release-0.2> -m "aprumo 0.2.0" && git push origin v0.2.0`
-  - [ ] Aprovar o deploy em Actions → release
-  - [ ] Avisar o Claude Code que a tag saiu (ou ele confere sozinho por `git ls-remote --tags origin`)
-- [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
+- [ ] No mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
+- [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011), e a isenção da D-0024 fica sem o dono no meio.
+- [ ] No crates.io, a 0.1.0 dos cinco crates está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa. Conferir se foi de propósito (yank é seu, parada 1).
+- [ ] Release 0.2.0: daqui não deu para rodar `gh attestation verify` (a rede da sessão não alcança `tuf-repo-cdn.sigstore.dev`) nem abrir o docs.rs. Se quiser a conferência completa: `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` nos cinco `.crate` e `https://docs.rs/crate/<nome>/0.2.0`.
 
 ---
 
 ## Próximo passo (para uma sessão nova, que só vê o GitHub)
-Estado em 2026-12-17: o PR #22 (revisão final da leitura) e o PR #23 (`l5-release-0.2`, preparo da 0.2.0) foram mergeados com CI verde (confira com `gh pr view 23 --json state,mergeCommit`). A `main` está em 0.2.0. Nenhum branch de trabalho ficou só local.
-1. **Parada 1:** a tag `v0.2.0` é do dono (item em "Para o dono"). Não criar tag, não rodar nem aprovar o `release`.
-2. **Depois da tag** (`git ls-remote --tags origin` mostra `v0.2.0` e o workflow `release` terminou), verificar a release e registrar aqui:
-   - os checksums do índice (`https://index.crates.io/ap/ru/aprumo`, `.../aprumo-macros`, `.../aprumo-postgres`, `.../aprumo-axum`, `.../aprumo-cli`; campo `cksum` da 0.2.0) iguais aos `SHA256SUMS` atestados do run;
-   - `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` em cada `.crate` baixado de `https://static.crates.io/crates/<nome>/<nome>-0.2.0.crate`;
-   - docs.rs dos cinco crates compilados (`https://docs.rs/crate/<nome>/0.2.0`);
-   - a data no cabeçalho `## 0.2.0` do CHANGELOG (num PR pequeno).
-3. **Começar a 0.3** pelo `docs/plan-0.3-reacoes.md`, seguindo `docs/autonomia.md` (um branch e um PR por marco). A 0.3 não depende da tag: pode começar enquanto ela não sai.
-4. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). Ordem de trabalho (D-0038):
+1. PR `post-0.2.0`: verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
+2. PR `d0024-grace-window`: isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
+3. PR `d0030-grace`: carência também para selar linha, editar valor somado e remover titular.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): primeiro a revisão do plano (passo 2 do `docs/roadmap.md`), num PR só de docs; depois os marcos.
+5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-17 — Release 0.2.0 e decisões do dono (PR `post-0.2.0`)
+- **Release verificada:** a tag `v0.2.0` aponta para `1e3ade7` (merge do #23); o run `release` 50098135318 terminou verde (`package` e `publish`). O `cksum` da 0.2.0 no índice dos cinco crates é igual ao `SHA256SUMS` impresso pelo run, e igual ao SHA-256 dos `.crate` baixados de `static.crates.io`. Cada `.crate` tem atestação de proveniência no GitHub (`/attestations/sha256:<digest>`) feita pelo workflow em `refs/tags/v0.2.0`. A verificação criptográfica (`gh attestation verify`) e o docs.rs ficaram fora: a rede da sessão não alcança esses hosts (item em "Para o dono").
+- **CHANGELOG:** `## 0.2.0 — 2026-12-17`.
+- **Desenho v24:** o B1 registra a exceção nomeada da migração 0009 (decisão do dono sobre D-0001).
+- **Decisões:** D-0038 (as três decisões do dono: D-0001, D-0024, D-0030).
+- **Dono precisa:** nada novo além de "Para o dono".
 
 ## 2026-12-17 — L5: preparo da 0.2.0 (PR `l5-release-0.2`)
 - **D-0037 decidida pelo dono:** o agente de uma pessoa passa por todo `forbid` da raiz em todo caminho (`allows()`), como já era em `forbids()`. O desenho v23 atualiza o §12.1. Teste de ataque antes (falhava: o agente criava a pasta), com prova por mutação.

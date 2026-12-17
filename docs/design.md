@@ -1,4 +1,4 @@
-# aprumo — desenho (v23)
+# aprumo — desenho (v24)
 
 Framework público (MIT), todo em Rust, para sistemas de negócio (CRUD com permissões, auditoria e integrações). Não é para simuladores. Postgres 17+ (ltree, btree_gist), base dedicada; Cedar.
 
@@ -264,6 +264,7 @@ Demais: transferência (acima), reserva com dono (`owner("booked_by")`), CPF ún
 - Blind index em duas colunas: trigger exige a coluna nova em todo UPDATE durante a transição; backfill condicional à versão do cifrado; uma transição de época por vez; chave derivada por (raiz, campo).
 - Âncora com intervalo máximo escrito (padrão 5 min) e alarme de atraso.
 - **Nenhuma transação longa com xid atribuído:** jobs (Run, migração, rewrap) commitam em lotes ≤ 5 s; `max_prepared_transactions = 0`; base dedicada; alarme de idade do xmin. Cursores entregam `xid8 < xmin`.
+  - *Exceção nomeada (decisão do dono, D-0001):* a migração 0009 já publicada (`path ltree`) preenche o `path` direto, numa transação só; o CHANGELOG da 0.2.0 avisa que bases grandes pedem uma janela. Vale só para a 0009: toda migração nova com backfill usa lotes.
 - `transaction_timeout` e `idle_in_transaction_session_timeout` por `ALTER ROLE`. LISTEN direto.
 - Logs: `log_error_verbosity = terse`, `log_parameter_max_length = 0`, `log_parameter_max_length_on_error = 0`, `auto_explain.log_parameter_max_length = 0`; `DbError` mapeado sem `detail()`.
 
