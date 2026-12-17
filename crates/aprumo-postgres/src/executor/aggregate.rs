@@ -1223,11 +1223,11 @@ fn event(
         .collect();
     scopes.sort();
     // A JSON object, so a value holding `,` or `=` reads back as itself.
-    let filters: BTreeMap<&str, String> = filters
+    let filters: serde_json::Map<String, serde_json::Value> = filters
         .iter()
-        .map(|(name, value)| (*name, canonical(value)))
+        .map(|(name, value)| ((*name).to_owned(), canonical(value).into()))
         .collect();
-    let filters = serde_json::to_vec(&filters).unwrap_or_default();
+    let filters = serde_json::Value::Object(filters).to_string().into_bytes();
     BTreeMap::from([
         ("read_model".to_owned(), model.name.as_bytes().to_vec()),
         ("combo".to_owned(), combo.join(",").into_bytes()),

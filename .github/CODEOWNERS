@@ -9,4 +9,6 @@
 /.github/tests-guard.py                           @inthurns/maintainers
 /.github/tests-guard-test.py                      @inthurns/maintainers
 /.config/                                         @inthurns/maintainers
+/.cargo/                                          @inthurns/maintainers
+/Cargo.toml                                       @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

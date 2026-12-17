@@ -14,6 +14,7 @@ TREE = {
     "examples/b/tests/snapshots/authorization__policies.snap": "permit\n",
 }
 FILTERED = "filtered"
+NO_MATCH_FIELD = "no-filter-match"
 TESTS = {"a::t::one": False, "a::t::two": False, "cli::new::three": False}
 
 
@@ -24,7 +25,9 @@ def listing(tests):
     for key, ignored in tests.items():
         binary, name = key.rsplit("::", 1)
         suite = suites.setdefault(binary, {"testcases": {}})
-        if ignored == FILTERED:
+        if ignored == NO_MATCH_FIELD:
+            case = {"kind": "test", "ignored": False}
+        elif ignored == FILTERED:
             case = {"kind": "test", "ignored": False,
                     "filter-match": {"status": "mismatch", "reason": "default-filter"}}
         else:
@@ -82,6 +85,7 @@ def main():
         ("a test of the second invocation gone", guard(without(TESTS, "cli::new::three")), 1),
         ("an ignored test un-ignored", guard({**TESTS, "a::t::one": False}), 0),
         ("a test a default-filter leaves out", guard({**TESTS, "a::t::one": FILTERED}), 1),
+        ("a listing without filter-match", guard({**TESTS, "a::t::one": NO_MATCH_FIELD}), 1),
     ]
     failed = [name for name, got, want in cases if got != want]
     for name in failed:

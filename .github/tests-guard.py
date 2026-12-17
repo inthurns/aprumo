@@ -57,7 +57,11 @@ def tests_in(listings):
             data = json.load(handle)
         for binary, suite in data.get("rust-suites", {}).items():
             for name, case in suite.get("testcases", {}).items():
-                if case.get("filter-match", {}).get("status") != "matches":
+                if "filter-match" not in case:
+                    # A nextest that no longer says it: fail rather than
+                    # count every test as gone or present by guess.
+                    raise SystemExit(f"{listing}: {binary}::{name} has no filter-match")
+                if case["filter-match"].get("status") != "matches":
                     continue
                 found[f"{binary}::{name}"] = bool(case.get("ignored"))
     return found
@@ -97,6 +101,10 @@ def main():
             renames[match.group(1)] = match.group(2)
 
     before, after = tests_in(main_list), tests_in(pr_list)
+    if not before:
+        # An empty listing of main would let every removal pass.
+        print("main lists no test: the listing is broken")
+        return 1
     cases_before, cases_after = cases_in(main_tree), cases_in(pr_tree)
     problems = []
     # A rename moves one test to a name that did not exist: never onto a

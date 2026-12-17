@@ -7,6 +7,7 @@
 - [ ] D-0024: a carência do agregado (L4) tem o limite da janela sem prova por mutação; decidir se a lint isenta `tests/aggregates.rs` (ou sanciona um `UPDATE` de envelhecer) para o teste envelhecer `changed_at`.
 - [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
 - [ ] No crates.io, a 0.1.0 dos cinco crates (`aprumo-macros`, `aprumo`, `aprumo-postgres`, `aprumo-axum`, `aprumo-cli`) está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa (yank da 0.0.1 depois da 0.1.0). Conferir se foi de propósito (yank é seu, parada 1).
+- [ ] D-0037: o agente de uma pessoa é julgado pelos `forbid` da raiz na lista `owner` e no agregado (`Executor::forbids`), mas não no GET, na lista `read` nem nas Operations (`allows`, só os da base, como diz o §12.1). Decidir o lado: alinhar ao §12.1 enfraquece um `forbid` que hoje vale; avaliar os da raiz também como agente em todo caminho muda o §12.1. Hoje falha fechado, sem vazamento.
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
@@ -16,8 +17,7 @@
 - **Corrigido, com teste antes e prova por mutação onde dá:**
   - os filtros da lista rodavam antes do Cedar, e um `next` contava linhas ocultas com o valor filtrado; agora rodam depois da decisão, como o plano manda;
   - numa lista `owner`, um filtro fora de `fields` revelava o atributo: erro de compilação;
-  - uma policy da raiz que nomeia `Agent` valia só em alguns caminhos: recusada;
-  - `resource in` nas policies da raiz nunca valia abaixo da entidade: recusado;
+  - `resource in` nas policies da raiz nunca valia abaixo da entidade: recusado (rodada 2: também `is ... in` e dentro de expressões); uma policy já gravada que deixou de passar é relatada (`StoredPolicies`), não um 403 mudo;
   - `Executor::list` devolvia todos os atributos, e só o HTTP recortava: agora devolve só os `fields`;
   - o filtro do agregado não tinha teto e ia para a cadeia, num formato ambíguo: agora tem teto, e o campo do Event é JSON;
   - as consultas do agregado e de `list_candidates` dependiam só do RLS: agora filtram pela raiz, com teste de raiz espelhada;
@@ -26,6 +26,7 @@
   - a release atestava o artefato inteiro, não só o que reproduziu;
   - as docs de crate e das macros ainda descreviam a 0.1;
   - dois 500 não eram relatados.
+- **Rodada 2 (PR #22):** dois importantes. O `resource in` escapava em `is ... in` na condição: corrigido com teste e mutação. A recusa de `Agent` partia de uma premissa falsa para o agente de cargo: desfeita (D-0037), e a diferença que sobra vai para o dono.
 - **Decisões:** D-0037.
 - **Pendências novas:** as menores da revisão final, no plano.
 - **Dono precisa:** os bloqueadores da cadeia de suprimentos são os itens de ruleset e CODEOWNERS já em "Para o dono": `tests-guard` e `perf` como checks obrigatórios, e revisão de code owner. Sem isso, um PR pode editar o próprio guard.

@@ -161,6 +161,16 @@ pub enum ExecError {
         /// The summed attribute.
         attr: &'static str,
     },
+    /// The root's stored policies no longer pass `root_policies` (a rule
+    /// added after they were written): nothing in the root is allowed until
+    /// they are rewritten. A 500, so the operator sees the root and why.
+    #[error("the stored policies of root {root:032x} are refused: {error}")]
+    StoredPolicies {
+        /// The root, raw.
+        root: u128,
+        /// Why `root_policies` refuses them.
+        error: authz::PolicyError,
+    },
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -2055,8 +2065,9 @@ impl Executor {
         Ok(seq)
     }
 
-    /// The root's policies, merged with the base ones. Unparseable policies
-    /// deny everything.
+    /// The root's policies, merged with the base ones. Policies that no
+    /// longer pass deny everything, as `StoredPolicies` (reported, never a
+    /// silent 403).
     async fn policies(
         &self,
         tx: &Transaction<'_>,
@@ -2072,7 +2083,10 @@ impl Executor {
         let text: String = row.try_get(0)?;
         self.authorizer
             .root_policies(root, &text)
-            .map_err(|_| ExecError::Denied)
+            .map_err(|error| ExecError::StoredPolicies {
+                root: root.raw(),
+                error,
+            })
     }
 
     fn type_meta(&self, name: &str) -> Option<&'static TypeMeta> {
@@ -3652,6 +3666,13 @@ fn list_filters(
             return Err(ExecError::BadFilter);
         };
         if out.iter().any(|(n, _)| n == declared) {
+            return Err(ExecError::BadFilter);
+        }
+        // `scope: owner` shows rows without `read`: a filter on an attribute
+        // it does not show would tell its value (the macro refuses it; a
+        // hand-written `ReadModelMeta` is refused here).
+        let owner = matches!(model.scope, ReadScope::Owner { .. });
+        if owner && !model.fields.contains(declared) {
             return Err(ExecError::BadFilter);
         }
         let Some(attr) = meta.attrs.iter().find(|a| a.name == *declared) else {

@@ -38,7 +38,7 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
         };
         let get = match model.scope {
             ReadScope::Aggregate(aggregate) => aggregate_view(model, meta, aggregate),
-            _ => list(model, meta),
+            ReadScope::Read | ReadScope::Owner { .. } => list(model, meta),
         };
         paths.insert(
             format!("/r/{{root}}/views/{}", model.name),
@@ -184,7 +184,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
                 model.view
             ),
         ),
-        _ => (
+        ReadScope::Read | ReadScope::Aggregate(_) => (
             format!("who may `{}`; each row needs its `read`", model.view),
             "No chance of the read model's view, whatever is asked.".to_owned(),
         ),

@@ -815,6 +815,7 @@ fn refusal(error: ExecError) -> Answer {
         | ExecError::CheckWrote
         | ExecError::Apply(_)
         | ExecError::StoredValue { .. }
+        | ExecError::StoredPolicies { .. }
         | ExecError::Storage(_) => Answer::Internal,
     }
 }

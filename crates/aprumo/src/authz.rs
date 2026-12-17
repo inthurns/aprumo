@@ -220,11 +220,9 @@ pub enum PolicyError {
         /// The attribute.
         attr: String,
     },
-    /// The policy names a role, grant or permission group, or an agent. Roles
-    /// and groups are declared in code (one rule per Operation); root
-    /// policies cannot extend them. An agent is evaluated only against the
-    /// base's forbids (the person behind it is the principal of root
-    /// policies), so a root policy naming one would never hold.
+    /// The policy names a role, grant or permission group. Roles and groups are
+    /// declared in code (one rule per Operation); root policies cannot
+    /// extend them.
     #[error("policy {policy} names `{entity_type}` entities")]
     ForbiddenEntity {
         /// Position in the text.
@@ -248,7 +246,7 @@ pub enum PolicyError {
     /// subtree through the executor), so it would hold only on that entity
     /// itself, never under it: use `==`, or an `access` attribute.
     #[error(
-        "policy {policy} puts the resource `in` an entity: resources have no parents here, so it would never mean \"under it\""
+        "policy {policy} puts the resource `in` an entity: resources have no parents here, so it would never mean \"under it\"; use `==`, or an `access` attribute"
     )]
     ResourceIn {
         /// Position in the text.
@@ -579,8 +577,7 @@ impl Authorizer {
                     attr,
                 });
             }
-            // 3. Roles and groups belong to the code, not to root policies;
-            //    agents answer only to the base's forbids.
+            // 3. Roles and groups belong to the code, not to root policies.
             if let Some(entity_type) = names_role_or_group(&json) {
                 return Err(PolicyError::ForbiddenEntity {
                     policy: index,
@@ -1222,24 +1219,46 @@ fn reads_resource(json: &Json) -> bool {
     }
 }
 
-/// Whether a condition reads a context attribute (`context.x`).
-/// Whether a condition holds `resource in ...` (the resource on the left
-/// of `in`; `principal in resource.attr` is fine).
+/// Whether a condition puts the resource itself on the left of `in`, or
+/// of `is ... in` (`principal in resource.attr` is fine: an attribute).
 fn puts_resource_in(json: &Json) -> bool {
     match json {
         Json::Object(map) => {
-            let here = map
-                .get("in")
-                .and_then(|op| op.get("left"))
-                .and_then(|left| left.get("Var"))
-                .is_some_and(|var| var == "resource");
-            here || map.values().any(puts_resource_in)
+            let left_of = |op: &str| {
+                map.get(op)
+                    .and_then(|node| node.get("left"))
+                    .is_some_and(bare_resource)
+            };
+            let is_in = map.get("is").is_some_and(|node| node.get("in").is_some());
+            left_of("in") || (is_in && left_of("is")) || map.values().any(puts_resource_in)
         }
         Json::Array(items) => items.iter().any(puts_resource_in),
         _ => false,
     }
 }
 
+/// Whether an expression holds the resource itself, not only an attribute
+/// of it (`resource.x`, `resource has x`).
+fn bare_resource(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            if map.get("Var").is_some_and(|var| var == "resource") {
+                return true;
+            }
+            map.iter()
+                .any(|(key, value)| match (key.as_str(), value.get("left")) {
+                    (".", Some(left)) | ("has", Some(left)) => {
+                        left.get("Var").is_none_or(|var| var != "resource") && bare_resource(left)
+                    }
+                    _ => bare_resource(value),
+                })
+        }
+        Json::Array(items) => items.iter().any(bare_resource),
+        _ => false,
+    }
+}
+
+/// Whether a condition reads a context attribute (`context.x`).
 fn reads_context(json: &Json) -> bool {
     match json {
         Json::Object(map) => {
@@ -1303,9 +1322,6 @@ fn names_role_or_group(json: &Json) -> Option<String> {
         format!("{NAMESPACE}::Role"),
         format!("{NAMESPACE}::Group"),
         format!("{NAMESPACE}::Grant"),
-        // An agent is a principal only for the base's forbids: a root policy
-        // naming it would hold on some paths and not others (§12.1).
-        format!("{NAMESPACE}::Agent"),
     ];
     match json {
         Json::String(text) if reserved.contains(text) => Some(text.clone()),

@@ -544,6 +544,11 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - cadeia: o checksum do índice é conferido depois de publicar (mitigado pela reprodução antes); `strict_required_status_checks_policy`, `prevent_self_review` e os checks no commit da tag são configuração do dono;
   - cadeia: `cargo-deny-action` é action Docker (fixar a imagem, ou instalar o `cargo-deny` com versão fixa), e falta um job de MSRV (1.89);
   - cadeia: auditoria própria dos crates RustCrypto do cursor (`cargo vet certify`).
+  - rodada 2: `matches_filters` sem teste de filtro `Bool`, `Int` e `Qty` (só `Text`); o ramo `Json::Number` não é alcançado hoje (Int e Qty são gravados como texto);
+  - rodada 2: `Failure::Cursor` e `Failure::Grouped` sem teste com um `report` de captura;
+  - rodada 2: o teste da raiz espelhada não prova a guarda da raiz (o RLS já cobre); a guarda não tem prova por mutação;
+  - rodada 2: `names_role_or_group` poderia se chamar `names_reserved_entity`;
+  - rodada 2: o passo novo do `release.yml` só roda na release; extrair para um script testável no CI.
 
 - **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
 

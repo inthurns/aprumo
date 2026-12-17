@@ -27,18 +27,19 @@ changed and how to move.
   naming each culprit (up to `MAX_REPORTED_CULPRITS`, then `and N more`), `UnknownLogin`, `TriggersOff`,
   `NoTimeLimits { limit_ms }`), and its message says it. Match it as
   `Error::UnsafeSession { .. }`.
-- **Breaking:** root policies are refused (`PolicyError`) when they:
-  - name `Aprumo::Agent` (`ForbiddenEntity`): an agent is evaluated only
-    against the base's forbids, the person behind it is the principal of
-    root policies, so such a policy held on some paths and not others;
-  - put the resource `in` an entity, in the scope or a condition
-    (`ResourceIn`): resources carry no parents in Cedar, so it held only on
-    that entity, never under it. Use `==`, or an `access` attribute.
+- **Breaking:** root policies that put the resource `in` an entity (in the
+  scope, `is ... in`, or a condition) are refused with
+  `PolicyError::ResourceIn`: resources carry no parents in Cedar, so such a
+  policy held only on that entity, never under it. Use `==`, or an
+  `access` attribute.
 
   How to move: `create_root` refuses such a policy. A root created before
-  with one denies every request (it fails closed) until its stored policies
-  are rewritten; there is no Operation for that yet, so rewrite the text in
-  `aprumo.roots` with the migration login before upgrading.
+  with one refuses every request with `ExecError::StoredPolicies { root,
+  error }` (a 500 the app reports, naming the root and the policy) until
+  its stored policies are rewritten; there is no Operation for that yet, so
+  rewrite `aprumo.roots.policies` with the migration login.
+- **Breaking:** `ExecError` has `StoredPolicies`; stored policies that no
+  longer pass used to be a silent 403.
 - **Breaking:** `aprumo_axum::routes::Failure` is `#[non_exhaustive]` and
   has `Cursor` and `Grouped` (500s that reported nothing before). Match it
   with a `_` arm.
@@ -47,11 +48,14 @@ changed and how to move.
   only hidden rows answers like one matching nothing, page after page. A
   selective filter on a large list may give short or empty pages with
   `next`: follow it.
-- `Executor::list` answers only the read model's `fields` (the HTTP layer
-  did the projection before; `scope: owner` rows show without `read`).
+- **Breaking:** `Executor::list` answers only the read model's `fields`
+  (the HTTP layer did the projection before; `scope: owner` rows show
+  without `read`). Code reading other attributes from `Page.rows` reads
+  them with `Executor::read`.
 - In `scope: owner`, every filter is one of the `fields` (compile error).
 - An aggregate's filter value is at most `MAX_FILTER_VALUE_BYTES`, and its
-  Event's `filters` field is a JSON object.
+  Event's `filters` field is a JSON object. Events written before keep
+  `name=value` joined by commas: an audit reader handles both.
 - The aggregate and list queries name the root besides row-level
   security.
 

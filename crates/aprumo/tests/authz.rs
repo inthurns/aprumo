@@ -1006,6 +1006,14 @@ fn root_policies_cannot_put_the_resource_in_an_entity() -> Result<(), Box<dyn st
             r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
            when {{ resource in Aprumo::Account::"{id}" }};"#
         ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ resource is Aprumo::Transfer in Aprumo::Account::"{id}" }};"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ (if context.amount > 0 then resource else resource) in Aprumo::Account::"{id}" }};"#
+        ),
     ] {
         let refused = authz.root_policies(ROOT_A, &text);
         assert!(
@@ -1018,30 +1026,6 @@ fn root_policies_cannot_put_the_resource_in_an_entity() -> Result<(), Box<dyn st
         r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource == Aprumo::Transfer::"{id}");"#
     );
     assert!(authz.root_policies(ROOT_A, &kept).is_ok());
-    Ok(())
-}
-
-/// An agent is a principal only for the base's forbids (the person is the
-/// principal of root policies): a root policy naming `Agent` would hold on
-/// some paths and not others, so it is refused.
-#[test]
-fn root_policies_cannot_name_agents() -> Result<(), Box<dyn std::error::Error>> {
-    let authz = authorizer()?;
-    for text in [
-        r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"account.open", resource);"#,
-        r#"forbid(principal, action == Aprumo::Action::"account.open", resource)
-           when { principal is Aprumo::Agent };"#,
-        r#"forbid(principal == Aprumo::Agent::"00000000000000000000000000000001", action == Aprumo::Action::"account.open", resource);"#,
-    ] {
-        let refused = authz.root_policies(ROOT_A, text);
-        assert!(
-            matches!(
-                &refused,
-                Err(PolicyError::ForbiddenEntity { policy: 0, entity_type }) if entity_type == "Aprumo::Agent"
-            ),
-            "{text}: {refused:?}"
-        );
-    }
     Ok(())
 }
 
