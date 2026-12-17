@@ -195,6 +195,7 @@ Mesmo formato do L5 da leitura:
 ---
 
 ## Pendências que este plano deixa
+- **R5, teto de desempenho em release** (D-0051): o job `perf` mede em release e a folga até 1,5 s cresceu; na revisão final, decidir tetos próprios mais apertados a partir da linha de base da D-0051.
 - `call` e `deliver` por e-mail: 0.8.
 - Handler `system` com Operation estrutural, que passa a ser via confirmação de um membro do cargo: 0.4 (confirmação, D2).
 - Quem lê os Events `aprumo.handler.*` pela API: feed da 0.7.

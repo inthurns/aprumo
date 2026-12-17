@@ -25,9 +25,15 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 
 ## 2026-12-17 — 0.3 R1b, parte 1: handlers executados (branch `r1b-worker`)
 - **Entrou:** migração 0012 (outbox, `work_index`, `partition_of`, papéis `aprumo_worker*`, policy de partição em toda tabela de raiz); passo 10 do executor (linhas do outbox, retrato, tetos de profundidade e de pendentes); `aprumo_postgres::worker` (arrendamento, uma transação por linha, autoridade `causer`/`system` na hora, `do` com limite de tempo, reconferência de cada `Call`, chaves da base, retenção); `catalog!` recusa `system` que acorda `causer`; HTTP recusa chave `aprumo/` (400) e responde 429 fixo no teto.
-- **Decisões:** D-0052 a D-0056 (a D-0051 ficou sem uso).
+- **Decisões:** D-0052 a D-0056.
 - **Testes de ataque** (`tests/worker.rs`, Postgres 17): perda de cargo ⇒ `dead`; repetição sem duplicar; raiz A nunca sob `app.root` de B; worker de outra partição com `app.root` lê zero e não escreve; sem `app.root` só a própria partição do índice; linha envenenada morre no teto sem atrasar as outras; falha transitória volta com espera; dois workers sem a mesma tentativa; `HandlerRun` à mão (fora de `calls`, trocada, `sensitive`, estrutural, fora de `ops`) ⇒ `dead` sem efeito; laço com três `op!`; vinte Links ⇒ vinte linhas; teto de profundidade; teto de pendentes (e 429 byte a byte no HTTP); causer `System` ⇒ `dead`; `do` sem fim ⇒ `dead` por tempo; chaves `aprumo/` recusadas; retenção; justiça (`#[ignore]`, release, teto 10 s). Mais um `compile_fail` (`handler_system_wakes_causer`).
 - **Prova por mutação:** 19 mutações; 17 derrubam um teste; duas sobrevivem sozinhas por serem camadas duplas (restritiva da `work_index` × `worker_discovery`; recusa de `aprumo/` no HTTP × no executor), e caem quando as duas camadas são desligadas juntas. O limite de tempo do `do` não foi mutado (o teste ficaria preso).
+
+## 2026-12-17 — `perf` em release (PR `perf-forbid-evals`)
+- **Entrou:** o job `perf` compila em release. O teste das 5 000 avaliações Cedar passava do teto às vezes no `dev` (falhou na `main` depois do #26 e no #27 antes de repetir).
+- **Decisões:** D-0051.
+- **Pendências novas:** teto de desempenho próprio para release (R5, D-0051), em `plan-0.3-reacoes.md`.
+- **Dono precisa:** nada.
 
 ## 2026-12-17 — 0.3 R1a: handlers declarados (branch `r1a-handlers`)
 - **Entrou:** `define_handler!` (tipos de Event, `as: causer | system(owner, ops)`, `uses` só `self` e Links estruturais, `do` só com `guard!`/`op!`), `catalog! { handlers }` com as conferências de compilação (tipo gerado por alguma Operation, com sugestão; `op!` listado; dono listado; ciclo com caminho; nomes da base), `triggers` exato e transitivo, `base fix` e o binário `base-fix` (só fonte), `base explain` com tipos gerados e handlers, e um handler `causer` e um `system` no `examples/sales`. Nada roda handlers ainda (R1b).
