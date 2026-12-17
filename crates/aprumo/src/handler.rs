@@ -514,6 +514,10 @@ impl<'b> Scope<'b> {
         T: Write<K>,
         H: AsHandle<'b, Object = T> + ?Sized,
     {
+        // Counted before the call is built: a loop stops at the ceiling.
+        if self.calls.calls.borrow().len() >= MAX_CALLS_PER_RUN {
+            return Err(self.fail(HandlerStop::TooManyCalls));
+        }
         let object = target.as_handle().object.id;
         let effect = T::effect(object, input)
             .map_err(|error| self.fail(HandlerStop::Input { index, error }))?;
@@ -529,6 +533,11 @@ impl<'b> Scope<'b> {
         Ok(())
     }
 }
+
+/// Most `op!` calls one run of a `do` may record (plan 0.3, RV-22): the
+/// next one fails the run ([`HandlerStop::TooManyCalls`]), so a loop never
+/// grows the list past it. The worker marks the row `dead`.
+pub const MAX_CALLS_PER_RUN: usize = 64;
 
 /// Why a handler's `do` stopped without asking for anything more.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -567,6 +576,9 @@ pub enum HandlerStop {
         /// Its index in the `do`.
         index: usize,
     },
+    /// The run asked for more than [`MAX_CALLS_PER_RUN`] Operations.
+    #[error("more than {MAX_CALLS_PER_RUN} op! calls in one run")]
+    TooManyCalls,
     /// The input of an `op!` did not fit its Operation.
     #[error("op! #{index}: {error}")]
     Input {

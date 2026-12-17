@@ -1,0 +1,5 @@
+error: `via` is the base's context attribute (`direct` or `handler`): name this one otherwise
+  --> tests/macros/fail/operation_context_via.rs:14:16
+   |
+14 |     context: { via: Text },
+   |                ^^^

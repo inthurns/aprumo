@@ -28,10 +28,9 @@
 //! another root, sees and writes nothing there.
 
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use aprumo::decl::same_name;
@@ -71,8 +70,9 @@ pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
 /// Deepest chain of handler runs (RV-22): a row deeper than this is born
 /// `dead`. The `catalog!` refuses cycles; this contains what escapes it.
 pub const MAX_HANDLER_DEPTH: i32 = 8;
-/// Most Operations one run asks for (RV-22): past it, the row is `dead`.
-pub const MAX_EFFECTS_PER_RUN: usize = 64;
+/// Most Operations one run asks for (RV-22): the `do` stops at the next
+/// `op!` ([`aprumo::handler::MAX_CALLS_PER_RUN`]) and the row is `dead`.
+pub const MAX_EFFECTS_PER_RUN: usize = aprumo::handler::MAX_CALLS_PER_RUN;
 /// Most `pending` rows a root may have (RV-22): an Operation that would
 /// add more is refused with a fixed 429.
 pub const MAX_PENDING_PER_ROOT: i64 = 10_000;
@@ -86,8 +86,9 @@ pub const OUTBOX_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Operations run after it). Past it the row is `dead` (S4).
 pub const DO_TIME_LIMIT: Duration = Duration::from_secs(1);
 /// Most `do` runs left behind past [`DO_TIME_LIMIT`] (a thread cannot be
-/// stopped from outside): past it the worker stops with
-/// [`WorkerError::TooManyStuck`], for its process to be restarted.
+/// stopped from outside): at it the worker leases nothing more and stops
+/// with [`WorkerError::TooManyStuck`], for its process to be restarted. No
+/// row is marked for it: the rows wait for a healthy worker.
 pub const MAX_STUCK_RUNS: usize = 4;
 /// Most roots one round visits.
 pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
@@ -102,6 +103,11 @@ const KEY_PREFIX: &str = "aprumo/handler/v1:";
 
 /// `do` runs past [`DO_TIME_LIMIT`] still running in this process.
 static STUCK: AtomicUsize = AtomicUsize::new(0);
+/// A `do` run's state, shared by its thread and the worker: whoever moves
+/// it off `RUNNING` first decides who keeps the count of [`STUCK`] right.
+const RUNNING: u8 = 0;
+const FINISHED: u8 = 1;
+const ABANDONED: u8 = 2;
 
 /// The partition of `root`: the first 8 bytes of SHA-256 of its 16 bytes,
 /// as an unsigned big-endian integer, mod [`PARTITION_COUNT`]. The same as
@@ -134,20 +140,20 @@ pub struct WorkerSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
     /// The batch is 0 or above [`MAX_BATCH_PER_ROOT`].
-    #[error("batch must be 1 to {MAX_BATCH_PER_ROOT}")]
-    Batch,
+    #[error("batch must be 1 to {MAX_BATCH_PER_ROOT}, not {0}")]
+    Batch(u32),
     /// The attempts are 0 or above [`MAX_ATTEMPTS`].
-    #[error("attempts must be 1 to {MAX_ATTEMPTS}")]
-    Attempts,
+    #[error("attempts must be 1 to {MAX_ATTEMPTS}, not {0}")]
+    Attempts(u32),
     /// The lease is below [`MIN_LEASE`] or above [`MAX_LEASE`].
-    #[error("the lease must be between {MIN_LEASE:?} and {MAX_LEASE:?}")]
-    Lease,
+    #[error("the lease must be between {MIN_LEASE:?} and {MAX_LEASE:?}, not {0:?}")]
+    Lease(Duration),
     /// The interval is zero or above [`MAX_INTERVAL`].
-    #[error("the interval must be above zero and at most {MAX_INTERVAL:?}")]
-    Interval,
+    #[error("the interval must be above zero and at most {MAX_INTERVAL:?}, not {0:?}")]
+    Interval(Duration),
     /// The partition is not below [`PARTITION_COUNT`].
-    #[error("the partition must be below {PARTITION_COUNT}")]
-    Partition,
+    #[error("the partition must be below {PARTITION_COUNT}, not {0}")]
+    Partition(u32),
 }
 
 impl WorkerSettings {
@@ -163,19 +169,19 @@ impl WorkerSettings {
         partition: u32,
     ) -> Result<Self, SettingsError> {
         if batch == 0 || batch > MAX_BATCH_PER_ROOT {
-            return Err(SettingsError::Batch);
+            return Err(SettingsError::Batch(batch));
         }
         if max_attempts == 0 || max_attempts > MAX_ATTEMPTS {
-            return Err(SettingsError::Attempts);
+            return Err(SettingsError::Attempts(max_attempts));
         }
         if lease < MIN_LEASE || lease > MAX_LEASE {
-            return Err(SettingsError::Lease);
+            return Err(SettingsError::Lease(lease));
         }
         if interval.is_zero() || interval > MAX_INTERVAL {
-            return Err(SettingsError::Interval);
+            return Err(SettingsError::Interval(interval));
         }
         if partition >= PARTITION_COUNT {
-            return Err(SettingsError::Partition);
+            return Err(SettingsError::Partition(partition));
         }
         Ok(Self {
             batch,
@@ -196,10 +202,14 @@ impl WorkerSettings {
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
     /// The login is not `aprumo_worker_<partition>` of the settings.
-    #[error("the worker of partition {partition} must log in as aprumo_worker_{partition}")]
+    #[error(
+        "the worker of partition {partition} must log in as aprumo_worker_{partition}, not {login}"
+    )]
     WrongLogin {
         /// The settings' partition.
         partition: u32,
+        /// The login it has.
+        login: String,
     },
     /// The root is not in the worker's partition.
     #[error("root {root:032x} is not in partition {partition}")]
@@ -326,6 +336,11 @@ pub async fn run_pending(
     }
     let mut report = Report::default();
     for _ in 0..settings.batch {
+        // Too many `do` left running: lease nothing, so no row pays for
+        // them (they wait for a restarted worker).
+        if STUCK.load(Ordering::SeqCst) >= MAX_STUCK_RUNS {
+            return Err(WorkerError::TooManyStuck);
+        }
         let Some(leased) = lease(client, settings, root).await? else {
             break;
         };
@@ -387,6 +402,7 @@ async fn check_login(client: &Client, settings: &WorkerSettings) -> Result<(), W
     if login != worker_role(settings.partition) {
         return Err(WorkerError::WrongLogin {
             partition: settings.partition,
+            login,
         });
     }
     Ok(())
@@ -475,9 +491,37 @@ async fn lease(
     let depth: i32 = row.try_get(5)?;
     let snapshot: Option<Json> = row.try_get(6)?;
     let id = parse_uuid(&id).ok_or(Error::Malformed { seq: 0 })?;
-    let event_seq = event_seq
-        .and_then(|s| u64::try_from(s).ok())
-        .ok_or(Error::Malformed { seq: 0 })?;
+    let Some(event_seq) = event_seq.and_then(|s| u64::try_from(s).ok()) else {
+        // A row this worker cannot run (no Event: a `Tick` row before R2)
+        // dies alone, with a precise reason; the others go on.
+        tx.execute(
+            "UPDATE aprumo.outbox
+             SET state = 'dead', reason = 'malformed_row', finished_at = now(),
+                 leased_until = NULL
+             WHERE root = $1::text::uuid AND id = $2::text::uuid AND state = 'pending'",
+            &[&root_text, &uuid_text(id)],
+        )
+        .await?;
+        // Past its attempts, the lease already marked it.
+        let code = if state == "dead" {
+            "max_attempts"
+        } else {
+            "malformed_row"
+        };
+        chain::append(&tx, root, handler_draft(DEAD_EVENT, &handler, None, code)).await?;
+        one_less_pending(&tx, root).await?;
+        tx.commit().await?;
+        return Ok(Some(Lease {
+            state: Leased::Dead,
+            id,
+            lease_id,
+            handler,
+            event_seq: 0,
+            subject: None,
+            depth,
+            snapshot: None,
+        }));
+    };
     let leased = if state == "dead" {
         Leased::Dead
     } else {
@@ -537,15 +581,55 @@ enum Verdict {
     Done,
     Skipped(&'static str),
     Dead(&'static str),
+    /// Not this row's fault (an unknown handler during a rolling deploy, no
+    /// thread for the `do`, too many stuck runs): it waits its due time.
+    Release,
 }
 
-/// Step 2: the work transaction of a leased row.
+/// How the work transaction of a row ended, when nothing failed.
+enum Step {
+    Ended(Ended),
+    Dead(&'static str),
+    Release,
+}
+
+/// Step 2: the work of a leased row, and what a failure makes of it.
 async fn work(
     client: &mut Client,
     executor: &Executor,
     root: RootId,
     leased: &Lease,
 ) -> Result<Ended, WorkerError> {
+    let step = run_row(client, executor, root, leased).await;
+    match step {
+        Ok(Step::Ended(ended)) => Ok(ended),
+        // All or nothing: what ran was rolled back with the transaction.
+        Ok(Step::Dead(code)) => mark_dead(client, root, leased, code).await,
+        Ok(Step::Release) => {
+            release(client, root, leased).await?;
+            Ok(Ended::Retried)
+        }
+        // Whatever failed, the row's transaction, its finish or its commit
+        // included, counts the same way (RV-20).
+        Err(error) => match classify(error) {
+            Failure::Transient => {
+                release(client, root, leased).await?;
+                Ok(Ended::Retried)
+            }
+            Failure::Connection(error) => Err(WorkerError::Storage(error)),
+            Failure::Definitive(code) => mark_dead(client, root, leased, &code).await,
+        },
+    }
+}
+
+/// The work transaction of a leased row: the lock, the lease checked
+/// again, the attempt and, when it ends the row, its finish and commit.
+async fn run_row(
+    client: &mut Client,
+    executor: &Executor,
+    root: RootId,
+    leased: &Lease,
+) -> Result<Step, ExecError> {
     let handler = executor.handler_run(&leased.handler);
     let exclusive = handler.is_some_and(|h| executor.handler_gives_membership(h));
     let tx = begin_root(client, root).await?;
@@ -567,16 +651,15 @@ async fn work(
         .await?;
     if ours.is_none() {
         tx.rollback().await?;
-        return Ok(Ended::Lost);
+        return Ok(Step::Ended(Ended::Lost));
     }
-    let verdict = attempt(&tx, executor, root, leased, handler).await;
-    match verdict {
-        Ok(Verdict::Done) => {
+    match attempt(&tx, executor, root, leased, handler).await? {
+        Verdict::Done => {
             finish(&tx, root, leased, "done", None).await?;
             tx.commit().await?;
-            Ok(Ended::Done)
+            Ok(Step::Ended(Ended::Done))
         }
-        Ok(Verdict::Skipped(code)) => {
+        Verdict::Skipped(code) => {
             // Nothing ran yet: the row ends here, with its Event.
             finish(&tx, root, leased, "skipped", Some(code)).await?;
             chain::append(
@@ -586,23 +669,15 @@ async fn work(
             )
             .await?;
             tx.commit().await?;
-            Ok(Ended::Skipped)
+            Ok(Step::Ended(Ended::Skipped))
         }
-        Ok(Verdict::Dead(code)) => {
-            // All or nothing: what ran is undone first.
+        Verdict::Dead(code) => {
             tx.rollback().await?;
-            mark_dead(client, root, leased, code).await
+            Ok(Step::Dead(code))
         }
-        Err(error) => {
-            drop(tx);
-            match classify(error) {
-                Failure::Transient => {
-                    release(client, root, leased).await?;
-                    Ok(Ended::Retried)
-                }
-                Failure::Connection(error) => Err(WorkerError::Storage(error)),
-                Failure::Definitive(code) => mark_dead(client, root, leased, code).await,
-            }
+        Verdict::Release => {
+            tx.rollback().await?;
+            Ok(Step::Release)
         }
     }
 }
@@ -615,8 +690,10 @@ async fn attempt(
     leased: &Lease,
     handler: Option<&'static HandlerRun>,
 ) -> Result<Verdict, ExecError> {
+    // A handler this binary does not know (a deploy rolling out): another
+    // worker may; the row waits, and dies only at its last attempt.
     let Some(handler) = handler else {
-        return Ok(Verdict::Dead("unknown_handler"));
+        return Ok(Verdict::Release);
     };
     let Some(snapshot) = leased.snapshot.as_ref().and_then(Snapshot::parse) else {
         return Ok(Verdict::Dead("snapshot_illegible"));
@@ -637,7 +714,7 @@ async fn attempt(
         .await?
     {
         TargetsRead::Loaded(targets) => targets,
-        TargetsRead::Missing => return Ok(Verdict::Skipped("target_missing")),
+        TargetsRead::Skipped(code) => return Ok(Verdict::Skipped(code)),
         TargetsRead::Refused(code) => return Ok(Verdict::Dead(code)),
     };
     let loaded: BTreeSet<u128> = targets.iter().flatten().map(|o| o.id).collect();
@@ -653,11 +730,23 @@ async fn attempt(
         DoEnd::Stopped(HandlerStop::MissingTarget { .. }) => {
             return Ok(Verdict::Skipped("target_missing"));
         }
-        DoEnd::Stopped(_) => return Ok(Verdict::Dead("do_refused")),
+        DoEnd::Stopped(HandlerStop::TooManyCalls) => {
+            return Ok(Verdict::Dead("too_many_effects"));
+        }
+        DoEnd::Stopped(HandlerStop::WrongTarget { .. }) => {
+            return Ok(Verdict::Dead("do_wrong_target"));
+        }
+        DoEnd::Stopped(HandlerStop::NotAnOperation { .. }) => {
+            return Ok(Verdict::Dead("do_not_an_operation"));
+        }
+        DoEnd::Stopped(HandlerStop::Input { .. }) => return Ok(Verdict::Dead("do_input")),
         DoEnd::TimedOut => return Ok(Verdict::Dead("do_timeout")),
         DoEnd::Panicked => return Ok(Verdict::Dead("do_panicked")),
-        DoEnd::Stuck => return Ok(Verdict::Dead("do_stuck")),
+        // Not the row's fault: it waits for a worker that can run it.
+        DoEnd::Stuck | DoEnd::NoThread => return Ok(Verdict::Release),
     };
+    // The `do` already stops at the ceiling; checked again here, where
+    // the calls are run.
     if calls.len() > MAX_EFFECTS_PER_RUN {
         return Ok(Verdict::Dead("too_many_effects"));
     }
@@ -671,6 +760,8 @@ async fn attempt(
     }
     let origin = HandlerOrigin {
         depth: leased.depth,
+        handler: handler.meta.name,
+        event: leased.event_seq,
     };
     let mut seen: Vec<usize> = Vec::with_capacity(checked.len());
     for (call, run) in checked {
@@ -813,13 +904,16 @@ enum DoEnd {
     Stopped(HandlerStop),
     TimedOut,
     Panicked,
+    /// [`MAX_STUCK_RUNS`] runs are still going: not started.
     Stuck,
+    /// No thread could be started.
+    NoThread,
 }
 
 /// Runs the `do` on a thread of its own, under [`DO_TIME_LIMIT`]. A panic
 /// ends the thread and is the row's failure; a `do` past the limit is left
-/// running (nothing stops a thread from outside) and counted, up to
-/// [`MAX_STUCK_RUNS`].
+/// running (nothing stops a thread from outside) and counted in [`STUCK`]
+/// until it ends, up to [`MAX_STUCK_RUNS`].
 async fn run_do(
     handler: &'static HandlerRun,
     event: HandlerEvent,
@@ -829,23 +923,27 @@ async fn run_do(
         return DoEnd::Stuck;
     }
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let abandoned = Arc::new(AtomicBool::new(false));
-    let left = Arc::clone(&abandoned);
+    let state = Arc::new(AtomicU8::new(RUNNING));
+    let shared = Arc::clone(&state);
     let spawned = std::thread::Builder::new()
         .name("aprumo-handler-do".to_owned())
         .spawn(move || {
             let calls = Calls::new();
             let cx = HandlerContext::new(event, &targets);
             let result = (handler.run)(&cx, &calls).map(|()| calls.finish());
-            // Ended after all: no longer stuck.
-            if left.load(Ordering::SeqCst) {
+            // Ended in time: nothing to count. Ended after the worker gave
+            // up on it: it counted this run in STUCK, which ends now.
+            let ended_in_time = shared
+                .compare_exchange(RUNNING, FINISHED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+            if !ended_in_time {
                 STUCK.fetch_sub(1, Ordering::SeqCst);
             }
             // The worker may have stopped waiting: nothing to tell then.
             let _ = sender.send(result);
         });
     if spawned.is_err() {
-        return DoEnd::Panicked;
+        return DoEnd::NoThread;
     }
     match tokio::time::timeout(DO_TIME_LIMIT, receiver).await {
         Ok(Ok(Ok(calls))) => DoEnd::Calls(calls),
@@ -853,8 +951,16 @@ async fn run_do(
         // The thread ended without sending: it panicked.
         Ok(Err(_)) => DoEnd::Panicked,
         Err(_) => {
+            // Counted first, then given up on: if the thread ended in
+            // between, it moved the state first and the count is undone
+            // here; if not, the thread undoes it when it ends.
             STUCK.fetch_add(1, Ordering::SeqCst);
-            abandoned.store(true, Ordering::SeqCst);
+            let abandoned = state
+                .compare_exchange(RUNNING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+            if !abandoned {
+                STUCK.fetch_sub(1, Ordering::SeqCst);
+            }
             DoEnd::TimedOut
         }
     }
@@ -866,34 +972,50 @@ enum Failure {
     Transient,
     /// The connection itself failed: the lease will end by itself.
     Connection(Error),
-    /// Anything else: `dead`, with this reason.
-    Definitive(&'static str),
+    /// Anything else: `dead`, with this reason (a code, never a value).
+    Definitive(String),
 }
 
 fn classify(error: ExecError) -> Failure {
-    match error {
+    let code = match error {
         ExecError::Storage(Error::Database { code, .. })
             if TRANSIENT_SQLSTATES.contains(&code.as_str()) =>
         {
-            Failure::Transient
+            return Failure::Transient;
         }
-        ExecError::Storage(error @ Error::Client(_)) => Failure::Connection(error),
-        ExecError::Storage(_) => Failure::Definitive("storage"),
-        ExecError::Denied => Failure::Definitive("denied"),
-        ExecError::NotFound => Failure::Definitive("not_found"),
-        ExecError::Unauthenticated => Failure::Definitive("unauthenticated"),
-        ExecError::Conflict => Failure::Definitive("conflict"),
-        ExecError::InvariantViolated { .. } => Failure::Definitive("invariant"),
-        ExecError::CheckFailed => Failure::Definitive("check_failed"),
-        ExecError::StepUpRequired => Failure::Definitive("step_up"),
+        ExecError::Storage(error @ Error::Client(_)) => return Failure::Connection(error),
+        // The SQLSTATE says what failed (five characters, never a value).
+        ExecError::Storage(Error::Database { code, .. }) => {
+            return Failure::Definitive(format!("storage_{code}"));
+        }
+        ExecError::Storage(_) => "storage",
+        ExecError::Denied => "denied",
+        ExecError::NotFound => "not_found",
+        ExecError::Unauthenticated => "unauthenticated",
+        ExecError::Conflict => "conflict",
+        ExecError::InvariantViolated { .. } => "invariant",
+        ExecError::CheckFailed => "check_failed",
+        ExecError::StepUpRequired => "step_up",
         // 429 inside a handler is definitive (RV-22).
-        ExecError::TooManyPending | ExecError::RateLimited => Failure::Definitive("too_many"),
-        ExecError::IdempotencyMismatch | ExecError::BadIdempotencyKey => {
-            Failure::Definitive("idempotency")
-        }
-        ExecError::Input(_) | ExecError::Apply(_) => Failure::Definitive("input"),
-        _ => Failure::Definitive("refused"),
-    }
+        ExecError::TooManyPending => "too_many_pending",
+        ExecError::RateLimited => "rate_limited",
+        ExecError::IdempotencyMismatch => "idempotency_mismatch",
+        ExecError::BadIdempotencyKey => "idempotency_key",
+        ExecError::Input(_) => "input",
+        ExecError::Apply(_) => "apply",
+        ExecError::TooManyWrites => "too_many_writes",
+        ExecError::TooDeep => "too_deep_object",
+        ExecError::TooManyReads => "too_many_reads",
+        ExecError::UndeclaredEffect => "undeclared_effect",
+        ExecError::CheckWrote => "check_wrote",
+        ExecError::NoSuchRole => "no_such_role",
+        ExecError::StoredValue { .. } => "stored_value",
+        ExecError::StoredPolicies { .. } => "stored_policies",
+        ExecError::BadFilter => "bad_filter",
+        ExecError::BadCursor => "bad_cursor",
+        ExecError::AggregateTooLarge => "aggregate_too_large",
+    };
+    Failure::Definitive(code.to_owned())
 }
 
 /// Ends a row in the work transaction: `done` or `skipped`.
@@ -903,7 +1025,7 @@ async fn finish(
     leased: &Lease,
     state: &str,
     reason: Option<&str>,
-) -> Result<(), WorkerError> {
+) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.outbox
          SET state = $3, reason = $4, finished_at = now(), leased_until = NULL
@@ -926,7 +1048,7 @@ async fn mark_dead(
     client: &mut Client,
     root: RootId,
     leased: &Lease,
-    code: &'static str,
+    code: &str,
 ) -> Result<Ended, WorkerError> {
     let tx = begin_root(client, root).await?;
     let marked = tx
@@ -996,18 +1118,18 @@ mod tests {
             WorkerSettings::new(batch, Duration::from_secs(1), lease, attempts, partition)
         };
         assert!(ok(50, MIN_LEASE, 10, 3).is_ok());
-        assert_eq!(ok(0, MIN_LEASE, 10, 0), Err(SettingsError::Batch));
-        assert_eq!(ok(51, MIN_LEASE, 10, 0), Err(SettingsError::Batch));
-        assert_eq!(ok(1, MIN_LEASE, 11, 0), Err(SettingsError::Attempts));
-        assert_eq!(ok(1, MIN_LEASE, 0, 0), Err(SettingsError::Attempts));
+        assert_eq!(ok(0, MIN_LEASE, 10, 0), Err(SettingsError::Batch(0)));
+        assert_eq!(ok(51, MIN_LEASE, 10, 0), Err(SettingsError::Batch(51)));
+        assert_eq!(ok(1, MIN_LEASE, 11, 0), Err(SettingsError::Attempts(11)));
+        assert_eq!(ok(1, MIN_LEASE, 0, 0), Err(SettingsError::Attempts(0)));
         assert_eq!(
             ok(1, MIN_LEASE - Duration::from_millis(1), 1, 0),
-            Err(SettingsError::Lease)
+            Err(SettingsError::Lease(MIN_LEASE - Duration::from_millis(1)))
         );
-        assert_eq!(ok(1, MIN_LEASE, 1, 4), Err(SettingsError::Partition));
+        assert_eq!(ok(1, MIN_LEASE, 1, 4), Err(SettingsError::Partition(4)));
         assert_eq!(
             WorkerSettings::new(1, Duration::ZERO, MIN_LEASE, 1, 0),
-            Err(SettingsError::Interval)
+            Err(SettingsError::Interval(Duration::ZERO))
         );
     }
 

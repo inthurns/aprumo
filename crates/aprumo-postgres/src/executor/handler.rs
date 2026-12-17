@@ -32,6 +32,28 @@ const SNAPSHOT_VERSION: i64 = 1;
 pub(crate) const DEAD_EVENT: &str = "aprumo.handler.dead";
 /// Kind of the Event of a row that ended with no effect (D6, RV-27).
 pub(crate) const SKIPPED_EVENT: &str = "aprumo.handler.skipped";
+/// Most `dead` rows [`Executor::dead_handler_rows`] returns at once.
+pub const MAX_DEAD_ROWS: i64 = 100;
+
+/// A `dead` outbox row, as an admin sees it: references and a reason code,
+/// never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadRow {
+    /// The row (what [`Executor::retry_handler`] takes).
+    pub id: u128,
+    /// The handler.
+    pub handler: String,
+    /// The seq of the Event that woke it (`None`: a malformed row).
+    pub event: Option<u64>,
+    /// Why it died (`denied`, `do_timeout`, `max_attempts`, ...).
+    pub reason: String,
+    /// Its attempts.
+    pub attempts: i32,
+    /// Born dead (too deep, caused by the base, snapshot too large): a
+    /// retry is refused.
+    pub born_dead: bool,
+}
+
 /// The Event of [`Executor::retry_handler`].
 pub(crate) const RETRY_EVENT: &str = "aprumo.handler.retry";
 /// Why a row was born `dead`: retrying it changes nothing, so it is
@@ -56,9 +78,9 @@ pub(crate) struct HandlerAs {
 pub(crate) enum TargetsRead {
     /// Every target, in `uses` order.
     Loaded(Vec<Vec<Loaded>>),
-    /// A target is missing or the handler may not read it: `skipped`, one
-    /// case (plan 0.3, RV-3).
-    Missing,
+    /// A target is missing, changed under the read, or the handler may
+    /// not read it: `skipped` (plan 0.3, RV-3, RV-27), with this reason.
+    Skipped(&'static str),
     /// The `uses` is not one a handler may declare (a `HandlerRun` written
     /// by hand): `dead`, with this reason.
     Refused(&'static str),
@@ -502,7 +524,8 @@ impl Executor {
     /// each locked in canonical order and authorized for its mode (`read`
     /// or `reference`) with the handler's authority. `self` must at least
     /// be referenced, and every other Object a path goes through must be
-    /// read (design §12). Missing or refused: [`TargetsRead::Missing`].
+    /// read (design §12). Missing or unreadable: [`TargetsRead::Skipped`];
+    /// a shape or type the base does not run: [`TargetsRead::Refused`].
     pub(crate) async fn handler_targets(
         &self,
         tx: &Transaction<'_>,
@@ -525,10 +548,10 @@ impl Executor {
             }
         }
         let Some(row) = self.read_row(tx, root, subject, None).await? else {
-            return Ok(TargetsRead::Missing);
+            return Ok(TargetsRead::Skipped("target_missing"));
         };
         let Some(self_type) = self.type_meta(&row.type_name) else {
-            return Ok(TargetsRead::Missing);
+            return Ok(TargetsRead::Refused("target_type"));
         };
         let this = Loaded {
             id: subject,
@@ -539,7 +562,7 @@ impl Executor {
         let mut found = Vec::with_capacity(targets.len());
         for target in targets {
             if target.type_name.is_some_and(|t| t != self_type.name) && target.steps.is_empty() {
-                return Ok(TargetsRead::Missing);
+                return Ok(TargetsRead::Refused("target_type"));
             }
             found.push(resolve(tx, root, target, &this, false, holder, &no_input).await?);
         }
@@ -557,19 +580,19 @@ impl Executor {
         }
         let order = lock_order(&requests);
         if order.len() > super::MAX_READS {
-            return Ok(TargetsRead::Missing);
+            return Ok(TargetsRead::Refused("too_many_reads"));
         }
         let mut rows = BTreeMap::new();
         for (id, strength) in order {
             let Some(row) = self.read_row(tx, root, id, Some(strength)).await? else {
-                return Ok(TargetsRead::Missing);
+                return Ok(TargetsRead::Skipped("target_missing"));
             };
             rows.insert(id, row);
         }
         for (target, resolved) in targets.iter().zip(&found) {
             let again = resolve(tx, root, target, &this, false, holder, &no_input).await?;
             if again != *resolved {
-                return Ok(TargetsRead::Missing);
+                return Ok(TargetsRead::Skipped("target_changed"));
             }
         }
         let only = acting.authority.grants.clone();
@@ -589,6 +612,7 @@ impl Executor {
             policies: self.policies(tx, root).await?,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: super::VIA_HANDLER,
         };
         let everyone: Vec<u128> = chains
             .values()
@@ -618,7 +642,7 @@ impl Executor {
                 .allows(&scope, &read, self_type, &this, &[], BTreeMap::new())
                 .await?;
         if !this_seen {
-            return Ok(TargetsRead::Missing);
+            return Ok(TargetsRead::Skipped("target_unreadable"));
         }
         let through: BTreeSet<u128> = found
             .iter()
@@ -627,10 +651,10 @@ impl Executor {
             .collect();
         for id in through {
             let Some(row) = rows.get(&id) else {
-                return Ok(TargetsRead::Missing);
+                return Ok(TargetsRead::Skipped("target_missing"));
             };
             let Some(meta) = self.type_meta(&row.type_name) else {
-                return Ok(TargetsRead::Missing);
+                return Ok(TargetsRead::Refused("target_type"));
             };
             let object = Loaded {
                 id,
@@ -641,7 +665,7 @@ impl Executor {
                 .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
                 .await?
             {
-                return Ok(TargetsRead::Missing);
+                return Ok(TargetsRead::Skipped("target_unreadable"));
             }
         }
         let mut loaded = Vec::with_capacity(targets.len());
@@ -649,7 +673,7 @@ impl Executor {
             let mut objects = Vec::with_capacity(resolved.ids.len());
             for id in &resolved.ids {
                 let Some(row) = rows.get(id) else {
-                    return Ok(TargetsRead::Missing);
+                    return Ok(TargetsRead::Skipped("target_missing"));
                 };
                 let object = Loaded {
                     id: *id,
@@ -659,8 +683,18 @@ impl Executor {
                     .modes_allowed(&scope, target, row, &object, &this, self_type)
                     .await?
                 {
-                    return Ok(TargetsRead::Missing);
+                    return Ok(TargetsRead::Skipped("target_unreadable"));
                 }
+                // A target the handler only references reaches the `do`
+                // with no attribute: `reference` never shows values.
+                let object = if target.has_read() {
+                    object
+                } else {
+                    Loaded {
+                        id: object.id,
+                        attrs: BTreeMap::new(),
+                    }
+                };
                 objects.push(object);
             }
             loaded.push(objects);
@@ -769,5 +803,44 @@ impl Executor {
         .await?;
         tx.commit().await?;
         Ok(event.header.seq)
+    }
+
+    /// The `dead` rows of `root`, newest first, up to [`MAX_DEAD_ROWS`]:
+    /// what an admin reads to decide a [`Executor::retry_handler`]. The
+    /// same gate as the retry (a person in `role_admin`, stepped up): the
+    /// rows tell which handlers of whom failed.
+    pub async fn dead_handler_rows(
+        &self,
+        client: &mut tokio_postgres::Client,
+        root: RootId,
+        caller: Caller,
+    ) -> Result<Vec<DeadRow>, ExecError> {
+        super::same_root(root, caller)?;
+        let tx = self.structural(client, root, caller).await?;
+        let rows = tx
+            .query(
+                "SELECT id::text, handler, event_seq, coalesce(reason, ''), attempts
+                 FROM aprumo.outbox
+                 WHERE root = $1::text::uuid AND state = 'dead'
+                 ORDER BY finished_at DESC, id LIMIT $2",
+                &[&uuid_text(root.raw()), &MAX_DEAD_ROWS],
+            )
+            .await?;
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get(0)?;
+            let event: Option<i64> = row.try_get(2)?;
+            let reason: String = row.try_get(3)?;
+            out.push(DeadRow {
+                id: parse_uuid(&id).ok_or(ExecError::Conflict)?,
+                handler: row.try_get(1)?,
+                event: event.and_then(|e| u64::try_from(e).ok()),
+                born_dead: BORN_DEAD.contains(&reason.as_str()),
+                reason,
+                attempts: row.try_get(4)?,
+            });
+        }
+        Ok(out)
     }
 }

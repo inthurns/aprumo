@@ -83,7 +83,25 @@ Handlers, run (0.3, milestone R1b).
 - **`Executor::retry_handler`** (`aprumo.handler.retry`): a person of
   `role_admin`, stepped up, puts one `dead` row back to `pending`; a row
   born dead is refused (`Conflict`).
-- `examples/sales/examples/worker.rs` runs the worker end to end (in CI).
+- **`Executor::dead_handler_rows`**: the newest `MAX_DEAD_ROWS` (100)
+  `dead` rows, with why each died and whether it was born dead; same gate
+  as the retry (`role_admin`, stepped up).
+- **`context.via`** in every Cedar request: `"handler"` when the worker
+  runs a handler's Operation, `"direct"` otherwise. A root policy may test
+  it (`forbid ... when { context.via == "handler" }`). An Operation can no
+  longer declare a `context` attribute named `via` (compile error;
+  `CatalogError::Reserved` for a hand-built catalog).
+- The Event of an Operation a handler runs carries `aprumo.handler` and
+  `aprumo.cause` (the `seq` of the Event that woke it).
+- At `MAX_STUCK_RUNS` stuck `do` runs the worker stops (`TooManyStuck`)
+  and leases nothing more; a row of a handler this binary does not know
+  goes back to wait. At most `MAX_CALLS_PER_RUN` (64) `op!` per run
+  (`HandlerStop::TooManyCalls`). `SettingsError` and `WrongLogin` say the
+  refused value.
+- `create_root` signs as the root's own `System` principal (the one
+  `system` handlers act as), not `System` id 0.
+- `examples/sales/examples/worker.rs` runs the worker end to end (in CI):
+  a large order and a reassignment, both handlers.
 - `ExecError` gains `TooManyPending`; `TRANSACTION_LIMIT_MS` is public.
 
 ### Changed

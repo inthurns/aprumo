@@ -51,6 +51,7 @@ use crate::roles::Identity;
 
 mod aggregate;
 pub(crate) mod handler;
+pub use handler::{DeadRow, MAX_DEAD_ROWS};
 
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 pub use aggregate::{
@@ -294,7 +295,23 @@ pub(crate) struct HandlerOrigin {
     /// The depth of its outbox row: the rows the Operation writes are one
     /// deeper.
     pub(crate) depth: i32,
+    /// The handler.
+    pub(crate) handler: &'static str,
+    /// The seq of the Event that woke it.
+    pub(crate) event: u64,
 }
+
+/// The Cedar `context.via` of a request made for a handler run (plan 0.3,
+/// RV-26): fixed, never from an input.
+pub(crate) const VIA_HANDLER: &str = "handler";
+/// The `context.via` of every other request.
+pub(crate) const VIA_DIRECT: &str = "direct";
+/// Field of a handler-run Operation's Event naming the handler (a dot: no
+/// input field can be named so).
+pub const HANDLER_FIELD: &str = "aprumo.handler";
+/// Field of a handler-run Operation's Event with the seq of the Event that
+/// woke the handler (its cause, plan 0.3, R1b).
+pub const CAUSE_FIELD: &str = "aprumo.cause";
 
 /// Runs Operations of one app.
 pub struct Executor {
@@ -389,6 +406,8 @@ struct Scope<'a, 't> {
     /// them for every row at once): (Link name, `to`). An Object absent here
     /// has its Links read when authorized.
     cedar_links: BTreeMap<u128, Vec<(String, u128)>>,
+    /// `context.via` of every request ([`VIA_DIRECT`] or [`VIA_HANDLER`]).
+    via: &'static str,
 }
 
 /// A group held through a grant Link given on Object `at`.
@@ -509,6 +528,7 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: VIA_DIRECT,
         };
         let ancestry = ancestors(&tx, root, id).await?;
         let held = self
@@ -666,6 +686,7 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: VIA_DIRECT,
         };
         let everyone: Vec<u128> = examined
             .iter()
@@ -1426,6 +1447,11 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: if handler.is_some() {
+                VIA_HANDLER
+            } else {
+                VIA_DIRECT
+            },
         };
         let draft_self = match (run.creates, this) {
             (true, None) => Loaded {
@@ -1971,6 +1997,18 @@ impl Executor {
             "self".to_owned(),
             field(uuid_text(this_loaded.id).into_bytes()),
         );
+        // A handler's Operation names the handler and the Event that woke
+        // it: the chain links every effect to its cause.
+        if let Some(origin) = handler {
+            operation_fields.insert(
+                HANDLER_FIELD.to_owned(),
+                field(origin.handler.as_bytes().to_vec()),
+            );
+            operation_fields.insert(
+                CAUSE_FIELD.to_owned(),
+                field(origin.event.to_string().into_bytes()),
+            );
+        }
         let operation = chain::append(
             tx,
             root,
@@ -2919,7 +2957,12 @@ impl Executor {
                     })
                     .collect(),
             },
-            context,
+            context: {
+                // Set last: a declared context attribute never stands for it.
+                let mut context = context;
+                context.insert("via".to_owned(), authz::Value::Text(scope.via.to_owned()));
+                context
+            },
         };
         Ok(Some(request))
     }

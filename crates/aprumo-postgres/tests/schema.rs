@@ -206,6 +206,41 @@ fn every_unique_index_starts_with_the_root() -> TestResult {
 }
 
 #[test]
+fn every_root_isolated_table_is_also_partitioned_for_the_worker() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        let rows = admin
+            .query(
+                "SELECT tablename::text FROM pg_policies p
+                 WHERE schemaname = 'aprumo' AND policyname = 'root_isolation'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pg_policies w
+                     WHERE w.schemaname = 'aprumo' AND w.tablename = p.tablename
+                       AND w.policyname = 'worker_partition' AND w.permissive = 'RESTRICTIVE')
+                 ORDER BY 1",
+                &[],
+            )
+            .await?;
+        let missing: Vec<String> = rows
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<Result<_, _>>()?;
+        assert!(missing.is_empty(), "no worker_partition: {missing:?}");
+        let isolated: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_policies
+                 WHERE schemaname = 'aprumo' AND policyname = 'root_isolation'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        assert_eq!(isolated, i64::try_from(ROOT_TABLES.len())?);
+        db.drop().await
+    })
+}
+
+#[test]
 fn policies_snapshot() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;

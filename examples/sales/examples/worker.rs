@@ -1,6 +1,7 @@
 //! The worker of the sales app (plan 0.3, R1b), end to end: a large order
-//! wakes `mark_large_orders`, and the worker of the root's partition runs
-//! it.
+//! wakes `mark_large_orders` (as its seller), a reassignment wakes
+//! `review_reassigned` (as the base, with the director's groups), and the
+//! worker of the root's partition runs both.
 //!
 //! ```sh
 //! # A throwaway Postgres 17 (the example creates and drops its own
@@ -32,6 +33,10 @@ const ROOT: RootId = RootId::from_raw(0x5a1e);
 const DIRECTOR: Principal = Principal {
     kind: PrincipalKind::Person,
     id: 0xd1,
+};
+const SELLER: Principal = Principal {
+    kind: PrincipalKind::Person,
+    id: 0x5e1,
 };
 /// Rows per root per round, and the pause between idle rounds.
 const BATCH: u32 = 10;
@@ -111,7 +116,7 @@ async fn demo(admin_config: &Config, name: &str) -> Result<(), Box<dyn Error>> {
         .created
         .ok_or("no store")?;
     let currency = Currency::from_code("BRL").ok_or("BRL")?;
-    executor
+    let order = executor
         .execute::<sales::OrderPlace>(
             &mut app,
             ROOT,
@@ -127,18 +132,44 @@ async fn demo(admin_config: &Config, name: &str) -> Result<(), Box<dyn Error>> {
                 channel: "web".into(),
             },
         )
+        .await?
+        .created
+        .ok_or("no order")?;
+    // The director hands the order to a seller: it goes back to review.
+    executor
+        .give_role(&mut app, ROOT, director, "seller", SELLER)
+        .await?;
+    executor
+        .execute::<sales::OrderReassign>(
+            &mut app,
+            ROOT,
+            director,
+            Some(order),
+            &sales::OrderReassignInput {
+                from: Id(DIRECTOR.id),
+                to: Id(SELLER.id),
+            },
+        )
         .await?;
     let waiting = worker::lag(&mut app, ROOT).await?;
     println!("pending handler runs: {}", waiting.is_some());
 
-    // The worker of the root's partition runs it.
+    // The worker of the root's partition runs both.
     let mut worker_client = connect(config.clone().user(&login).password(&password)).await?;
     let settings = WorkerSettings::new(BATCH, INTERVAL, MIN_LEASE, MAX_ATTEMPTS, partition)?;
     let report = worker::run_pending(&mut worker_client, &executor, &settings, ROOT).await?;
     println!("worker {login}: {report:?}");
-    if report.done != 1 || worker::lag(&mut app, ROOT).await?.is_some() {
-        return Err(format!("expected one handler run done, got {report:?}").into());
+    if report.done != 2 || worker::lag(&mut app, ROOT).await?.is_some() {
+        return Err(format!("expected two handler runs done, got {report:?}").into());
+    }
+    let read = executor
+        .read(&mut app, ROOT, director, "Order", order)
+        .await?;
+    let review = read.attrs.get("needs_review").cloned();
+    if review != Some(aprumo::run::Value::Bool(true)) {
+        return Err(format!("expected the order back in review, got {review:?}").into());
     }
     println!("order marked large by mark_large_orders, as its seller");
+    println!("order back in review by review_reassigned, as the base");
     Ok(())
 }

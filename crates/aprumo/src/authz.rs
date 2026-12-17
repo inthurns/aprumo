@@ -52,6 +52,13 @@ const NEVER_SENSITIVE: [PrincipalKind; 3] = [
     PrincipalKind::System,
 ];
 
+/// The context attribute every request has: how it came, [`VIA_DIRECT`]
+/// or `"handler"` (a handler run, plan 0.3 RV-26). An Operation cannot
+/// declare a context attribute so named.
+pub const VIA: &str = "via";
+/// `context.via` of a request that is not a handler run.
+pub const VIA_DIRECT: &str = "direct";
+
 /// A value of an attribute or of the context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -924,6 +931,11 @@ impl Authorizer {
         for (name, value) in &request.context {
             context.insert(name.clone(), value_json(value, request.target.root)?);
         }
+        // Every request says how it came: `direct` unless the executor says
+        // `handler` (a run of a handler, plan 0.3 RV-26).
+        context
+            .entry(VIA.to_owned())
+            .or_insert_with(|| Json::String(VIA_DIRECT.to_owned()));
         let context =
             Context::from_json_value(Json::Object(context), Some((&self.schema, &action))).ok()?;
         let cedar_request =
@@ -1040,7 +1052,9 @@ impl Authorizer {
         let action = uid("Action", operation.name)?;
         let (principal, entities) = self.caller_entities(caller, caller.root, &[])?;
         let entities = Entities::from_json_value(Json::Array(entities), Some(&self.schema)).ok()?;
-        let context = Context::from_json_value(json!({}), Some((&self.schema, &action))).ok()?;
+        let context =
+            Context::from_json_value(json!({ VIA: VIA_DIRECT }), Some((&self.schema, &action)))
+                .ok()?;
         let named_types = policies
             .forbids
             .iter()
@@ -1104,16 +1118,16 @@ fn schema_text(catalog: &Catalog) -> String {
     }
     let principals: Vec<&str> = CALLER_KINDS.iter().filter_map(|k| cedar_kind(*k)).collect();
     for decl in &catalog.operations {
-        let context: Vec<String> = decl
-            .context
-            .iter()
-            .map(|a| format!("{}: {}", a.name, attr_type(a.ty)))
+        // `via` first: always there, never declared by the Operation.
+        let context: Vec<String> = std::iter::once(format!("{VIA}: String"))
+            .chain(
+                decl.context
+                    .iter()
+                    .filter(|a| a.name != VIA)
+                    .map(|a| format!("{}: {}", a.name, attr_type(a.ty))),
+            )
             .collect();
-        let context = if context.is_empty() {
-            "{}".to_string()
-        } else {
-            format!("{{ {} }}", context.join(", "))
-        };
+        let context = format!("{{ {} }}", context.join(", "));
         out.push_str(&format!(
             "  action \"{}\" appliesTo {{ principal: [{}], resource: [{}], context: {context} }};\n",
             decl.name,

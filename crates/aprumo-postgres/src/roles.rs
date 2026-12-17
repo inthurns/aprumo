@@ -236,11 +236,10 @@ pub(crate) async fn create_root(
         .await?;
     }
     ensure_system(&tx, root).await?;
+    // The root's one System principal (RV-25): the same that `system`
+    // handlers act as.
     let system = Actor {
-        principal: Principal {
-            kind: PrincipalKind::System,
-            id: 0,
-        },
+        principal: system_principal(),
         on_behalf_of: None,
     };
     let created = chain::append(
