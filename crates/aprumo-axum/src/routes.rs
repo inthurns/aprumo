@@ -16,7 +16,7 @@ use aprumo::decl::{AttrMeta, ReadModelMeta, ReadScope, TypeMeta};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, PrincipalKind};
 use aprumo::run::Runnable;
-use aprumo::wire::{EncodeError, decode_input, encode_object, parse_uuid, uuid_text};
+use aprumo::wire::{EncodeError, MAX_JSON_INT, decode_input, encode_object, parse_uuid, uuid_text};
 use aprumo_postgres::executor::{
     AggScope, Call, Caller, DimValue, ExecError, Executor, ListFrom, Measured, Once, Outcome,
 };
@@ -565,34 +565,33 @@ async fn aggregate_on(
             return answer(refusal(error));
         }
     };
-    let scopes: Vec<serde_json::Value> = aggregated
-        .scopes
-        .iter()
-        .map(|block| {
-            let groups: Vec<serde_json::Value> = block
-                .groups
+    let mut scopes = Vec::with_capacity(aggregated.scopes.len());
+    for block in &aggregated.scopes {
+        let mut groups = Vec::with_capacity(block.groups.len());
+        for group in &block.groups {
+            let mut dims = serde_json::Map::new();
+            for (name, value) in &group.dims {
+                // An `Int` past what JSON carries exactly: never sent rounded.
+                let Some(json) = dim_json(value) else {
+                    return answer(Answer::Internal);
+                };
+                dims.insert((*name).to_owned(), json);
+            }
+            let measures: serde_json::Map<String, serde_json::Value> = group
+                .measures
                 .iter()
-                .map(|group| {
-                    let dims: serde_json::Map<String, serde_json::Value> = group
-                        .dims
-                        .iter()
-                        .map(|(name, value)| ((*name).to_owned(), dim_json(value)))
-                        .collect();
-                    let measures: serde_json::Map<String, serde_json::Value> = group
-                        .measures
-                        .iter()
-                        .map(|(name, value)| (name.clone(), measure_json(value)))
-                        .collect();
-                    serde_json::json!({ "dims": dims, "measures": measures })
-                })
+                .map(|(name, value)| (name.clone(), measure_json(value)))
                 .collect();
-            let scope = match block.scope {
-                AggScope::Root => "root".to_owned(),
-                AggScope::Object(id) => uuid_text(id),
-            };
-            serde_json::json!({ "scope": scope, "groups": groups, "truncated": block.truncated })
-        })
-        .collect();
+            groups.push(serde_json::json!({ "dims": dims, "measures": measures }));
+        }
+        let scope = match block.scope {
+            AggScope::Root => "root".to_owned(),
+            AggScope::Object(id) => uuid_text(id),
+        };
+        scopes.push(
+            serde_json::json!({ "scope": scope, "groups": groups, "truncated": block.truncated }),
+        );
+    }
     let body = serde_json::json!({ "scopes": scopes });
     let mut response = (StatusCode::OK, Body::from(body.to_string())).into_response();
     response.headers_mut().insert(
@@ -602,14 +601,19 @@ async fn aggregate_on(
     response
 }
 
-/// A dimension's value in strict JSON (G5): integers as decimal strings.
-fn dim_json(value: &DimValue) -> serde_json::Value {
-    match value {
+/// A dimension's value in the strict JSON of attributes (G5): an `Int` a
+/// JSON integer with |n| <= `MAX_JSON_INT` (`None` past it), a period
+/// `AAAA`, `AAAA-MM` or `AAAA-MM-DD`.
+fn dim_json(value: &DimValue) -> Option<serde_json::Value> {
+    Some(match value {
         DimValue::Null => serde_json::Value::Null,
         DimValue::Bool(b) => serde_json::Value::Bool(*b),
-        DimValue::Int(n) => serde_json::Value::String(n.to_string()),
+        DimValue::Int(n) if n.unsigned_abs() <= MAX_JSON_INT.unsigned_abs() => {
+            serde_json::Value::from(*n)
+        }
+        DimValue::Int(_) => return None,
         DimValue::Text(t) | DimValue::Period(t) => serde_json::Value::String(t.clone()),
-    }
+    })
 }
 
 /// A measure in strict JSON: decimal strings, money with its currency.
@@ -800,6 +804,7 @@ fn refusal(error: ExecError) -> Answer {
         | ExecError::UndeclaredEffect
         | ExecError::CheckWrote
         | ExecError::Apply(_)
+        | ExecError::StoredValue { .. }
         | ExecError::Storage(_) => Answer::Internal,
     }
 }

@@ -183,36 +183,52 @@ error:
 
 - One block per scope (`"root"` or the Object's id), never their union.
 - Counts and sums are decimal strings; `count` counts rows. How many
-  subjects a group has is never told.
+  subjects a group has is never told. Sums are exact (128 bits).
+- A dimension of an `Int` is a JSON integer; `created(...)` is the period
+  of the row's id in UTC (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`). A row without
+  the attribute falls in the group `null`, which no filter selects.
 - **A group is hidden** when it has fewer than `k` distinct subjects
   besides whoever asks (and the person an agent acts for). It is also
   hidden when one subject weighs more than `dominance`% of the count or of
   a sum; a sum's weight is the sum of absolute values, so entries of
-  opposite sign never hide a dominant subject.
-- A row without a subject (none, or two from old data) counts for nothing.
-  So does a row a root `forbid` on `<type>.read` denies (checked row by row).
+  opposite sign never hide a dominant subject. Dominance, like `k`, leaves
+  out whoever asks: rows of one's own never dilute another's weight.
+- A row without a subject counts for nothing: none, two from old data, or
+  removed within `grace` with none put back.
+- A row a root `forbid` on `<type>.read` denies counts for nothing either
+  (Cedar, row by row; rows Cedar sees alike, with the same `access`
+  attributes and `cedar_attr` Links, share one evaluation, unless a forbid
+  names an Object of the type).
+- A summed value that does not read as its type (or past what a stored
+  value reaches) is an error (500), never a zero.
 - **Grace:** a change of a dimension or of the subject, on a row that
   already existed, counts only after `grace`. Until then the row counts
   with its value before the first change in the window. The change is
-  recorded in the same transaction, dated by the database.
+  recorded in the same transaction, dated by the database. A row created
+  in someone else's name (its subject is not whoever creates it) waits
+  `grace` too, outside every group; one's own new row counts at once.
+- Moving a row's subject (creating or removing the subject Link for
+  someone else) needs `group` too, besides what `owner(...)` asks.
 - Past `max_groups` visible groups (after hiding), the first ones in order,
   with `"truncated": true`.
-- A scope with more than `max_rows` rows, or a sum past 64 bits: 422
+- A scope with more than `max_rows` rows, a shown group's sum past 128
+  bits, or a root `forbid` on `<type>.read` that must weigh more than
+  `MAX_AGG_FORBID_EVALUATIONS` (10 000) rows apart: 422
   `{"error": "aggregate_too_large"}`.
 - Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` (60) queries in the
   clock hour, counting a person with its agents: 429
   `{"error": "rate_limited"}`.
 - Every accepted query writes one Event `aprumo.aggregate.queried`
-  (`read_model`, `combo`, `scopes`, `filters`, `outcome`; never the
-  answer). A 422 also writes one, and so does the first 429 of an hour; a
+  (`read_model`, `combo`, `scopes` as 32 hex digits, `filters`,
+  `outcome`; never the answer). A 422 also writes one, and so does the first 429 of an hour; a
   403 or a 400 writes nothing. The answer leaves after the commit.
 
 **Residues** (what an aggregate still tells; accept them knowingly):
 - **Subtraction between combos:** with `[region]` and `[]`, the grand total
   minus the regions shown is the count of the hidden ones. That is why more
   than one combo needs `differencing: accepted`.
-- **New rows over time:** a new row has no grace (its values are its
-  first), so two queries apart in time tell it apart.
+- **New rows over time:** a row one creates as one's own has no grace (its
+  values are its first), so two queries apart in time tell it apart.
 - **The size ceiling is a signal:** a 422 tells that a scope holds more
   than `max_rows` rows.
 - **Every query writes an Event:** do not poll an aggregate; the ceiling of

@@ -346,22 +346,54 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             );)*
             // Aggregates (L4): disjoint scopes, differencing across the type,
             // one set of thresholds per dimension.
-            #(assert!(
-                ::aprumo::decl::aggregate_scope_ok(TYPES, READ_MODELS, #model_indexes),
-                concat!("catalog!: aggregate `", stringify!(#read_models), "`: `scope_type` is an ancestor of its type (by `parent`), once in the chain (scopes never nest)")
-            );
-            assert!(
-                ::aprumo::decl::aggregate_grants_ok(LINKS, READ_MODELS, #model_indexes),
-                concat!("catalog!: aggregate `", stringify!(#read_models), "`: a `grant` Link gives its group from a type other than its `scope_type` (scopes would overlap)")
-            );
-            assert!(
-                ::aprumo::decl::aggregate_differencing_ok(READ_MODELS, #model_indexes),
-                concat!("catalog!: aggregate `", stringify!(#read_models), "`: the aggregates on its type answer more than one combo; subtracting one from another can reveal a group `k` hides: write `differencing: accepted` in each")
-            );
-            assert!(
-                ::aprumo::decl::aggregate_shared_dims_ok(READ_MODELS, #model_indexes),
-                concat!("catalog!: aggregate `", stringify!(#read_models), "`: aggregates on one type that share a dimension use the same `k`, `grace` and `dominance`")
-            );)*
+            #(match ::aprumo::decl::aggregate_scope_broken(TYPES, READ_MODELS, #model_indexes) {
+                Some(::aprumo::decl::AggregateScopeBroken::NotAncestor) => panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: `scope_type: "))
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.scope_type_name())
+                    .push("` is not an ancestor of `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.on)
+                    .push("` by `parent`; scope it by a type above it")
+                    .as_str()),
+                Some(::aprumo::decl::AggregateScopeBroken::Repeated) => panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: `scope_type: "))
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.scope_type_name())
+                    .push("` appears more than once in the `parent` chain of `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.on)
+                    .push("` (its scopes would nest); scope it by a type the chain holds once")
+                    .as_str()),
+                None => {}
+            }
+            if let Some(link) = ::aprumo::decl::aggregate_grant_outside(LINKS, READ_MODELS, #model_indexes) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: `grant` Link `"))
+                    .push(link.name)
+                    .push("` gives its group from `")
+                    .push(::aprumo::decl::type_name_of(link.from))
+                    .push("`, not from its `scope_type` `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.scope_type_name())
+                    .push("` (scopes would overlap); give the group from the `scope_type`")
+                    .as_str());
+            }
+            if let Some(other) = ::aprumo::decl::aggregate_differencing_missing(READ_MODELS, #model_indexes) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: with `"))
+                    .push(other)
+                    .push("`, the aggregates on `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.on)
+                    .push("` answer more than one combo; subtracting one from another can reveal a group `k` hides: write `differencing: accepted` in each")
+                    .as_str());
+            }
+            if let Some((other, dim, field)) = ::aprumo::decl::aggregate_shared_dims_differ(READ_MODELS, #model_indexes) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "` and `"))
+                    .push(other)
+                    .push("` share dimension `")
+                    .push(dim)
+                    .push("` but not `")
+                    .push(field)
+                    .push("`; aggregates on one type that share a dimension use the same `k`, `grace` and `dominance`")
+                    .as_str());
+            })*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),
                 concat!("catalog!: read model `", stringify!(#read_models), "` lists a type missing from `types`")

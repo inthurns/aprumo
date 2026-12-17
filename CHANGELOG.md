@@ -129,11 +129,14 @@ changed and how to move.
   sums by declared combinations of dimensions at
   `GET /r/{root}/views/<name>?by=<combo>&<dim>=<value>`. A group with
   fewer than `k` (at least 5) distinct subjects besides whoever asks, or
-  with one subject past `dominance`%, is hidden. A change of a dimension or
-  of the subject counts after `grace`. By a role, one block (the root);
+  with one subject past `dominance`% (whoever asks left out too), is
+  hidden. A change of a dimension or of the subject counts after `grace`;
+  so does a row created in someone else's name. Sums are exact (128 bits). By a role, one block (the root);
   otherwise a block per grant on the `scope_type`, never their union. Each
   accepted query writes an Event `aprumo.aggregate.queried`. Past
-  `max_rows` (or a sum past 64 bits): 422 `aggregate_too_large`; past 60
+  `max_rows` (or a shown sum past 128 bits, or past
+  `MAX_AGG_FORBID_EVALUATIONS` rows a root `forbid` on `<type>.read` must
+  weigh apart): 422 `aggregate_too_large`; past 60
   queries a person an hour: 429 `rate_limited`. The macro's doc lists the
   residues it accepts. `base explain <name>` shows scopes, suppression,
   ceilings and residues. `examples/sales` has the report "sales by region
@@ -145,13 +148,24 @@ changed and how to move.
     dimension or subject on an Object that already existed.
   - `RootPolicies::forbid_names(action)` tells whether a root `forbid`
     names an action.
+  - `Authorizer::forbid_checks` gives a `ForbidChecks`: one caller's forbid
+    checks of one Operation over many targets, built once (rows Cedar sees
+    alike share one evaluation). `Authorizer::forbidden` no longer rebuilds
+    the forbids on each call.
+  - Creating or removing an owner Link for someone else also needs the
+    `group` of every aggregate whose `subject` it is ("do not escalate").
+  - `catalog!`'s aggregate checks name the culprit (the Link, the other
+    aggregate, the dimension); `decl::aggregate_scope_broken`,
+    `aggregate_grant_outside`, `aggregate_differencing_missing` and
+    `aggregate_shared_dims_differ` say what they found.
   - **Breaking** (code that builds these by hand or matches them
     exhaustively adds the new parts):
     - `ReadScope` has a new variant, `Aggregate` (`decl::AggregateMeta`,
       `AggDim`, `Granularity`, `AggMeasure`, `Dominance`); `ListOrder` has
       `Dims`; `Catalog` has a new field, `aggregate_views`.
     - `PolicyError` has `PermitOnAggregate` and `ResourceForbidOnAggregate`.
-    - `ExecError` has `AggregateTooLarge` (422) and `RateLimited` (429).
+    - `ExecError` has `AggregateTooLarge` (422), `RateLimited` (429) and
+      `StoredValue` (a summed value that does not read: 500, never a zero).
 - A path through `children(T)` or `links(L)` reads at most `MAX_READS + 1`
   rows per step (past `MAX_READS`, `TooManyReads`, as before, without
   reading the rest).

@@ -30,10 +30,13 @@ mod app {
         ops: [open, entrust],
     }}
     define_type! { Order {
-        attrs: { region: Text, channel: Text, total: Money(BRL), sealed: Bool access init false },
+        attrs: {
+            region: Text, channel: Text, total: Money(BRL), units: Qty, items: Int,
+            sealed: Bool access init false,
+        },
         parent: Store,
         permissions: { read: reading, create: placing },
-        ops: [relocate, reassign],
+        ops: [place_for, relocate, reassign, release],
     }}
     define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [] }
     // A store's manager: the report of that store.
@@ -47,6 +50,29 @@ mod app {
         input: { who: Id },
         uses: { who: input.who => reference + link(Manages) },
         apply: |_store, _input, who| who.link_manages(),
+    }
+    // An order sold by someone else (`who`): its seller counts after the
+    // grace.
+    define_operation! { place_for on Order, group: placing, creates: true,
+        input: {
+            store: Id, region: Text max 20, channel: Text max 20, total: Money(BRL),
+            units: Qty, items: Int, who: Id,
+        },
+        uses: { store: input.store => create, who: input.who => reference + link(Seller) },
+        apply: |order, input, _store, who| {
+            order.set_region(input.region.clone());
+            order.set_channel(input.channel.clone());
+            order.set_total(input.total);
+            order.set_units(input.units);
+            order.set_items(input.items);
+            who.link_seller();
+        },
+    }
+    // The seller taken away, none put back.
+    define_operation! { release on Order, group: managing,
+        input: { from: Id },
+        uses: { from: input.from => reference + unlink(Seller) },
+        apply: |_order, _input, from| from.unlink_seller(),
     }
     define_operation! { relocate on Order, group: managing,
         input: { region: Text max 20 },
@@ -106,6 +132,28 @@ mod app {
         agents: allow,
     }
 
+    // Sums of a Qty and an Int (same `k`, `grace`, `dominance`: it shares
+    // `region`).
+    define_read_model! { units_sales on Order,
+        scope: aggregate(
+            subject: Seller,
+            scope_type: Store,
+            dims: [region],
+            combos: [[region]],
+            measures: [count, sum(units), sum(items)],
+            k: 5,
+            dominance: 80,
+            grace: 30d,
+            differencing: accepted,
+            max_groups: 3,
+            max_rows: 200,
+        ),
+        group: report,
+        order: dims,
+        callers: [Person],
+        agents: allow,
+    }
+
     define_role! { owner: [opening, placing, managing, reading, granting, report, admin] }
     define_role! { analyst: [report] }
     define_role! { clerk: [managing, reading] }
@@ -113,9 +161,12 @@ mod app {
     catalog! {
         types: [Store, Order],
         links: [Seller, Manages],
-        operations: [store.open, store.entrust, order.relocate, order.reassign],
+        operations: [
+            store.open, store.entrust, order.place_for, order.relocate, order.reassign,
+            order.release,
+        ],
         roles: [owner, analyst, clerk],
-        read_models: [sales, big_sales],
+        read_models: [sales, big_sales, units_sales],
         role_admin: admin,
     }
 }
@@ -208,11 +259,25 @@ impl Shop {
         who: Principal,
     ) -> Result<u128, Box<dyn Error>> {
         let id = aprumo_postgres::new_id()?;
+        self.order_with_id(id, store, region, total, who).await
+    }
+
+    /// An order with the id given (a policy may name it).
+    async fn order_with_id(
+        &mut self,
+        id: u128,
+        store: u128,
+        region: &str,
+        total: i64,
+        who: Principal,
+    ) -> Result<u128, Box<dyn Error>> {
         let tx = begin_root(&mut self.client, ROOT_A).await?;
         let attrs = serde_json::json!({
             "region": region,
             "channel": "web",
             "total": { "minor": total.to_string(), "currency": "BRL" },
+            "units": "1",
+            "items": "1",
             "sealed": false,
         });
         tx.execute(
@@ -435,6 +500,297 @@ fn two_sellers_from_old_data_count_as_none() -> TestResult {
         .await?;
         tx.commit().await?;
         assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        db.drop().await
+    })
+}
+
+#[test]
+fn whoever_asks_never_dilutes_a_dominant_seller() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        // Seller 0 sold 1000, sellers 1..4 one each: 1000 of 1004, hidden.
+        shop.order(north, "sul", 1000, seller(0)).await?;
+        for n in 1..5 {
+            shop.order(north, "sul", 1, seller(n)).await?;
+        }
+        // Ana sells 300 herself (her rows count at once): 1000 of 1304
+        // would be under 80%. What she sold is hers to subtract.
+        for _ in 0..3 {
+            shop.order(north, "sul", 100, ANA).await?;
+        }
+        assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        // By count too: seller 0 with 20 rows (of total 0, so no sum
+        // weighs), sellers 1..4 one each: 20 of 24 (83%). With Ana's 3,
+        // 20 of 27 (74%) would show.
+        for _ in 0..20 {
+            shop.order(north, "norte", 0, seller(0)).await?;
+        }
+        shop.orders(north, "norte", 1..5).await?;
+        for _ in 0..3 {
+            shop.order(north, "norte", 0, ANA).await?;
+        }
+        let regions = shop.regions(caller(ANA)).await?;
+        assert!(!regions.iter().any(|(r, _)| r == "norte"), "{regions:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn moving_a_seller_needs_the_report_group_too() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        // A clerk moves orders (`managing`) but holds no `report`: moving
+        // a subject could shape the report's groups.
+        let clerk = seller(13);
+        shop.give("clerk", clerk).await?;
+        let moved = shop.order(north, "sul", 100, seller(0)).await?;
+        let input = app::OrderReassignInput {
+            from: Id(seller(0).id),
+            to: Id(seller(1).id),
+        };
+        let answer = shop
+            .executor
+            .execute::<app::OrderReassign>(
+                &mut shop.client,
+                ROOT_A,
+                caller(clerk),
+                Some(moved),
+                &input,
+            )
+            .await;
+        assert!(
+            matches!(answer, Err(ExecError::NotFound | ExecError::Denied)),
+            "{answer:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_row_sold_by_someone_else_waits_the_grace() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        // `sul`: four sellers. Ana places a fifth order in seller 4's name:
+        // at once it would complete `k` (and could isolate a value she
+        // knows); it counts after the grace.
+        shop.orders(north, "sul", 0..4).await?;
+        let input = app::OrderPlaceForInput {
+            store: Id(north),
+            region: "sul".into(),
+            channel: "web".into(),
+            total: aprumo::money::Money {
+                minor: 100,
+                currency: aprumo::money::Currency::from_code("BRL").ok_or("BRL")?,
+            },
+            units: aprumo::money::Qty(1),
+            items: 1,
+            who: Id(seller(4).id),
+        };
+        shop.executor
+            .execute::<app::OrderPlaceFor>(&mut shop.client, ROOT_A, caller(ANA), None, &input)
+            .await?;
+        assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        let admin = db.connect_as(Role::Admin).await?;
+        past_the_grace(&admin).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_row_whose_seller_left_counts_for_nobody_during_the_grace() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        let ids = shop.orders(north, "sul", 0..5).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
+        // Seller 4 taken away, none put back: the row is out at once.
+        let input = app::OrderReleaseInput {
+            from: Id(seller(4).id),
+        };
+        shop.executor
+            .execute::<app::OrderRelease>(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Some(ids[4]),
+                &input,
+            )
+            .await?;
+        assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        db.drop().await
+    })
+}
+
+#[test]
+fn sums_of_qty_and_int_are_exact() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        let ids = shop.orders(north, "sul", 0..5).await?;
+        // A Qty past 64 bits stays exact (each row: 2^70).
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        for id in &ids {
+            tx.execute(
+                "UPDATE aprumo.objects SET attrs = attrs || '{\"units\": \"1180591620717411303424\", \"items\": \"7\"}'
+                 WHERE id = $1::text::uuid",
+                &[&common::uuid(*id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let by = vec!["region".to_owned()];
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                "units_sales",
+                &by,
+                &[],
+            )
+            .await?;
+        let group = answer
+            .scopes
+            .first()
+            .and_then(|b| b.groups.first())
+            .ok_or("no group")?;
+        let sum = |name: &str| {
+            group
+                .measures
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, m)| m.clone())
+        };
+        assert_eq!(sum("sum(units)"), Some(Measured::Sum(5 * (1_i128 << 70))));
+        assert_eq!(sum("sum(items)"), Some(Measured::Sum(35)));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_stored_value_that_does_not_read_is_an_error_never_zero() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        let ids = shop.orders(north, "sul", 0..5).await?;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.objects SET attrs = attrs || '{\"items\": \"seven\"}' WHERE id = $1::text::uuid",
+            &[&common::uuid(ids[0])],
+        )
+        .await?;
+        tx.commit().await?;
+        let by = vec!["region".to_owned()];
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                "units_sales",
+                &by,
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(answer, Err(ExecError::StoredValue { attr: "items", .. })),
+            "{answer:?}"
+        );
+        // Past what a stored value reaches: the same error.
+        let past = (aprumo::money::REACHABLE + 1).to_string();
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.objects SET attrs = attrs || jsonb_build_object('items', '1', 'units', $2::text)
+             WHERE id = $1::text::uuid",
+            &[&common::uuid(ids[0]), &past],
+        )
+        .await?;
+        tx.commit().await?;
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                "units_sales",
+                &by,
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(answer, Err(ExecError::StoredValue { attr: "units", .. })),
+            "{answer:?}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_for_a_role_never_asks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let (_, robot) = shop
+            .executor
+            .add_identity(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "robot",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        shop.give("owner", robot).await?;
+        let for_role = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: robot,
+                on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("owner"))),
+            },
+            step_up_at: None,
+        };
+        let answer = shop.ask(for_role, &["region"], &[]).await;
+        assert!(matches!(answer, Err(ExecError::Denied)), "{answer:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn the_person_behind_an_agent_is_left_out_of_k() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        // Four sellers and Ana: five, but Ana's agent asks for her.
+        shop.orders(north, "sul", 0..4).await?;
+        shop.order(north, "sul", 100, ANA).await?;
+        let agent = agent(&mut shop, ANA, &["report"]).await?;
+        let answer = shop.ask(agent, &["region"], &[]).await?;
+        let [block] = answer.scopes.as_slice() else {
+            return Err("not one block".into());
+        };
+        assert_eq!(shown(block), vec![]);
         db.drop().await
     })
 }
@@ -733,6 +1089,76 @@ fn the_app_never_dates_a_change_itself() -> TestResult {
 
 // --- Rows a forbid seals ------------------------------------------------------
 
+/// An order a policy names (a UUIDv7 of 2026).
+const NAMED_ORDER: u128 = 0x0194_0000_0000_7000_8000_0000_0000_0001;
+
+fn naming_one_order() -> String {
+    format!(
+        r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when {{ resource == Aprumo::Order::"{:032x}/{NAMED_ORDER:032x}" }};"#,
+        ROOT_A.raw()
+    )
+}
+
+#[test]
+fn a_forbid_naming_one_row_hides_that_row_alone() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, &naming_one_order()).await?;
+        let north = shop.north;
+        // Seller 0's two orders look alike to Cedar but for the id: the one
+        // named is out, the other counts (never one answer for both).
+        shop.order_with_id(NAMED_ORDER, north, "sul", 100, seller(0))
+            .await?;
+        shop.orders(north, "sul", 0..5).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn rows_cedar_weighs_apart_past_the_ceiling_are_the_same_422() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, &naming_one_order()).await?;
+        // A forbid naming an Order: each row its own evaluation, one past
+        // `MAX_AGG_FORBID_EVALUATIONS`.
+        let rows = i32::try_from(aprumo::decl::MAX_AGG_FORBID_EVALUATIONS)? + 1;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "WITH made AS (
+                 SELECT n, gen_random_uuid() AS id FROM generate_series(1, $3::int) AS n
+             ), orders AS (
+                 INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                 SELECT $1::text::uuid, id, 'Order', $2::text::uuid,
+                        '{\"region\": \"x\", \"channel\": \"web\", \"total\": {\"minor\": \"1\", \"currency\": \"BRL\"}, \"units\": \"1\", \"items\": \"1\", \"sealed\": false}'
+                 FROM made
+             )
+             INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+             SELECT $1::text::uuid, gen_random_uuid(), 'Seller', id,
+                    ('00000000-0000-0000-0000-' || lpad(to_hex(1536 + n % 7), 12, '0'))::uuid, true
+             FROM made",
+            &[&common::uuid(ROOT_A.raw()), &common::uuid(shop.north), &rows],
+        )
+        .await?;
+        tx.commit().await?;
+        let before = shop.events().await?;
+        let by = vec!["region".to_owned(), "created(month)".to_owned()];
+        let answer = shop
+            .executor
+            .aggregate(&mut shop.client, ROOT_A, caller(ANA), "big_sales", &by, &[])
+            .await;
+        assert!(
+            matches!(answer, Err(ExecError::AggregateTooLarge)),
+            "{answer:?}"
+        );
+        assert_eq!(shop.events().await?, before + 1);
+        db.drop().await
+    })
+}
+
 #[test]
 fn a_sealed_row_never_counts() -> TestResult {
     run(async {
@@ -743,7 +1169,7 @@ fn a_sealed_row_never_counts() -> TestResult {
         )
         .await?;
         let north = shop.north;
-        // `sul`: 5 sellers, one of whose orders is sealed.
+        // `sul`: 5 sellers, one of whose orders is sealed: 4 left, hidden.
         let ids = shop.orders(north, "sul", 0..5).await?;
         let tx = begin_root(&mut shop.client, ROOT_A).await?;
         tx.execute(
@@ -754,6 +1180,13 @@ fn a_sealed_row_never_counts() -> TestResult {
         .await?;
         tx.commit().await?;
         assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        // A sixth seller: 5 count, the sealed row still out (each row
+        // weighed by what it is, never by the first row's answer).
+        shop.orders(north, "sul", 5..6).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
         db.drop().await
     })
 }
@@ -848,7 +1281,7 @@ fn a_scope_past_max_rows_is_the_fixed_422_and_writes_its_event() -> TestResult {
         tx.execute(
             "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
              SELECT $1::text::uuid, gen_random_uuid(), 'Order', $2::text::uuid,
-                    '{\"region\": \"x\", \"channel\": \"web\", \"total\": {\"minor\": \"1\", \"currency\": \"BRL\"}, \"sealed\": false}'
+                    '{\"region\": \"x\", \"channel\": \"web\", \"total\": {\"minor\": \"1\", \"currency\": \"BRL\"}, \"units\": \"1\", \"items\": \"1\", \"sealed\": false}'
              FROM generate_series(1, 201)",
             &[&common::uuid(ROOT_A.raw()), &common::uuid(south)],
         )
@@ -870,25 +1303,50 @@ fn a_scope_past_max_rows_is_the_fixed_422_and_writes_its_event() -> TestResult {
 }
 
 #[test]
-fn a_sum_past_64_bits_is_the_same_422() -> TestResult {
+fn a_sum_past_128_bits_is_the_same_422() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut shop = shop(&db, "").await?;
-        let north = shop.north;
-        // Five sellers at i64::MAX each: the group's sum passes 64 bits.
-        let ids = shop.orders(north, "sul", 0..5).await?;
-        let tx = begin_root(&mut shop.client, ROOT_A).await?;
-        for id in &ids {
+        // Sums are exact in `i128`: 20 000 rows each at the most a stored
+        // value reaches (`REACHABLE`) pass it, seven sellers in turn.
+        let reachable = aprumo::money::REACHABLE.to_string();
+        for batch in 0..2 {
+            let tx = begin_root(&mut shop.client, ROOT_A).await?;
             tx.execute(
-                "UPDATE aprumo.objects
-                 SET attrs = jsonb_set(attrs, '{total,minor}', '\"9223372036854775807\"')
-                 WHERE id = $1::text::uuid",
-                &[&common::uuid(*id)],
+                "WITH made AS (
+                     -- Like a UUIDv7 (one month, one group).
+                     SELECT n, (lpad(to_hex((extract(epoch FROM now()) * 1000)::bigint), 12, '0')
+                                || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid AS id
+                     FROM generate_series($3::int, $3::int + 9999) AS n
+                 ), orders AS (
+                     INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                     SELECT $1::text::uuid, id, 'Order', $2::text::uuid,
+                            jsonb_build_object(
+                                'region', 'r', 'channel', 'web', 'sealed', false,
+                                'units', '1', 'items', '1',
+                                'total', jsonb_build_object('minor', $4::text, 'currency', 'BRL'))
+                     FROM made
+                 )
+                 INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 SELECT $1::text::uuid, gen_random_uuid(), 'Seller', id,
+                        ('00000000-0000-0000-0000-' || lpad(to_hex(1536 + n % 7), 12, '0'))::uuid,
+                        true
+                 FROM made",
+                &[
+                    &common::uuid(ROOT_A.raw()),
+                    &common::uuid(shop.north),
+                    &(batch * 10_000),
+                    &reachable,
+                ],
             )
             .await?;
+            tx.commit().await?;
         }
-        tx.commit().await?;
-        let answer = shop.ask(caller(ANA), &["region"], &[]).await;
+        let by = vec!["region".to_owned(), "created(month)".to_owned()];
+        let answer = shop
+            .executor
+            .aggregate(&mut shop.client, ROOT_A, caller(ANA), "big_sales", &by, &[])
+            .await;
         assert!(
             matches!(answer, Err(ExecError::AggregateTooLarge)),
             "{answer:?}"
@@ -896,8 +1354,6 @@ fn a_sum_past_64_bits_is_the_same_422() -> TestResult {
         db.drop().await
     })
 }
-
-// --- Use and audit ------------------------------------------------------------
 
 #[test]
 fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
@@ -1145,21 +1601,26 @@ impl EqCase {
             };
             let group = groups.entry(key).or_default();
             group.0 += 1;
-            group.1 += total;
+            group.1 += i128::from(*total);
             let weight = group.2.entry(subject).or_default();
             weight.0 += 1;
             weight.1 += i128::from(total.abs());
         }
         let shown: Vec<Group> = groups
             .into_iter()
-            .filter(|(_, (count, _, subjects))| {
-                let others = subjects.keys().filter(|s| **s != me).count();
-                let abs: i128 = subjects.values().map(|(_, a)| a).sum();
-                let dominant = subjects.values().any(|(n, a)| {
-                    u128::from(*n) * 100 > 80 * u128::from(*count)
-                        || (abs > 0 && a * 100 > 80 * abs)
+            .filter(|(_, (_, _, subjects))| {
+                // Whoever asks is left out of `k` and of dominance alike.
+                let others: Vec<&(u64, i128)> = subjects
+                    .iter()
+                    .filter(|(s, _)| **s != me)
+                    .map(|(_, w)| w)
+                    .collect();
+                let rows: u64 = others.iter().map(|(n, _)| n).sum();
+                let abs: i128 = others.iter().map(|(_, a)| a).sum();
+                let dominant = others.iter().any(|(n, a)| {
+                    u128::from(*n) * 100 > 80 * u128::from(rows) || (abs > 0 && a * 100 > 80 * abs)
                 });
-                others >= 5 && !dominant
+                others.len() >= 5 && !dominant
             })
             .map(|(key, (count, sum, _))| (key, count, sum))
             .collect();
@@ -1169,9 +1630,9 @@ impl EqCase {
 }
 
 /// A group while counting: rows, sum, and per subject (rows, |sum|).
-type Tally = (u64, i64, BTreeMap<u128, (u64, i128)>);
+type Tally = (u64, i128, BTreeMap<u128, (u64, i128)>);
 /// A group as compared: its dimensions as text, its count, its sum.
-type Group = (Vec<String>, u64, i64);
+type Group = (Vec<String>, u64, i128);
 /// A block as compared: its scope, its groups, whether truncated.
 type Seen = (AggScope, Vec<Group>, bool);
 
@@ -1325,6 +1786,8 @@ async fn build_case(
             "region": REGIONS[*region],
             "channel": "web",
             "total": { "minor": total.to_string(), "currency": "BRL" },
+            "units": "1",
+            "items": "1",
             "sealed": sealed,
         });
         tx.execute(
@@ -1502,9 +1965,23 @@ const AGGREGATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 #[test]
 #[ignore = "perf job: an aggregate over 100 000 rows"]
 fn an_aggregate_over_max_rows_stays_fast() -> TestResult {
-    run(async {
+    run(over_max_rows("", "no forbid"))
+}
+
+#[test]
+#[ignore = "perf job: an aggregate over 100 000 rows, each through a forbid"]
+fn an_aggregate_whose_rows_pass_a_forbid_stays_fast() -> TestResult {
+    // Every row through Cedar, its `cedar_attr` Links read in one query.
+    run(over_max_rows(
+        r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource.sealed };"#,
+        "a forbid on each row",
+    ))
+}
+
+async fn over_max_rows(policies: &str, what: &str) -> TestResult {
+    {
         let db = TestDb::fresh().await?;
-        let mut shop = shop(&db, "").await?;
+        let mut shop = shop(&db, policies).await?;
         let root_text = common::uuid(ROOT_A.raw());
         // In batches (each transaction well under the app role's 5 s): ten
         // regions, seven sellers in turn (each region has all seven).
@@ -1523,6 +2000,7 @@ fn an_aggregate_over_max_rows_stays_fast() -> TestResult {
                      SELECT $1::text::uuid, id, 'Order', $2::text::uuid,
                             jsonb_build_object(
                                 'region', 'r' || (n % 10), 'channel', 'web', 'sealed', false,
+                                'units', '1', 'items', '1',
                                 'total', jsonb_build_object('minor', (n % 500)::text, 'currency', 'BRL'))
                      FROM made
                  )
@@ -1546,11 +2024,11 @@ fn an_aggregate_over_max_rows_stays_fast() -> TestResult {
         let took = started.elapsed();
         let groups: usize = answer.scopes.iter().map(|b| b.groups.len()).sum();
         println!(
-            "perf: an aggregate over {PERF_ROWS} rows, {groups} groups, in {} ms",
+            "perf: an aggregate over {PERF_ROWS} rows ({what}), {groups} groups, in {} ms",
             took.as_millis()
         );
         assert_eq!(groups, 10);
         assert!(took < AGGREGATE_BUDGET, "the aggregate took {took:?}");
         db.drop().await
-    })
+    }
 }

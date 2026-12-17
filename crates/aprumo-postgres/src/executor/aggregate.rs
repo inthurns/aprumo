@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use aprumo::authz::{self, Decision, Request};
 use aprumo::catalog::LinkKind;
 use aprumo::decl::{
-    AggDim, AggMeasure, AggregateMeta, Dominance, Granularity,
+    AggDim, AggMeasure, AggregateMeta, Dominance, Granularity, MAX_AGG_FORBID_EVALUATIONS,
     MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope, TypeMeta, ValueType,
 };
 use aprumo::event::Origin;
 use aprumo::id::RootId;
+use aprumo::money::REACHABLE;
 use aprumo::principal::PrincipalKind;
 use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
@@ -86,11 +87,11 @@ pub enum Measured {
     /// `count`: rows.
     Count(u64),
     /// `sum` of an `Int` or a `Qty`.
-    Sum(i64),
+    Sum(i128),
     /// `sum` of a `Money` in a fixed currency, in minor units.
     Money {
         /// Minor units.
-        minor: i64,
+        minor: i128,
         /// ISO code.
         currency: &'static str,
     },
@@ -371,13 +372,8 @@ impl Executor {
                     },
                     ..request
                 };
-                let forbidden = match self.authorizer.authorize(&as_agent, policies) {
-                    Decision::Deny(grounds) => {
-                        grounds.iter().any(|g| matches!(g, authz::Grounds::Base(_)))
-                    }
-                    Decision::Allow(_) => false,
-                };
-                if forbidden {
+                // An evaluation error counts as forbidden (D-0021).
+                if self.authorizer.forbidden(&as_agent, policies) {
                     continue;
                 }
             }
@@ -423,10 +419,16 @@ impl Executor {
             })
             .collect();
         let limit = i64::from(aggregate.max_rows) + 1;
+        let not_access: Vec<&str> = meta
+            .attrs
+            .iter()
+            .filter(|a| !a.access)
+            .map(|a| a.name)
+            .collect();
         // One column per attribute (its name a parameter), so each value
-        // comes as text without decoding arrays: columns 0 id, 1 owners, 2
-        // one owner, 3 the row (only for a forbid), then the dimensions,
-        // then the sums.
+        // comes as text without decoding arrays: columns 0 id, 1 the row's
+        // `access` attributes (only for a forbid: the rest is removed, $5),
+        // then the dimensions, then the sums.
         let mut columns = Vec::new();
         let mut next = 6;
         for _ in &dim_attrs {
@@ -440,24 +442,15 @@ impl Executor {
             next += 1;
         }
         let sql = format!(
-            "SELECT o.id::text, s.owners, s.one, CASE WHEN $5 THEN o.attrs END{}
+            "SELECT o.id::text, CASE WHEN $4 THEN (o.attrs - $5::text[])::text END{}
              FROM aprumo.objects o
-             LEFT JOIN LATERAL (
-                 SELECT count(*) AS owners, min(l.to_id::text) AS one FROM aprumo.links l
-                 WHERE l.root = o.root AND l.type = $2 AND l.from_id = o.id
-             ) s ON true
              WHERE o.type = $1
-               AND ($3::text IS NULL OR o.path OPERATOR(aprumo.<@) $3::text::aprumo.ltree)
-             LIMIT $4",
+               AND ($2::text IS NULL OR o.path OPERATOR(aprumo.<@) $2::text::aprumo.ltree)
+             LIMIT $3",
             columns.iter().map(|c| format!(", {c}")).collect::<String>()
         );
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
-            &model.on,
-            &aggregate.subject,
-            &scope.path,
-            &limit,
-            &row_forbids,
-        ];
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            vec![&model.on, &scope.path, &limit, &row_forbids, &not_access];
         for attr in dim_attrs.iter().chain(&sum_attrs) {
             params.push(attr);
         }
@@ -467,119 +460,66 @@ impl Executor {
         }
         // What changed within `grace`: the oldest change of each attribute
         // of each row gives its value then.
+        // Only of the rows fetched (at most `max_rows`); at one instant, a
+        // removal (it has the old value) before a creation.
         let mut watched = dim_attrs.clone();
         watched.push(aggregate.subject);
         let grace = i64::try_from(aggregate.grace_secs).unwrap_or(i64::MAX);
+        let ids: Vec<&str> = fetched
+            .iter()
+            .map(|row| row.try_get::<_, &str>(0))
+            .collect::<Result<_, _>>()?;
         let changes = tx
             .query(
                 "SELECT DISTINCT ON (object_id, attr) object_id::text, attr, old_value
                  FROM aprumo.dimension_changes
                  WHERE attr = ANY($1::text[])
+                   AND object_id = ANY($3::text[]::uuid[])
                    AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
-                 ORDER BY object_id, attr, changed_at",
-                &[&watched, &grace],
+                 ORDER BY object_id, attr, changed_at, old_value IS NULL",
+                &[&watched, &grace, &ids],
             )
             .await?;
-        // Per row: (attribute, its value as text then).
-        let mut then: BTreeMap<u128, Vec<(String, Option<String>)>> = BTreeMap::new();
-        for change in &changes {
-            let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
-                continue;
-            };
-            let old: Option<Json> = change.try_get(2)?;
-            then.entry(id)
-                .or_default()
-                .push((change.try_get(1)?, old.as_ref().and_then(json_text)));
+        // The subject Links of the rows, by the index (no join: a join's
+        // plan follows statistics, and stale ones made it a scan per row).
+        // A forbid also looks at the type's `cedar_attr` Links (the subject
+        // is one): then all are read at once, never one query per row.
+        let cedar_links = match row_forbids {
+            true => self.cedar_links_of(tx, meta, &ids).await?,
+            false => BTreeMap::new(),
+        };
+        let mut owners_of: BTreeMap<u128, Vec<u128>> = BTreeMap::new();
+        if row_forbids {
+            for (from, links) in &cedar_links {
+                let owners = links
+                    .iter()
+                    .filter(|(name, _)| name == aggregate.subject)
+                    .map(|(_, to)| *to);
+                owners_of.entry(*from).or_default().extend(owners);
+            }
+        } else {
+            let links = tx
+                .query(
+                    "SELECT from_id::text, to_id::text FROM aprumo.links
+                     WHERE type = $1 AND from_id = ANY($2::text[]::uuid[])",
+                    &[&aggregate.subject, &ids],
+                )
+                .await?;
+            for link in &links {
+                let (Some(from), Some(to)) = (
+                    parse_uuid(link.try_get::<_, &str>(0)?),
+                    parse_uuid(link.try_get::<_, &str>(1)?),
+                ) else {
+                    continue;
+                };
+                owners_of.entry(from).or_default().push(to);
+            }
         }
-        let dim_types: Vec<Option<ValueType>> =
-            dim_attrs.iter().map(|a| attr_type(meta, a)).collect();
+        // The caller as Cedar sees it on `<type>.read` (the person behind an
+        // agent, with the agent's delegation), and the agent as itself:
+        // built once for every row.
         let read = format!("{}.read", snake(meta.name));
-        let first_sum = 4 + dim_attrs.len();
-        let mut periods = Periods::default();
-        let mut rows = Vec::with_capacity(fetched.len());
-        for row in &fetched {
-            let Some(id) = parse_uuid(row.try_get::<_, &str>(0)?) else {
-                continue;
-            };
-            let owners: i64 = row.try_get(1)?;
-            let one: Option<&str> = row.try_get(2)?;
-            let changed = then.get(&id);
-            let old_of = |attr: &str| -> Option<&Option<String>> {
-                changed?.iter().find(|(a, _)| a == attr).map(|(_, old)| old)
-            };
-            // The subject: one owner (two, from old data, count as none),
-            // or its value `grace` ago.
-            let subject = match old_of(aggregate.subject) {
-                Some(old) => old.as_deref().and_then(parse_uuid),
-                None => match owners {
-                    1 => one.and_then(parse_uuid),
-                    _ => None,
-                },
-            };
-            let Some(subject) = subject else {
-                continue;
-            };
-            if row_forbids {
-                let attrs: Option<Json> = row.try_get(3)?;
-                let attrs = attrs.unwrap_or(Json::Null);
-                let forbidden = self
-                    .row_forbidden(
-                        tx, root, caller, authority, policies, meta, &read, id, &attrs,
-                    )
-                    .await?;
-                if forbidden {
-                    continue;
-                }
-            }
-            let mut position = 0;
-            let mut dims = Vec::with_capacity(aggregate.dims.len());
-            for dim in aggregate.dims {
-                let AggDim::Attr(attr) = dim else {
-                    if let AggDim::Created(g) = dim {
-                        dims.push(DimValue::Period(periods.of(id, *g)));
-                    }
-                    continue;
-                };
-                let text = match old_of(attr) {
-                    Some(old) => old.as_deref(),
-                    None => row.try_get::<_, Option<&str>>(4 + position)?,
-                };
-                dims.push(dim_value(dim_types.get(position).copied().flatten(), text));
-                position += 1;
-            }
-            let mut sums = Vec::with_capacity(sum_attrs.len());
-            for i in 0..sum_attrs.len() {
-                let text: Option<&str> = row.try_get(first_sum + i)?;
-                sums.push(
-                    text.and_then(|t| t.parse::<i64>().ok())
-                        .map_or(0, i128::from),
-                );
-            }
-            rows.push(Row {
-                subject,
-                dims,
-                sums,
-            });
-        }
-        Ok(Some(rows))
-    }
-
-    /// Whether a root `forbid` on `<type>.read` denies row `id` (its
-    /// attributes as they are now; Cedar, row by row).
-    #[allow(clippy::too_many_arguments)]
-    async fn row_forbidden(
-        &self,
-        tx: &Transaction<'_>,
-        root: RootId,
-        caller: Caller,
-        authority: &Authority,
-        policies: &authz::RootPolicies,
-        meta: &'static TypeMeta,
-        read: &str,
-        id: u128,
-        attrs: &Json,
-    ) -> Result<bool, ExecError> {
-        let scope = super::Scope {
+        let row_scope = super::Scope {
             tx,
             root,
             caller: authz::Caller {
@@ -595,13 +535,208 @@ impl Executor {
             agent: authority.agent,
             policies: policies.clone(),
             held: BTreeMap::new(),
-            cedar_links: BTreeMap::new(),
+            cedar_links,
         };
-        let object = super::Loaded {
-            id,
-            attrs: super::decode_attrs(meta, attrs),
+        let as_agent = authority.agent.map(|agent| authz::Caller {
+            principal: agent,
+            root,
+            roles: Vec::new(),
+            delegated: None,
+        });
+        let mut checks = match row_forbids {
+            true => Some((
+                self.authorizer
+                    .forbid_checks(&row_scope.caller, &read, policies),
+                as_agent
+                    .as_ref()
+                    .map(|a| self.authorizer.forbid_checks(a, &read, policies)),
+            )),
+            false => None,
         };
-        self.forbids(&scope, read, meta, &object).await
+        // Per row: (attribute, its value as text then).
+        let mut then: BTreeMap<u128, Vec<(String, Option<String>)>> = BTreeMap::new();
+        for change in &changes {
+            let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
+                continue;
+            };
+            let old: Option<Json> = change.try_get(2)?;
+            then.entry(id)
+                .or_default()
+                .push((change.try_get(1)?, old.as_ref().and_then(json_text)));
+        }
+        let dim_types: Vec<Option<ValueType>> =
+            dim_attrs.iter().map(|a| attr_type(meta, a)).collect();
+        let first_sum = 2 + dim_attrs.len();
+        let mut periods = Periods::default();
+        let mut alike: BTreeMap<String, bool> = BTreeMap::new();
+        let mut rows = Vec::with_capacity(fetched.len());
+        for row in &fetched {
+            let Some(id) = parse_uuid(row.try_get::<_, &str>(0)?) else {
+                continue;
+            };
+            let owners = owners_of.get(&id).map_or(&[][..], Vec::as_slice);
+            let changed = then.get(&id);
+            let old_of = |attr: &str| -> Option<&Option<String>> {
+                changed?.iter().find(|(a, _)| a == attr).map(|(_, old)| old)
+            };
+            // The subject: one owner (two, from old data, count as none),
+            // or its value `grace` ago; removed within the grace and none
+            // put back, nobody (plan-leitura L4).
+            let subject = match (old_of(aggregate.subject), owners) {
+                (Some(_), []) => None,
+                (Some(old), _) => old.as_deref().and_then(parse_uuid),
+                (None, [one]) => Some(*one),
+                (None, _) => None,
+            };
+            let Some(subject) = subject else {
+                continue;
+            };
+            if let Some((as_caller, as_agent)) = &mut checks {
+                // Rows alike to Cedar (the same `access` attributes, as
+                // canonical jsonb text, and `cedar_attr` Links) share one
+                // answer, unless a forbid names an Object of the type.
+                let access: Option<&str> = row.try_get(1)?;
+                let named = as_caller.as_ref().is_none_or(|c| c.names_type(meta.name));
+                let key = (!named).then(|| {
+                    format!(
+                        "{}{:?}",
+                        access.unwrap_or(""),
+                        row_scope.cedar_links.get(&id)
+                    )
+                });
+                let known = key.as_ref().and_then(|k| alike.get(k)).copied();
+                let forbidden = match known {
+                    Some(answer) => answer,
+                    None => {
+                        // A row that does not read: forbidden (R1).
+                        let attrs: Option<Json> = match access {
+                            Some(text) => serde_json::from_str(text).ok(),
+                            None => Some(Json::Null),
+                        };
+                        let Some(attrs) = attrs else {
+                            continue;
+                        };
+                        let object = super::Loaded {
+                            id,
+                            attrs: super::decode_attrs(meta, &attrs),
+                        };
+                        // Two owners (old data), or a check that does not
+                        // build: forbidden (as `Executor::forbids`).
+                        let request = self
+                            .target_request(&row_scope, &read, meta, &object, &[], BTreeMap::new())
+                            .await?;
+                        match request {
+                            None => true,
+                            Some(request) => {
+                                as_caller
+                                    .as_mut()
+                                    .is_none_or(|c| c.forbidden(&request.target))
+                                    || as_agent.as_mut().is_some_and(|agent| {
+                                        agent.as_mut().is_none_or(|c| c.forbidden(&request.target))
+                                    })
+                            }
+                        }
+                    }
+                };
+                if let Some(key) = key {
+                    alike.insert(key, forbidden);
+                }
+                // Rows Cedar sees apart, past the ceiling: the same 422.
+                let evaluations = as_caller.as_ref().map_or(0, |c| c.evaluations())
+                    + as_agent
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .map_or(0, |c| c.evaluations());
+                if evaluations > MAX_AGG_FORBID_EVALUATIONS {
+                    return Ok(None);
+                }
+                if forbidden {
+                    continue;
+                }
+            }
+            let mut position = 0;
+            let mut dims = Vec::with_capacity(aggregate.dims.len());
+            for dim in aggregate.dims {
+                let AggDim::Attr(attr) = dim else {
+                    if let AggDim::Created(g) = dim {
+                        dims.push(DimValue::Period(periods.of(id, *g)));
+                    }
+                    continue;
+                };
+                let text = match old_of(attr) {
+                    Some(old) => old.as_deref(),
+                    None => row.try_get::<_, Option<&str>>(2 + position)?,
+                };
+                dims.push(dim_value(dim_types.get(position).copied().flatten(), text));
+                position += 1;
+            }
+            // A value missing is nothing to add; one that does not read
+            // (or past what a stored value reaches) is an error, never 0.
+            let mut sums = Vec::with_capacity(sum_attrs.len());
+            for (i, attr) in sum_attrs.iter().enumerate() {
+                let text: Option<&str> = row.try_get(first_sum + i)?;
+                let Some(text) = text else {
+                    sums.push(0);
+                    continue;
+                };
+                let value = text
+                    .parse::<i128>()
+                    .ok()
+                    .filter(|v| v.unsigned_abs() <= REACHABLE.unsigned_abs())
+                    .ok_or(ExecError::StoredValue { attr })?;
+                sums.push(value);
+            }
+            rows.push(Row {
+                subject,
+                dims,
+                sums,
+            });
+        }
+        Ok(Some(rows))
+    }
+}
+
+impl Executor {
+    /// The `cedar_attr` Links from `ids` (rows of `meta`), by row; a row
+    /// without any has an empty list.
+    async fn cedar_links_of(
+        &self,
+        tx: &Transaction<'_>,
+        meta: &TypeMeta,
+        ids: &[&str],
+    ) -> Result<BTreeMap<u128, Vec<(String, u128)>>, ExecError> {
+        let names: Vec<&str> = self
+            .catalog
+            .links
+            .iter()
+            .filter(|l| l.from == meta.name && l.cedar_attr.is_some())
+            .map(|l| l.name)
+            .collect();
+        let mut by_row: BTreeMap<u128, Vec<(String, u128)>> = ids
+            .iter()
+            .filter_map(|id| parse_uuid(id))
+            .map(|id| (id, Vec::new()))
+            .collect();
+        let rows = tx
+            .query(
+                "SELECT from_id::text, type, to_id::text FROM aprumo.links
+                 WHERE type = ANY($1::text[]) AND from_id = ANY($2::text[]::uuid[])",
+                &[&names, &ids],
+            )
+            .await?;
+        for row in &rows {
+            let (Some(from), Some(to)) = (
+                parse_uuid(row.try_get::<_, &str>(0)?),
+                parse_uuid(row.try_get::<_, &str>(2)?),
+            ) else {
+                continue;
+            };
+            by_row
+                .entry(from)
+                .or_default()
+                .push((row.try_get::<_, String>(1)?, to));
+        }
+        Ok(by_row)
     }
 }
 
@@ -846,15 +981,18 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// Per group: rows, subjects' weight, sums.
+/// Per group: rows, subjects' weight (rows, sum of absolute values),
+/// sums; `overflow` when a sum or a weight passed 128 bits.
 #[derive(Default)]
 struct Tally {
     count: u64,
-    by_subject: BTreeMap<u128, (u64, Vec<i128>)>,
+    by_subject: BTreeMap<u128, (u64, Vec<u128>)>,
     sums: Vec<i128>,
+    overflow: bool,
 }
 
-/// The block of one scope (`None`: a sum past 64 bits).
+/// The block of one scope (`None`: a group it would show has a sum past
+/// what `i128` holds).
 fn block(
     meta: &TypeMeta,
     scope: AggScope,
@@ -892,14 +1030,33 @@ fn block(
             .or_insert_with(|| (0, vec![0; sums]));
         weight.0 += 1;
         for (i, value) in row.sums.iter().enumerate() {
-            tally.sums[i] += value;
-            weight.1[i] += value.abs();
+            let sum = tally.sums[i].checked_add(*value);
+            let abs = weight.1[i].checked_add(value.unsigned_abs());
+            let (Some(sum), Some(abs)) = (sum, abs) else {
+                tally.overflow = true;
+                continue;
+            };
+            tally.sums[i] = sum;
+            weight.1[i] = abs;
         }
     }
     let mut kept = Vec::new();
+    let mut truncated = false;
     for (key, tally) in groups {
-        if suppressed(aggregate, &tally, me) {
+        // `k` needs no sum; dominance does, so a group past 128 bits that
+        // `k` keeps is never weighed: a 422 if it would be shown.
+        if hidden_by_k(aggregate, &tally, me) {
             continue;
+        }
+        if !tally.overflow && dominated(aggregate, &tally, me) {
+            continue;
+        }
+        if kept.len() == aggregate.max_groups as usize {
+            truncated = true;
+            break;
+        }
+        if tally.overflow {
+            return None;
         }
         let mut measures = Vec::new();
         let mut s = 0;
@@ -909,7 +1066,7 @@ fn block(
                     measures.push(("count".to_owned(), Measured::Count(tally.count)))
                 }
                 AggMeasure::Sum(attr) => {
-                    let total = i64::try_from(*tally.sums.get(s)?).ok()?;
+                    let total = *tally.sums.get(s)?;
                     s += 1;
                     let value = match attr_type(meta, attr) {
                         Some(ValueType::Money(currency)) => Measured::Money {
@@ -927,8 +1084,6 @@ fn block(
             measures,
         });
     }
-    let truncated = kept.len() > aggregate.max_groups as usize;
-    kept.truncate(aggregate.max_groups as usize);
     Some(ScopeBlock {
         scope,
         groups: kept,
@@ -936,35 +1091,51 @@ fn block(
     })
 }
 
-/// Whether a group is hidden: fewer than `k` subjects other than the one
-/// asking, or one subject past `dominance` of the count or of a sum (of
-/// absolute values, so opposite signs never hide a dominant one).
-fn suppressed(aggregate: &AggregateMeta, tally: &Tally, me: u128) -> bool {
+/// Whether a group is hidden by `k`: fewer than `k` subjects other than
+/// the one asking.
+fn hidden_by_k(aggregate: &AggregateMeta, tally: &Tally, me: u128) -> bool {
     let others = tally.by_subject.keys().filter(|s| **s != me).count();
-    if others < aggregate.k as usize {
-        return true;
-    }
+    others < aggregate.k as usize
+}
+
+/// Whether one subject passes `dominance` of the count or of a sum (of
+/// absolute values, so opposite signs never hide a dominant one). Both
+/// leave out the one asking: its own rows never dilute another's weight.
+fn dominated(aggregate: &AggregateMeta, tally: &Tally, me: u128) -> bool {
     let Dominance::Percent(percent) = aggregate.dominance else {
         return false;
     };
-    let percent = u128::from(percent);
-    let count = u128::from(tally.count);
-    let over_count = tally
+    let others: Vec<&(u64, Vec<u128>)> = tally
         .by_subject
-        .values()
-        .any(|(n, _)| u128::from(*n) * 100 > percent * count);
+        .iter()
+        .filter(|(s, _)| **s != me)
+        .map(|(_, w)| w)
+        .collect();
+    let count: u64 = others.iter().map(|(n, _)| n).sum();
+    let over_count = others
+        .iter()
+        .any(|(n, _)| over(u128::from(*n), u128::from(count), percent));
     if over_count {
         return true;
     }
-    let sums = tally.sums.len();
-    (0..sums).any(|i| {
-        let total: i128 = tally.by_subject.values().map(|(_, s)| s[i]).sum();
-        total > 0
-            && tally
-                .by_subject
-                .values()
-                .any(|(_, s)| s[i].unsigned_abs() * 100 > percent * total.unsigned_abs())
+    (0..tally.sums.len()).any(|i| {
+        let total = others
+            .iter()
+            .try_fold(0_u128, |t, (_, s)| t.checked_add(s[i]));
+        // A total past 128 bits cannot be weighed: hidden (R1).
+        let Some(total) = total else {
+            return true;
+        };
+        total > 0 && others.iter().any(|(_, s)| over(s[i], total, percent))
     })
+}
+
+/// Whether `part` is more than `percent`% of `whole` (`percent` at most
+/// 100): `part * 100 > percent * whole` is `part > ⌊percent * whole / 100⌋`,
+/// which never passes 128 bits.
+fn over(part: u128, whole: u128, percent: u8) -> bool {
+    let percent = u128::from(percent);
+    part > percent * (whole / 100) + percent * (whole % 100) / 100
 }
 
 /// The Event's fields: what was asked, never what was answered.

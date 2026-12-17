@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: aggregate `report_rm`: a `grant` Link gives its group from a type other than its `scope_type` (scopes would overlap)
+error[E0080]: evaluation panicked: catalog!: aggregate `report_rm`: `grant` Link `Watches` gives its group from `Order`, not from its `scope_type` `Store` (scopes would overlap); give the group from the `scope_type`
   --> tests/macros/fail/read_model_aggregate_grant_from_other_type.rs:18:1
    |
 18 | / catalog! {

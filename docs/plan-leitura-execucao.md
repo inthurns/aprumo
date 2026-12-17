@@ -497,6 +497,17 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
 - **Do L4** (decisão do dono):
   - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.
 
+- **Menores da revisão do L4** (L5, ou depois da 0.2):
+  - o campo `filters` do Event junta `nome=valor` com vírgula, sem escape: um valor Text com `,` ou `=` deixa o registro ambíguo (escapar, ou um campo por filtro);
+  - no Event, `canonical(Null)` (`"null"`) colide com o Text `"null"`;
+  - uma dimensão chamada `by` ou `cursor` colide com os parâmetros da rota, e `measures` repetidas (`[count, count]`) dão chave duplicada no JSON: recusar na compilação;
+  - casos de `trybuild` que faltam: `combos: []`; `filters`, `max_page`, `max_scan` e `own_group` dentro do aggregate;
+  - o teste dos 60/61 pode falhar se as consultas atravessarem a virada da hora;
+  - `the_app_never_dates_a_change_itself` só confere `is_err()`: conferir o SQLSTATE e testar `DELETE`;
+  - o teste do Event não conta `idempotency` (G7), e o 422 não confere `outcome=too_large`;
+  - não há teste HTTP de 422 e 429 com corpo fixo, e o teste HTTP do `sales` mostra só supressão e escopos (dominância, carência e Event estão provados no executor);
+  - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar).
+
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.
 - **Histórico de atributos que ainda não são dimensão:** um `aggregate` novo sobre um atributo antigo começa a carência no deploy, não antes. Fica como resíduo documentado; gravar todo atributo elegível é uma possibilidade futura.

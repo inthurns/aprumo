@@ -6,12 +6,14 @@ use std::fmt::Write as _;
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
 use aprumo::decl::{
-    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
-    ReadModelMeta, ReadScope,
+    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope,
 };
 use aprumo::principal::PrincipalKind;
 use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
-use aprumo_postgres::executor::{MAX_DEPTH, MAX_READS, MAX_WRITES, Strength, target_strength};
+use aprumo_postgres::executor::{
+    AGGREGATE_EVENT, MAX_DEPTH, MAX_READS, MAX_WRITES, Strength, target_strength,
+};
 
 /// The explanation of `operation`, or `None` if the app has no such
 /// Operation. Deterministic: the same declarations give the same text.
@@ -795,7 +797,7 @@ fn explain_aggregate(
         .collect();
     line(format!("  measures: {}", measures.join(", ")));
     line(format!(
-        "  subject: {} (one per row; none, or two from old data: the row counts for nothing)",
+        "  subject: {} (one per row; none, two from old data, or removed within the grace with none put back: the row counts for nothing)",
         aggregate.subject
     ));
     let dominance = match aggregate.dominance {
@@ -805,7 +807,7 @@ fn explain_aggregate(
         Dominance::Accepted => "dominance accepted (no check)".to_owned(),
     };
     line(format!(
-        "  a group hides with: fewer than {} distinct subjects besides whoever asks; {dominance}",
+        "  a group hides with: fewer than {} distinct subjects besides whoever asks; {dominance}, whoever asks left out",
         aggregate.k
     ));
     let grace = match aggregate.grace_secs % 86_400 {
@@ -813,16 +815,18 @@ fn explain_aggregate(
         _ => format!("{}s", aggregate.grace_secs),
     };
     line(format!(
-        "  grace: {grace}; a change of a dimension or of the subject counts after it (a new row, at once)"
+        "  grace: {grace}; a change of a dimension or of the subject counts after it (a new row one creates as one's own, at once; in someone else's name, after it)"
     ));
     line(format!(
         "  ceilings: {} groups (then truncated: true), {} rows a scope (then 422 aggregate_too_large), {} queries a person an hour (then 429)",
         aggregate.max_groups, aggregate.max_rows, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR
     ));
-    line("  rows a root forbid on the type's read denies: left out, Cedar row by row".to_owned());
     line(format!(
-        "  writes: one Event {} per accepted query (and the first 429 of an hour), and the hourly counter",
-        "aprumo.aggregate.queried"
+        "  rows a root forbid on the type's read denies: left out, Cedar row by row (rows it sees alike share one evaluation; past {MAX_AGG_FORBID_EVALUATIONS}, 422)"
+    ));
+    line("  sums: exact (128 bits; past them, 422 aggregate_too_large)".to_owned());
+    line(format!(
+        "  writes: one Event {AGGREGATE_EVENT} per accepted query, 422 and the first 429 of an hour, and the hourly counter"
     ));
     line(format!(
         "  residues: {}; a new row counts at once; a 422 tells a scope is large; each query writes an Event (never poll)",

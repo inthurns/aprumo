@@ -193,4 +193,33 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** localidade (a supressão e a carência num arquivo, testadas contra o modelo puro), R21; o teto de 1,5 s vale do mesmo jeito.
 - **Muda:** nada no comportamento. `MAX_AGG_ROWS_CEILING` fica em 100 000 se o `perf` do CI confirmar.
 
-<!-- Próxima: D-0027 -->
+## D-0027 — Linha criada em nome de outro espera a carência (L4, revisão, 2026-12-17)
+- **Dúvida:** o plano diz que "a criação não grava" e que linha nova vale na hora. A revisão de segurança mostrou que quem cria linhas com o Link titular apontando para outra pessoa (permitido pelo "não escalar" do dono) completa `k` e tira um titular da dominância numa consulta só, isolando um valor que conhece.
+- **Opções:** só documentar o resíduo; gravar a mudança do titular (`old = null`) quando o titular criado não é a pessoa por trás de quem cria.
+- **Escolha:** gravar. A linha fica fora dos grupos durante a carência (sem titular efetivo). A linha que alguém cria como sua continua valendo na hora.
+- **Por quê:** R1, R7; completa o desenho sem afrouxar nada (correção de segurança achada no caminho, R29).
+- **Muda:** `executor.rs` (registro na criação), doc da macro, `design.md` §10.
+
+## D-0028 — A dominância também deixa de fora quem pergunta (L4, revisão, 2026-12-17)
+- **Dúvida:** o desenho diz "um titular acima de `dominance`%" sem dizer se as linhas de quem pergunta contam no total. Contando, quem pergunta dilui o dominante com linhas próprias (que valem na hora) e o faz aparecer; subtrai o que é seu e acha o valor dele.
+- **Opções:** contar todos; contar só os titulares diferentes de quem pergunta, como o `k` já faz.
+- **Escolha:** só os outros, na contagem e nas somas. O modelo puro do proptest segue a mesma regra.
+- **Por quê:** R1; completa o desenho.
+- **Muda:** `suppressed` virou `hidden_by_k` + `dominated`; doc da macro, `design.md` §10.
+
+## D-0029 — `forbid` por linha no agregado: avaliação compartilhada e teto (L4, revisão, 2026-12-17)
+- **Dúvida:** com um `forbid` da raiz em `<tipo>.read`, cada linha passava pelo Cedar montando todas as entidades em JSON e reanalisando o conjunto de policies: cerca de 250 µs por linha, ou seja, 25 s em 100 000 linhas (`transaction_timeout`, 500 em vez de 422).
+- **Opções:** um teto menor de linhas só para esse caminho; acelerar.
+- **Escolha:** acelerar, com teto para o pior caso:
+  - o conjunto "forbids sobre um permit de tudo" é montado uma vez por `RootPolicies`;
+  - `ForbidChecks` monta uma vez o que não muda entre linhas (raízes, grupos, cargos, quem chama);
+  - linhas que o Cedar vê iguais (mesmos atributos `access`, mesmos Links `cedar_attr`) dividem uma avaliação. Isso é exato porque, sem `forbid` que nomeie uma entidade do tipo (`Policy::entity_literals`), o id não muda a resposta. Com um que nomeie, cada linha é avaliada;
+  - mais de `MAX_AGG_FORBID_EVALUATIONS` (10 000) avaliações: o mesmo 422.
+- Na mesma revisão:
+  - a busca das linhas deixou de juntar os Links: um `LEFT JOIN` dependia das estatísticas (sem `ANALYZE`, laço aninhado: 87 s em 20 000 linhas). Os titulares vêm por `from_id = ANY(ids)`;
+  - o registro de mudanças é lido só para as linhas buscadas.
+- **Perf local (debug):** 805 ms sem `forbid`, 1162 ms com `forbid` em cada linha, ambos com 100 000 linhas.
+- **Por quê:** R14, R22, R1 (um JSON que não lê conta como proibido).
+- **Muda:** `authz.rs` (`ForbidChecks`, `forbids` montado uma vez), `aggregate.rs`, `decl.rs` (constante), doc da macro, `design.md` §10.
+
+<!-- Próxima: D-0030 -->

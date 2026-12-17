@@ -518,3 +518,43 @@ fn the_report_by_region_and_month_over_http() -> TestResult {
         db.drop().await
     })
 }
+
+#[test]
+fn the_openapi_document_describes_the_report() -> TestResult {
+    let document = aprumo_axum::openapi::document("sales", &sales::DECLARATIONS);
+    let report = &document["paths"]["/r/{root}/views/sales_report"]["get"];
+    // Its own shape: `by` among the combos, blocks of groups, 422 and 429.
+    let by = report["parameters"]
+        .as_array()
+        .and_then(|p| p.iter().find(|p| p["name"] == "by"))
+        .ok_or("no by")?;
+    assert_eq!(by["required"], true);
+    assert_eq!(
+        by["schema"]["enum"],
+        json!(["region", "region,created(month)", "channel,created(month)"])
+    );
+    let block = &report["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+        ["scopes"]["items"];
+    assert_eq!(block["required"], json!(["scope", "groups", "truncated"]));
+    let measures = &block["properties"]["groups"]["items"]["properties"]["measures"]["properties"];
+    assert_eq!(
+        measures["sum(total)"]["properties"]["currency"]["const"],
+        "BRL"
+    );
+    for status in ["400", "403", "422", "429"] {
+        assert!(report["responses"][status].is_object(), "{status}");
+    }
+    // Never the list's shape.
+    let names: Vec<&str> = report["parameters"]
+        .as_array()
+        .map(|p| p.iter().filter_map(|p| p["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(!names.contains(&"cursor"), "{names:?}");
+    // The list keeps its own.
+    let list = &document["paths"]["/r/{root}/views/my_sales"]["get"];
+    assert!(
+        list["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["rows"]
+            .is_object()
+    );
+    Ok(())
+}

@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: aggregate `report_rm`: `scope_type` is an ancestor of its type (by `parent`), once in the chain (scopes never nest)
+error[E0080]: evaluation panicked: catalog!: aggregate `report_rm`: `scope_type: Order` is not an ancestor of `Order` by `parent`; scope it by a type above it
   --> tests/macros/fail/read_model_aggregate_scope_type_not_ancestor.rs:17:1
    |
 17 | / catalog! {

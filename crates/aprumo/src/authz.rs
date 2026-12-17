@@ -297,6 +297,106 @@ pub struct RootPolicies {
     /// For each root policy, in text order: whether it is a permit, and
     /// whether its condition reads a resource or context attribute.
     effects: Vec<(bool, bool)>,
+    /// The forbids alone (base and root) over a permit of everything, for
+    /// [`Authorizer::forbidden`]: built once, not per request. `None` when
+    /// it cannot be built (then everything is forbidden).
+    forbids: Option<PolicySet>,
+}
+
+/// One caller's forbid checks of one Operation, target after target (see
+/// [`Authorizer::forbid_checks`]).
+pub struct ForbidChecks<'a> {
+    authorizer: &'a Authorizer,
+    policies: &'a RootPolicies,
+    entities: Entities,
+    principal: EntityUid,
+    action: EntityUid,
+    context: Context,
+    root: RootId,
+    /// The entity types (with their namespace) some forbid names an entity
+    /// of: a target of one of them is weighed on its own (its id may change
+    /// the answer).
+    named_types: BTreeSet<String>,
+    /// Answers by what Cedar sees of a target besides its id.
+    seen: BTreeMap<String, bool>,
+    evaluations: usize,
+}
+
+impl ForbidChecks<'_> {
+    /// What [`Authorizer::forbidden`] answers for this caller and Operation
+    /// on `target`, without context. A target with grants is forbidden: a
+    /// grant changes the caller's entities, built once here. Targets Cedar
+    /// sees alike (same attributes, and no forbid names an entity of their
+    /// type) share one evaluation.
+    pub fn forbidden(&mut self, target: &Target) -> bool {
+        if self.policies.root != target.root || target.root != self.root {
+            return true;
+        }
+        if !target.grants.is_empty() {
+            return true;
+        }
+        // What Cedar sees of the target but its id and type (both fixed
+        // here, the root checked above): its attributes and contacts.
+        let named = format!("{NAMESPACE}::{}", target.type_name);
+        let alike = match self.named_types.contains(&named) {
+            true => None,
+            false => Some(format!("{:?}{:?}", target.attrs, target.contacts)),
+        };
+        if let Some(answer) = alike.as_ref().and_then(|key| self.seen.get(key)) {
+            return *answer;
+        }
+        let answer = match self.authorizer.target_entity(target) {
+            Some(json) => self.evaluate(target, json),
+            None => true,
+        };
+        if let Some(key) = alike {
+            self.seen.insert(key, answer);
+        }
+        answer
+    }
+
+    /// Whether some forbid names an entity of `type_name`: then a target's
+    /// id may change the answer, and no two targets share one.
+    pub fn names_type(&self, type_name: &str) -> bool {
+        self.named_types
+            .contains(&format!("{NAMESPACE}::{type_name}"))
+    }
+
+    /// The Cedar evaluations made so far (one per target Cedar sees apart).
+    pub fn evaluations(&self) -> usize {
+        self.evaluations
+    }
+
+    fn evaluate(&mut self, target: &Target, json: Json) -> bool {
+        self.evaluations += 1;
+        let Some(set) = &self.policies.forbids else {
+            return true;
+        };
+        let schema = &self.authorizer.schema;
+        let Ok(entity) = cedar_policy::Entity::from_json_value(json, Some(schema)) else {
+            return true;
+        };
+        let Ok(entities) = self.entities.clone().add_entities([entity], Some(schema)) else {
+            return true;
+        };
+        let Some(resource) = uid(&target.type_name, &entity_id(target.root, target.id)) else {
+            return true;
+        };
+        let Ok(request) = cedar_policy::Request::new(
+            self.principal.clone(),
+            self.action.clone(),
+            resource,
+            self.context.clone(),
+            Some(schema),
+        ) else {
+            return true;
+        };
+        let response = cedar_policy::Authorizer::new().is_authorized(&request, set, &entities);
+        if response.diagnostics().errors().next().is_some() {
+            return true;
+        }
+        response.decision() == cedar_policy::Decision::Deny
+    }
 }
 
 /// A root policy that names an Operation.
@@ -540,12 +640,14 @@ impl Authorizer {
                     .collect(),
             });
         }
+        let forbids = forbids_over_everything(&set);
         Ok(RootPolicies {
             root,
             set,
             unlocks,
             permits,
             effects,
+            forbids,
         })
     }
 
@@ -588,26 +690,14 @@ impl Authorizer {
         if policies.root != request.target.root {
             return true;
         }
+        let Some(set) = &policies.forbids else {
+            return true;
+        };
         let Some((cedar_request, entities)) = self.cedar_inputs(request) else {
             return true;
         };
-        let mut set = PolicySet::new();
-        for policy in policies.set.policies() {
-            if policy.effect() == cedar_policy::Effect::Forbid && set.add(policy.clone()).is_err() {
-                return true;
-            }
-        }
-        let Ok(everything) = cedar_policy::Policy::parse(
-            Some(PolicyId::new("forbids:allow")),
-            "permit(principal, action, resource);",
-        ) else {
-            return true;
-        };
-        if set.add(everything).is_err() {
-            return true;
-        }
         let response =
-            cedar_policy::Authorizer::new().is_authorized(&cedar_request, &set, &entities);
+            cedar_policy::Authorizer::new().is_authorized(&cedar_request, set, &entities);
         if response.diagnostics().errors().next().is_some() {
             return true;
         }
@@ -769,17 +859,39 @@ impl Authorizer {
             .operations
             .iter()
             .find(|o| o.name == request.operation)?;
-        let caller = &request.caller;
-        let target = &request.target;
-        let principal_kind = cedar_kind(caller.principal.kind)?;
-
         let action = uid("Action", operation.name)?;
-        let principal = uid(principal_kind, &entity_id(caller.root, caller.principal.id))?;
-        let resource = uid(&target.type_name, &entity_id(target.root, target.id))?;
+        let resource = uid(
+            &request.target.type_name,
+            &entity_id(request.target.root, request.target.id),
+        )?;
+        let (principal, mut entities) =
+            self.caller_entities(&request.caller, request.target.root, &request.target.grants)?;
+        entities.push(self.target_entity(&request.target)?);
+        let entities = Entities::from_json_value(Json::Array(entities), Some(&self.schema)).ok()?;
 
-        // Entities: the root(s), every group, the caller's roles, the caller
-        // and the target.
-        let roots = BTreeSet::from([root_id(caller.root), root_id(target.root)]);
+        let mut context = serde_json::Map::new();
+        for (name, value) in &request.context {
+            context.insert(name.clone(), value_json(value, request.target.root)?);
+        }
+        let context =
+            Context::from_json_value(Json::Object(context), Some((&self.schema, &action))).ok()?;
+        let cedar_request =
+            cedar_policy::Request::new(principal, action, resource, context, Some(&self.schema))
+                .ok()?;
+        Some((cedar_request, entities))
+    }
+
+    /// The entities of a request but its target: the root(s), every group,
+    /// the caller's roles, the grants it holds on the target, the caller.
+    fn caller_entities(
+        &self,
+        caller: &Caller,
+        target_root: RootId,
+        grants: &[Held],
+    ) -> Option<(EntityUid, Vec<Json>)> {
+        let principal_kind = cedar_kind(caller.principal.kind)?;
+        let principal = uid(principal_kind, &entity_id(caller.root, caller.principal.id))?;
+        let roots = BTreeSet::from([root_id(caller.root), root_id(target_root)]);
         let mut entities: Vec<Json> = roots
             .iter()
             .map(|r| entity("Root", r, json!({}), &[]))
@@ -803,7 +915,7 @@ impl Authorizer {
         }
         // Grants on the target (or an ancestor) put the caller in a group
         // for this request only. An unknown group fails closed.
-        let held: BTreeSet<&Held> = target.grants.iter().collect();
+        let held: BTreeSet<&Held> = grants.iter().collect();
         for grant in held {
             if !self.catalog.groups.iter().any(|g| g.name == grant.group) {
                 return None;
@@ -811,7 +923,7 @@ impl Authorizer {
             if !caller.may_use(&grant.group) {
                 continue;
             }
-            let id = format!("{}/{}", entity_id(target.root, grant.at), grant.group);
+            let id = format!("{}/{}", entity_id(target_root, grant.at), grant.group);
             entities.push(entity(
                 "Grant",
                 &id,
@@ -826,6 +938,12 @@ impl Authorizer {
             json!({ "root": entity_ref("Root", &root_id(caller.root)) }),
             &role_refs,
         ));
+        Some((principal, entities))
+    }
+
+    /// The target's entity: its root, contacts and declared attributes
+    /// (`None`: an attribute its type does not declare).
+    fn target_entity(&self, target: &Target) -> Option<Json> {
         let mut attrs = serde_json::Map::new();
         attrs.insert("root".into(), entity_ref("Root", &root_id(target.root)));
         attrs.insert(
@@ -845,24 +963,52 @@ impl Authorizer {
             }
             attrs.insert(name.clone(), value_json(value, target.root)?);
         }
-        entities.push(entity(
+        Some(entity(
             &target.type_name,
             &entity_id(target.root, target.id),
             Json::Object(attrs),
             &[],
-        ));
-        let entities = Entities::from_json_value(Json::Array(entities), Some(&self.schema)).ok()?;
+        ))
+    }
 
-        let mut context = serde_json::Map::new();
-        for (name, value) in &request.context {
-            context.insert(name.clone(), value_json(value, target.root)?);
-        }
-        let context =
-            Context::from_json_value(Json::Object(context), Some((&self.schema, &action))).ok()?;
-        let cedar_request =
-            cedar_policy::Request::new(principal, action, resource, context, Some(&self.schema))
-                .ok()?;
-        Some((cedar_request, entities))
+    /// The forbid checks of one caller and one Operation, without context,
+    /// on many targets (an aggregate's rows): what is the same for every
+    /// target (roots, groups, roles, the caller) is built once. `None` when
+    /// the caller or the Operation does not build.
+    pub fn forbid_checks<'a>(
+        &'a self,
+        caller: &Caller,
+        operation: &str,
+        policies: &'a RootPolicies,
+    ) -> Option<ForbidChecks<'a>> {
+        let operation = self
+            .catalog
+            .operations
+            .iter()
+            .find(|o| o.name == operation)?;
+        let action = uid("Action", operation.name)?;
+        let (principal, entities) = self.caller_entities(caller, caller.root, &[])?;
+        let entities = Entities::from_json_value(Json::Array(entities), Some(&self.schema)).ok()?;
+        let context = Context::from_json_value(json!({}), Some((&self.schema, &action))).ok()?;
+        let named_types = policies
+            .forbids
+            .iter()
+            .flat_map(|set| set.policies())
+            .flat_map(|p| p.entity_literals())
+            .map(|uid| uid.type_name().to_string())
+            .collect();
+        Some(ForbidChecks {
+            authorizer: self,
+            policies,
+            entities,
+            principal,
+            action,
+            context,
+            root: caller.root,
+            named_types,
+            seen: BTreeMap::new(),
+            evaluations: 0,
+        })
     }
 }
 
@@ -1040,11 +1186,6 @@ fn named_policies(text: &str) -> Option<PolicySet> {
     PolicySet::from_policies(renamed?).ok()
 }
 
-/// The first attribute a policy reads that root policies may not, while
-/// collecting into `read` the resource attributes it does read. Allowed:
-/// `context.*`, and `access`/`cedar_attr` attributes read directly on
-/// `resource`.
-/// Whether a condition reads a context attribute (`context.x`).
 /// Whether a policy's conditions read `resource` at all.
 fn reads_resource(json: &Json) -> bool {
     match json {
@@ -1056,6 +1197,7 @@ fn reads_resource(json: &Json) -> bool {
     }
 }
 
+/// Whether a condition reads a context attribute (`context.x`).
 fn reads_context(json: &Json) -> bool {
     match json {
         Json::Object(map) => {
@@ -1071,6 +1213,10 @@ fn reads_context(json: &Json) -> bool {
     }
 }
 
+/// The first attribute a policy reads that root policies may not, while
+/// collecting into `read` the resource attributes it does read. Allowed:
+/// `context.*`, and `access`/`cedar_attr` attributes read directly on
+/// `resource`.
 fn forbidden_attr(
     json: &Json,
     allowed: &BTreeSet<&str>,
@@ -1188,4 +1334,21 @@ fn value_json(value: &Value, root: RootId) -> Option<Json> {
                 .collect::<Option<Vec<_>>>()?,
         ),
     })
+}
+
+/// `set`'s forbids over a permit of everything (`None`: it cannot be built).
+fn forbids_over_everything(set: &PolicySet) -> Option<PolicySet> {
+    let mut forbids = PolicySet::new();
+    for policy in set.policies() {
+        if policy.effect() == cedar_policy::Effect::Forbid {
+            forbids.add(policy.clone()).ok()?;
+        }
+    }
+    let everything = cedar_policy::Policy::parse(
+        Some(PolicyId::new("forbids:allow")),
+        "permit(principal, action, resource);",
+    )
+    .ok()?;
+    forbids.add(everything).ok()?;
+    Some(forbids)
 }

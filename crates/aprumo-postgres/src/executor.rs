@@ -143,13 +143,21 @@ pub enum ExecError {
     /// context): checked after the `view` and the filters.
     #[error("bad cursor")]
     BadCursor,
-    /// An aggregate's scope holds more than `max_rows` rows, or a sum
-    /// passes 64 bits (plan-leitura L4): a fixed 422.
+    /// An aggregate's scope holds more than `max_rows` rows, or a shown
+    /// group's sum passes what `i128` holds (plan-leitura L4): a fixed 422.
     #[error("aggregate too large")]
     AggregateTooLarge,
     /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
     #[error("rate limited")]
     RateLimited,
+    /// A stored value an aggregate sums does not read as the attribute's
+    /// type (an integer within `aprumo::money::REACHABLE`): never counted
+    /// as zero.
+    #[error("stored value of `{attr}` does not read")]
+    StoredValue {
+        /// The summed attribute.
+        attr: &'static str,
+    },
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -1784,9 +1792,14 @@ impl Executor {
             }
         }
         for write in links.iter().filter(|w| w.create) {
-            // The subject of an aggregate, on an Object that existed: its
-            // new owner counts only after the grace.
-            if Some(write.from) != created && self.is_subject(write.link.from, write.link.name) {
+            // The subject of an aggregate, on an Object that existed, or on
+            // one created in someone else's name: its new owner counts only
+            // after the grace (D-0027). A row one creates as one's own
+            // counts at once.
+            let foreign = write.to != human_behind(caller.actor).id;
+            if (Some(write.from) != created || foreign)
+                && self.is_subject(write.link.from, write.link.name)
+            {
                 let new = Some(aggregate::subject_json(write.to));
                 aggregate::record_change(&tx, root, write.from, write.link.name, None, new).await?;
             }
@@ -2366,8 +2379,9 @@ impl Executor {
     /// someone else's row, giving a row away, renouncing it): whoever does
     /// it holds, valid on that Object (by a role, or by a grant on it or on
     /// an ancestor), the manager group of every read model
-    /// `scope: owner(<that Link>)` and every group root policies unlock
-    /// through the attribute.
+    /// `scope: owner(<that Link>)`, the group of every read model
+    /// `scope: aggregate(subject: <that Link>, ...)`, and every group root
+    /// policies unlock through the attribute.
     fn owner_allowed(&self, scope: &Scope<'_, '_>, write: &LinkWrite, attr: &str) -> bool {
         let Ok(mut needed) = self
             .authorizer
@@ -2375,10 +2389,15 @@ impl Executor {
         else {
             return false;
         };
+        // Each read model the Link is the owner or the subject of: moving
+        // it shapes what that model shows (plan-leitura L3, L4).
         for model in self.declarations.read_models {
-            if let ReadScope::Owner { link, .. } = model.scope
-                && link == write.link.name
-            {
+            let shapes = match model.scope {
+                ReadScope::Owner { link, .. } => link == write.link.name,
+                ReadScope::Aggregate(a) => a.subject == write.link.name,
+                _ => false,
+            };
+            if shapes {
                 needed.insert(model.group.to_owned());
             }
         }

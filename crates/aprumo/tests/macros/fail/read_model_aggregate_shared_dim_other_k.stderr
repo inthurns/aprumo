@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: aggregate `by_region`: aggregates on one type that share a dimension use the same `k`, `grace` and `dominance`
+error[E0080]: evaluation panicked: catalog!: aggregate `by_region` and `by_region_k6` share dimension `region` but not `k`; aggregates on one type that share a dimension use the same `k`, `grace` and `dominance`
   --> tests/macros/fail/read_model_aggregate_shared_dim_other_k.rs:18:1
    |
 18 | / catalog! {
