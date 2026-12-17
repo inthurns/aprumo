@@ -503,8 +503,7 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - uma dimensão chamada `by` ou `cursor` colide com os parâmetros da rota, e `measures` repetidas (`[count, count]`) dão chave duplicada no JSON: recusar na compilação;
   - casos de `trybuild` que faltam: `combos: []`; `filters`, `max_page`, `max_scan` e `own_group` dentro do aggregate;
   - o teste dos 60/61 pode falhar se as consultas atravessarem a virada da hora;
-  - `the_app_never_dates_a_change_itself` só confere `is_err()`: conferir o SQLSTATE e testar `DELETE`;
-  - o teste do Event não conta `idempotency` (G7), e o 422 não confere `outcome=too_large`;
+  - o teste do Event não conta `idempotency` (G7);
   - não há teste HTTP de 422 e 429 com corpo fixo, e o teste HTTP do `sales` mostra só supressão e escopos (dominância, carência e Event estão provados no executor);
   - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar);
   - um `forbid` que nomeia uma única Order desliga a avaliação compartilhada do tipo inteiro: usar o id na chave só quando ele está entre os literais;

@@ -242,7 +242,7 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
     // FORCE, so a session running as one is refused outright. So is a
     // member of `aprumo_owner`, the tables' owner, which could turn RLS off:
     // directly or inherited. The login (`session_user`) is what is checked:
-    // every role a session can `SET ROLE` to is reached through the login's
+    // every role a session can switch to is reached through the login's
     // memberships, and `pg_has_role` counts a superuser as a member, so a
     // superuser login that switched to `aprumo_app` is refused too.
     let row = tx

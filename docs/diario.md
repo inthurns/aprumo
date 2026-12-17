@@ -6,9 +6,20 @@
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011).
 - [ ] D-0024: a carência do agregado (L4) tem o limite da janela sem prova por mutação; decidir se a lint isenta `tests/aggregates.rs` (ou sanciona um `UPDATE` de envelhecer) para o teste envelhecer `changed_at`.
 - [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
+- [ ] No crates.io, a 0.1.0 de `aprumo` e `aprumo-macros` está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa (yank da 0.0.1 depois da 0.1.0). Conferir se foi de propósito (yank é seu, parada 1).
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
+
+## 2026-12-17 — L5: endurecimento (PR `l5-hardening`)
+- **Entrou:**
+  - `begin_root` recusa um login membro de `aprumo_owner` ou superusuário, mesmo depois de trocar para `aprumo_app` (teste de ataque antes, prova por mutação);
+  - o `release.yml` já conferia o checksum antes de publicar; agora o `sales` fica fora do artefato e da atestação;
+  - o job `cli` empacota como o release;
+  - versão 0.2.0 no workspace (D-0035);
+  - duas pendências triviais do L4: o SQLSTATE do registro de mudanças e o `outcome=too_large`.
+- **Decisões:** D-0035.
+- **Dono precisa:** conferir o yank da 0.1.0 (item em "Para o dono").
 
 ## 2026-12-17 — L4: escopo `aggregate` (PR #20)
 - **Entrou:**

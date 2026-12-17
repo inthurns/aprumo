@@ -97,7 +97,10 @@ jobs:
       - run: cargo fetch --locked
       # Offline after the fetch: packaging (and the build that verifies
       # each package) reaches no network.
-      - run: cargo package --workspace --exclude bank --locked --offline
+      # The examples are not published (publish = false) and stay out of
+      # the artifact and its attestation. ci.yml (job cli) runs this same
+      # packaging on every PR: change both.
+      - run: cargo package --workspace --exclude bank --exclude sales --locked --offline
       - name: Checksums
         run: |
           mkdir dist
@@ -135,7 +138,7 @@ jobs:
       - name: Repackaging gives the same bytes
         run: |
           rustc --version && cargo --version
-          cargo package --workspace --exclude bank --locked --no-verify
+          cargo package --workspace --exclude bank --exclude sales --locked --no-verify
           cd target/package && sha256sum --check --strict ../../dist/SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

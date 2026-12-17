@@ -261,4 +261,16 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R3, e o plano.
 - **Muda:** CHANGELOG; pendência (o `explain` das Operations que criam ou removem o titular mostrar o `group` exigido).
 
-<!-- Próxima: D-0035 -->
+## D-0035 — Endurecimento do L5: sessão, checksum e empacotamento (2026-12-17)
+- **Sessão (item 1):** `begin_root` recusa a sessão cujo login (`session_user`) é membro de `aprumo_owner`, direto ou herdado (`pg_has_role(..., 'MEMBER')`, que também conta o superusuário).
+  - O plano fala em "`session_user` ou `current_user`", mas a cláusula do `current_user` não tem como valer sozinha: uma sessão só troca para um papel alcançado pelas pertenças do login. A prova por mutação confirmou: tirar a cláusula do `current_user` não quebrava nada. Então ela saiu, e a regra continua a mesma.
+  - De quebra, fecha um caso: um login superusuário que trocou para `aprumo_app` passava pela checagem de `rolsuper`, que olha o `current_user`.
+  - Teste: `begin_root_refuses_members_of_the_table_owner`. Ele mexe em papéis do cluster, então roda sozinho (override do nextest). A migração 0001 de uma base nova criada em paralelo revogava a pertença no meio do teste.
+- **Checksum (item 2):** já feito. O job `publish` do `release.yml` reempacota e confere `sha256sum --check --strict` contra o artefato antes de atestar e publicar, e depois compara o checksum do índice com o atestado.
+  - Achado ao conferir: o empacotamento excluía só o `bank`, então o `sales` (`publish = false`) entrava em `dist/` e na atestação. Corrigido com `--exclude sales` nos dois `cargo package`.
+- **`cargo package` no CI (item 3):** é o mesmo comando do release (`cargo fetch` e `cargo package --workspace --exclude bank --exclude sales --locked --offline`) no job `cli`. Um comentário pede que os dois mudem juntos.
+  - Com o workspace numa versão já publicada (0.1.0), a verificação compila contra a cópia do crates.io, e a 0.1.0 do `aprumo-macros` não tem as macros novas. Por isso a versão sobe para 0.2.0 neste PR, e não no de release. Nada sai sem a tag do dono.
+- **Por quê:** R9, R14, e o plano L5.
+- **Muda:** `aprumo-postgres/src/lib.rs`, `isolation.rs`, `.config/nextest.toml`, `ci.yml`, `release.yml`, versões.
+
+<!-- Próxima: D-0036 -->

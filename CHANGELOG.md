@@ -5,6 +5,12 @@ changed and how to move.
 
 ## Unreleased
 
+- **Breaking:** `begin_root` (and `begin_root_read_only`) refuse, with
+  `UnsafeSession`, a session whose login is a member of `aprumo_owner`
+  (directly or through another role) or a superuser, even after it
+  switched to `aprumo_app`. Connect as a login that is a member of
+  `aprumo_app` only.
+
 - **Reading one Object** (plan-leitura L1): `Executor::read` reads an
   Object for whoever may `<type>.read` it, by the same rules as an
   Operation's `read` target, in a read-only transaction. A type opts in to

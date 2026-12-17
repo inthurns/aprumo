@@ -105,6 +105,11 @@ jobs:
       - run: cargo nextest run -p aprumo-cli --locked
       - run: cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
       - run: cargo run -p sales --features base --bin base --locked -- check --src examples/sales/src --policies examples/sales/policies.cedar
+      # The release's packaging (release.yml, job package), offline after the
+      # fetch: the published crates package and build from their .crate
+      # files alone. Change both.
+      - run: cargo fetch --locked
+      - run: cargo package --workspace --exclude bank --exclude sales --locked --offline
 
   # Every dependency is audited (imported public audits) or exempted in
   # supply-chain/config.toml; a new exemption is justified in its PR.
