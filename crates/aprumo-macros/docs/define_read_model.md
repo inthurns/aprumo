@@ -208,10 +208,10 @@ error:
   `cedar_attr` Links, share one evaluation, unless a forbid names an Object
   of the type or the row changed what a forbid reads within `grace`).
 - **Sealing:** a row a `forbid` denies now but not `grace` ago (sealed
-  within the grace) never counts, and every group it could fall in is
-  hidden, in every combo, until `grace` passes: the groups of each value
-  its dimensions had since `2 × grace` ago. So comparing two queries
-  across the sealing never gives the row's values.
+  within the grace) never counts, and its whole scope answers no group,
+  in every combo (`"groups": []`, `"truncated": false`), until `grace`
+  passes. So comparing two queries across the sealing never gives the
+  row's values, not even through another combo.
 - A summed value that does not read as its type (or past what a stored
   value reaches) is an error (500), never a zero.
 - **Grace:** a change of a dimension, a summed value, the subject, an
@@ -230,8 +230,10 @@ error:
 - Past `max_groups` visible groups (after hiding), the first ones in order,
   with `"truncated": true`.
 - A scope with more than `max_rows` rows, a shown group's sum past 128
-  bits, or a root `forbid` on `<type>.read` that must weigh more than
-  `MAX_AGG_FORBID_EVALUATIONS` (5 000) rows apart: 422
+  bits, a root `forbid` on `<type>.read` that must weigh more than
+  `MAX_AGG_FORBID_EVALUATIONS` (5 000) rows apart, or more than
+  `MAX_AGG_LINK_CHANGES` (5 000) recorded `cedar_attr` Link changes within
+  `grace` to undo: 422
   `{"error": "aggregate_too_large"}`. The two ceilings also hold for the
   query as a whole: rows read across its scopes past
   `MAX_AGG_ROWS_CEILING`, Cedar evaluations past
@@ -260,10 +262,10 @@ error:
 - **Grace delays, it never erases:** a change counts after `grace`; two
   queries across that moment tell the row apart, exactly in a group no
   other row enters or leaves. The write and both queries are Events.
-- **Sealing shows as hidden groups:** a group hidden by a row sealed within
-  `grace` tells that a row of it was sealed, and when; whoever may seal
-  (and unseal) may keep chosen groups hidden. Give those Operations only to
-  whom may read the rows.
+- **Sealing shows as an empty scope:** a scope with rows that answers no
+  group tells that a row of it was sealed within `grace`, and when;
+  whoever may seal (and unseal) may keep a whole scope's report hidden.
+  Give those Operations only to whom may read the rows.
 - **What is not recorded counts at once:** a root policy edited (a new
   `forbid` naming a row takes it out at once), and the asker's own roles,
   grants or agent (a `forbid` on the principal).

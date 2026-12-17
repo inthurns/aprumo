@@ -14,8 +14,8 @@ use aprumo::authz::{self, Decision, Request};
 use aprumo::catalog::LinkKind;
 use aprumo::decl::{
     AggDim, AggMeasure, AggregateMeta, Dominance, Granularity, MAX_AGG_FORBID_EVALUATIONS,
-    MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
-    ReadModelMeta, ReadScope, TypeMeta, ValueType,
+    MAX_AGG_LINK_CHANGES, MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope, TypeMeta, ValueType,
 };
 use aprumo::event::Origin;
 use aprumo::id::RootId;
@@ -125,9 +125,16 @@ struct Row {
     sums: Vec<i128>,
 }
 
-/// The values of a row sealed within the grace, per dimension (in the
-/// order of `dims`): a group whose key falls in all of them is hidden.
-type Hidden = Vec<BTreeSet<DimValue>>;
+/// The rows of a scope as they count, and whether a row of it was sealed
+/// within the grace (then the whole block is hidden, D-0040).
+struct Counted {
+    rows: Vec<Row>,
+    sealed: bool,
+}
+
+/// Changes of `cedar_attr` Links per row, newest first: (Link, old end,
+/// new end).
+type LinkHistory = BTreeMap<u128, Vec<(String, Option<u128>, Option<u128>)>>;
 
 /// A scope the caller reaches, with the path its rows sit under.
 struct Reached {
@@ -263,7 +270,7 @@ impl Executor {
                     &mut spent,
                 )
                 .await?;
-            let Some((rows, hidden)) = rows else {
+            let Some(counted) = rows else {
                 let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
                 chain::append(&tx, root, draft(caller, event)).await?;
                 tx.commit().await?;
@@ -275,8 +282,7 @@ impl Executor {
                 aggregate,
                 &combo,
                 &filters,
-                &rows,
-                &hidden,
+                &counted,
                 person.id,
             ) else {
                 let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
@@ -426,7 +432,7 @@ impl Executor {
         scope: &Reached,
         row_forbids: bool,
         spent: &mut Spent,
-    ) -> Result<Option<(Vec<Row>, Vec<Hidden>)>, ExecError> {
+    ) -> Result<Option<Counted>, ExecError> {
         // Only what counts, as text: each attribute dimension, each summed
         // attribute (a Money's minor units), the subject Links, and the
         // whole row only when a forbid must see it.
@@ -574,9 +580,9 @@ impl Executor {
         // For a forbid, every change of a `cedar_attr` Link within `grace`,
         // newest first: undone from the Links of now, they give the Links
         // of then (D-0030).
-        let mut link_history: BTreeMap<u128, Vec<(String, Option<u128>, Option<u128>)>> =
-            BTreeMap::new();
+        let mut link_history: LinkHistory = BTreeMap::new();
         if row_forbids {
+            let link_limit = i64::try_from(MAX_AGG_LINK_CHANGES + 1).unwrap_or(i64::MAX);
             let names: Vec<&str> = self
                 .catalog
                 .links
@@ -591,10 +597,15 @@ impl Executor {
                      WHERE root = $4::text::uuid AND attr = ANY($1::text[])
                        AND object_id = ANY($3::text[]::uuid[])
                        AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
-                     ORDER BY object_id, changed_at DESC, old_value IS NOT NULL",
-                    &[&names, &grace, &ids, &root_text],
+                     ORDER BY object_id, changed_at DESC, old_value IS NOT NULL
+                     LIMIT $5",
+                    &[&names, &grace, &ids, &root_text, &link_limit],
                 )
                 .await?;
+            spent.link_changes += history.len();
+            if spent.link_changes > MAX_AGG_LINK_CHANGES {
+                return Ok(None);
+            }
             for change in &history {
                 let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
                     continue;
@@ -665,8 +676,8 @@ impl Executor {
         let mut periods = Periods::default();
         let mut alike: BTreeMap<String, bool> = BTreeMap::new();
         let mut rows = Vec::with_capacity(fetched.len());
-        // Rows sealed within the grace, with their values then.
-        let mut sealed: Vec<(u128, Vec<DimValue>)> = Vec::new();
+        // A row sealed within the grace hides the whole block (D-0040).
+        let mut sealed = false;
         for row in &fetched {
             let Some(id) = parse_uuid(row.try_get::<_, &str>(0)?) else {
                 continue;
@@ -846,7 +857,7 @@ impl Executor {
                 sums.push(value);
             }
             if sealed_lately {
-                sealed.push((id, dims));
+                sealed = true;
                 continue;
             }
             rows.push(Row {
@@ -862,12 +873,7 @@ impl Executor {
                     .and_then(Option::as_ref)
                     .map_or(0, |c| c.evaluations());
         }
-        let hidden = self
-            .hidden_by_sealing(
-                tx, &root_text, aggregate, &dim_attrs, &dim_types, grace, sealed,
-            )
-            .await?;
-        Ok(Some((rows, hidden)))
+        Ok(Some(Counted { rows, sealed }))
     }
 
     /// Whether a root `forbid` on `<type>.read` denies row `id` (its
@@ -915,78 +921,6 @@ impl Executor {
             || as_agent
                 .as_mut()
                 .is_some_and(|agent| agent.as_mut().is_none_or(|c| c.forbidden(&request.target))))
-    }
-
-    /// The groups rows sealed within the grace hide (D-0030): for each
-    /// row, per dimension, every value it had since `2 × grace` ago (its
-    /// value then, and each recorded value since). Only the value of
-    /// `grace` ago would not do: a row moved, then sealed just before the
-    /// move leaves the grace, would bring its old group back without it.
-    #[allow(clippy::too_many_arguments)]
-    async fn hidden_by_sealing(
-        &self,
-        tx: &Transaction<'_>,
-        root_text: &str,
-        aggregate: &AggregateMeta,
-        dim_attrs: &[&'static str],
-        dim_types: &[Option<ValueType>],
-        grace: i64,
-        sealed: Vec<(u128, Vec<DimValue>)>,
-    ) -> Result<Vec<Hidden>, ExecError> {
-        if sealed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<String> = sealed.iter().map(|(id, _)| uuid_text(*id)).collect();
-        let twice = grace.saturating_mul(2);
-        let changes = tx
-            .query(
-                "SELECT object_id::text, attr, old_value, new_value
-                 FROM aprumo.dimension_changes
-                 WHERE root = $4::text::uuid AND attr = ANY($1::text[])
-                   AND object_id = ANY($3::text[]::uuid[])
-                   AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)",
-                &[&dim_attrs, &twice, &ids, &root_text],
-            )
-            .await?;
-        let mut hidden: BTreeMap<u128, Hidden> = sealed
-            .into_iter()
-            .map(|(id, dims)| (id, dims.into_iter().map(|d| BTreeSet::from([d])).collect()))
-            .collect();
-        for change in &changes {
-            let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
-                continue;
-            };
-            let attr: String = change.try_get(1)?;
-            let Some(sets) = hidden.get_mut(&id) else {
-                continue;
-            };
-            // The dimension's place among all dimensions, and among the
-            // attribute ones (for its type).
-            let Some(at) = aggregate
-                .dims
-                .iter()
-                .position(|d| matches!(d, AggDim::Attr(a) if *a == attr))
-            else {
-                continue;
-            };
-            let Some(position) = dim_attrs.iter().position(|a| *a == attr) else {
-                continue;
-            };
-            let ty = dim_types.get(position).copied().flatten();
-            for column in [2, 3] {
-                let value: Option<Json> = change.try_get(column)?;
-                let text = value.as_ref().and_then(json_text);
-                let Some(attr) = dim_attrs.get(position).copied() else {
-                    continue;
-                };
-                let value =
-                    dim_value(ty, text.as_deref()).ok_or(ExecError::StoredValue { attr })?;
-                if let Some(set) = sets.get_mut(at) {
-                    set.insert(value);
-                }
-            }
-        }
-        Ok(hidden.into_values().collect())
     }
 }
 
@@ -1059,7 +993,7 @@ impl Executor {
                 AggMeasure::Count => None,
             }));
         }
-        if attrs.is_empty() {
+        if self.aggregates_on(meta.path).next().is_none() {
             return attrs;
         }
         attrs.extend(meta.attrs.iter().filter(|a| a.access).map(|a| a.name));
@@ -1076,15 +1010,21 @@ impl Executor {
     /// subject, or any `cedar_attr` Link of a type with an aggregate (a root
     /// `forbid` may read it, D-0030).
     pub(super) fn is_graced_link(&self, type_path: &str, link: &str) -> bool {
-        if self.aggregates_on(type_path).next().is_none() {
+        let on = self
+            .declarations
+            .read_models
+            .iter()
+            .find(|m| m.on_path == type_path && matches!(m.scope, ReadScope::Aggregate(_)))
+            .map(|m| m.on);
+        let Some(on) = on else {
             return false;
-        }
+        };
         self.is_subject(type_path, link)
             || self
                 .catalog
                 .links
                 .iter()
-                .any(|l| l.name == link && l.cedar_attr.is_some())
+                .any(|l| l.name == link && l.from == on && l.cedar_attr.is_some())
     }
 
     /// The aggregates on the type at `type_path`.
@@ -1330,6 +1270,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 struct Spent {
     rows: usize,
     evaluations: usize,
+    link_changes: usize,
 }
 
 /// Per group: rows, subjects' weight (rows, sum of absolute values),
@@ -1350,10 +1291,20 @@ fn block(
     aggregate: &AggregateMeta,
     combo: &[&'static str],
     filters: &BTreeMap<&'static str, DimValue>,
-    rows: &[Row],
-    hidden: &[Hidden],
+    counted: &Counted,
     me: u128,
 ) -> Option<ScopeBlock> {
+    let Counted { rows, sealed } = counted;
+    // A row sealed within the grace: every group hidden, in every combo
+    // (D-0040). Hiding only its groups would let the combos, crossed, give
+    // its dimensions.
+    if *sealed {
+        return Some(ScopeBlock {
+            scope,
+            groups: Vec::new(),
+            truncated: false,
+        });
+    }
     let positions: Vec<usize> = combo
         .iter()
         .filter_map(|c| aggregate.dims.iter().position(|d| d.name() == *c))
@@ -1395,17 +1346,6 @@ fn block(
     let mut kept = Vec::new();
     let mut truncated = false;
     for (key, tally) in groups {
-        // A group a row sealed within the grace could have counted in:
-        // hidden, before anything else (D-0030).
-        let sealed_in = hidden.iter().any(|values| {
-            positions
-                .iter()
-                .zip(&key)
-                .all(|(p, v)| values.get(*p).is_some_and(|set| set.contains(v)))
-        });
-        if sealed_in {
-            continue;
-        }
         // `k` needs no sum; dominance does, so a group past 128 bits that
         // `k` keeps is never weighed: a 422 if it would be shown.
         if hidden_by_k(aggregate, &tally, me) {

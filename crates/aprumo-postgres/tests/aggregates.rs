@@ -36,9 +36,22 @@ mod app {
         },
         parent: Store,
         permissions: { read: reading, create: placing },
-        ops: [place_for, relocate, reassign, release, seal, unseal, retotal],
+        ops: [place_for, relocate, reassign, release, seal, unseal, retotal, recount],
     }}
     define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [] }
+    // A type whose only aggregate counts by `created(...)`: its `access`
+    // attributes wait the grace all the same (D-0040).
+    define_type! { Visit {
+        attrs: { note: Text, sealed: Bool access init false },
+        parent: Store,
+        permissions: { read: reading, create: placing },
+        ops: [close],
+    }}
+    define_link! { Visitor: Visit -> Person, ref, cedar_attr: owner("visitor"), requires: [] }
+    define_operation! { close on Visit, group: managing,
+        input: {},
+        apply: |visit, _input| visit.set_sealed(true),
+    }
     // A store's manager: the report of that store.
     define_link! { Manages: Store -> Person, grant(report), requires: [] }
 
@@ -83,6 +96,10 @@ mod app {
     define_operation! { unseal on Order, group: managing,
         input: {},
         apply: |order, _input| order.set_sealed(false),
+    }
+    define_operation! { recount on Order, group: managing,
+        input: { units: Qty },
+        apply: |order, input| order.set_units(input.units),
     }
     define_operation! { retotal on Order, group: managing,
         input: { total: Money(BRL) },
@@ -168,19 +185,39 @@ mod app {
         agents: allow,
     }
 
+    define_read_model! { visits on Visit,
+        scope: aggregate(
+            subject: Visitor,
+            scope_type: Store,
+            dims: [created(month)],
+            combos: [[]],
+            measures: [count],
+            k: 5,
+            dominance: 80,
+            grace: 30d,
+            differencing: accepted,
+            max_groups: 3,
+            max_rows: 200,
+        ),
+        group: report,
+        order: dims,
+        callers: [Person],
+        agents: allow,
+    }
+
     define_role! { owner: [opening, placing, managing, reading, granting, report, admin] }
     define_role! { analyst: [report] }
     define_role! { clerk: [managing, reading] }
 
     catalog! {
-        types: [Store, Order],
-        links: [Seller, Manages],
+        types: [Store, Order, Visit],
+        links: [Seller, Manages, Visitor],
         operations: [
             store.open, store.entrust, order.place_for, order.relocate, order.reassign,
-            order.release, order.seal, order.unseal, order.retotal,
+            order.release, order.seal, order.unseal, order.retotal, order.recount, visit.close,
         ],
         roles: [owner, analyst, clerk],
-        read_models: [sales, big_sales, units_sales],
+        read_models: [sales, big_sales, units_sales, visits],
         role_admin: admin,
     }
 }
@@ -1360,9 +1397,10 @@ fn editing_a_sum_counts_only_after_the_grace() -> TestResult {
     })
 }
 
-/// D-0030: a row sealed never counts again (the forbid holds at once), and
-/// during the grace every group it counted in is hidden, in every combo:
-/// no comparison across the sealing gives the row's values.
+/// D-0040: a row sealed never counts again (the forbid holds at once), and
+/// during the grace its whole block is hidden, in every combo: no
+/// comparison across the sealing, within the grace, gives the row's values
+/// (not even its dimensions, by crossing combos).
 #[test]
 fn sealing_a_row_hides_its_groups_during_the_grace() -> TestResult {
     run(async {
@@ -1378,8 +1416,8 @@ fn sealing_a_row_hides_its_groups_during_the_grace() -> TestResult {
         shop.set_sealed(ids[0], true).await?;
         assert_eq!(
             shop.regions(caller(ANA)).await?,
-            vec![("norte".to_owned(), 6)],
-            "`sul` is hidden, `norte` untouched"
+            vec![],
+            "the whole block is hidden, `norte` too"
         );
         assert_eq!(shop.groups_by(&["channel"]).await?, vec![], "`web` hidden");
         assert_eq!(shop.groups_by(&[]).await?, vec![], "the total hidden");
@@ -1475,6 +1513,219 @@ fn handing_a_row_to_a_forbidden_seller_hides_its_groups() -> TestResult {
             vec![("sul".to_owned(), 6)]
         );
         drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0040, from the review: a type whose only aggregate counts by
+/// `created(...)` records its `access` attributes too, so sealing a visit
+/// hides the total during the grace.
+#[test]
+fn sealing_hides_the_total_of_an_aggregate_by_creation_alone() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(
+            &db,
+            r#"forbid(principal, action == Aprumo::Action::"visit.read", resource) when { resource.sealed };"#,
+        )
+        .await?;
+        let north = shop.north;
+        let root = common::uuid(ROOT_A.raw());
+        let mut visits = Vec::new();
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        for n in 0..6 {
+            let id = aprumo_postgres::new_id()?;
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Visit', $3::text::uuid, '{\"note\": \"n\", \"sealed\": false}')",
+                &[&root, &common::uuid(id), &common::uuid(north)],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Visitor', $3::text::uuid, $4::text::uuid, true)",
+                &[&root, &common::uuid(aprumo_postgres::new_id()?), &common::uuid(id), &common::uuid(seller(n).id)],
+            )
+            .await?;
+            visits.push(id);
+        }
+        tx.commit().await?;
+        let total = |answer: &Aggregated| -> u64 { answer.scopes.first().map_or(0, shown_count) };
+        let answer = shop
+            .executor
+            .aggregate(&mut shop.client, ROOT_A, caller(ANA), "visits", &[], &[])
+            .await?;
+        assert_eq!(total(&answer), 6);
+        shop.executor
+            .execute::<app::VisitClose>(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Some(visits[0]),
+                &app::VisitCloseInput {},
+            )
+            .await?;
+        let answer = shop
+            .executor
+            .aggregate(&mut shop.client, ROOT_A, caller(ANA), "visits", &[], &[])
+            .await?;
+        assert_eq!(total(&answer), 0, "the total is hidden during the grace");
+        db.drop().await
+    })
+}
+
+/// D-0040: a summed `Qty` (no `minor`) edited counts as it was too.
+#[test]
+fn editing_a_qty_sum_counts_only_after_the_grace() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        let ids = shop.orders(north, "sul", 0..6).await?;
+        let units = |answer: &Aggregated| -> Option<i128> {
+            answer
+                .scopes
+                .first()?
+                .groups
+                .first()?
+                .measures
+                .iter()
+                .find_map(|(n, m)| match (n.as_str(), m) {
+                    ("sum(units)", Measured::Sum(v)) => Some(*v),
+                    _ => None,
+                })
+        };
+        let by = vec!["region".to_owned()];
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                "units_sales",
+                &by,
+                &[],
+            )
+            .await?;
+        assert_eq!(units(&answer), Some(6));
+        let input = app::OrderRecountInput {
+            units: aprumo::money::Qty(10),
+        };
+        shop.executor
+            .execute::<app::OrderRecount>(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Some(ids[0]),
+                &input,
+            )
+            .await?;
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                "units_sales",
+                &by,
+                &[],
+            )
+            .await?;
+        assert_eq!(units(&answer), Some(6), "within the grace");
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                "units_sales",
+                &by,
+                &[],
+            )
+            .await?;
+        assert_eq!(units(&answer), Some(15), "past the grace");
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0040: handing a row back from a forbidden seller unseals it only after
+/// the grace (forbidden then: out).
+#[test]
+fn handing_a_row_back_from_a_forbidden_seller_waits_the_grace() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let policy = format!(
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when {{ resource has seller && resource.seller == Aprumo::Person::"{:032x}/{:032x}" }};"#,
+            ROOT_A.raw(),
+            seller(15).id
+        );
+        let mut shop = shop(&db, &policy).await?;
+        let north = shop.north;
+        shop.orders(north, "sul", 0..6).await?;
+        let held = shop.order(north, "sul", 100, seller(15)).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 6)]
+        );
+        let input = app::OrderReassignInput {
+            from: Id(seller(15).id),
+            to: Id(seller(6).id),
+        };
+        shop.executor
+            .execute::<app::OrderReassign>(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Some(held),
+                &input,
+            )
+            .await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 6)],
+            "within the grace the row stays out"
+        );
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 7)]
+        );
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// D-0040: the record of `cedar_attr` Link changes a query reads has a
+/// ceiling: past `MAX_AGG_LINK_CHANGES`, the fixed 422.
+#[test]
+fn more_link_changes_than_the_ceiling_are_the_same_422() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, SEALED).await?;
+        let north = shop.north;
+        let ids = shop.orders(north, "sul", 0..6).await?;
+        // Changes the app may add (only additions, dated by the database).
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        let n = i64::try_from(aprumo::decl::MAX_AGG_LINK_CHANGES + 1)?;
+        tx.execute(
+            "INSERT INTO aprumo.dimension_changes (root, object_id, attr, old_value, new_value)
+             SELECT $1::text::uuid, $2::text::uuid, 'Seller', NULL, to_jsonb($3::text)
+             FROM generate_series(1, $4::bigint)",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(ids[0]),
+                &common::uuid(seller(0).id),
+                &n,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let got = shop.ask(caller(ANA), &["region"], &[]).await;
+        assert!(matches!(got, Err(ExecError::AggregateTooLarge)), "{got:?}");
         db.drop().await
     })
 }
@@ -2226,8 +2477,8 @@ impl EqCase {
     /// The block of `store` (`None`: the root).
     fn block(&self, store: Option<usize>, me: u128) -> (Vec<Group>, bool) {
         let mut groups: BTreeMap<Vec<String>, Tally> = BTreeMap::new();
-        // Per row sealed within the grace: every region it had.
-        let mut hidden: Vec<BTreeSet<usize>> = Vec::new();
+        // A row sealed within the grace hides the whole block (D-0040).
+        let mut sealed_lately = false;
         for (i, (at, region, sold, total, sealed)) in self.orders.iter().enumerate() {
             if store.is_some_and(|s| s != *at) {
                 continue;
@@ -2274,14 +2525,7 @@ impl EqCase {
                 continue;
             };
             if self.forbid_sealed && sealed_now {
-                let mut regions = BTreeSet::from([region]);
-                regions.extend(
-                    self.relocations
-                        .iter()
-                        .filter(|(o, _)| *o == i)
-                        .map(|(_, r)| *r),
-                );
-                hidden.push(regions);
+                sealed_lately = true;
                 continue;
             }
             let key = match self.combo {
@@ -2296,17 +2540,11 @@ impl EqCase {
             weight.0 += 1;
             weight.1 += i128::from(total.abs());
         }
+        if sealed_lately {
+            return (Vec::new(), false);
+        }
         let shown: Vec<Group> = groups
             .into_iter()
-            .filter(|(key, _)| {
-                // A group a row sealed within the grace could count in.
-                !hidden
-                    .iter()
-                    .any(|regions| match (self.combo, key.first()) {
-                        (0, Some(r)) => regions.iter().any(|at| REGIONS[*at] == r),
-                        _ => true,
-                    })
-            })
             .filter(|(_, (_, _, subjects))| {
                 // Whoever asks is left out of `k` and of dominance alike.
                 let others: Vec<&(u64, i128)> = subjects
