@@ -112,7 +112,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 ## D-0015 — Raiz no `Caller` (L3, 2026-12-16)
 - **Dúvida:** "o `Caller` passa a carregar a raiz" quebra a struct pública `aprumo_postgres::executor::Caller` (0.1.0 publicada).
 - **Opções:** um tipo novo ao lado; um campo `root` e a conferência em toda entrada.
-- **Escolha:** campo `root`; as 11 entradas do executor (e `authority`) devolvem `Denied` antes de qualquer leitura se ele não for a raiz em que se age. O `aprumo-axum` o preenche; o CHANGELOG mostra a migração (acrescentar `root`).
+- **Escolha:** campo `root`; toda entrada pública do executor que recebe um `Caller` (inclusive `execute_call`) (e `authority`) devolvem `Denied` antes de qualquer leitura se ele não for a raiz em que se age. O `aprumo-axum` o preenche; o CHANGELOG mostra a migração (acrescentar `root`).
 - **Por quê:** R1; parada 6 não se aplica (há caminho de migração escrito, e a 0.2 já quebra por outras razões listadas).
 - **Muda:** API do `aprumo-postgres` (com migração no CHANGELOG).
 

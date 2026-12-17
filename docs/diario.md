@@ -8,11 +8,14 @@
 
 ---
 
-## 2026-12-16 — L3: escopo `owner` (PR a abrir)
+## 2026-12-16 — L3: escopo `owner` (PR #19)
 - **Entrou:** um Link dono por Object (migração 0010, `owner_slot`); `scope: owner(<Link>)` com `own_group` (actions `view_own` e `view`, `forbid` da base do dono, policies da raiz sem `permit` nelas e nomeando as duas); a lista pelo dono ou pelo gestor (cargo = raiz, grant = subárvore), sem os `permit` de `<tipo>.read` e com os `forbid` dele; quem escreve o Link dono (para si só num Object novo; o resto exige o gestor naquele Object); `Caller.root` conferido em toda entrada; `LIMIT MAX_READS + 1` em `children`/`links`; agente de cargo recebe 403 em lista `owner`; `examples/sales` (três personas por HTTP); `base explain` do escopo `owner`; desenho v20.
-- **Revisão:** (a preencher)
-- **Decisões:** D-0014 a D-0018.
-- **Pendências novas:** nenhuma.
+- **Revisão:** três rodadas.
+  - Rodada 1: um bloqueador (lista `owner` vazia em tipo sem `read`); importantes: dois donos antigos desligavam `forbid`, `execute_call` conferia a raiz depois da trava, faltavam testes de ataque e casos de `trybuild`.
+  - Rodadas 2 e 3: só menores e o corpo do PR.
+  - Tudo fechado com teste que falhava antes e prova por mutação, salvo D-0021.
+- **Decisões:** D-0014 a D-0022.
+- **Pendências novas:** a passagem do agente com erro de avaliação (D-0021) e um teste de que o pré-filtro do dono corta (L5).
 - **Dono precisa:** nada novo.
 
 ## 2026-12-16 — L2: listas (PR #16)
