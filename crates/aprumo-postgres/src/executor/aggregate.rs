@@ -14,7 +14,8 @@ use aprumo::authz::{self, Decision, Request};
 use aprumo::catalog::LinkKind;
 use aprumo::decl::{
     AggDim, AggMeasure, AggregateMeta, Dominance, Granularity, MAX_AGG_FORBID_EVALUATIONS,
-    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope, TypeMeta, ValueType,
+    MAX_AGG_ROWS_CEILING, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope,
+    TypeMeta, ValueType,
 };
 use aprumo::event::Origin;
 use aprumo::id::RootId;
@@ -141,8 +142,10 @@ impl Executor {
     ///   dimension outside it or malformed (the same 400 for all).
     /// - `RateLimited`: past [`MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR`]
     ///   for the person (with its agents) in the hour.
-    /// - `AggregateTooLarge`: a scope with more than `max_rows` rows, or a
-    ///   sum past 64 bits.
+    /// - `AggregateTooLarge`: a scope with more than `max_rows` rows, a
+    ///   shown sum past 128 bits, or more than `MAX_AGG_FORBID_EVALUATIONS`
+    ///   rows a root forbid on `<type>.read` weighs apart.
+    /// - `StoredValue`: a summed value that does not read.
     pub async fn aggregate(
         &self,
         client: &mut Client,
@@ -228,6 +231,9 @@ impl Executor {
         let read = format!("{}.read", snake(meta.name));
         let row_forbids = policies.forbid_names(&read);
         let mut scopes = Vec::with_capacity(reached.len());
+        // Rows fetched and Cedar evaluations across every scope of the
+        // query: the ceilings hold for the query, not only for each scope.
+        let mut spent = Spent::default();
         for scope in &reached {
             let rows = self
                 .rows(
@@ -241,6 +247,7 @@ impl Executor {
                     aggregate,
                     scope,
                     row_forbids,
+                    &mut spent,
                 )
                 .await?;
             let Some(rows) = rows else {
@@ -398,6 +405,7 @@ impl Executor {
         aggregate: &AggregateMeta,
         scope: &Reached,
         row_forbids: bool,
+        spent: &mut Spent,
     ) -> Result<Option<Vec<Row>>, ExecError> {
         // Only what counts, as text: each attribute dimension, each summed
         // attribute (a Money's minor units), the subject Links, and the
@@ -455,31 +463,19 @@ impl Executor {
             params.push(attr);
         }
         let fetched = tx.query(&sql, &params).await?;
-        if fetched.len() > aggregate.max_rows as usize {
+        spent.rows += fetched.len();
+        if fetched.len() > aggregate.max_rows as usize || spent.rows > MAX_AGG_ROWS_CEILING as usize
+        {
             return Ok(None);
         }
-        // What changed within `grace`: the oldest change of each attribute
-        // of each row gives its value then.
-        // Only of the rows fetched (at most `max_rows`); at one instant, a
-        // removal (it has the old value) before a creation.
-        let mut watched = dim_attrs.clone();
-        watched.push(aggregate.subject);
-        let grace = i64::try_from(aggregate.grace_secs).unwrap_or(i64::MAX);
         let ids: Vec<&str> = fetched
             .iter()
             .map(|row| row.try_get::<_, &str>(0))
             .collect::<Result<_, _>>()?;
-        let changes = tx
-            .query(
-                "SELECT DISTINCT ON (object_id, attr) object_id::text, attr, old_value
-                 FROM aprumo.dimension_changes
-                 WHERE attr = ANY($1::text[])
-                   AND object_id = ANY($3::text[]::uuid[])
-                   AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
-                 ORDER BY object_id, attr, changed_at, old_value IS NULL",
-                &[&watched, &grace, &ids],
-            )
-            .await?;
+        // The Links before the record of changes (READ COMMITTED: each
+        // query its own snapshot): a Link and the record of its change
+        // commit together, so a Link seen here has its record seen below;
+        // read the other way, a change between the two would count at once.
         // The subject Links of the rows, by the index (no join: a join's
         // plan follows statistics, and stale ones made it a scan per row).
         // A forbid also looks at the type's `cedar_attr` Links (the subject
@@ -515,6 +511,24 @@ impl Executor {
                 owners_of.entry(from).or_default().push(to);
             }
         }
+        // What changed within `grace`: the oldest change of each attribute
+        // of each row gives its value then.
+        // Only of the rows fetched (at most `max_rows`); at one instant, a
+        // removal (it has the old value) before a creation.
+        let mut watched = dim_attrs.clone();
+        watched.push(aggregate.subject);
+        let grace = i64::try_from(aggregate.grace_secs).unwrap_or(i64::MAX);
+        let changes = tx
+            .query(
+                "SELECT DISTINCT ON (object_id, attr) object_id::text, attr, old_value
+                 FROM aprumo.dimension_changes
+                 WHERE attr = ANY($1::text[])
+                   AND object_id = ANY($3::text[]::uuid[])
+                   AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
+                 ORDER BY object_id, attr, changed_at, old_value IS NULL",
+                &[&watched, &grace, &ids],
+            )
+            .await?;
         // The caller as Cedar sees it on `<type>.read` (the person behind an
         // agent, with the agent's delegation), and the agent as itself:
         // built once for every row.
@@ -594,7 +608,9 @@ impl Executor {
             if let Some((as_caller, as_agent)) = &mut checks {
                 // Rows alike to Cedar (the same `access` attributes, as
                 // canonical jsonb text, and `cedar_attr` Links) share one
-                // answer, unless a forbid names an Object of the type.
+                // answer, unless a forbid names an Object of the type. This
+                // key skips building the request; `ForbidChecks` keeps its
+                // own on what the request holds (it serves any caller).
                 let access: Option<&str> = row.try_get(1)?;
                 let named = as_caller.as_ref().is_none_or(|c| c.names_type(meta.name));
                 let key = (!named).then(|| {
@@ -647,7 +663,7 @@ impl Executor {
                         .as_ref()
                         .and_then(Option::as_ref)
                         .map_or(0, |c| c.evaluations());
-                if evaluations > MAX_AGG_FORBID_EVALUATIONS {
+                if spent.evaluations + evaluations > MAX_AGG_FORBID_EVALUATIONS {
                     return Ok(None);
                 }
                 if forbidden {
@@ -692,6 +708,13 @@ impl Executor {
                 sums,
             });
         }
+        if let Some((as_caller, as_agent)) = &checks {
+            spent.evaluations += as_caller.as_ref().map_or(0, |c| c.evaluations())
+                + as_agent
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map_or(0, |c| c.evaluations());
+        }
         Ok(Some(rows))
     }
 }
@@ -735,6 +758,10 @@ impl Executor {
                 .entry(from)
                 .or_default()
                 .push((row.try_get::<_, String>(1)?, to));
+        }
+        // In one order: rows alike share a key whatever order SQL gave.
+        for links in by_row.values_mut() {
+            links.sort();
         }
         Ok(by_row)
     }
@@ -979,6 +1006,13 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     (year, month, day)
+}
+
+/// What a query has spent across its scopes.
+#[derive(Default)]
+struct Spent {
+    rows: usize,
+    evaluations: usize,
 }
 
 /// Per group: rows, subjects' weight (rows, sum of absolute values),

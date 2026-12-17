@@ -340,7 +340,10 @@ impl ForbidChecks<'_> {
         let named = format!("{NAMESPACE}::{}", target.type_name);
         let alike = match self.named_types.contains(&named) {
             true => None,
-            false => Some(format!("{:?}{:?}", target.attrs, target.contacts)),
+            false => Some(format!(
+                "{}{:?}{:?}",
+                target.type_name, target.attrs, target.contacts
+            )),
         };
         if let Some(answer) = alike.as_ref().and_then(|key| self.seen.get(key)) {
             return *answer;

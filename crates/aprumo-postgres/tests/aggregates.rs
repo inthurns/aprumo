@@ -262,6 +262,21 @@ impl Shop {
         self.order_with_id(id, store, region, total, who).await
     }
 
+    /// The sum of `total` of `region`'s group as Ana sees it (by role).
+    async fn total_of(&mut self, region: &str) -> Result<i128, Box<dyn Error>> {
+        let answer = self.ask(caller(ANA), &["region"], &[]).await?;
+        let group = answer
+            .scopes
+            .iter()
+            .flat_map(|b| &b.groups)
+            .find(|g| g.dims.first().map(|(_, v)| v) == Some(&DimValue::Text(region.to_owned())))
+            .ok_or("no group")?;
+        match group.measures.iter().find(|(n, _)| n == "sum(total)") {
+            Some((_, Measured::Money { minor, .. })) => Ok(*minor),
+            _ => Err("no sum".into()),
+        }
+    }
+
     /// An order with the id given (a policy may name it).
     async fn order_with_id(
         &mut self,
@@ -1160,6 +1175,64 @@ fn rows_cedar_weighs_apart_past_the_ceiling_are_the_same_422() -> TestResult {
 }
 
 #[test]
+fn a_forbid_on_one_seller_hides_her_rows_alone() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // Rows alike but for their seller: each weighed by its own Link.
+        let policy = format!(
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when {{ resource has seller && resource.seller == Aprumo::Person::"{:032x}/{:032x}" }};"#,
+            ROOT_A.raw(),
+            seller(0).id
+        );
+        let mut shop = shop(&db, &policy).await?;
+        let north = shop.north;
+        shop.orders(north, "sul", 0..6).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 5)]
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn residue_sealing_a_row_or_editing_a_sum_counts_at_once() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(
+            &db,
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource.sealed };"#,
+        )
+        .await?;
+        let north = shop.north;
+        // Six sellers: sealing one row leaves five, still shown.
+        let ids = shop.orders(north, "sul", 0..6).await?;
+        let before = shop.total_of("sul").await?;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.objects SET attrs = jsonb_set(attrs, '{sealed}', 'true') WHERE id = $1::text::uuid",
+            &[&common::uuid(ids[0])],
+        )
+        .await?;
+        tx.commit().await?;
+        // Measured: the difference is that row's total, at once (no grace
+        // on what a forbid reads; documented in the macro's residues).
+        let sealed = shop.total_of("sul").await?;
+        assert_eq!(before - sealed, 100);
+        // A summed value counts as it is now (no grace on sums).
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.objects SET attrs = jsonb_set(attrs, '{total,minor}', '\"7\"') WHERE id = $1::text::uuid",
+            &[&common::uuid(ids[1])],
+        )
+        .await?;
+        tx.commit().await?;
+        assert_eq!(sealed - shop.total_of("sul").await?, 93);
+        db.drop().await
+    })
+}
+
+#[test]
 fn a_sealed_row_never_counts() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
@@ -2031,4 +2104,110 @@ async fn over_max_rows(policies: &str, what: &str) -> TestResult {
         assert!(took < AGGREGATE_BUDGET, "the aggregate took {took:?}");
         db.drop().await
     }
+}
+
+/// `rows` orders in `store` (UUIDv7-like ids of now, ten regions, sellers
+/// 0..7 in turn), in batches well under the app role's 5 s.
+async fn bulk_orders(shop: &mut Shop, store: u128, rows: i32) -> TestResult {
+    let mut inserted = 0;
+    while inserted < rows {
+        let count = PERF_BATCH.min(rows - inserted);
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "WITH made AS (
+                 SELECT n, (lpad(to_hex((extract(epoch FROM now()) * 1000)::bigint), 12, '0')
+                            || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid AS id
+                 FROM generate_series($3::int, $4::int) AS n
+             ), orders AS (
+                 INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                 SELECT $1::text::uuid, id, 'Order', $2::text::uuid,
+                        jsonb_build_object(
+                            'region', 'r' || (n % 10), 'channel', 'web', 'sealed', false,
+                            'units', '1', 'items', '1',
+                            'total', jsonb_build_object('minor', (n % 500)::text, 'currency', 'BRL'))
+                 FROM made
+             )
+             INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+             SELECT $1::text::uuid, gen_random_uuid(), 'Seller', id,
+                    ('00000000-0000-0000-0000-' || lpad(to_hex(1536 + n % 7), 12, '0'))::uuid,
+                    true
+             FROM made",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(store),
+                &(inserted + 1),
+                &(inserted + count),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        inserted += count;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "perf job: the most Cedar evaluations a query may make"]
+fn the_most_forbid_evaluations_stay_fast() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // A forbid naming an Order: every row its own evaluation, as many
+        // as the ceiling allows.
+        let mut shop = shop(&db, &naming_one_order()).await?;
+        let north = shop.north;
+        let rows = i32::try_from(aprumo::decl::MAX_AGG_FORBID_EVALUATIONS)?;
+        bulk_orders(&mut shop, north, rows).await?;
+        let by = vec!["region".to_owned(), "created(month)".to_owned()];
+        let started = std::time::Instant::now();
+        shop.executor
+            .aggregate(&mut shop.client, ROOT_A, caller(ANA), "big_sales", &by, &[])
+            .await?;
+        let took = started.elapsed();
+        println!(
+            "perf: an aggregate weighing {rows} rows apart in Cedar, in {} ms",
+            took.as_millis()
+        );
+        assert!(took < AGGREGATE_BUDGET, "the aggregate took {took:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+#[ignore = "perf job: the ceiling of rows holds across scopes"]
+fn rows_across_scopes_past_the_ceiling_are_the_same_422() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let (north, south) = (shop.north, shop.south);
+        // Two stores, each under `max_rows`, together past
+        // `MAX_AGG_ROWS_CEILING`: a manager of both gets the 422.
+        let half = i32::try_from(aprumo::decl::MAX_AGG_ROWS_CEILING / 2)? + 1;
+        bulk_orders(&mut shop, north, half).await?;
+        bulk_orders(&mut shop, south, half).await?;
+        let carla = seller(11);
+        shop.entrust(north, carla).await?;
+        shop.entrust(south, carla).await?;
+        let by = vec!["region".to_owned(), "created(month)".to_owned()];
+        let started = std::time::Instant::now();
+        let answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_A,
+                caller(carla),
+                "big_sales",
+                &by,
+                &[],
+            )
+            .await;
+        println!(
+            "perf: two scopes past the ceiling refused in {} ms",
+            started.elapsed().as_millis()
+        );
+        assert!(
+            matches!(answer, Err(ExecError::AggregateTooLarge)),
+            "{answer:?}"
+        );
+        db.drop().await
+    })
 }

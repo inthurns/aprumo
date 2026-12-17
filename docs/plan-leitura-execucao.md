@@ -506,7 +506,12 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - `the_app_never_dates_a_change_itself` só confere `is_err()`: conferir o SQLSTATE e testar `DELETE`;
   - o teste do Event não conta `idempotency` (G7), e o 422 não confere `outcome=too_large`;
   - não há teste HTTP de 422 e 429 com corpo fixo, e o teste HTTP do `sales` mostra só supressão e escopos (dominância, carência e Event estão provados no executor);
-  - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar).
+  - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar);
+  - um `forbid` que nomeia uma única Order desliga a avaliação compartilhada do tipo inteiro: usar o id na chave só quando ele está entre os literais;
+  - um 500 (valor guardado ilegível, `Int` fora do JSON, `transaction_timeout`) desfaz a transação sem Event nem contador;
+  - `aprumo.aggregate_queries` e `aprumo.dimension_changes` crescem sem limpeza (o que passou de `MAX_GRACE_SECS` nunca mais é lido).
+
+- **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
 
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.

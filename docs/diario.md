@@ -5,9 +5,40 @@
 - [ ] L2 já está na `main`: no mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011).
 - [ ] D-0024: a carência do agregado (L4) tem o limite da janela sem prova por mutação; decidir se a lint isenta `tests/aggregates.rs` (ou sanciona um `UPDATE` de envelhecer) para o teste envelhecer `changed_at`.
+- [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
+
+## 2026-12-17 — L4: escopo `aggregate` (PR #20)
+- **Entrou:**
+  - `scope: aggregate(...)`: titular, `scope_type`, dimensões e combos, `count`/`sum`, `k`, `dominance`, `grace`, `differencing`, `max_groups`, `max_rows`;
+  - o executor num arquivo só (`executor/aggregate.rs`), em ordem: 403, 400, 429, linhas, carência, grupos, supressão, truncamento, Event e commit;
+  - a migração 0011 (o registro de mudanças e o contador da hora);
+  - a rota HTTP com OpenAPI próprio e o `base explain`;
+  - o relatório do `examples/sales` por HTTP;
+  - o desenho v21 (§10).
+- **Revisão:**
+  - Rodada 1: sem bloqueador. Importantes:
+    - quem pergunta diluía a dominância com linhas próprias;
+    - o "não escalar" do dono ignorava o agregado;
+    - linha criada em nome de outro valia na hora;
+    - somas de `Qty` acima de 64 bits viravam 0;
+    - titular removido na carência ainda contava;
+    - leituras sem teto, e o `forbid` por linha sem medida (25 s em 100 000 linhas);
+    - OpenAPI de lista;
+    - mensagens do `catalog!` sem o culpado.
+  - Tudo corrigido com teste antes e prova por mutação (D-0027 a D-0029). Na correção apareceu um plano de consulta que dependia de estatísticas (87 s em 20 000 linhas sem `ANALYZE`), trocado por busca pelo índice.
+  - Menores viraram pendências.
+- **Revisão, rodada 2:** sem bloqueador.
+  - Corrigidos:
+    - uma corrida que furava a carência do titular (os Links passaram a ser lidos antes do registro);
+    - o teto somado entre escopos (D-0032);
+    - o teste da parte "Links" da chave de deduplicação.
+  - As mudanças que valem na hora viraram resíduos medidos (D-0030, do dono).
+- **Decisões:** D-0023 a D-0032.
+- **Pendências novas:** a janela da carência sem prova por mutação (D-0024) e a carência de somas e selos (D-0030), as duas do dono; os menores do L4 no plano.
+- **Dono precisa:** os itens de D-0024 e D-0030 em "Para o dono".
 
 ## 2026-12-16 — L3: escopo `owner` (PR #19)
 - **Entrou:** um Link dono por Object (migração 0010, `owner_slot`); `scope: owner(<Link>)` com `own_group` (actions `view_own` e `view`, `forbid` da base do dono, policies da raiz sem `permit` nelas e nomeando as duas); a lista pelo dono ou pelo gestor (cargo = raiz, grant = subárvore), sem os `permit` de `<tipo>.read` e com os `forbid` dele; quem escreve o Link dono (para si só num Object novo; o resto exige o gestor naquele Object); `Caller.root` conferido em toda entrada; `LIMIT MAX_READS + 1` em `children`/`links`; agente de cargo recebe 403 em lista `owner`; `examples/sales` (três personas por HTTP); `base explain` do escopo `owner`; desenho v20.

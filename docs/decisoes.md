@@ -222,4 +222,29 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R14, R22, R1 (um JSON que não lê conta como proibido).
 - **Muda:** `authz.rs` (`ForbidChecks`, `forbids` montado uma vez), `aggregate.rs`, `decl.rs` (constante), doc da macro, `design.md` §10.
 
-<!-- Próxima: D-0030 -->
+## D-0030 — O que sai do agregado na hora (L4, revisão 2, 2026-12-17)
+- **Dúvida:** a segunda revisão mostrou três mudanças que valem na hora e, comparando duas consultas, isolam o valor de uma linha:
+  - selar uma linha (um atributo que um `forbid` da raiz em `<tipo>.read` lê);
+  - editar um valor somado;
+  - remover o titular sem pôr outro.
+
+  O plano manda a terceira ("fica fora") e não dá carência às duas primeiras.
+- **Opções:** gravar também os atributos somados e os que um `forbid` lê, dar carência a eles e excluir a linha se o valor atual ou o antigo proibir (muda o desenho); ou deixar como está e escrever os três como resíduos, medidos em teste (R7).
+- **Escolha:** os resíduos, medidos em teste (`residue_sealing_a_row_or_editing_a_sum_counts_at_once`, `a_row_whose_seller_left_counts_for_nobody_during_the_grace`), escritos na doc da macro e no `explain`, com o conselho de dar essas Operations só a quem pode ler as linhas. Estender a carência é pendência para o dono.
+- **Por quê:** a mudança de regra contraria o plano em execução (só o dono); R7 cobre o que fica.
+- **Muda:** doc da macro, `explain`, pendência para o dono.
+
+## D-0031 — Dimensão `Int` como número JSON (L4, revisão, 2026-12-17)
+- **Dúvida:** o G5 diz que `Int` vai como string decimal nos campos; o L4 diz que as dimensões saem no "JSON estrito dos atributos".
+- **Escolha:** as dimensões `Int` saem como número JSON dentro de `MAX_JSON_INT` (o JSON estrito dos atributos), e fora disso dão 500, nunca arredondadas. Contagens e somas continuam strings decimais (R12). O OpenAPI descreve as duas coisas.
+- **Por quê:** o texto do L4 e `encode_object`, que já fazem assim.
+- **Muda:** `routes.rs`, `openapi.rs`.
+
+## D-0032 — Tetos do agregado por consulta (L4, revisão 2, 2026-12-17)
+- **Dúvida:** `max_rows` e `MAX_AGG_FORBID_EVALUATIONS` valiam por escopo, e o número de escopos (grants) não tem teto: um gerente de N lojas faria N vezes o trabalho, até o `transaction_timeout` (500, sem Event nem contador).
+- **Escolha:** além de `max_rows` por escopo, as linhas lidas somadas entre os escopos de uma consulta não passam de `MAX_AGG_ROWS_CEILING`, e as avaliações do Cedar somadas não passam de `MAX_AGG_FORBID_EVALUATIONS`. Passou: o mesmo 422, com Event.
+- **Perf local (debug):** dois escopos acima do teto recusados em 476 ms; 10 000 avaliações distintas em 1050 ms.
+- **Por quê:** R14, R22.
+- **Muda:** `aggregate.rs`, doc da macro, `design.md` §10, testes no `perf`.
+
+<!-- Próxima: D-0033 -->

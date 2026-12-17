@@ -829,16 +829,22 @@ fn explain_aggregate(
         "  writes: one Event {AGGREGATE_EVENT} per accepted query, 422 and the first 429 of an hour, and the hourly counter"
     ));
     line(format!(
-        "  residues: {}; a new row counts at once; a 422 tells a scope is large; each query writes an Event (never poll)",
+        "  residues: {}; a new row of one's own counts at once; removing a subject with none put back, or changing what a forbid on the type's read reads, leaves a row out at once; a 422 tells a scope is large; each query writes an Event (never poll)",
         if aggregate.differencing {
             "subtracting combos may reveal a hidden group (differencing: accepted)"
         } else {
             "one combo, no subtraction"
         }
     ));
+    let read = format!("{}.read", snake(model.on));
     match policies {
         None => line("  root policies: not given (--policies <file>)".to_owned()),
         Some(policies) => {
+            if policies.forbid_names(&read) {
+                line(format!(
+                    "  a root forbid names {read}: rows pass Cedar one by one"
+                ));
+            }
             for n in policies.naming(model.view) {
                 line(format!(
                     "  root policy #{}: forbid {} (on the whole action)",

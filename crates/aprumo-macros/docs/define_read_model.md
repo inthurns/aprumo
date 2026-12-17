@@ -205,8 +205,13 @@ error:
   already existed, counts only after `grace`. Until then the row counts
   with its value before the first change in the window. The change is
   recorded in the same transaction, dated by the database. A row created
-  in someone else's name (its subject is not whoever creates it) waits
-  `grace` too, outside every group; one's own new row counts at once.
+  in someone else's name (its subject is not the person behind whoever
+  creates it) waits `grace` too, outside every group; one's own new row
+  counts at once. So a row an integration, a handler or the system creates
+  for a person waits `grace` too (an import counts after it).
+- Summed values have no grace: a sum counts each row's value now.
+- `dominance: 100` never hides a group (no subject passes 100%): it is
+  the same as `accepted`, written as a share.
 - Moving a row's subject (creating or removing the subject Link for
   someone else) needs `group` too, besides what `owner(...)` asks.
 - Past `max_groups` visible groups (after hiding), the first ones in order,
@@ -214,7 +219,10 @@ error:
 - A scope with more than `max_rows` rows, a shown group's sum past 128
   bits, or a root `forbid` on `<type>.read` that must weigh more than
   `MAX_AGG_FORBID_EVALUATIONS` (10 000) rows apart: 422
-  `{"error": "aggregate_too_large"}`.
+  `{"error": "aggregate_too_large"}`. The two ceilings also hold for the
+  query as a whole: rows read across its scopes past
+  `MAX_AGG_ROWS_CEILING`, or Cedar evaluations past
+  `MAX_AGG_FORBID_EVALUATIONS`, give the same 422.
 - Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` (60) queries in the
   clock hour, counting a person with its agents: 429
   `{"error": "rate_limited"}`.
@@ -231,6 +239,12 @@ error:
   values are its first), so two queries apart in time tell it apart.
 - **The size ceiling is a signal:** a 422 tells that a scope holds more
   than `max_rows` rows.
+- **Leaving a row out, or editing a sum, takes effect at once:** removing
+  a row's subject with none put back, or changing what a root `forbid` on
+  `<type>.read` reads (an `access` attribute, a `cedar_attr` Link), takes
+  the row out of its group at once; a summed value counts as it is now. Whoever may do that and ask can compare two
+  queries and learn that row's values: give those Operations only to whom
+  may read the rows.
 - **Every query writes an Event:** do not poll an aggregate; the ceiling of
   use and the chain both grow with each call.
 

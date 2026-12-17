@@ -136,7 +136,8 @@ changed and how to move.
   accepted query writes an Event `aprumo.aggregate.queried`. Past
   `max_rows` (or a shown sum past 128 bits, or past
   `MAX_AGG_FORBID_EVALUATIONS` rows a root `forbid` on `<type>.read` must
-  weigh apart): 422 `aggregate_too_large`; past 60
+  weigh apart, or those ceilings summed across the query's scopes): 422
+  `aggregate_too_large`; past 60
   queries a person an hour: 429 `rate_limited`. The macro's doc lists the
   residues it accepts. `base explain <name>` shows scopes, suppression,
   ceilings and residues. `examples/sales` has the report "sales by region

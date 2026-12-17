@@ -1081,7 +1081,6 @@ pub const fn aggregate_bound_broken(meta: &AggregateMeta) -> Option<AggregateBou
     None
 }
 
-/// The aggregate of read model `index`, if it is one.
 /// The last segment of a type's path (`a::b::Order` gives `Order`): for
 /// the messages of `catalog!`.
 #[doc(hidden)]
@@ -1110,6 +1109,7 @@ impl ReadModelMeta {
     }
 }
 
+/// The aggregate of read model `index`, if it is one.
 const fn aggregate_of(models: &[ReadModelMeta], index: usize) -> Option<&'static AggregateMeta> {
     match models[index].scope {
         ReadScope::Aggregate(meta) => Some(meta),
