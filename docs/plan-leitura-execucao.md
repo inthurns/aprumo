@@ -496,7 +496,9 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
 
 - **Menores da revisão do L5 (endurecimento):**
   - o passo de `cargo package` do CI usa o toolchain `stable`, e o release fixa `RUST_TOOLCHAIN`; o CI também não reempacota com `--no-verify` contra o `SHA256SUMS`;
-  - "mude os dois" (`ci.yml` e `release.yml`) é só um comentário: uma checagem que compare as exclusões, ou que as tire de `publish = false` via `cargo metadata`.
+  - "mude os dois" (`ci.yml` e `release.yml`) é só um comentário: uma checagem que compare as exclusões, ou que as tire de `publish = false` via `cargo metadata`;
+  - defesa no banco, além do `begin_root`: `BEFORE TRUNCATE` nas tabelas de raiz que não têm (`objects`, `links`, `identities`, `idempotency`, `dimension_changes`, `aggregate_queries`, `roots`) e `refuse_change` em `UPDATE`/`DELETE` de `dimension_changes`. O teste de aggregates que envelhece com `TRUNCATE` (D-0024) precisa de outro caminho;
+  - os testes de `perf` do agregado têm pouca folga no CI (1,2 s a 1,7 s contra o teto de 1,5 s; o PR #21 precisou rodar o job de novo): medir o melhor de algumas execuções ou compilar o teste em release.
 
 - **Do L4** (decisão do dono):
   - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.

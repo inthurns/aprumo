@@ -15,8 +15,9 @@ pub const MAX_IDLE: usize = 16;
 /// Most connections open at once: requests beyond it wait for one.
 pub const MAX_CONNECTIONS: usize = 32;
 
-/// Connections as `config` says (the app role, never a superuser: the
-/// executor refuses those).
+/// Connections as `config` says: log in as `aprumo_app` (or a member of it
+/// and of nothing else). The executor refuses any other login, see
+/// `aprumo_postgres::UnsafeReason`.
 pub struct Pool {
     config: Config,
     idle: Mutex<Vec<Client>>,

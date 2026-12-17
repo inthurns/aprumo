@@ -262,25 +262,34 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Muda:** CHANGELOG; pendência (o `explain` das Operations que criam ou removem o titular mostrar o `group` exigido).
 
 ## D-0035 — Endurecimento do L5: sessão, checksum e empacotamento (2026-12-17)
-- **Sessão (item 1):** `begin_root` recusa a sessão cujo login, o usuário autenticado (`usesysid` do backend em `pg_stat_activity`), alcança direto ou herdado um papel que escapa do RLS. Esses papéis são o superusuário, os papéis `BYPASSRLS` ou `REPLICATION` e os de `ESCAPING_ROLES`: `aprumo_owner`, `pg_read_server_files`, `pg_write_server_files` e `pg_execute_server_program`. `Error::UnsafeSession` passou a dizer o motivo (`UnsafeReason`).
-  - **Diferença do plano:** o plano pede "`session_user` ou `current_user` membro de `aprumo_owner`". A checagem é mais larga e olha outro usuário.
-    - O `current_user` não serve: só um papel que o login alcança é alcançável pela sessão.
-    - O `session_user` também não serve: um superusuário muda o `session_user` com SET SESSION AUTHORIZATION e escaparia. A revisão do PR #21 achou isso.
-    - Só `aprumo_owner` é pouco: um login membro de um papel `BYPASSRLS`, superusuário ou `REPLICATION` (decodificação lógica), ou de um papel de arquivos do servidor, também foge do RLS. Isso também veio da revisão.
-    - É uma regra mais estrita, nunca mais frouxa.
-  - **Provas por mutação:** cada termo da checagem (`rolsuper`, `rolbypassrls`, `rolreplication`, a lista, a pertença do login e um nome da lista) derruba o teste.
+- **Sessão (item 1):** `begin_root` recusa a sessão cujo login, o usuário autenticado (`usesysid` de `pg_catalog.pg_stat_get_activity` do próprio backend), consegue contornar o RLS. Isso inclui quatro casos:
+  - alcança, direto ou herdado, um papel superusuário, `BYPASSRLS` ou `REPLICATION`, ou um de `ESCAPING_ROLES` (`aprumo_owner` e os papéis de arquivos e programas do servidor);
+  - tem, numa relação de `aprumo`, um privilégio de `TABLE_PRIVILEGES` que o seu papel base (`aprumo_app` ou `aprumo_shredder`) não tem. `TRUNCATE` ignora o RLS, `TRIGGER` roda código nas escritas de outras raízes e `REFERENCES` revela se um id existe;
+  - tem `CREATE` no schema;
+  - pertence ao app e ao shredder.
+
+  Sem login reportado, a sessão é recusada (`UnknownLogin`). O erro diz o motivo e, em `PrivilegedLogin`, o login e cada culpado (até `MAX_REPORTED_CULPRITS`). Os nomes do catálogo vêm qualificados com `pg_catalog.`, porque uma view temporária de mesmo nome os sombrearia.
+  - **Diferença do plano:** o plano pede "`session_user` ou `current_user` membro de `aprumo_owner`". A regra é mais estrita, nunca mais frouxa, e chegou a essa forma em três passos.
+    - O `current_user` é inalcançável sozinho.
+    - O `session_user` um superusuário troca (revisão 1 do PR #21).
+    - Só `aprumo_owner` deixava passar os outros papéis que fogem do RLS (revisão 1) e os privilégios de tabela concedidos por um papel comum (revisão 2).
+  - **Provas por mutação:** cada termo derruba o teste: `rolsuper`, `rolbypassrls`, `rolreplication`, a lista de nomes, "app e shredder", `CREATE`, o privilégio do login, a comparação com o papel base, um nome a menos na constante e a escolha do motivo.
     - Uma cláusula sobre o `session_user` sobreviveu à mutação, porque é inalcançável, e saiu do código.
-    - O "sem linha na `pg_stat_activity` conta como privilegiado" é falha fechada que nenhum teste consegue provocar, e ficou.
+    - O `UnknownLogin` é falha fechada que nenhum teste consegue provocar, e ficou.
   - **Teste:** `begin_root_refuses_logins_that_can_escape_rls`.
-    - Cobre oito logins: um de controle, aceito, e sete recusados (membro direto, herdado ou só de sessão de `aprumo_owner`, membro de papel `BYPASSRLS`, membro de papel superusuário, `REPLICATION` e `pg_read_server_files`).
-    - Cobre também um superusuário que trocou para `aprumo_app` ou para um login comum.
-    - As sessões de superusuário ligam os prazos antes, para que a recusa só possa vir do login. A primeira versão passava por acaso, porque faltavam os prazos.
-    - O teste mexe em papéis do cluster, então roda sozinho (override do nextest). A migração 0001 de uma base nova criada em paralelo revogava a pertença no meio do teste.
+    - Tem um login por nome da lista, escrita no teste, que também confere a constante.
+    - Tem logins com pertença herdada, só de sessão, a papel `BYPASSRLS`, a papel superusuário, com `REPLICATION`, com `TRUNCATE`/`TRIGGER`/`REFERENCES` concedidos por um papel comum, com `CREATE` no schema e no app e no shredder ao mesmo tempo.
+    - Cobre um superusuário que trocou para `aprumo_app` ou para um login comum.
+    - Dois controles são aceitos (um login do app, um do shredder).
+    - Os papéis são criados numa transação e apagados antes das asserções.
+    - Os prazos estão ligados, então a recusa só pode vir do login.
+    - O teste roda sozinho (override do nextest), porque a migração 0001 de uma base paralela revoga `aprumo_owner`.
 - **Checksum (item 2):** já feito. O job `publish` do `release.yml` reempacota e confere `sha256sum --check --strict` contra o artefato antes de atestar e publicar, e depois compara o checksum do índice com o atestado.
   - Achado ao conferir: o empacotamento excluía só o `bank`, então o `sales` (`publish = false`) entrava em `dist/` e na atestação. Corrigido com `--exclude sales` nos dois `cargo package`.
 - **`cargo package` no CI (item 3):** é o mesmo comando do release (`cargo fetch` e `cargo package --workspace --exclude bank --exclude sales --locked --offline`) no job `cli`. Um comentário pede que os dois mudem juntos.
   - Com o workspace numa versão já publicada (0.1.0), a verificação compila contra a cópia do crates.io, e a 0.1.0 do `aprumo-macros` não tem as macros novas. Por isso a versão sobe para 0.2.0 neste PR, e não no de release. Nada sai sem a tag do dono.
   - A armadilha volta depois de cada release. Por isso `docs/release.md` ganhou o passo 5: subir a versão da `main` logo depois da tag.
+  - O plano fala num "job de CI que roda só o empacotamento". O empacotamento entrou como passos do job `cli`, que o item 3 pede, e não num job próprio. O caminho do `publish` (reempacotar com `--no-verify` e conferir o `SHA256SUMS`) não roda no CI; ficou como pendência.
 - **`actionlint`:** passa nos três workflows. O único aviso que deu era antigo (shellcheck SC2035, `sha256sum *.crate`) e foi corrigido com `--`, sem mudar os nomes no `SHA256SUMS`.
 - **Por quê:** R9, R14, e o plano L5.
 - **Muda:** `aprumo-postgres/src/lib.rs`, `isolation.rs`, `.config/nextest.toml`, `ci.yml`, `release.yml`, versões.

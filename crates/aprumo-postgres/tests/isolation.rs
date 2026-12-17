@@ -519,7 +519,7 @@ fn begin_root_refuses_a_session_that_weakens_the_guarantees() -> TestResult {
                 matches!(
                     refused,
                     Err(Error::UnsafeSession {
-                        reason: UnsafeReason::NoTimeLimits
+                        reason: UnsafeReason::NoTimeLimits { limit_ms: 5_000 }
                     })
                 ),
                 "accepted {options}"
@@ -596,100 +596,161 @@ fn begin_root_refuses_roles_that_bypass_rls() -> TestResult {
     })
 }
 
-/// Logins `begin_root` refuses, each a way out of row-level security: the
-/// app role's limits are set, so only the login itself can be the reason.
-/// It changes cluster roles, so nextest runs it alone (`.config/nextest.toml`);
-/// under plain `cargo test`, a parallel test's migration 0001 can revoke
-/// `aprumo_owner` from these logins mid-test and fail it.
+/// Logins `begin_root` refuses, each a way out of row-level security, and
+/// the culprit the error names. The limits are set, so only the login can
+/// be the reason. It changes cluster roles, so nextest runs it alone
+/// (`.config/nextest.toml`); under plain `cargo test`, a parallel test's
+/// migration 0001 can revoke `aprumo_owner` from these logins mid-test.
 #[test]
 fn begin_root_refuses_logins_that_can_escape_rls() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let admin = db.connect_as(Role::Admin).await?;
-        let name = |suffix: &str| format!("{}_{suffix}", db.name);
-        let (direct, inherited, middle, session) = (
-            name("direct"),
-            name("inherited"),
-            name("middle"),
-            name("session"),
-        );
-        let (bypass_member, bypass_role) = (name("bypass_member"), name("bypass_role"));
-        let (replication, files, plain) = (name("replication"), name("files"), name("plain"));
-        let (super_member, super_role) = (name("super_member"), name("super_role"));
-        let logins = [
-            &direct,
-            &inherited,
-            &session,
-            &bypass_member,
-            &super_member,
-            &replication,
-            &files,
-            &plain,
+        // The list is written here, not read from the constant: dropping
+        // or adding a name must break this test.
+        let escaping = [
+            "aprumo_owner",
+            "pg_read_server_files",
+            "pg_write_server_files",
+            "pg_execute_server_program",
         ];
-        let mut setup = String::new();
-        for user in logins {
-            setup.push_str(&format!(
-                "CREATE ROLE {user} LOGIN PASSWORD 'escape_test';
-                 ALTER ROLE {user} SET transaction_timeout = '5s';
-                 ALTER ROLE {user} SET idle_in_transaction_session_timeout = '5s';
-                 GRANT aprumo_app TO {user};"
+        assert_eq!(aprumo_postgres::ESCAPING_ROLES, escaping.as_slice());
+        let n = |suffix: &str| format!("{}_{suffix}", db.name);
+        let helper = n("helper");
+        // (login, its base role, extra setup, the culprit the error names;
+        // `None`: accepted).
+        let mut cases: Vec<(String, &str, String, Option<String>)> = Vec::new();
+        for (index, role) in escaping.iter().enumerate() {
+            let login = n(&format!("named{index}"));
+            let setup = format!("GRANT {role} TO {login};");
+            cases.push((login, "aprumo_app", setup, Some(format!("role {role}"))));
+        }
+        let inherited = n("inherited");
+        cases.push((
+            inherited.clone(),
+            "aprumo_app",
+            format!("GRANT aprumo_owner TO {helper}; GRANT {helper} TO {inherited};"),
+            Some("role aprumo_owner".to_owned()),
+        ));
+        let session = n("session");
+        cases.push((
+            session.clone(),
+            "aprumo_app",
+            format!("GRANT aprumo_owner TO {session} WITH INHERIT FALSE;"),
+            Some("role aprumo_owner".to_owned()),
+        ));
+        for (suffix, attribute) in [("bypass", "BYPASSRLS"), ("super", "SUPERUSER NOBYPASSRLS")] {
+            let login = n(suffix);
+            let role = n(&format!("{suffix}_role"));
+            cases.push((
+                login.clone(),
+                "aprumo_app",
+                format!("CREATE ROLE {role} NOLOGIN {attribute}; GRANT {role} TO {login};"),
+                Some(format!("role {role}")),
             ));
         }
-        setup.push_str(&format!(
-            "GRANT aprumo_owner TO {direct};
-             CREATE ROLE {middle} NOLOGIN;
-             GRANT aprumo_owner TO {middle};
-             GRANT {middle} TO {inherited};
-             GRANT aprumo_owner TO {session} WITH INHERIT FALSE;
-             CREATE ROLE {bypass_role} NOLOGIN BYPASSRLS;
-             GRANT {bypass_role} TO {bypass_member};
-             CREATE ROLE {super_role} NOLOGIN SUPERUSER NOBYPASSRLS;
-             GRANT {super_role} TO {super_member};
-             ALTER ROLE {replication} REPLICATION;
-             GRANT pg_read_server_files TO {files};"
+        let replication = n("replication");
+        cases.push((
+            replication.clone(),
+            "aprumo_app",
+            format!("ALTER ROLE {replication} REPLICATION;"),
+            Some(format!("role {replication}")),
         ));
-        admin.batch_execute(&setup).await?;
+        // Table privileges the app role lacks, through an ordinary role:
+        // TRUNCATE skips RLS, TRIGGER runs code in other roots' writes,
+        // REFERENCES tells whether an id exists in another root.
+        for privilege in ["TRUNCATE", "TRIGGER", "REFERENCES"] {
+            let login = n(&privilege.to_lowercase());
+            let role = n(&format!("{}_role", privilege.to_lowercase()));
+            cases.push((
+                login.clone(),
+                "aprumo_app",
+                format!(
+                    "CREATE ROLE {role} NOLOGIN; GRANT {privilege} ON aprumo.objects TO {role};
+                     GRANT {role} TO {login};"
+                ),
+                Some(format!("{privilege} on aprumo.objects")),
+            ));
+        }
+        let creator = n("creator");
+        cases.push((
+            creator.clone(),
+            "aprumo_app",
+            format!("GRANT CREATE ON SCHEMA aprumo TO {creator};"),
+            Some("CREATE on schema aprumo".to_owned()),
+        ));
+        let both = n("both");
+        cases.push((
+            both.clone(),
+            "aprumo_app",
+            format!("GRANT aprumo_shredder TO {both};"),
+            Some("member of aprumo_app and aprumo_shredder".to_owned()),
+        ));
+        // Controls: a login of each base role, with nothing else, opens.
+        cases.push((n("plain"), "aprumo_app", String::new(), None));
+        cases.push((n("plain_shredder"), "aprumo_shredder", String::new(), None));
 
-        let checked = escape_cases(&db, &session, &plain, &logins).await;
+        let mut setup = format!("CREATE ROLE {helper} NOLOGIN;");
+        for (login, base, extra, _) in &cases {
+            setup.push_str(&format!(
+                "CREATE ROLE {login} LOGIN PASSWORD 'escape_test';
+                 ALTER ROLE {login} SET transaction_timeout = '5s';
+                 ALTER ROLE {login} SET idle_in_transaction_session_timeout = '5s';
+                 GRANT {base} TO {login}; {extra}"
+            ));
+        }
+        // One transaction: a failure leaves no role behind.
+        let made = admin
+            .batch_execute(&format!("BEGIN; {setup} COMMIT;"))
+            .await;
 
-        let all: Vec<&String> = logins
-            .into_iter()
-            .chain([&middle, &bypass_role, &super_role])
-            .collect();
+        let checked = match made {
+            Ok(()) => escape_cases(&db, &session, &n("plain"), &cases).await,
+            Err(error) => Err(error.into()),
+        };
+
         let mut cleanup = String::new();
-        for role in &all {
+        let created = admin
+            .query(
+                "SELECT rolname FROM pg_roles WHERE starts_with(rolname, $1)",
+                &[&format!("{}_", db.name)],
+            )
+            .await?;
+        for row in &created {
+            let role: String = row.try_get(0)?;
             cleanup.push_str(&format!("DROP OWNED BY {role}; DROP ROLE {role};"));
         }
         admin.batch_execute(&cleanup).await?;
 
-        for (who, answer) in checked? {
-            let expected = if who == plain {
-                None
-            } else {
-                Some(UnsafeReason::PrivilegedLogin)
+        for (who, expected, answer) in checked? {
+            let named = match (&expected, &answer) {
+                (None, None) => true,
+                (Some(culprit), Some(UnsafeReason::PrivilegedLogin { via, .. })) => {
+                    via.contains(culprit)
+                }
+                _ => false,
             };
-            assert_eq!(answer, expected, "{who}");
+            assert!(named, "{who}: expected {expected:?}, got {answer:?}");
         }
         db.drop().await
     })
 }
 
-/// Each case's answer from `begin_root`: `None` when accepted, else why it
-/// refused.
+/// Each case's answer from `begin_root`, with the culprit it should name.
 async fn escape_cases(
     db: &TestDb,
     session: &str,
     plain: &str,
-    logins: &[&String],
-) -> Result<Vec<(String, Option<UnsafeReason>)>, Box<dyn std::error::Error>> {
+    cases: &[(String, &str, String, Option<String>)],
+) -> Result<Vec<(String, Option<String>, Option<UnsafeReason>)>, Box<dyn std::error::Error>> {
     let mut answers = Vec::new();
-    for user in logins {
-        let mut client = db.connect_as_user(user, "escape_test").await?;
-        if *user == session {
-            // Only the session's login is a member (no inheritance).
+    for (login, _, _, culprit) in cases {
+        let mut client = db.connect_as_user(login, "escape_test").await?;
+        if login == session {
+            // Only the login is a member (no inheritance).
             client.batch_execute("SET ROLE aprumo_app;").await?;
         }
-        answers.push((user.to_string(), refusal(&mut client).await?));
+        answers.push((login.clone(), culprit.clone(), refusal(&mut client).await?));
     }
     // A superuser login that switched to the app role, or to a plain login
     // (which changes `session_user`), with the limits on: the login is
@@ -707,7 +768,18 @@ async fn escape_cases(
                 "SET transaction_timeout = '5s'; SET idle_in_transaction_session_timeout = '5s'; {switch}"
             ))
             .await?;
-        answers.push((label.to_owned(), refusal(&mut client).await?));
+        let login: String = client
+            .query_one(
+                "SELECT usename::text FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        answers.push((
+            label.to_owned(),
+            Some(format!("role {login}")),
+            refusal(&mut client).await?,
+        ));
     }
     Ok(answers)
 }

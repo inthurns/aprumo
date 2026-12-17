@@ -16,7 +16,7 @@
 //! cargo nextest run -p aprumo-postgres
 //! ```
 //!
-//! Use `cargo nextest`: one test changes the server-wide roles and must run
+//! Use `cargo nextest`: two tests change the server-wide roles and must run
 //! alone, which `.config/nextest.toml` arranges.
 
 use aprumo::event::ChainError;
@@ -36,12 +36,30 @@ pub const SHREDDER_ROLE: &str = "aprumo_shredder";
 /// Roles a login must not reach (besides superusers and `BYPASSRLS` or
 /// `REPLICATION` roles): each one escapes row-level security. `begin_root`
 /// refuses a session whose login is a member of any.
-pub const ESCAPING_ROLES: [&str; 4] = [
+pub const ESCAPING_ROLES: &[&str] = &[
     OWNER_ROLE,
     "pg_read_server_files",
     "pg_write_server_files",
     "pg_execute_server_program",
 ];
+/// The schema of the base tables.
+pub const BASE_SCHEMA: &str = "aprumo";
+/// Table privileges `begin_root` compares: the login may hold one on a
+/// relation of [`BASE_SCHEMA`] only if its base role (`aprumo_app` or
+/// `aprumo_shredder`) holds it too.
+pub const TABLE_PRIVILEGES: &[&str] = &[
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+    "MAINTAIN",
+];
+/// The most culprits [`UnsafeReason::PrivilegedLogin`] lists (a superuser
+/// login reaches every privilege).
+pub const MAX_REPORTED_CULPRITS: i64 = 10;
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
 const MIGRATIONS: [(i32, &str); 11] = [
@@ -227,41 +245,64 @@ pub async fn begin_root_read_only(
 }
 
 /// Why [`Error::UnsafeSession`] refused a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum UnsafeReason {
     /// The current role is a superuser or has `BYPASSRLS`: row-level
     /// security does not apply to it, even with `FORCE`.
     #[error("the current role is a superuser or has BYPASSRLS")]
     BypassesRls,
     /// The login (the authenticated user, whatever role or session user it
-    /// switched to) can
-    /// become, directly or inherited, a role that escapes row-level
-    /// security: a superuser, a `BYPASSRLS` or `REPLICATION` role, or one of
-    /// [`ESCAPING_ROLES`] (the tables' owner, and the roles that read or
-    /// write the server's files or run programs). Migrate with one login
-    /// and run the app with another, a member of `aprumo_app` only.
-    #[error("the login can become a role that escapes row-level security")]
-    PrivilegedLogin,
+    /// switched to) can get around row-level security. `via` names how, up
+    /// to [`MAX_REPORTED_CULPRITS`] items:
+    /// - `role <name>`: a role it reaches, directly or inherited, that is a
+    ///   superuser, has `BYPASSRLS` or `REPLICATION`, or is one of
+    ///   [`ESCAPING_ROLES`];
+    /// - `<PRIVILEGE> on <relation>`: one of [`TABLE_PRIVILEGES`] on a
+    ///   relation of [`BASE_SCHEMA`] that its base role lacks (`TRUNCATE`
+    ///   skips RLS, `TRIGGER` runs code in other roots' writes,
+    ///   `REFERENCES` tells whether an id exists in another root);
+    /// - `CREATE on schema aprumo`;
+    /// - `member of aprumo_app and aprumo_shredder`.
+    ///
+    /// Log in as `aprumo_app` (or `aprumo_shredder`), or as a role that is a
+    /// member of it and of nothing else; migrate with another login.
+    #[error("the login {login} can get around row-level security: {}", via.join("; "))]
+    PrivilegedLogin {
+        /// The authenticated user.
+        login: String,
+        /// How (see above).
+        via: Vec<String>,
+    },
+    /// The server reports no authenticated user for this backend: the
+    /// login cannot be checked, so the session is refused.
+    #[error("the server reports no login for this session")]
+    UnknownLogin,
     /// Triggers and foreign keys are off (`session_replication_role` is not
     /// `origin`).
     #[error("session_replication_role turns triggers off")]
     TriggersOff,
     /// `transaction_timeout` or `idle_in_transaction_session_timeout` is
-    /// off or above 5 s.
-    #[error("transaction_timeout or idle_in_transaction_session_timeout is off or above 5 s")]
-    NoTimeLimits,
+    /// off or above `limit_ms`.
+    #[error(
+        "transaction_timeout or idle_in_transaction_session_timeout is off or above {limit_ms} ms"
+    )]
+    NoTimeLimits {
+        /// The most either may be.
+        limit_ms: i64,
+    },
 }
 
 /// Opens a transaction bound to one root.
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,
 /// that the server sees it and that the session does not weaken isolation
-/// (see [`UnsafeReason`]: the current role bypasses RLS; the login can
-/// become a role that escapes it; triggers are off; or the 5 s limits are
-/// missing). Row-level security
-/// then limits every query to the root. Writes are checked too: a transaction writes to one root only, and a
-/// deferred constraint trigger refuses the commit if a written row no longer
-/// matches `app.root`.
+/// (see [`UnsafeReason`]): the current role bypasses RLS; the login can get
+/// around it (a role or a table privilege beyond its base role); triggers
+/// are off; or the time limits are missing. Row-level security then limits
+/// every query to the root. Writes are checked too: a transaction writes to
+/// one root only, and a deferred constraint trigger refuses the commit if a
+/// written row no longer matches `app.root`.
 pub async fn begin_root(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
     let tx = client.transaction().await?;
     bind_root(tx, root).await
@@ -275,53 +316,88 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
         .await?;
     // Settings can come from many places (role, database, server, startup
     // options, an earlier SET), so the effective values are checked here.
-    // Superusers and BYPASSRLS roles ignore row-level security even with
-    // FORCE, so a session running as one is refused outright. So is a
-    // login that can become a role escaping RLS (superuser, BYPASSRLS,
-    // REPLICATION, or one of ESCAPING_ROLES), directly or inherited. The
-    // login is the authenticated user (`usesysid` of this backend, which no
-    // later statement changes): every role a session can switch to, and
-    // every session user it can take, is reached through it (only a
-    // superuser changes the session user, and `pg_has_role` counts a
-    // superuser as a member of everything). No row for this backend counts
-    // as privileged (refused, never assumed safe).
+    // Every catalog name is qualified: a temporary view named like one
+    // would otherwise shadow it.
+    // - Superusers and BYPASSRLS roles ignore row-level security even with
+    //   FORCE: a session running as one is refused outright.
+    // - The login is the authenticated user (`usesysid` of this backend,
+    //   which no later statement changes): every role a session can switch
+    //   to, and every session user it can take, is reached through it (only
+    //   a superuser changes the session user, and `pg_has_role` counts a
+    //   superuser as a member of everything). It must reach no role that
+    //   escapes RLS, hold no table privilege its base role lacks, no CREATE
+    //   on the schema, and belong to one base role only.
     let row = tx
         .query_one(
-            "SELECT current_setting('app.root', true),
-                    current_setting('session_replication_role') = 'origin',
-                    (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
-                     FROM pg_settings
-                     WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout')),
-                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user),
-                    NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = pg_backend_pid())
-                    OR EXISTS (
-                        SELECT 1
-                        FROM pg_roles r,
-                             (SELECT usesysid FROM pg_stat_activity WHERE pid = pg_backend_pid()) login
-                        WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication
-                               OR r.rolname = ANY($2::text[]))
-                          AND pg_has_role(login.usesysid, r.oid, 'MEMBER'))",
-            &[&TRANSACTION_LIMIT_MS, &ESCAPING_ROLES.as_slice()],
+            "WITH me AS (
+                 SELECT a.usesysid AS login
+                 FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid()) a
+                 WHERE a.usesysid IS NOT NULL
+             ), culprits AS (
+                 SELECT 0 AS rank, 'role ' || r.rolname AS culprit
+                 FROM me, pg_catalog.pg_roles r
+                 WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication OR r.rolname = ANY($2::text[]))
+                   AND pg_catalog.pg_has_role(me.login, r.oid, 'MEMBER')
+                 UNION ALL
+                 SELECT 1, 'member of ' || $4 || ' and ' || $5
+                 FROM me
+                 WHERE pg_catalog.pg_has_role(me.login, $4, 'MEMBER')
+                   AND pg_catalog.pg_has_role(me.login, $5, 'MEMBER')
+                 UNION ALL
+                 SELECT 2, 'CREATE on schema ' || $3
+                 FROM me
+                 WHERE pg_catalog.has_schema_privilege(me.login, $3, 'CREATE')
+                 UNION ALL
+                 SELECT 3, p.privilege || ' on ' || n.nspname || '.' || c.relname
+                 FROM me, pg_catalog.pg_class c
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace,
+                      unnest($6::text[]) AS p(privilege)
+                 WHERE n.nspname = $3
+                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND pg_catalog.has_table_privilege(me.login, c.oid, p.privilege)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM unnest(ARRAY[$4, $5]) AS base(name)
+                       WHERE pg_catalog.pg_has_role(me.login, base.name, 'MEMBER')
+                         AND pg_catalog.has_table_privilege(base.name, c.oid, p.privilege))
+             )
+             SELECT pg_catalog.current_setting('app.root', true),
+                    pg_catalog.current_setting('session_replication_role') = 'origin',
+                    (SELECT bool_and(s.setting::bigint BETWEEN 1 AND $1)
+                     FROM pg_catalog.pg_settings s
+                     WHERE s.name IN ('transaction_timeout', 'idle_in_transaction_session_timeout')),
+                    (SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r
+                     WHERE r.rolname = current_user),
+                    (SELECT r.rolname::text FROM me JOIN pg_catalog.pg_roles r ON r.oid = me.login),
+                    ARRAY(SELECT culprit FROM culprits ORDER BY rank, culprit LIMIT $7)",
+            &[
+                &TRANSACTION_LIMIT_MS,
+                &ESCAPING_ROLES,
+                &BASE_SCHEMA,
+                &APP_ROLE,
+                &SHREDDER_ROLE,
+                &TABLE_PRIVILEGES,
+                &MAX_REPORTED_CULPRITS,
+            ],
         )
         .await?;
     let found: Option<String> = row.try_get(0)?;
     let triggers_on: bool = row.try_get(1)?;
     let limited: bool = row.try_get(2)?;
     let bypasses_rls: bool = row.try_get(3)?;
-    let privileged_login: bool = row.try_get(4)?;
+    let login: Option<String> = row.try_get(4)?;
+    let via: Vec<String> = row.try_get(5)?;
     if found.as_deref() != Some(expected.as_str()) {
         return Err(Error::RootNotApplied);
     }
-    let unsafe_reason = if bypasses_rls {
-        Some(UnsafeReason::BypassesRls)
-    } else if privileged_login {
-        Some(UnsafeReason::PrivilegedLogin)
-    } else if !triggers_on {
-        Some(UnsafeReason::TriggersOff)
-    } else if !limited {
-        Some(UnsafeReason::NoTimeLimits)
-    } else {
-        None
+    let unsafe_reason = match login {
+        _ if bypasses_rls => Some(UnsafeReason::BypassesRls),
+        None => Some(UnsafeReason::UnknownLogin),
+        Some(login) if !via.is_empty() => Some(UnsafeReason::PrivilegedLogin { login, via }),
+        Some(_) if !triggers_on => Some(UnsafeReason::TriggersOff),
+        Some(_) if !limited => Some(UnsafeReason::NoTimeLimits {
+            limit_ms: TRANSACTION_LIMIT_MS,
+        }),
+        Some(_) => None,
     };
     if let Some(reason) = unsafe_reason {
         return Err(Error::UnsafeSession { reason });

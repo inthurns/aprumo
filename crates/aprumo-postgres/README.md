@@ -18,9 +18,16 @@ Postgres enforces it, not application code:
   hand-written SQL.
 - `begin_root` sets `app.root` for one transaction only
   (`set_config(..., true)`) and checks that the server sees it. It also
-  refuses a session that weakens isolation: one running as a superuser or a
-  `BYPASSRLS` role (they ignore row-level security even with `FORCE`, so a
-  database URL pointing at `postgres` by mistake fails loudly), and,
+  refuses a session that weakens isolation, with `UnsafeSession` and a
+  `UnsafeReason` naming why: one running as a superuser or a `BYPASSRLS`
+  role (they ignore row-level security even with `FORCE`, so a database URL
+  pointing at `postgres` by mistake fails loudly); one whose login (the
+  authenticated user, whatever role it switched to) can get around
+  row-level security — it reaches a superuser, `BYPASSRLS` or
+  `REPLICATION` role or one of `ESCAPING_ROLES` (`aprumo_owner` and the
+  server file and program roles), holds a table privilege on `aprumo.*`
+  its base role lacks or `CREATE` on the schema, or belongs to both
+  `aprumo_app` and `aprumo_shredder`; and,
   wherever the setting came from (role, database, startup options, an
   earlier `SET`), triggers turned off by `session_replication_role` or
   transaction/idle limits missing or above 5 s. Writes are
@@ -117,6 +124,11 @@ never migrate two databases of one server at the same time.
 | `aprumo_owner` | no | Owns every table. Nobody logs in as it. |
 | `aprumo_app` | yes | The application. No `BYPASSRLS`; owns nothing. |
 | `aprumo_shredder` | yes | The only role that deletes redactable Event values. |
+
+Log in as `aprumo_app` or `aprumo_shredder`, or as a role that is a member
+of one of them and of nothing else: `begin_root` refuses any other login
+(see above), a superuser that switched to `aprumo_app` included. Migrate
+with a separate login.
 
 `aprumo_app` and `aprumo_shredder` get `transaction_timeout = 5s` and
 `idle_in_transaction_session_timeout = 5s` through `ALTER ROLE`. Credentials

@@ -6,17 +6,25 @@ changed and how to move.
 ## Unreleased
 
 - **Breaking:** `begin_root` (and `begin_root_read_only`) refuse a session
-  whose login can become a role that escapes row-level security: a
-  superuser, a `BYPASSRLS` or `REPLICATION` role, `aprumo_owner`, or a role
-  that reads or writes the server's files or runs programs
-  (`ESCAPING_ROLES`), directly or through another role. The login is the
-  authenticated user, whatever role or session user it switched to.
-  - How to move: migrate with one login (step 1 of "Getting started" in
-    the README) and run the app with another, a member of `aprumo_app`
-    only.
+  whose login (the authenticated user, whatever role or session user it
+  switched to) can get around row-level security:
+  - it reaches, directly or through another role, a superuser, a
+    `BYPASSRLS` or `REPLICATION` role, or one of `ESCAPING_ROLES`
+    (`aprumo_owner` and the server file and program roles);
+  - it holds a table privilege on `aprumo.*` (`TABLE_PRIVILEGES`) that its
+    base role (`aprumo_app` or `aprumo_shredder`) lacks, or `CREATE` on the
+    schema;
+  - it belongs to both `aprumo_app` and `aprumo_shredder`.
+
+  How to move: log in as `aprumo_app` (or `aprumo_shredder`), or as a role
+  that is a member of it and of nothing else, and migrate with a separate
+  login (step 1 of "Getting started" in the README). A single superuser URL
+  with `SET ROLE aprumo_app` is now refused.
 - **Breaking:** `Error::UnsafeSession` carries `reason: UnsafeReason`
-  (`BypassesRls`, `PrivilegedLogin`, `TriggersOff`, `NoTimeLimits`), and
-  its message names it. Match it as `Error::UnsafeSession { .. }`.
+  (`#[non_exhaustive]`: `BypassesRls`, `PrivilegedLogin { login, via }`
+  naming each culprit, `UnknownLogin`, `TriggersOff`,
+  `NoTimeLimits { limit_ms }`), and its message says it. Match it as
+  `Error::UnsafeSession { .. }`.
 
 - **Reading one Object** (plan-leitura L1): `Executor::read` reads an
   Object for whoever may `<type>.read` it, by the same rules as an
