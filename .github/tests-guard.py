@@ -10,7 +10,8 @@ with exactly the packages and features the CI runs them with (never
 `--all-features`: a test behind a feature the CI does not turn on does not
 run), so a test that no longer compiles in (a `cfg`, a feature, a module no
 longer declared, `test = false`, a crate out of the workspace) counts as
-removed, and one nextest reports ignored counts as ignored. Renaming a test
+removed, one nextest reports ignored counts as ignored, and one a
+`default-filter` leaves out of the run counts as removed. Renaming a test
 file changes its binary id: declare it as a rename. A rename is accepted only
 when the pull request's body declares it on a line of its own:
 
@@ -47,13 +48,17 @@ def rust_files(tree):
 
 def tests_in(listings):
     """Every test the nextest lists name (comma-separated files, one per
-    CI invocation): key -> ignored?"""
+    CI invocation): key -> ignored? A test the listing does not match (a
+    `default-filter` in `.config/nextest.toml` leaves it out of the run) is
+    not there: the CI would not run it."""
     found = {}
     for listing in listings.split(","):
         with open(listing, encoding="utf-8") as handle:
             data = json.load(handle)
         for binary, suite in data.get("rust-suites", {}).items():
             for name, case in suite.get("testcases", {}).items():
+                if case.get("filter-match", {}).get("status") != "matches":
+                    continue
                 found[f"{binary}::{name}"] = bool(case.get("ignored"))
     return found
 

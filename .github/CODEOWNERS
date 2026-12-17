@@ -8,4 +8,5 @@
 /crates/aprumo-macros/                            @inthurns/maintainers
 /.github/tests-guard.py                           @inthurns/maintainers
 /.github/tests-guard-test.py                      @inthurns/maintainers
+/.config/                                         @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

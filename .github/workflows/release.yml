@@ -140,9 +140,26 @@ jobs:
           rustc --version && cargo --version
           cargo package --workspace --exclude bank --exclude sales --locked --no-verify
           cd target/package && sha256sum --check --strict ../../dist/SHA256SUMS
+      # The package job ran third-party build code: anything else it left in
+      # the artifact is refused, and only the crates reproduced above (one
+      # per name in CRATES, at the tag's version) get attested.
+      - name: Exactly the release's crates, reproduced
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          want="$(for crate in $CRATES; do echo "$crate-$version.crate"; done | sort)"
+          in_dist="$(cd dist && find . -mindepth 1 ! -name SHA256SUMS -printf '%P\n' | sort)"
+          in_sums="$(awk '{print $2}' dist/SHA256SUMS | sort)"
+          [ "$in_dist" = "$want" ] || { echo "::error::the artifact holds other files"; exit 1; }
+          [ "$in_sums" = "$want" ] || { echo "::error::SHA256SUMS names other files"; exit 1; }
+          mkdir attest
+          for crate in $CRATES; do
+            cp "target/package/$crate-$version.crate" attest/
+          done
+          cd attest && sha256sum --check --strict ../dist/SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.crate
+          subject-path: attest/*.crate
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish in dependency order, checking each checksum

@@ -13,16 +13,23 @@ TREE = {
     "crates/a/tests/macros/fail/case.stderr": "error\n",
     "examples/b/tests/snapshots/authorization__policies.snap": "permit\n",
 }
+FILTERED = "filtered"
 TESTS = {"a::t::one": False, "a::t::two": False, "cli::new::three": False}
 
 
 def listing(tests):
-    """A `cargo nextest list --message-format json` with these tests."""
+    """A `cargo nextest list --message-format json` with these tests
+    (value: ignored?, or FILTERED for one a `default-filter` leaves out)."""
     suites = {}
     for key, ignored in tests.items():
         binary, name = key.rsplit("::", 1)
         suite = suites.setdefault(binary, {"testcases": {}})
-        suite["testcases"][name] = {"kind": "test", "ignored": ignored}
+        if ignored == FILTERED:
+            case = {"kind": "test", "ignored": False,
+                    "filter-match": {"status": "mismatch", "reason": "default-filter"}}
+        else:
+            case = {"kind": "test", "ignored": ignored, "filter-match": {"status": "matches"}}
+        suite["testcases"][name] = case
     return {"rust-suites": suites}
 
 
@@ -74,6 +81,7 @@ def main():
         ("a new test", guard({**TESTS, "a::t::four": False}), 0),
         ("a test of the second invocation gone", guard(without(TESTS, "cli::new::three")), 1),
         ("an ignored test un-ignored", guard({**TESTS, "a::t::one": False}), 0),
+        ("a test a default-filter leaves out", guard({**TESTS, "a::t::one": FILTERED}), 1),
     ]
     failed = [name for name, got, want in cases if got != want]
     for name in failed:
