@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
 use aprumo::decl::{
-    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS, MAX_AGG_LINK_CHANGES,
-    MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
-    ReadModelMeta, ReadScope,
+    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS,
+    MAX_AGG_LINK_CHANGES, MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope,
 };
 use aprumo::principal::PrincipalKind;
 use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
