@@ -21,7 +21,7 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 ## 2026-12-17 — `perf` em release (PR `perf-forbid-evals`)
 - **Entrou:** o job `perf` compila em release. O teste das 5 000 avaliações Cedar passava do teto às vezes no `dev` (falhou na `main` depois do #26 e no #27 antes de repetir).
 - **Decisões:** D-0051.
-- **Pendências novas:** nenhuma.
+- **Pendências novas:** teto de desempenho próprio para release (R5, D-0051), em `plan-0.3-reacoes.md`.
 - **Dono precisa:** nada.
 
 ## 2026-12-17 — 0.3 R1a: handlers declarados (branch `r1a-handlers`)
