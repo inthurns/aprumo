@@ -100,7 +100,7 @@ O que vale para este marco:
   - a migração 0010 acrescenta a coluna `owner_slot bool not null default false` em `links` e um índice único parcial `(root, type, from_id) WHERE owner_slot`;
   - o executor grava `owner_slot = true` ao criar Link `cedar_attr: owner`, e confere antes, sob a trava de escrita do `from`, que não existe outro;
   - um segundo Link dá o 409 genérico;
-  - dados antigos (0.1) com dois donos não quebram a migração: o executor trata Object com mais de um Link `owner` como **sem dono** (nenhum `permit` de dono vale, falha fechado), e o CHANGELOG explica como limpar;
+  - dados antigos (0.1) com dois donos não quebram a migração: o executor trata Object com mais de um Link `owner` como **sem dono** (nenhum `permit` de dono vale, falha fechado; D-0019 apertou: nada vale no Object), e o CHANGELOG explica como limpar;
   - o atributo Cedar continua um `Principal` único (como hoje).
 
   Isso fecha também a pendência "um segundo Link `owner` desliga um `forbid`". Teste para os dois casos.

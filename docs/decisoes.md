@@ -158,4 +158,11 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R7 (resíduo medido e escrito), R25 (fora do escopo do marco).
 - **Muda:** pendência no plano de execução.
 
-<!-- Próxima: D-0022 -->
+## D-0022 — "Vê a raiz inteira" no `base explain` (L3, 2026-12-16)
+- **Dúvida:** o plano pede que o `base explain` **do cargo** diga, numa linha, que um cargo com os dois grupos de um read model `owner` vê a raiz inteira; não existe `base explain` de cargo (o comando explica Operations, `<tipo>.read` e read models).
+- **Opções:** criar o explain de cargo no L3; pôr a linha no explain do read model.
+- **Escolha:** a linha fica no explain do read model ("roles with both groups: ... (they see the whole root by <group>)"), com asserção no teste do `examples/sales`. O explain de cargo fica para quando houver mais a dizer sobre um cargo.
+- **Por quê:** R25 (o marco não cria um comando novo para uma linha), e quem lê o read model é quem decide a visibilidade.
+- **Muda:** nada além do texto do explain.
+
+<!-- Próxima: D-0023 -->

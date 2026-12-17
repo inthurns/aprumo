@@ -285,6 +285,18 @@ pub enum CatalogError {
         /// The owner attribute it names.
         owner_attr: String,
     },
+    /// The group of an owned view's `view_own` is given by a `grant` Link,
+    /// or holds another action (the owner's group comes by a role only and
+    /// shows only the owner's rows).
+    #[error(
+        "read model `{view}`: its own group `{group}` is given by a grant or holds more than owners' views"
+    )]
+    OwnGroupReach {
+        /// The read model's `<rm>.view`.
+        view: String,
+        /// The group.
+        group: String,
+    },
     /// Two attributes with the same name on one type, or a base attribute.
     #[error("type `{type_name}` has attribute `{attr}` twice or reserved")]
     AttributeClash {
@@ -469,6 +481,25 @@ impl Catalog {
                     on: owned.on.into(),
                     owner_attr: owned.owner_attr.into(),
                 });
+            }
+            // The owner's group (D-0020): by a role only, and holding
+            // nothing but owners' views (never a manager's `view`).
+            let own_groups = self
+                .groups
+                .iter()
+                .filter(|g| g.operations.contains(&owned.view_own));
+            for group in own_groups {
+                let granted = self.links.iter().any(|l| l.grants.contains(&group.name));
+                let only_own = group
+                    .operations
+                    .iter()
+                    .all(|a| self.owned_views.iter().any(|o| o.view_own == *a));
+                if granted || !only_own {
+                    return Err(CatalogError::OwnGroupReach {
+                        view: owned.view.into(),
+                        group: group.name.into(),
+                    });
+                }
             }
         }
 

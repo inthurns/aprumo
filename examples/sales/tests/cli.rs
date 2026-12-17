@@ -20,6 +20,13 @@ fn explain_shows_who_sees_and_who_moves_an_owned_row() -> Result<(), Box<dyn std
             ),
             "{text}"
         );
+        // The director holds both groups: it sees the whole root.
+        assert!(
+            text.contains(
+                "roles with both groups: director (they see the whole root by sales_view)"
+            ),
+            "{text}"
+        );
         assert!(
             text.contains("each row: (its owner and my_sales.view_own) or my_sales.view, and no forbid on order.read"),
             "{text}"

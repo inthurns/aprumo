@@ -82,7 +82,9 @@ changed and how to move.
     ```
 
     Links written before the migration keep `owner_slot = false` until that
-    `UPDATE`; the executor counts them anyway before writing a new one.
+    `UPDATE`; the executor counts them anyway before writing a new one. The
+    `DELETE` writes no Event: the root's chain still shows the removed Link
+    as created; note the cleanup outside it.
   - **Who writes an owner Link changed:** for oneself, only on an Object
     the same Operation creates; anything else (oneself on an existing
     Object, someone else, removing, even one's own) needs the manager group
@@ -115,7 +117,8 @@ changed and how to move.
       `LinkMeta` has `owner_attr` (`None` but for `cedar_attr: owner`).
     - `ReadScope` has a new variant, `Owner`.
     - `PolicyError` has `PermitOnOwnedView` and `HalfOwnedView`;
-      `CatalogError` has `OwnedViewWithoutOwner`.
+      `CatalogError` has `OwnedViewWithoutOwner` and `OwnGroupReach` (the
+      checks of `catalog!` repeated for a catalog built by hand).
 - **Breaking: `Caller` carries its root.** `aprumo_postgres::executor::Caller`
   has a new field, `root`: the root the actor signed in to. Every entry of
   the executor (`execute_call` included) answers 403 (`Denied`) when it is

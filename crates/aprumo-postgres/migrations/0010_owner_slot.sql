@@ -5,8 +5,8 @@
 -- há outro. O índice único parcial é a última barreira (409 também).
 --
 -- Links antigos ficam com `owner_slot = false`: dados da 0.1 com dois
--- donos não quebram a migração; o executor trata o Object como sem dono
--- (nenhum permit de dono vale) até alguém limpar (CHANGELOG).
+-- donos não quebram a migração; nada vale no Object (D-0019) até alguém
+-- limpar (CHANGELOG).
 ALTER TABLE aprumo.links
     ADD COLUMN owner_slot boolean NOT NULL DEFAULT false;
 
