@@ -81,8 +81,8 @@ pub enum Error {
     /// The transaction did not see the root it was opened for.
     #[error("the transaction is not bound to the expected root")]
     RootNotApplied,
-    /// The session cannot be isolated: it runs as a superuser or a role with
-    /// `BYPASSRLS`, has triggers turned off (`session_replication_role`), or
+    /// The session cannot be isolated: it runs as a superuser, a role with
+    /// `BYPASSRLS` or a member of `aprumo_owner`, has triggers turned off (`session_replication_role`), or
     /// lacks the time limits.
     #[error("the session settings weaken isolation; refusing to open a root transaction")]
     UnsafeSession,
@@ -220,7 +220,8 @@ pub async fn begin_root_read_only(
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,
 /// that the server sees it and that the session does not weaken isolation
-/// (superuser or `BYPASSRLS` role, triggers off, or no 5 s limits). Row-level security
+/// (superuser or `BYPASSRLS` role, a login that is a member of
+/// `aprumo_owner` or a superuser, triggers off, or no 5 s limits). Row-level security
 /// then limits every query to the root. Writes are checked too: a transaction writes to one root only, and a
 /// deferred constraint trigger refuses the commit if a written row no longer
 /// matches `app.root`.
@@ -238,7 +239,12 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
     // Settings can come from many places (role, database, server, startup
     // options, an earlier SET), so the effective values are checked here.
     // Superusers and BYPASSRLS roles ignore row-level security even with
-    // FORCE, so a session running as one is refused outright.
+    // FORCE, so a session running as one is refused outright. So is a
+    // member of `aprumo_owner`, the tables' owner, which could turn RLS off:
+    // directly or inherited. The login (`session_user`) is what is checked:
+    // every role a session can `SET ROLE` to is reached through the login's
+    // memberships, and `pg_has_role` counts a superuser as a member, so a
+    // superuser login that switched to `aprumo_app` is refused too.
     let row = tx
         .query_one(
             "SELECT current_setting('app.root', true),
@@ -246,7 +252,8 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
                     (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
                      FROM pg_settings
                      WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout')),
-                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)",
+                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)
+                        OR pg_has_role(session_user, 'aprumo_owner', 'MEMBER')",
             &[&TRANSACTION_LIMIT_MS],
         )
         .await?;

@@ -576,6 +576,74 @@ fn begin_root_refuses_roles_that_bypass_rls() -> TestResult {
     })
 }
 
+#[test]
+fn begin_root_refuses_members_of_the_table_owner() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        // A member of `aprumo_owner` owns the tables: it could turn RLS off
+        // (`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`). Refused whether
+        // the membership is direct, inherited through another role, or
+        // only the session's (a login that `SET ROLE`s to the app).
+        let direct = format!("{}_owner_direct", db.name);
+        let inherited = format!("{}_owner_inherited", db.name);
+        let middle = format!("{}_owner_middle", db.name);
+        let session = format!("{}_owner_session", db.name);
+        let mut setup = String::new();
+        for user in [&direct, &inherited, &session] {
+            setup.push_str(&format!(
+                "CREATE ROLE {user} LOGIN PASSWORD 'owner_test';
+                 ALTER ROLE {user} SET transaction_timeout = '5s';
+                 ALTER ROLE {user} SET idle_in_transaction_session_timeout = '5s';
+                 GRANT aprumo_app TO {user};"
+            ));
+        }
+        setup.push_str(&format!(
+            "GRANT aprumo_owner TO {direct};
+             CREATE ROLE {middle} NOLOGIN;
+             GRANT aprumo_owner TO {middle};
+             GRANT {middle} TO {inherited};
+             GRANT aprumo_owner TO {session} WITH INHERIT FALSE;"
+        ));
+        admin.batch_execute(&setup).await?;
+
+        let mut refused = Vec::new();
+        for (user, switch) in [
+            (&direct, ""),
+            (&inherited, ""),
+            (&session, "SET ROLE aprumo_app;"),
+        ] {
+            let mut client = db.connect_as_user(user, "owner_test").await?;
+            if !switch.is_empty() {
+                client.batch_execute(switch).await?;
+            }
+            let answer = aprumo_postgres::begin_root(&mut client, ROOT_A).await;
+            refused.push((user.clone(), matches!(answer, Err(Error::UnsafeSession))));
+        }
+
+        admin
+            .batch_execute(&format!(
+                "DROP OWNED BY {direct}, {inherited}, {session}, {middle};
+                 DROP ROLE {direct}; DROP ROLE {inherited}; DROP ROLE {session}; DROP ROLE {middle};"
+            ))
+            .await?;
+        for (user, was_refused) in refused {
+            assert!(was_refused, "{user}, a member of aprumo_owner, accepted");
+        }
+
+        // A superuser login that switched to the app role: still the
+        // superuser's session, refused.
+        let mut superuser = db.connect_as(Role::Admin).await?;
+        superuser.batch_execute("SET ROLE aprumo_app;").await?;
+        let answer = aprumo_postgres::begin_root(&mut superuser, ROOT_A).await;
+        assert!(
+            matches!(answer, Err(Error::UnsafeSession)),
+            "a superuser session as aprumo_app accepted"
+        );
+        db.drop().await
+    })
+}
+
 /// Reads open their transaction with `begin_root_read_only`: it is
 /// read-only, and any write in it fails with 25006 (a second line of
 /// defense that must not vanish in a refactoring).
