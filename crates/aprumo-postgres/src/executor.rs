@@ -594,7 +594,7 @@ impl Executor {
                 },
             },
         };
-        let candidates = list_candidates(&tx, meta, model, &filters, after, &reach).await?;
+        let candidates = list_candidates(&tx, root, meta, model, &filters, after, &reach).await?;
         let more = candidates.len() > model.max_scan as usize;
         let examined = &candidates[..candidates.len().min(model.max_scan as usize)];
 
@@ -3699,6 +3699,7 @@ fn same_root(root: RootId, caller: Caller) -> Result<(), ExecError> {
 /// be, at most `max_scan + 1` (the last one only tells that more remain).
 async fn list_candidates(
     tx: &Transaction<'_>,
+    root: RootId,
     meta: &TypeMeta,
     model: &ReadModelMeta,
     filters: &[(&'static str, String)],
@@ -3707,6 +3708,8 @@ async fn list_candidates(
 ) -> Result<Vec<Candidate>, ExecError> {
     let type_name = meta.name.to_owned();
     let after = after.map(uuid_text);
+    // The root besides RLS, as every other query of the executor.
+    let root_text = uuid_text(root.raw());
     let limit = i64::from(model.max_scan) + 1;
     // The declared order; `after` is the last row of the page before.
     let (past, direction) = match model.order {
@@ -3716,9 +3719,11 @@ async fn list_candidates(
     };
     let mut sql = format!(
         "SELECT id::text, attrs, path::text FROM aprumo.objects
-         WHERE type = $1 AND ($2::text IS NULL OR id {past} $2::text::uuid)"
+         WHERE root = $3::text::uuid AND type = $1
+           AND ($2::text IS NULL OR id {past} $2::text::uuid)"
     );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&type_name, &after];
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        vec![&type_name, &after, &root_text];
     let names: Vec<String> = filters.iter().map(|(n, _)| (*n).to_owned()).collect();
     for ((_, value), name) in filters.iter().zip(&names) {
         sql.push_str(&format!(

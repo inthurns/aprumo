@@ -16,7 +16,7 @@ use aprumo_postgres::executor::{
     AggScope, Aggregated, Caller, DimValue, ExecError, Executor, IdentityOf, Measured, canonical,
 };
 use aprumo_postgres::roles::Identity;
-use common::{ROOT_A, Role, TestDb, TestResult, run};
+use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run};
 use tokio_postgres::Client;
 
 mod app {
@@ -1270,6 +1270,127 @@ fn more_scopes_than_a_query_answers_are_the_same_422() -> TestResult {
 }
 
 #[test]
+fn a_mirrored_root_never_counts_and_never_asks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            ids.push(shop.order(north, "sul", 100, seller(n)).await?);
+        }
+        let before = shop.ask(caller(ANA), &["region"], &[]).await?;
+        assert_eq!(groups_of(&before), vec![("sul".to_owned(), 6)]);
+
+        // Root B mirrors A: the same people, an Order with each of A's ids
+        // (other region, other seller), more sellers in A's region, and a
+        // recent change of region on each of A's ids. Nothing of it counts
+        // in A.
+        let in_b = Caller {
+            root: ROOT_B,
+            ..caller(ANA)
+        };
+        shop.executor
+            .create_root(
+                &mut shop.client,
+                ROOT_B,
+                "",
+                ANA,
+                "owner",
+                Identity {
+                    iss: ISSUER,
+                    sub: "ana",
+                },
+            )
+            .await?;
+        let tx = begin_root(&mut shop.client, ROOT_B).await?;
+        for n in 0..16 {
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type, attrs)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+                &[&common::uuid(ROOT_B.raw()), &common::uuid(seller(n).id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let input = app::StoreOpenInput {
+            name: "mirror".into(),
+        };
+        let store_b = shop
+            .executor
+            .execute::<app::StoreOpen>(&mut shop.client, ROOT_B, in_b, None, &input)
+            .await?
+            .created
+            .ok_or("no store in B")?;
+        let mut mirrored: Vec<(u128, &str, Principal)> =
+            ids.iter().map(|id| (*id, "norte", seller(15))).collect();
+        for n in 6..14 {
+            mirrored.push((aprumo_postgres::new_id()?, "sul", seller(n)));
+        }
+        let tx = begin_root(&mut shop.client, ROOT_B).await?;
+        for (id, region, who) in &mirrored {
+            let attrs = serde_json::json!({
+                "region": region, "channel": "web", "sealed": false,
+                "units": "1", "items": "1",
+                "total": { "minor": "1000", "currency": "BRL" },
+            });
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Order', $3::text::uuid, $4)",
+                &[
+                    &common::uuid(ROOT_B.raw()),
+                    &common::uuid(*id),
+                    &common::uuid(store_b),
+                    &attrs,
+                ],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Seller', $3::text::uuid, $4::text::uuid, true)",
+                &[
+                    &common::uuid(ROOT_B.raw()),
+                    &common::uuid(aprumo_postgres::new_id()?),
+                    &common::uuid(*id),
+                    &common::uuid(who.id),
+                ],
+            )
+            .await?;
+        }
+        for id in &ids {
+            tx.execute(
+                "INSERT INTO aprumo.dimension_changes (root, object_id, attr, old_value, new_value)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'region', '\"leste\"', '\"norte\"')",
+                &[&common::uuid(ROOT_B.raw()), &common::uuid(*id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        // B's own view sees B (the mirror is real).
+        let b_answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_B,
+                in_b,
+                "sales",
+                &["region".to_owned()],
+                &[],
+            )
+            .await?;
+        assert_eq!(groups_of(&b_answer), vec![("sul".to_owned(), 8)]);
+
+        let after = shop.ask(caller(ANA), &["region"], &[]).await?;
+        assert_eq!(groups_of(&after), groups_of(&before));
+        assert_eq!(shop.total_of("sul").await?, 600);
+        // A caller of B never asks in A.
+        let crossed = shop.ask(in_b, &["region"], &[]).await;
+        assert!(matches!(crossed, Err(ExecError::Denied)), "{crossed:?}");
+        db.drop().await
+    })
+}
+
+#[test]
 fn a_sealed_row_never_counts() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
@@ -1532,6 +1653,11 @@ async fn last_outcome(client: &mut Client) -> Result<String, Box<dyn Error>> {
         .await?;
     tx.commit().await?;
     Ok(row.try_get(0)?)
+}
+
+/// The groups of every block of an answer, as (region, count).
+fn groups_of(answer: &Aggregated) -> Vec<(String, u64)> {
+    answer.scopes.iter().flat_map(shown).collect()
 }
 
 /// Objects, Links, recorded changes and Events in the root.
