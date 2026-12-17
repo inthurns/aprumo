@@ -26,9 +26,10 @@ Principles:
 
 ## Status
 
-`0.1`: the first public release. Pin the exact version
-(`aprumo = "=0.1.0"`): every `0.x` may break the API, and the changelog
-says how.
+`0.2`: the release that reads. Pin the exact version
+(`aprumo = "=0.2.0"`, and the same for every aprumo crate): every `0.x` may
+break the API, and the [changelog](https://github.com/inthurns/aprumo/blob/v0.2.0/CHANGELOG.md)
+says how to move from 0.1.
 
 ### What is ready
 
@@ -44,8 +45,9 @@ says how.
   limited to `access`/`cedar_attr` attributes and context, and a
   "do not escalate" check.
 - `aprumo-macros`: `define_type!`, `define_link!`, `define_operation!`
-  (typed input, typed handles for `apply`), `define_role!` and `catalog!`,
-  with the cross-declaration rules checked at compile time.
+  (typed input, typed handles for `apply`), `define_role!`,
+  `define_read_model!` and `catalog!`, with the cross-declaration rules
+  checked at compile time.
 - `aprumo-postgres`: root isolation by row-level security, the Event chain
   in storage, and the executor. It runs an Operation in one transaction in a
   fixed order: authorize, resolve, lock in canonical order, check, apply,
@@ -59,10 +61,18 @@ says how.
   type that declares `expose: http(read)` is also read one Object at a
   time: `GET /r/{root}/<type>/{id}`, for whoever may `read` it (anything
   else is the same 404), never cached. A read model (`define_read_model!`)
-  is a list at `GET /r/{root}/views/<name>`: calling it needs its own
-  `<name>.view`, each row its `read`, pages carry an encrypted cursor and
-  no total. The answer does not yet mark values an agent wrote (`Tainted`
-  does not exist): an app that shows them must treat them as untrusted.
+  is served at `GET /r/{root}/views/<name>`, calling it needs its own
+  `<name>.view`, in one of three scopes:
+  - `scope: read`: a list where each row needs its `read`;
+  - `scope: owner(<Link>)`: a list of what is one's own (`<name>.view_own`)
+    or, for a manager, a whole root or subtree (`<name>.view`);
+  - `scope: aggregate(...)`: counts and sums by declared dimensions, a
+    group shown only with at least `k` distinct subjects and none
+    dominant, changes counted after a grace period, each query an Event.
+
+  Lists page with an encrypted cursor and no total. Answers do not yet
+  mark values an agent wrote (`Tainted` does not exist): an app that shows
+  them must treat them as untrusted.
 - `aprumo-cli`: the `base` command (`new`, `check`, `explain`). It never
   connects to a database.
 
@@ -75,8 +85,7 @@ theirs, customers get grants, not roles.
 
 - handlers and triggers (and `base fix`);
 - `define_agent!`;
-- read models scoped by owner or aggregated (only `scope: read` exists),
-  feeds and real time;
+- feeds and real time;
 - personal data with per-subject keys (DEK) and crypto-shredding of values;
 - import of existing data;
 - integrations (outbound calls, webhooks);
@@ -89,7 +98,12 @@ theirs, customers get grants, not roles.
   Operation, `parent` chains of at most 16 Objects, 24h idempotency window, 90-day
   delegations, 64 KiB request bodies, 24h token lifetime.
 - Root policies are fixed when the root is created; there is no way to
-  change them yet.
+  change them yet. They never put the resource `in` an entity (Objects
+  have no Cedar parents: a subtree is reached by grants).
+- A list examines at most `max_scan` rows a page, and filters apply after
+  each row's decision: a page may be short or empty and still have
+  `next`. Aggregates have the residues their macro doc lists, and stop at
+  `max_rows` (422) and 60 queries a person an hour (429).
 - Grants reach the subtree by `parent` only, not teams through `member_of`.
 - A `GET` does not mark values an agent wrote (`Tainted`, design §4.1, does
   not exist yet): treat what it returns as untrusted wherever it is shown.
@@ -107,7 +121,7 @@ theirs, customers get grants, not roles.
 
 ## Example: a bank
 
-[`examples/bank`](https://github.com/inthurns/aprumo/tree/main/examples/bank) is an app that grows with the framework.
+[`examples/bank`](https://github.com/inthurns/aprumo/tree/v0.2.0/examples/bank) is an app that grows with the framework.
 Its whole model is one file:
 
 ```rust
@@ -147,7 +161,7 @@ define_role! { teller: [accounts, payments] }
 What each Operation may touch is in its `uses`: the executor refuses any
 other write. The invariant `balance >= 0` is checked after `apply`, inside
 the transaction. Each root narrows authorization with Cedar policies
-([`policies.cedar`](https://github.com/inthurns/aprumo/blob/main/examples/bank/policies.cedar)):
+([`policies.cedar`](https://github.com/inthurns/aprumo/blob/v0.2.0/examples/bank/policies.cedar)):
 
 ```cedar
 forbid(principal, action == Aprumo::Action::"transfer.approve", resource)
@@ -170,7 +184,7 @@ declarations with every limit written.
 
 ## Getting started
 
-[`examples/bank/examples/server.rs`](https://github.com/inthurns/aprumo/blob/main/examples/bank/examples/server.rs)
+[`examples/bank/examples/server.rs`](https://github.com/inthurns/aprumo/blob/v0.2.0/examples/bank/examples/server.rs)
 is a whole `main`, compiled in CI. In order:
 
 1. **Migrate** as a superuser, once per deploy, with its own connection:
@@ -186,13 +200,31 @@ is a whole `main`, compiled in CI. In order:
    `executor.create_root(&mut client, root, policies, first, "admin-role",
    Identity { iss, sub })`.
 4. **Serve**: `HttpConfig::new(HttpSettings { .. })` (issuers with
-   `IssuerKeys::Https(jwks_url)`, the egress proxy),
+   `IssuerKeys::Https(jwks_url)`, the egress proxy, and `cursor_key`: 32
+   secret bytes, the same in every instance),
    `Api::new(executor, config, Pool::new(app_config))` (with
    `.report_to(..)` for the reasons behind the fixed answers: a refused
    token and why, the executor's error), then
    `axum::serve(listener, router(api, &app::DECLARATIONS))`.
 5. **Sweep** expired idempotency keys of each root, as `aprumo_shredder`,
    on a timer: `sweep_idempotency(&mut shredder, root)`.
+
+Then read, with a token of someone allowed
+([`examples/sales`](https://github.com/inthurns/aprumo/tree/v0.2.0/examples/sales)
+has all three):
+
+```sh
+# One Object of a type with `expose: http(read)` (anything refused is 404).
+curl -H "Authorization: Bearer $TOKEN" https://app/r/$ROOT/order/$ID
+# A list: {"rows": [...], "next": <cursor> | null}; follow `next` until null.
+curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/my_sales?channel=web"
+curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/my_sales?cursor=$NEXT"
+# A report: groups per scope, small or dominated groups left out.
+curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/sales_report?by=created(month),region"
+```
+
+`Executor::read`, `Executor::list` and `Executor::aggregate` answer the
+same without HTTP.
 
 Roles, identities and delegations are given in Rust (`give_role`,
 `add_identity`, `delegate`). The `Caller` they take must come from a
@@ -204,18 +236,18 @@ Setting `step_up_at` by hand skips the step-up: tests only.
 | Crate | Role |
 |---|---|
 | `aprumo` | Core types, declarations and errors. No I/O. |
-| `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`, `define_role!`, `catalog!`. |
+| `aprumo-macros` | `define_type!`, `define_link!`, `define_operation!`, `define_role!`, `define_read_model!`, `catalog!`. |
 | `aprumo-postgres` | Schema, base migrations, per-root transactions with row-level security, the executor. |
-| `aprumo-axum` | HTTP API generated from Operations: tokens, routes, an OpenAPI document. |
+| `aprumo-axum` | HTTP API generated from the declarations: tokens, Operations, reads, lists, reports, an OpenAPI document. |
 | `aprumo-cli` | The `base` command. |
 
-The full design (in Portuguese) is in [`docs/design.md`](https://github.com/inthurns/aprumo/blob/main/docs/design.md).
-Changes per version are in [`CHANGELOG.md`](https://github.com/inthurns/aprumo/blob/main/CHANGELOG.md).
+The full design (in Portuguese) is in [`docs/design.md`](https://github.com/inthurns/aprumo/blob/v0.2.0/docs/design.md).
+Changes per version are in [`CHANGELOG.md`](https://github.com/inthurns/aprumo/blob/v0.2.0/CHANGELOG.md).
 
 ## Releasing
 
 A `v*` tag publishes the five crates through
-[`.github/workflows/release.yml`](https://github.com/inthurns/aprumo/blob/main/.github/workflows/release.yml), with
+[`.github/workflows/release.yml`](https://github.com/inthurns/aprumo/blob/v0.2.0/.github/workflows/release.yml), with
 crates.io Trusted Publishing (no stored token). After the one-time
 bootstrap, nobody publishes by hand.
 The workflow relies on this GitHub setup (Settings of the repository):
@@ -238,7 +270,7 @@ The workflow relies on this GitHub setup (Settings of the repository):
 5. **crates.io**: each crate has a Trusted Publisher for this repository,
    workflow `release.yml`, environment `release`, and has "Trusted
    Publishing only" on. The one-time bootstrap is in
-   [`docs/release.md`](https://github.com/inthurns/aprumo/blob/main/docs/release.md).
+   [`docs/release.md`](https://github.com/inthurns/aprumo/blob/v0.2.0/docs/release.md).
 
 To release: bump `version` in the workspace `Cargo.toml` (and the internal
 dependency versions), add the version to `CHANGELOG.md`, merge to `main`,
@@ -249,8 +281,8 @@ the tag ruleset or the `main` ruleset above is missing.
 
 ## License
 
-MIT. See [LICENSE](https://github.com/inthurns/aprumo/blob/main/LICENSE).
+MIT. See [LICENSE](https://github.com/inthurns/aprumo/blob/v0.2.0/LICENSE).
 
 ## Security
 
-See [SECURITY.md](https://github.com/inthurns/aprumo/blob/main/SECURITY.md) to report vulnerabilities.
+See [SECURITY.md](https://github.com/inthurns/aprumo/blob/v0.2.0/SECURITY.md) to report vulnerabilities.

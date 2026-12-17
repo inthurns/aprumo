@@ -3,8 +3,59 @@
 Every `0.x` may break the API: pin the exact version. This file says what
 changed and how to move.
 
-## Unreleased
+## 0.2.0
 
+Reading: one Object (`GET`), lists (`scope: read` and `scope: owner`) and
+aggregate reports (`scope: aggregate`), plus a harder session check.
+
+### Moving from 0.1, in order
+
+1. **Before upgrading**, find root policies 0.2 refuses (`resource in`, and
+   the resource on the right of `in`): see the `resource in` entry below.
+   Rewrite them first, or those roots answer 500 (`StoredPolicies`).
+2. **Run migrations 9 to 11** with the migration login
+   (`aprumo_postgres::migrate`). Migration 9 fills an `ltree` path on every
+   Object in one transaction: on a large database, plan a window.
+3. **Clean duplicate owner Links**, if any (migration 10 entry below): until
+   then nothing on those Objects is allowed.
+4. **Log in as `aprumo_app`** (or a member of it that reaches nothing
+   above), never a superuser with `SET ROLE` (first entry below).
+5. **Give `HttpSettings` a `cursor_key`**: 32 random bytes from the secret
+   store, the same in every instance (a cursor made by one is read by
+   another), even with no read model:
+
+   ```rust
+   HttpSettings {
+       // ..
+       cursor_key: CursorKey::new(key_bytes),
+       previous_cursor_key: None,
+   }
+   ```
+
+   To rotate: deploy the new key as `cursor_key` with the old one as
+   `previous_cursor_key`; after `CURSOR_TTL` (15 minutes) remove the old.
+6. **Code**: a `Caller` built by hand adds `root`; matches on `ExecError`,
+   `PolicyError`, `CatalogError`, `ReadScope` and `ListOrder` add the new
+   variants; `Failure` and `UnsafeReason` take a `_` arm; a `TypeMeta` or
+   `Catalog` built by hand adds `read_route`, `owned_views` and
+   `aggregate_views`; a `LinkMeta` adds `owner_attr`.
+7. **Who writes owner Links, and aggregates' groups**: an app that let
+   people point an owner Link at themselves, or created rows in someone
+   else's name, gives them the manager group (entries below): declaring an
+   owner list or an aggregate can make existing Operations answer 403.
+8. **Agents**: a root `forbid` now holds for a person's agent too (next
+   entry). A `forbid` that compares `principal` with a person, as
+   `unless { principal in resource.approvers }`, also denies that person's
+   agent.
+
+### Changes
+
+- **Breaking:** a person's agent is weighed as itself against every root
+  `forbid`, not only the base ones, on every path: Operations, `GET`, both
+  kinds of lists and aggregates (design §12.1, v23). Before, a root
+  `forbid(principal is Aprumo::Agent, ...)` held on owner lists and
+  aggregates but not on Operations, `GET` or `read` lists. The base owner
+  forbid is still checked as the person (the agent owns nothing).
 - **Breaking:** `begin_root` (and `begin_root_read_only`) refuse a session
   whose login (the authenticated user, whatever role or session user it
   switched to) can get around row-level security:
@@ -91,8 +142,7 @@ changed and how to move.
     models may share it; no Operation, permission or `role_admin`), and a
     caller kind in `callers` (agents: `agents: allow` and the group
     delegated): with no chance of it anywhere, 403 before any Object,
-    whatever is asked. `scope: aggregate(...)` comes later in the 0.2
-    (today a compile error).
+    whatever is asked.
   - Each row also needs `<type>.read` (Cedar, row by row); a `view` from a
     grant lists that subtree only.
   - Pages go in the declared order, at most `max_page` rows (ceiling 200)
@@ -235,6 +285,11 @@ changed and how to move.
   reading the rest).
 - `grants` and `views` are reserved: no type takes those names, and no
   Operation's own path starts with them.
+- Packaging: each crate ships its `LICENSE` and leaves out `tests/` and
+  `testdata/` (a test TLS key among them). `aprumo` depends on exactly
+  `aprumo-macros = "=0.2.0"`: the macros emit paths into it.
+- `examples/sales` has a snapshot of its whole OpenAPI document (a `GET`,
+  both kinds of lists, the report).
 - CI: a `tests-guard` job fails a pull request that removes a test, a
   trybuild case or an authorization/OpenAPI snapshot of `main`, or newly
   ignores a test (a rename is declared in the body).

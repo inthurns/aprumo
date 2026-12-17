@@ -1,0 +1,1008 @@
+---
+source: examples/sales/tests/http.rs
+expression: document
+---
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "sales",
+    "version": "0.2.0"
+  },
+  "paths": {
+    "/r/{root}/store/open": {
+      "post": {
+        "operationId": "store.open",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 50
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    },
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/store/{id}/assign_manager": {
+      "post": {
+        "operationId": "store.assign_manager",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "who": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "who"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/order/place": {
+      "post": {
+        "operationId": "order.place",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "store": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "total": {
+                    "type": "object",
+                    "properties": {
+                      "minor": {
+                        "type": "string",
+                        "pattern": "^-?(0|[1-9][0-9]*)$",
+                        "maxLength": 40
+                      },
+                      "currency": {
+                        "type": "string",
+                        "const": "BRL"
+                      }
+                    },
+                    "required": [
+                      "minor",
+                      "currency"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "region": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "channel": {
+                    "type": "string",
+                    "maxLength": 20
+                  }
+                },
+                "required": [
+                  "store",
+                  "total",
+                  "region",
+                  "channel"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    },
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/order/{id}/reassign": {
+      "post": {
+        "operationId": "order.reassign",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "to": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/order/{id}/relocate": {
+      "post": {
+        "operationId": "order.relocate",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "region": {
+                    "type": "string",
+                    "maxLength": 20
+                  }
+                },
+                "required": [
+                  "region"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/order/{id}": {
+      "get": {
+        "operationId": "order.read",
+        "summary": "Read one Order (who may `read` it).",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Object (never cached).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "attrs": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "object",
+                          "properties": {
+                            "minor": {
+                              "type": "string",
+                              "pattern": "^-?(0|[1-9][0-9]*)$",
+                              "maxLength": 40
+                            },
+                            "currency": {
+                              "type": "string",
+                              "const": "BRL"
+                            }
+                          },
+                          "required": [
+                            "minor",
+                            "currency"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "region": {
+                          "type": "string"
+                        },
+                        "channel": {
+                          "type": "string"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "attrs"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated."
+          },
+          "403": {
+            "description": "The root cannot be read (its policies are missing or invalid), whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, not readable, or a malformed id (the same answer)."
+          },
+          "500": {
+            "description": "An internal error."
+          }
+        }
+      }
+    },
+    "/r/{root}/views/my_sales": {
+      "get": {
+        "operationId": "my_sales.view",
+        "summary": "List Order (the owner of each row by `my_sales.view_own`, a manager by `my_sales.view`; no row needs its `read`, and a forbid on the type's `read` hides it). At most 50 rows a page, 500 examined.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "description": "Equality on the attribute (its canonical text). It does not narrow what a page examines: follow `next`.",
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "The `next` of the page before (opaque; bound to the caller, the read model, its order and the filters; expires).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page (never cached). It may hold fewer rows than the ceiling, or none, and still have `next` (filters apply after each row's decision and do not narrow what a page examines): follow `next` until it is null. No total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "attrs": {
+                            "type": "object",
+                            "properties": {
+                              "total": {
+                                "type": "object",
+                                "properties": {
+                                  "minor": {
+                                    "type": "string",
+                                    "pattern": "^-?(0|[1-9][0-9]*)$",
+                                    "maxLength": 40
+                                  },
+                                  "currency": {
+                                    "type": "string",
+                                    "const": "BRL"
+                                  }
+                                },
+                                "required": [
+                                  "minor",
+                                  "currency"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "region": {
+                                "type": "string"
+                              },
+                              "channel": {
+                                "type": "string"
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "attrs"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "next": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "next"
+                  ],
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A filter not declared, repeated or malformed, or a cursor refused."
+          },
+          "401": {
+            "description": "Not authenticated."
+          },
+          "403": {
+            "description": "No chance of `my_sales.view_own` nor of `my_sales.view`, whatever is asked."
+          },
+          "404": {
+            "description": "A malformed root, or a token of another root."
+          },
+          "500": {
+            "description": "An internal error."
+          }
+        }
+      }
+    },
+    "/r/{root}/views/sales_report": {
+      "get": {
+        "operationId": "sales_report.view",
+        "summary": "Aggregate Order by a declared combo (who may `sales_report.view`). A group with fewer than 5 distinct subjects besides the caller, or with a dominant one, is hidden. At most 500 groups a block.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "required": true,
+            "description": "A declared combo: its dimensions, comma-separated, in any order (empty: the grand total).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "region",
+                "region,created(month)",
+                "channel,created(month)"
+              ]
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "required": false,
+            "description": "Equality on a dimension of the combo asked (any other: 400).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "description": "Equality on a dimension of the combo asked (any other: 400).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "created(month)",
+            "in": "query",
+            "required": false,
+            "description": "Equality on a dimension of the combo asked (any other: 400).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}(-[0-9]{2}){0,2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One block per scope (the root, or each Object a grant was given on; never their union). Never cached. Each query writes an Event: do not poll.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "scopes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "scope": {
+                            "type": "string",
+                            "description": "`root` or the Object's id."
+                          },
+                          "groups": {
+                            "type": "array",
+                            "maxItems": 500,
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "dims": {
+                                  "type": "object",
+                                  "properties": {
+                                    "region": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "channel": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "created(month)": {
+                                      "type": "string",
+                                      "description": "`AAAA`, `AAAA-MM` or `AAAA-MM-DD` (UTC), from the id's time."
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                },
+                                "measures": {
+                                  "type": "object",
+                                  "properties": {
+                                    "count": {
+                                      "type": "string",
+                                      "pattern": "^-?(0|[1-9][0-9]*)$"
+                                    },
+                                    "sum(total)": {
+                                      "type": "object",
+                                      "properties": {
+                                        "minor": {
+                                          "type": "string",
+                                          "pattern": "^-?(0|[1-9][0-9]*)$",
+                                          "maxLength": 40
+                                        },
+                                        "currency": {
+                                          "type": "string",
+                                          "const": "BRL"
+                                        }
+                                      },
+                                      "required": [
+                                        "minor",
+                                        "currency"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                }
+                              },
+                              "required": [
+                                "dims",
+                                "measures"
+                              ]
+                            }
+                          },
+                          "truncated": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "scope",
+                          "groups",
+                          "truncated"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "scopes"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`by` missing, repeated or not a declared combo, a filter outside the combo, or any other parameter (the same answer)."
+          },
+          "401": {
+            "description": "Not authenticated."
+          },
+          "403": {
+            "description": "No scope: no role with the group and no grant of it, whatever is asked."
+          },
+          "404": {
+            "description": "A malformed root, or a token of another root."
+          },
+          "422": {
+            "description": "`aggregate_too_large`: a scope holds more than 50000 rows, a shown sum passes 128 bits, or a root forbid on the type's read must weigh more than 5000 rows apart."
+          },
+          "429": {
+            "description": "`rate_limited`: more than 60 queries by the person (with its agents) in the clock hour."
+          },
+          "500": {
+            "description": "An internal error."
+          }
+        }
+      }
+    },
+    "/r/{root}/grants/{id}/renounce": {
+      "post": {
+        "operationId": "grant.renounce",
+        "summary": "Renounce a grant given to the caller.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence (and the created Object's id).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or Idempotency-Key."
+          },
+          "401": {
+            "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
+          },
+          "403": {
+            "description": "Not allowed, whatever the Object."
+          },
+          "404": {
+            "description": "No such Object, or not allowed on it (the same answer)."
+          },
+          "409": {
+            "description": "A target is missing, not readable, or in conflict (the same answer)."
+          },
+          "422": {
+            "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT (at+jwt, EdDSA)"
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ]
+}

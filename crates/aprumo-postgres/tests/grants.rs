@@ -1082,6 +1082,41 @@ fn an_agents_key_is_its_persons_key() -> TestResult {
 }
 
 #[test]
+fn a_root_forbid_on_agents_holds_for_a_persons_agent() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // The root closes `nest` to agents; Ana keeps it, her agent does not
+        // (D-0037: the agent is weighed as itself against every forbid but
+        // the base owner one).
+        let policy = r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"folder.nest", resource);"#;
+        let (executor, mut client, top) = folders_with(&db, policy).await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderNestInput {
+            name: "x".into(),
+            parent: Id(top),
+        };
+        let refused = executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(ANA), None, &input)
+            .await;
+        // Under a parent, a refusal is the generic conflict.
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, caller(ANA), None, &input)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
 fn a_root_permit_alone_can_allow() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;

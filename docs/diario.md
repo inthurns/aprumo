@@ -7,10 +7,35 @@
 - [ ] D-0024: a carência do agregado (L4) tem o limite da janela sem prova por mutação; decidir se a lint isenta `tests/aggregates.rs` (ou sanciona um `UPDATE` de envelhecer) para o teste envelhecer `changed_at`.
 - [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
 - [ ] No crates.io, a 0.1.0 dos cinco crates (`aprumo-macros`, `aprumo`, `aprumo-postgres`, `aprumo-axum`, `aprumo-cli`) está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa (yank da 0.0.1 depois da 0.1.0). Conferir se foi de propósito (yank é seu, parada 1).
-- [ ] D-0037: o agente de uma pessoa é julgado pelos `forbid` da raiz na lista `owner` e no agregado (`Executor::forbids`), mas não no GET, na lista `read` nem nas Operations (`allows`, só os da base, como diz o §12.1). Decidir o lado: alinhar ao §12.1 enfraquece um `forbid` que hoje vale; avaliar os da raiz também como agente em todo caminho muda o §12.1. Hoje falha fechado, sem vazamento.
+- [ ] **Release 0.2.0 (parada 1, a tag é sua):** quando o PR `l5-release-0.2` estiver mergeado com CI verde, a `main` está em 0.2.0. Então:
+  - [ ] `git fetch origin && git tag -a v0.2.0 <commit do merge do PR l5-release-0.2> -m "aprumo 0.2.0" && git push origin v0.2.0`
+  - [ ] Aprovar o deploy em Actions → release
+  - [ ] Avisar o Claude Code que a tag saiu (ou ele confere sozinho por `git ls-remote --tags origin`)
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
+
+## Próximo passo (para a próxima sessão, que roda na nuvem)
+Estado em 2026-12-17: o PR #22 (revisão final) está mergeado. O PR `l5-release-0.2` (preparo da 0.2.0) está aberto ou mergeado; veja `gh pr list --state all --head l5-release-0.2`.
+1. Se o PR ainda estiver aberto: esperar o CI (todos os checks, `perf` e `tests-guard` inclusive) e fazer `gh pr merge <n> --squash`. Se algum check falhar, corrigir no mesmo branch.
+2. Com o merge feito, a sessão está na **parada 1**: a tag `v0.2.0` é do dono (item em "Para o dono"). Não criar tag nem rodar o `release`.
+3. Enquanto espera: rascunhar o plano da 0.3 em `docs/roadmap.md` (só docs, num branch `l6-plano-0.3` com PR), seguindo `docs/autonomia.md`.
+4. Quando `git ls-remote --tags origin` mostrar `v0.2.0` e o workflow `release` tiver terminado, conferir:
+   - os checksums do índice do crates.io (`https://index.crates.io/ap/ru/aprumo-postgres` etc.) iguais aos atestados;
+   - `gh attestation verify <crate>.crate --repo inthurns/aprumo` em cada `.crate` (baixado de `https://static.crates.io/crates/<nome>/<nome>-0.2.0.crate`);
+   - docs.rs dos cinco crates compilados.
+
+   Registrar o resultado aqui e seguir o `docs/roadmap.md` para a 0.3.
+
+## 2026-12-17 — L5: preparo da 0.2.0 (PR `l5-release-0.2`)
+- **D-0037 decidida pelo dono:** o agente de uma pessoa passa por todo `forbid` da raiz em todo caminho (`allows()`), como já era em `forbids()`. O desenho v23 atualiza o §12.1. Teste de ataque antes (falhava: o agente criava a pasta), com prova por mutação.
+- **Versão 0.2.0:** o CHANGELOG tem um "Moving from 0.1" em ordem (policies antes do upgrade, migrações 9 a 11 com janela, Links de dono duplicados, login `aprumo_app`, `cursor_key` com rotação, código, grupos de dono e de agregado, agentes).
+- **README:** status 0.2, `=0.2.0`, os três escopos de leitura, um "Getting started" com GET, lista e relatório, limites novos, links para a tag `v0.2.0` (só resolvem depois da tag).
+- **Pacotes:** `LICENSE` em cada crate (link para o da raiz), `tests/` e `testdata/` fora (a chave TLS de teste não vai ao crates.io), `aprumo-macros = "=0.2.0"`. `cargo package` dos cinco verifica limpo.
+- **OpenAPI:** snapshot do documento inteiro do `examples/sales` (GET, listas, relatório).
+- **`docs/release.md`:** sem o bootstrap das 0.0.1; com a armadilha do cache local do `cargo package` numa versão já empacotada (aconteceu hoje: verificava contra cópias velhas).
+- **Decisões:** D-0037 (decisão do dono).
+- **Dono precisa:** a tag `v0.2.0` (em "Para o dono").
 
 ## 2026-12-17 — L5: revisão final da leitura (PR `review-leitura`)
 - **Revisores:** quatro, independentes, sobre a `main` depois do PR #21: segurança, isolamento entre raízes, DX e cadeia de suprimentos. Nenhum bloqueador de código.

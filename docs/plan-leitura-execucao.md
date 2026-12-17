@@ -539,8 +539,8 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - DX: "15 min" escrito à mão no `base explain` e nas docs, em vez de derivar de `CURSOR_TTL`;
   - DX: `read` e `list` em `executor/list.rs`, no molde de `executor/aggregate.rs`;
   - DX: o §7 diz que um Contact lê o que foi ligado a ele por Links ou grants; hoje só grants contam (falha fechada; documentar ou completar);
-  - cadeia (entra no preparo da 0.2): `aprumo` depende de `aprumo-macros = "0.2.0"` (`^`): fixar `=0.2.0`;
-  - cadeia (entra no preparo da 0.2): `LICENSE` e `include`/`exclude` nos crates (a chave de teste `testdata/leaf.key.der` iria para o crates.io);
+  - ~~cadeia (entra no preparo da 0.2): `aprumo` depende de `aprumo-macros = "0.2.0"` (`^`): fixar `=0.2.0`~~ feito no PR `l5-release-0.2`;
+  - ~~cadeia (entra no preparo da 0.2): `LICENSE` e `include`/`exclude` nos crates (a chave de teste `testdata/leaf.key.der` iria para o crates.io)~~ feito no PR `l5-release-0.2`;
   - cadeia: o checksum do índice é conferido depois de publicar (mitigado pela reprodução antes); `strict_required_status_checks_policy`, `prevent_self_review` e os checks no commit da tag são configuração do dono;
   - cadeia: `cargo-deny-action` é action Docker (fixar a imagem, ou instalar o `cargo-deny` com versão fixa), e falta um job de MSRV (1.89);
   - cadeia: auditoria própria dos crates RustCrypto do cursor (`cargo vet certify`).
@@ -550,7 +550,7 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - rodada 2: `names_role_or_group` poderia se chamar `names_reserved_entity`;
   - rodada 2: o passo novo do `release.yml` só roda na release; extrair para um script testável no CI.
   - rodada 3: a conferência de filtro `owner` em `list_filters` sem teste (um `ReadModelMeta` escrito à mão); `StoredPolicies` sem teste HTTP de que vira 500 relatado; o 403 da lista `owner` no OpenAPI não cita o agente de cargo; o ramo "main lists no test" do guard sem caso no `tests-guard-test.py`; `bare_resource` recusa também `resource.getTag(...) in ...` e `(if ... then resource else resource).attr in ...` (falso positivo inofensivo);
-  - rodada 3: testes que fixem o `forbid` que nomeia `Agent` valendo para o agente de cargo, e a diferença do agente de pessoa (antes da decisão do dono, D-0037).
+  - rodada 3: um teste que fixe o `forbid` que nomeia `Agent` valendo para o agente de cargo (o de pessoa já tem, D-0037 decidida).
 
 - **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
 

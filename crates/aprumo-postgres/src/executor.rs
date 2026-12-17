@@ -2626,11 +2626,12 @@ impl Executor {
         ) {
             return Ok(false);
         }
-        // An agent acting for a person: the same request as the agent, only
-        // for the base forbids (agents outside `agents: allow`, sensitive
-        // Operations, across roots). The decision is the intersection. The
-        // owner of a row is checked as the person (`base:owner:*`): the
-        // agent's own principal never owns anything.
+        // An agent acting for a person: the same request as the agent, for
+        // every forbid, of the base (agents outside `agents: allow`,
+        // sensitive Operations, across roots) and of the root (D-0037). The
+        // decision is the intersection. The owner of a row is checked as the
+        // person (`base:owner:*`): the agent's own principal never owns
+        // anything.
         let Some(agent) = scope.agent else {
             return Ok(true);
         };
@@ -2644,8 +2645,10 @@ impl Executor {
             ..request
         };
         let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
-            Decision::Deny(grounds) => grounds.iter().any(|g| {
-                matches!(g, authz::Grounds::Base(id) if !id.starts_with(authz::BASE_OWNER_PREFIX))
+            Decision::Deny(grounds) => grounds.iter().any(|g| match g {
+                authz::Grounds::Base(id) => !id.starts_with(authz::BASE_OWNER_PREFIX),
+                authz::Grounds::RootPolicy(_) => true,
+                authz::Grounds::Group { .. } => false,
             }),
             Decision::Allow(_) => false,
         };

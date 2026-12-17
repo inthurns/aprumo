@@ -10,6 +10,8 @@ license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
 authors.workspace = true
+# Tests and their fixtures (a test TLS key among them) stay out of the package.
+exclude = ["tests/", "testdata/"]
 
 [lib]
 proc-macro = true

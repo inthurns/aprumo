@@ -520,6 +520,15 @@ fn the_report_by_region_and_month_over_http() -> TestResult {
 }
 
 #[test]
+fn the_sales_openapi_document() -> TestResult {
+    // The whole document, a GET, both lists and the report: any change to
+    // what clients are told shows in review.
+    let document = aprumo_axum::openapi::document("sales", &sales::DECLARATIONS);
+    insta::assert_json_snapshot!(document);
+    Ok(())
+}
+
+#[test]
 fn the_openapi_document_describes_the_report() -> TestResult {
     let document = aprumo_axum::openapi::document("sales", &sales::DECLARATIONS);
     let report = &document["paths"]["/r/{root}/views/sales_report"]["get"];
