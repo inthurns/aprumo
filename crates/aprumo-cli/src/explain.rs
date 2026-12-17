@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use aprumo::authz::RootPolicies;
+use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
 use aprumo::decl::{Declarations, ReadModelMeta, ReadScope};
 use aprumo::principal::PrincipalKind;
@@ -803,18 +803,57 @@ fn explain_owned_list(
         ));
     }
     line("    no chance of either anywhere: 403 before any Object, whatever is asked".to_owned());
-    let read_text = read.unwrap_or("no read permission");
+    let forbids = match read {
+        Some(read) => format!("and no forbid on {read} (its permits never show a row here)"),
+        None => format!("(`{}` declares no read: no forbid of it applies)", model.on),
+    };
     line(format!(
-        "  each row: (its owner and {}) or {}, and no forbid on {} (its permits never show a row here), Cedar row by row",
-        owned.view_own, model.view, read_text
+        "  each row: (its owner and {}) or {}, {forbids}, Cedar row by row",
+        owned.view_own, model.view
     ));
     line(
         "  candidates: rows the caller owns; a role, the whole type; a grant, its subtree (by path)"
             .to_owned(),
     );
+    // Every owner read model over the same Link adds its manager group.
+    let mut managers: Vec<&str> = catalog
+        .owned_views
+        .iter()
+        .filter(|o| o.on == model.on && o.owner_attr == owned.owner_attr)
+        .filter_map(|o| {
+            declarations
+                .read_models
+                .iter()
+                .find(|m| m.view == o.view)
+                .map(|m| m.group)
+        })
+        .collect();
+    managers.sort_unstable();
+    managers.dedup();
+    let unlocked = match policies.map(|p| {
+        Authorizer::new(catalog.clone())
+            .ok()
+            .and_then(|a| a.gift_groups(&Gift::CedarAttr(owned.owner_attr), p).ok())
+    }) {
+        None => format!(
+            "the groups root policies unlock through `{}` (pass --policies to list them)",
+            owned.owner_attr
+        ),
+        Some(Some(groups)) if groups.is_empty() => format!(
+            "no group the root policies unlock through `{}`",
+            owned.owner_attr
+        ),
+        Some(Some(groups)) => format!(
+            "{} (unlocked through `{}` by the root policies)",
+            list(&groups.iter().collect::<Vec<_>>()),
+            owned.owner_attr
+        ),
+        Some(None) => "every group (the policies did not load)".to_owned(),
+    };
     line(format!(
-        "  moving the owner ({}): oneself, only on an Object being created; otherwise {} on that Object (role or grant) and the groups root policies unlock through `{}`",
-        owned.link, model.group, owned.owner_attr
+        "  moving the owner ({}): oneself, only on an Object being created; otherwise, held on that Object (role or grant): {}; and {unlocked}",
+        owned.link,
+        list(&managers),
     ));
     line(format!("  fields: {}", list(model.fields)));
     line(format!(

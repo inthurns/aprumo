@@ -405,6 +405,47 @@ pub const fn own_group_mix(
     }
 }
 
+/// Why an `own_group` would reach past its owner's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnGroupReach {
+    /// A `grant` Link gives it: the owner's group comes by a role only.
+    Granted,
+    /// It is the manager `group` of a read model (this one or another):
+    /// holding it to see one's own rows would show every row there.
+    Manages,
+}
+
+/// Whether the `own_group` of read model `index` reaches past its owner's
+/// rows (`None` for a scope other than `owner(...)`, or when it does not).
+pub const fn own_group_reach(
+    links: &[LinkMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+) -> Option<OwnGroupReach> {
+    let ReadScope::Owner { own_group, .. } = models[index].scope else {
+        return None;
+    };
+    let mut l = 0;
+    while l < links.len() {
+        let mut g = 0;
+        while g < links[l].grants.len() {
+            if str_eq(links[l].grants[g], own_group) {
+                return Some(OwnGroupReach::Granted);
+            }
+            g += 1;
+        }
+        l += 1;
+    }
+    let mut m = 0;
+    while m < models.len() {
+        if str_eq(models[m].group, own_group) {
+            return Some(OwnGroupReach::Manages);
+        }
+        m += 1;
+    }
+    None
+}
+
 /// What `group` is mixed with, for a group of views.
 const fn group_mix(
     types: &[TypeMeta],

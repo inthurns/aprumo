@@ -10,7 +10,7 @@ use std::error::Error;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, ListFrom};
+use aprumo_postgres::executor::{Call, Caller, ExecError, Executor, IdentityOf, ListFrom};
 use aprumo_postgres::roles::Identity;
 use common::{ROOT_A, Role, TestDb, TestResult, run};
 use tokio_postgres::Client;
@@ -29,7 +29,7 @@ mod app {
         attrs: { note: Text access init "" },
         parent: Store,
         permissions: { read: reading, create: placing },
-        ops: [place, assign, sell, reassign],
+        ops: [place, assign, sell, reassign, unassign],
     }}
     // No `requires`: who may write it is the owner rule alone.
     define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [] }
@@ -74,6 +74,12 @@ mod app {
             to.link_seller();
         },
     }
+    // Takes the seller away, and gives no other.
+    define_operation! { unassign on Order, group: managing,
+        input: { who: Id },
+        uses: { who: input.who => reference + unlink(Seller) },
+        apply: |_order, _input, who| who.unlink_seller(),
+    }
 
     define_read_model! { sales on Order, scope: owner(Seller), own_group: own_sales,
     group: sales_view, order: id_asc, callers: [Person], agents: allow,
@@ -99,6 +105,7 @@ mod app {
             order.assign,
             order.sell,
             order.reassign,
+            order.unassign,
         ],
         roles: [owner, seller, reader, vendor, clerk, head],
         read_models: [sales],
@@ -110,6 +117,7 @@ const ISSUER: &str = "https://idp.example";
 const ANA: Principal = person(0x300);
 const BRUNO: Principal = person(0x301);
 const CARLA: Principal = person(0x302);
+const DORA: Principal = person(0x303);
 
 const fn person(id: u128) -> Principal {
     Principal {
@@ -129,7 +137,7 @@ fn caller(principal: Principal) -> Caller {
     }
 }
 
-/// The root: Ana owns it (with `policies`); Bruno and Carla exist.
+/// The root: Ana owns it (with `policies`); Bruno, Carla and Dora exist.
 /// Stores `north` and `south`; orders `a` (north, Bruno's), `b` (north,
 /// Carla's), `c` (south, nobody's), `d` (south, Bruno's, note "hidden").
 struct Shop {
@@ -156,7 +164,7 @@ async fn shop(db: &TestDb, policies: &str) -> Result<Shop, Box<dyn Error>> {
         )
         .await?;
     let tx = begin_root(&mut client, ROOT_A).await?;
-    for who in [BRUNO, CARLA] {
+    for who in [BRUNO, CARLA, DORA] {
         tx.execute(
             "INSERT INTO aprumo.objects (root, id, type, attrs)
              VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
@@ -344,6 +352,18 @@ fn a_root_permit_on_the_owned_views_is_refused() -> TestResult {
                 .await;
             assert!(made.is_err(), "{policy}: {made:?}");
         }
+        // Naming both actions, it is still a permit on an owned view.
+        let both = aprumo::authz::Authorizer::new(app::catalog())?.root_policies(
+            ROOT_A,
+            r#"permit(principal, action in [Aprumo::Action::"sales.view_own", Aprumo::Action::"sales.view"], resource);"#,
+        );
+        assert!(
+            matches!(
+                both,
+                Err(aprumo::authz::PolicyError::PermitOnOwnedView { .. })
+            ),
+            "{both:?}"
+        );
         db.drop().await
     })
 }
@@ -481,6 +501,26 @@ impl Shop {
             .map(|_| ())
     }
 
+    async fn unassign(
+        &mut self,
+        who: Principal,
+        order: usize,
+        seller: Principal,
+    ) -> Result<(), ExecError> {
+        let input = app::OrderUnassignInput { who: Id(seller.id) };
+        let order = self.orders[order];
+        self.executor
+            .execute::<app::OrderUnassign>(
+                &mut self.client,
+                ROOT_A,
+                caller(who),
+                Some(order),
+                &input,
+            )
+            .await
+            .map(|_| ())
+    }
+
     async fn sell(&mut self, who: Caller, seller: Principal) -> Result<u128, ExecError> {
         let input = app::OrderSellInput {
             store: Id(self.north),
@@ -577,6 +617,89 @@ fn a_store_manager_moves_owners_inside_its_store_only() -> TestResult {
     })
 }
 
+#[test]
+fn a_seller_never_drops_its_own_order() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        shop.give("seller", BRUNO).await?;
+        shop.give("clerk", BRUNO).await?;
+        // Renouncing the owner Link of an existing order needs the manager.
+        let dropped = shop.unassign(BRUNO, 0, BRUNO).await;
+        assert!(matches!(dropped, Err(ExecError::Denied)), "{dropped:?}");
+        assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[0, 3]));
+        // The north store's manager takes it away.
+        shop.give("clerk", CARLA).await?;
+        shop.entrust(CARLA).await?;
+        shop.unassign(CARLA, 0, BRUNO).await?;
+        assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[3]));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_new_owner_lists_the_row_it_was_given() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        shop.give("seller", DORA).await?;
+        shop.give("clerk", CARLA).await?;
+        shop.entrust(CARLA).await?;
+        // Dora has no grant: she sees `a` only as its new owner.
+        assert_eq!(shop.listed(caller(DORA)).await?, Vec::<u128>::new());
+        shop.reassign(CARLA, 0, BRUNO, DORA).await?;
+        assert_eq!(shop.listed(caller(DORA)).await?, shop.orders(&[0]));
+        db.drop().await
+    })
+}
+
+#[test]
+fn two_owners_from_old_data_never_switch_a_forbid_off() -> TestResult {
+    run(async {
+        // A seller never reads its own order.
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(
+            &db,
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource has seller && resource.seller == principal };"#,
+        )
+        .await?;
+        shop.give("reader", BRUNO).await?;
+        let order = shop.orders[0];
+        let mine = shop
+            .executor
+            .read(&mut shop.client, ROOT_A, caller(BRUNO), "Order", order)
+            .await;
+        assert!(matches!(mine, Err(ExecError::NotFound)), "{mine:?}");
+        // A second Seller on `a`, from before the one-owner rule: the
+        // forbid still holds (two owners deny everything on the Object).
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Seller', $3::text::uuid, $4::text::uuid)",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(aprumo_postgres::new_id()?),
+                &common::uuid(order),
+                &common::uuid(CARLA.id),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let still = shop
+            .executor
+            .read(&mut shop.client, ROOT_A, caller(BRUNO), "Order", order)
+            .await;
+        assert!(matches!(still, Err(ExecError::NotFound)), "{still:?}");
+        // Nor does Ana, who owns the root, read it.
+        let ana = shop
+            .executor
+            .read(&mut shop.client, ROOT_A, caller(ANA), "Order", order)
+            .await;
+        assert!(matches!(ana, Err(ExecError::NotFound)), "{ana:?}");
+        db.drop().await
+    })
+}
+
 // --- The root a caller signed in to (plan-leitura L3) -----------------------
 
 #[test]
@@ -623,6 +746,33 @@ fn a_caller_signed_in_to_another_root_acts_nowhere_here() -> TestResult {
             )
             .await;
         assert!(matches!(added, Err(ExecError::Denied)), "{added:?}");
+        // The transport's entry refuses before any lock: another session
+        // holds the root's membership lock, and the refusal does not wait.
+        let mut holder = db.connect_as(Role::App).await?;
+        let held = begin_root(&mut holder, ROOT_A).await?;
+        held.execute(
+            "SELECT pg_advisory_xact_lock($1, lock_id) FROM aprumo.roots WHERE id = $2::text::uuid",
+            &[
+                &aprumo_postgres::roles::MEMBERSHIP_LOCK,
+                &common::uuid(ROOT_A.raw()),
+            ],
+        )
+        .await?;
+        let call = Call {
+            root: ROOT_A,
+            caller: elsewhere,
+            this: Some(order),
+            run: &<app::OrderAssign as aprumo::run::Operation>::RUN,
+            input: aprumo::run::Input::values(&input)?,
+            once: None,
+        };
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shop.executor.execute_call(&mut shop.client, call),
+        )
+        .await;
+        assert!(matches!(called, Ok(Err(ExecError::Denied))), "{called:?}");
+        held.rollback().await?;
         db.drop().await
     })
 }

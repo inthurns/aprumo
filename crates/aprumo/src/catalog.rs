@@ -272,6 +272,19 @@ pub enum CatalogError {
         /// What is wrong.
         reason: &'static str,
     },
+    /// A read model `scope: owner(...)` whose owner attribute is no
+    /// `cedar_attr: owner` Link from its type.
+    #[error(
+        "read model `{view}`: no `cedar_attr: owner(\"{owner_attr}\")` Link from `{on}` in the catalog"
+    )]
+    OwnedViewWithoutOwner {
+        /// The read model's `<rm>.view`.
+        view: String,
+        /// The type it lists.
+        on: String,
+        /// The owner attribute it names.
+        owner_attr: String,
+    },
     /// Two attributes with the same name on one type, or a base attribute.
     #[error("type `{type_name}` has attribute `{attr}` twice or reserved")]
     AttributeClash {
@@ -451,9 +464,10 @@ impl Catalog {
                     && matches!(l.cedar_attr, Some(CedarAttr::Owner(a)) if a == owned.owner_attr)
             });
             if !owner {
-                return Err(CatalogError::InvalidLink {
-                    link: owned.owner_attr.into(),
-                    reason: "an owned view names a `cedar_attr: owner` of its type",
+                return Err(CatalogError::OwnedViewWithoutOwner {
+                    view: owned.view.into(),
+                    on: owned.on.into(),
+                    owner_attr: owned.owner_attr.into(),
                 });
             }
         }

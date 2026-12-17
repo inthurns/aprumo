@@ -1,8 +1,8 @@
 -- Um dono por Object (plan-leitura L3). A migração não sabe quais tipos de
 -- Link são `cedar_attr: owner` (isso está no catálogo Rust): o executor
 -- grava `owner_slot = true` ao criar um, e confere antes, sob a trava de
--- escrita da raiz, que não há outro. O índice único parcial é a última
--- barreira.
+-- escrita do `from` (o `self`: um Link dono vai para uma Person), que não
+-- há outro. O índice único parcial é a última barreira (409 também).
 --
 -- Links antigos ficam com `owner_slot = false`: dados da 0.1 com dois
 -- donos não quebram a migração; o executor trata o Object como sem dono

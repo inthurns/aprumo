@@ -1,0 +1,5 @@
+error: `own_group` belongs to `scope: owner(<Link>)` only
+ --> tests/macros/fail/read_model_own_group_with_read.rs:9:63
+  |
+9 | define_read_model! { listed on Order, scope: read, own_group: selling, group: sales_view, order: id_desc, callers: [Person], agents: ...
+  |                                                               ^^^^^^^

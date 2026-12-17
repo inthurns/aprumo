@@ -330,6 +330,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             assert!(
                 ::aprumo::decl::own_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text).is_none(),
                 concat!("catalog!: read model `", stringify!(#read_models), "`: its `own_group` holds an Operation or a permission, or is `role_admin`; give it a group of views")
+            );
+            assert!(
+                !matches!(::aprumo::decl::own_group_reach(LINKS, READ_MODELS, #model_indexes), Some(::aprumo::decl::OwnGroupReach::Granted)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: a `grant` Link gives its `own_group`; the owner's group comes by a role only")
+            );
+            assert!(
+                !matches!(::aprumo::decl::own_group_reach(LINKS, READ_MODELS, #model_indexes), Some(::aprumo::decl::OwnGroupReach::Manages)),
+                concat!("catalog!: read model `", stringify!(#read_models), "`: its `own_group` is the `group` of a read model (who sees its own rows would see every row there); give it a group of its own")
             );)*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),

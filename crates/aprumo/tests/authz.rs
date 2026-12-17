@@ -833,6 +833,15 @@ fn inconsistent_catalogs_are_refused() {
         check(|c| c.roles[0].groups.push("ledger")),
         Err(CatalogError::UnknownGroup { .. })
     ));
+    // An owned view names Operations of its type and an owner Link from it.
+    assert!(matches!(
+        check(|c| c.owned_views[0].view_own = "mine.peek"),
+        Err(CatalogError::UnknownOperation { .. })
+    ));
+    assert!(matches!(
+        check(|c| c.owned_views[0].owner_attr = "teller"),
+        Err(CatalogError::OwnedViewWithoutOwner { .. })
+    ));
     assert!(matches!(
         check(|c| c.operations[0].callers.push(PrincipalKind::Agent)),
         Err(CatalogError::InvalidCaller { .. })

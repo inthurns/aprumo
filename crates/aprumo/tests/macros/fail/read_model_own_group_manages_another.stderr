@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: read model `mine`: its `own_group` is the `group` of a read model (who sees its own rows would see every row there); give it a group of its own
+  --> tests/macros/fail/read_model_own_group_manages_another.rs:14:1
+   |
+14 | / catalog! {
+15 | |     types: [Order],
+16 | |     links: [Seller],
+17 | |     operations: [],
+...  |
+20 | |     role_admin: staff,
+21 | | }
+   | |_^ evaluation of `_` failed here

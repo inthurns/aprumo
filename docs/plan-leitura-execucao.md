@@ -490,6 +490,10 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - a 0009 sem teste de backfill com várias raízes nem de falha no meio (a transação única já desfaz tudo).
   - o `tests-guard` não vê os doctests (`cargo test --doc` não entra na lista do nextest).
 
+- **Menores da revisão do L3** (L5):
+  - a passagem do agente em `allows` não distingue erro de avaliação de negação padrão (D-0021);
+  - mudar o pré-filtro do dono para "sem condição" não quebra teste nenhum (a regra por linha refaz tudo; só o `max_scan` sentiria): um teste de que o pré-filtro corta.
+
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.
 - **Histórico de atributos que ainda não são dimensão:** um `aggregate` novo sobre um atributo antigo começa a carência no deploy, não antes. Fica como resíduo documentado; gravar todo atributo elegível é uma possibilidade futura.

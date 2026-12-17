@@ -80,6 +80,9 @@ define_read_model! { my_sales on Order,
 - The Link starts at the listed type, points to `Person` and has
   `cedar_attr: owner(...)`; `own_group` and `group` differ and are both
   groups of views. The type need not declare `read`.
+- `own_group` comes by a role only: `catalog!` refuses a `grant` Link that
+  gives it, and an `own_group` that is the `group` of any read model (who
+  sees its own rows would see every row there).
 - Two actions: `<name>.view_own` (in `own_group`; the base forbids it on a
   row the caller does not own) and `<name>.view` (in `group`). A row shows
   if either allows it and no `forbid` denies it: the base's, those on
@@ -96,9 +99,13 @@ define_read_model! { my_sales on Order,
 - **One owner per Object:** a second owner Link of the kind is the generic
   conflict. Writing it for oneself is allowed only on an Object the same
   Operation creates; anything else (taking an existing row, giving a row
-  away, renouncing it) needs `group` on that Object (by a role, or a grant
-  on it or an ancestor) and what root policies unlock through the
-  attribute.
+  away, renouncing it) needs, on that Object (by a role, or a grant on it
+  or an ancestor), the `group` of **every** owner read model over that
+  Link, and what root policies unlock through the attribute. An owner Link
+  that no read model lists by and no root policy reads needs only its
+  `requires` and the Operation's group.
+- **Old data with two owners** (from before the one-owner rule): nothing on
+  that Object is allowed until it is cleaned (the CHANGELOG has the SQL).
 - **The detail of a row:** the list does not give `<type>.read`. To let an
   owner open what she owns, add a root policy
   `permit(principal, action == Aprumo::Action::"order.read", resource) when { resource has seller && resource.seller == principal };`

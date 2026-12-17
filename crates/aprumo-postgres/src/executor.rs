@@ -392,6 +392,8 @@ impl Executor {
     ///
     /// Refused, missing, of another type or of another root: the same
     /// `NotFound` (design §12: the caller learns nothing it did not know).
+    /// A `Caller` signed in to another root is `Denied` first, before any
+    /// Object is looked at (it depends on no Object).
     ///
     /// Until `Tainted` exists (design §4.1), the result does not mark values
     /// an agent wrote: whoever shows them must treat them as untrusted.
@@ -663,7 +665,11 @@ impl Executor {
                         || self
                             .allows(&scope, model.view, meta, &object, &[], BTreeMap::new())
                             .await?;
-                    seen && !self.forbids(&scope, &read, meta, &object).await?
+                    // A type without `read` has no such action, and no
+                    // forbid names it (the scope replaces it, L3).
+                    let read_forbids = aprumo::decl::has_permission(meta.permissions, "read")
+                        && self.forbids(&scope, &read, meta, &object).await?;
+                    seen && !read_forbids
                 }
             };
             if !shown {
@@ -1222,6 +1228,7 @@ impl Executor {
         client: &mut Client,
         call: Call<'_>,
     ) -> Result<Outcome, ExecError> {
+        same_root(call.root, call.caller)?;
         self.run(
             client,
             call.root,
@@ -1750,7 +1757,9 @@ impl Executor {
         for write in links.iter().filter(|w| w.create) {
             // One owner per Object (L3): a `cedar_attr: owner` Link takes
             // the Object's owner slot, and finds it free first (old data
-            // without the slot counts too). The root's write lock is held.
+            // without the slot counts too). An owner Link goes to a Person,
+            // so its `from` is `self`, held under a write lock: two calls
+            // never both find the slot free.
             let owner = self.is_owner_link(write.link.name);
             if owner {
                 let taken: i64 = tx
@@ -1779,7 +1788,13 @@ impl Executor {
                         &owner,
                     ],
                 )
-                .await?;
+                .await
+                .map_err(|e| match e.as_db_error().and_then(|d| d.constraint()) {
+                    // The last barrier, should the check above ever miss:
+                    // the same generic 409.
+                    Some("link_one_owner") => ExecError::Conflict,
+                    _ => ExecError::from(e),
+                })?;
             if inserted == 0 {
                 return Err(ExecError::Conflict);
             }
@@ -2518,9 +2533,13 @@ impl Executor {
                 return Ok(false);
             }
         }
-        let request = self
+        // Two owners (old data): nothing on the Object is allowed.
+        let Some(request) = self
             .target_request(scope, action, meta, object, new_links, context)
-            .await?;
+            .await?
+        else {
+            return Ok(false);
+        };
         if !matches!(
             self.authorizer.authorize(&request, &scope.policies),
             Decision::Allow(_)
@@ -2564,9 +2583,13 @@ impl Executor {
         meta: &'static TypeMeta,
         object: &Loaded,
     ) -> Result<bool, ExecError> {
-        let request = self
+        // Two owners (old data): forbidden, whatever the policies say.
+        let Some(request) = self
             .target_request(scope, action, meta, object, &[], BTreeMap::new())
-            .await?;
+            .await?
+        else {
+            return Ok(true);
+        };
         if self.authorizer.forbidden(&request, &scope.policies) {
             return Ok(true);
         }
@@ -2588,7 +2611,9 @@ impl Executor {
     /// The Cedar request for `action` on `object`: its `access` attributes,
     /// the principals its `cedar_attr` Links point to (stored ones plus
     /// `new_links`, for a new Object), its contacts and the grants held on
-    /// its ancestors.
+    /// its ancestors. `None` when an owner attribute points to more than
+    /// one principal (data from before the one-owner rule): a `forbid` that
+    /// reads the owner would not fire, so nothing on the Object is allowed.
     async fn target_request(
         &self,
         scope: &Scope<'_, '_>,
@@ -2597,7 +2622,7 @@ impl Executor {
         object: &Loaded,
         new_links: &[(&str, u128)],
         context: BTreeMap<String, authz::Value>,
-    ) -> Result<Request, ExecError> {
+    ) -> Result<Option<Request>, ExecError> {
         let mut attrs = BTreeMap::new();
         for attr in meta.attrs.iter().filter(|a| a.access) {
             let value = match object.attrs.get(attr.name) {
@@ -2645,13 +2670,13 @@ impl Executor {
                 .map(|id| Principal { kind, id })
                 .collect();
             let value = match cedar_attr {
-                // An owner is one principal; two or none leave the
-                // attribute out, and a policy that needs it fails closed.
-                CedarAttr::Owner(_) if principals.len() == 1 => match principals.first() {
+                // An owner is one principal; none leaves the attribute out
+                // (a policy reads it after `has`); two fail closed.
+                CedarAttr::Owner(_) if principals.len() > 1 => return Ok(None),
+                CedarAttr::Owner(_) => match principals.first() {
                     Some(p) => authz::Value::Principal(*p),
                     None => continue,
                 },
-                CedarAttr::Owner(_) => continue,
                 CedarAttr::Role(_) => authz::Value::Principals(principals),
             };
             attrs.insert(cedar_attr.name().to_owned(), value);
@@ -2680,7 +2705,7 @@ impl Executor {
             },
             context,
         };
-        Ok(request)
+        Ok(Some(request))
     }
 
     /// A Link's `requires`: the actor holds each required Operation on the

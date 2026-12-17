@@ -137,4 +137,25 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R4, plano L3.
 - **Muda:** comportamento novo (L3).
 
-<!-- Próxima: D-0019 -->
+## D-0019 — Dois donos vindos de dados antigos (L3, 2026-12-16)
+- **Dúvida:** a 0010 não recusa dados da 0.1 com dois Links dono num Object; deixar o atributo de fora (o que o L3 fazia) faz cair todo `forbid` que lê o dono (`resource has seller && ...`), e o plano pede que "um segundo Link `owner` desliga um `forbid`" fique fechado também para esses dados (achado da revisão do PR #19).
+- **Opções:** a migração recusar ou limpar os duplicados; deixar o atributo de fora; nada valer no Object até a limpeza.
+- **Escolha:** nada vale no Object: nenhuma leitura, nenhuma Operation, nenhuma linha em lista (`allows` falso, `forbids` verdadeiro). A limpeza é por SQL, como `aprumo_owner`, com o texto no CHANGELOG.
+- **Por quê:** R1 (falhar fechado) e o plano L3; recusar na migração quebraria o deploy de quem tem esses dados, e limpar sozinho escolheria um dono por eles.
+- **Muda:** desenho §3 (v20: "nada vale no Object", em vez de "contam como nenhum") e o CHANGELOG.
+
+## D-0020 — `own_group` só por cargo (L3, 2026-12-16)
+- **Dúvida:** o plano diz "`p` tem `own_group` (por cargo)", mas nada impedia um Link `grant(...)` de dar o `own_group`, nem um `own_group` igual ao `group` de outro read model (quem tem o grupo de dono seria gestor de tudo no outro). Achados da revisão do PR #19.
+- **Opções:** restringir na avaliação (ignorar grant do `own_group`); recusar na compilação.
+- **Escolha:** recusar no `catalog!`, com caso no `trybuild` para cada um: nenhum Link `grant` dá um `own_group`, e um `own_group` nunca é o `group` de um read model.
+- **Por quê:** R1, R12 (erro cedo e explícito, em vez de um grant que existe e não vale).
+- **Muda:** conferências novas do `catalog!` (L3, ainda não publicado).
+
+## D-0021 — Passagem do agente com erro de avaliação (L3, 2026-12-16)
+- **Dúvida:** em `allows`, a segunda avaliação (como o próprio agente, só para os `forbid` da base) conta `Deny` sem fundamento como "não proibido"; um erro de avaliação também dá `Deny` sem fundamento. Achado menor da revisão do PR #19, anterior ao L3.
+- **Opções:** distinguir erro de negação padrão na API do `Authorizer`; registrar como pendência.
+- **Escolha:** pendência do L5 (endurecimento). A avaliação como a pessoa vem antes e já nega com qualquer erro; os insumos das duas diferem só no principal, que não tem atributos, e as policies da base não leem nada dele que possa falhar.
+- **Por quê:** R7 (resíduo medido e escrito), R25 (fora do escopo do marco).
+- **Muda:** pendência no plano de execução.
+
+<!-- Próxima: D-0022 -->

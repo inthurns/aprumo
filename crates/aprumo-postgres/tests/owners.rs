@@ -209,7 +209,7 @@ fn the_database_refuses_a_second_owner_slot() -> TestResult {
 }
 
 #[test]
-fn two_owners_from_old_data_count_as_none() -> TestResult {
+fn two_owners_from_old_data_allow_nothing() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         // The seller reads its order; nobody else (no role gives `reading`
@@ -247,9 +247,10 @@ fn two_owners_from_old_data_count_as_none() -> TestResult {
                 .await;
             assert!(matches!(read, Err(ExecError::NotFound)), "{read:?}");
         }
-        // And no third one joins them.
+        // Nothing on the Object is allowed: no third owner joins them (the
+        // generic 409 of a second owner is `a_second_owner_link_...`).
         let third = assign(&executor, &mut client, order, ANA).await;
-        assert!(matches!(third, Err(ExecError::Conflict)), "{third:?}");
+        assert!(matches!(third, Err(ExecError::NotFound)), "{third:?}");
         db.drop().await
     })
 }
