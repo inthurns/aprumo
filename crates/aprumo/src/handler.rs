@@ -164,13 +164,21 @@ impl<'a> HandlerContext<'a> {
         f: impl for<'b> FnOnce(Scope<'b>) -> Result<(), HandlerStop>,
     ) -> Result<(), HandlerStop> {
         let recorded = calls.calls.borrow().len();
+        let failed = RefCell::new(None);
         let result = f(Scope {
             event: &self.event,
             specs,
             targets: self.targets,
             calls,
+            failed: &failed,
             _brand: PhantomData,
         });
+        // The first failure wins, even when the `do` dropped its `Result`
+        // (a labeled block, a closure, an `if` used as a value) and went on.
+        let result = match failed.into_inner() {
+            Some(stop) => Err(stop),
+            None => result,
+        };
         if result.is_err() {
             calls.calls.borrow_mut().truncate(recorded);
         }
@@ -191,6 +199,9 @@ pub struct Scope<'b> {
     specs: &'static [Target],
     targets: &'b [Vec<Loaded>],
     calls: &'b Calls,
+    /// The first `guard!` that did not hold or `op!` that failed: the run
+    /// fails with it whatever the `do` returns.
+    failed: &'b RefCell<Option<HandlerStop>>,
     _brand: Brand<'b>,
 }
 
@@ -204,6 +215,25 @@ pub struct Read;
 /// Mode marker of a handle with `reference` only.
 #[derive(Debug)]
 pub struct Reference;
+
+/// A mode marker: [`Read`] or [`Reference`].
+pub trait HandleMode: sealed::ModeOfAprumo {
+    /// Whether the handle has `view()` (the target is read).
+    const READ: bool;
+}
+impl sealed::ModeOfAprumo for Read {}
+impl HandleMode for Read {
+    const READ: bool = true;
+}
+impl sealed::ModeOfAprumo for Reference {}
+impl HandleMode for Reference {
+    const READ: bool = false;
+}
+
+/// The name of a mode, for [`HandlerStop::WrongTarget`].
+const fn mode_name(read: bool) -> &'static str {
+    if read { "read" } else { "reference" }
+}
 
 /// A target of a handler: one Object of type `T`, with mode `M`
 /// ([`Read`] or [`Reference`]). Made only by a [`Scope`], branded with it.
@@ -273,6 +303,8 @@ mod sealed {
     /// Implemented only in this module's crate: nothing outside can make
     /// its own type pass for a handle or an input value.
     pub trait MadeByAprumo {}
+    /// The same, for the mode markers alone.
+    pub trait ModeOfAprumo {}
 }
 
 /// What an `op!` takes as its target: a [`Handle`] of this run (or a
@@ -364,43 +396,75 @@ impl<'b> Scope<'b> {
         self.event
     }
 
-    /// Whether target `index` is named `name` and holds Objects of type
-    /// `T` (or principals, for `NotAnObject`).
-    fn declared<T: TargetType>(&self, index: usize, name: &'static str) -> bool {
-        let Some(spec) = self.specs.get(index) else {
-            return false;
+    /// Checks that target `index` is named `name`, holds Objects of type
+    /// `T` (or principals, for `NotAnObject`) and has mode `M` (`read`
+    /// exactly when `uses` says `read`).
+    fn declared<T: TargetType, M: HandleMode>(
+        &self,
+        index: usize,
+        name: &'static str,
+    ) -> Result<(), HandlerStop> {
+        let wrong = |declared: &'static str, declared_mode: &'static str| {
+            self.fail(HandlerStop::WrongTarget {
+                target: name,
+                declared,
+                declared_mode,
+                asked: T::NAME.unwrap_or(NOT_AN_OBJECT),
+                asked_mode: mode_name(M::READ),
+            })
         };
-        if !same_name(spec.name, name) {
-            return false;
-        }
-        if let Some(type_name) = spec.type_name {
-            return T::NAME.is_some_and(|n| same_name(n, type_name));
-        }
+        let Some(spec) = self.specs.get(index) else {
+            return Err(wrong("(no such target)", "(none)"));
+        };
+        let declared_mode = mode_name(spec.has_read());
         let link = spec.steps.iter().rev().find_map(|step| match step {
             crate::run::PathStep::Links(link) => Some(*link),
             _ => None,
         });
-        match link {
-            Some(link) if link.to_type => T::PATH.is_some_and(|p| same_name(p, link.to)),
-            Some(_) => T::PATH.is_none(),
-            None => false,
+        let (declared, same_type) = match (spec.type_name, link) {
+            (Some(type_name), _) => (type_name, T::NAME.is_some_and(|n| same_name(n, type_name))),
+            (None, Some(link)) if link.to_type => {
+                (link.to, T::PATH.is_some_and(|p| same_name(p, link.to)))
+            }
+            (None, Some(_)) => (NOT_AN_OBJECT, T::PATH.is_none()),
+            (None, None) => ("(no type)", false),
+        };
+        if !same_name(spec.name, name) || !same_type || spec.has_read() != M::READ {
+            return Err(wrong(declared, declared_mode));
         }
+        Ok(())
+    }
+
+    /// Records `stop` as the run's failure (the first one wins) and
+    /// returns it.
+    fn fail(&self, stop: HandlerStop) -> HandlerStop {
+        let mut failed = self.failed.borrow_mut();
+        if failed.is_none() {
+            *failed = Some(stop.clone());
+        }
+        stop
+    }
+
+    /// What `guard!(cond)` expands to: `Err(HandlerStop::Guard)` when the
+    /// condition does not hold, recorded so that the run fails even if the
+    /// `Result` is dropped. Called by `guard!` only.
+    #[doc(hidden)]
+    pub fn guard(&self, holds: bool) -> Result<(), HandlerStop> {
+        guard(holds).map_err(|stop| self.fail(stop))
     }
 
     /// Target `index` (`self`): its one Object. Called by the code
     /// `define_handler!` generates only.
     #[doc(hidden)]
-    pub fn one<T: TargetType, M>(
+    pub fn one<T: TargetType, M: HandleMode>(
         &self,
         index: usize,
         name: &'static str,
     ) -> Result<Handle<'b, T, M>, HandlerStop> {
-        if !self.declared::<T>(index, name) {
-            return Err(HandlerStop::WrongTarget { target: name });
-        }
+        self.declared::<T, M>(index, name)?;
         let targets: &'b [Vec<Loaded>] = self.targets;
         let Some(object) = targets.get(index).and_then(|objects| objects.first()) else {
-            return Err(HandlerStop::MissingTarget { target: name });
+            return Err(self.fail(HandlerStop::MissingTarget { target: name }));
         };
         Ok(Handle {
             object,
@@ -412,17 +476,15 @@ impl<'b> Scope<'b> {
     /// Target `index` (a Link followed): its Objects. Called by the code
     /// `define_handler!` generates only.
     #[doc(hidden)]
-    pub fn all<T: TargetType, M>(
+    pub fn all<T: TargetType, M: HandleMode>(
         &self,
         index: usize,
         name: &'static str,
     ) -> Result<Handles<'b, T, M>, HandlerStop> {
-        if !self.declared::<T>(index, name) {
-            return Err(HandlerStop::WrongTarget { target: name });
-        }
+        self.declared::<T, M>(index, name)?;
         let targets: &'b [Vec<Loaded>] = self.targets;
         let Some(objects) = targets.get(index) else {
-            return Err(HandlerStop::MissingTarget { target: name });
+            return Err(self.fail(HandlerStop::MissingTarget { target: name }));
         };
         Ok(Handles {
             objects,
@@ -453,10 +515,10 @@ impl<'b> Scope<'b> {
         H: AsHandle<'b, Object = T> + ?Sized,
     {
         let object = target.as_handle().object.id;
-        let effect =
-            T::effect(object, input).map_err(|error| HandlerStop::Input { index, error })?;
+        let effect = T::effect(object, input)
+            .map_err(|error| self.fail(HandlerStop::Input { index, error }))?;
         let Effect::Nested { object, run, input } = effect else {
-            return Err(HandlerStop::NotAnOperation { index });
+            return Err(self.fail(HandlerStop::NotAnOperation { index }));
         };
         self.calls.calls.borrow_mut().push(Call {
             index,
@@ -477,10 +539,20 @@ pub enum HandlerStop {
     Guard,
     /// A target was asked for as another one than `uses` declares (a
     /// `HandlerRun` built by hand).
-    #[error("target `{target}` is not what `uses` declares")]
+    #[error(
+        "target `{target}` is declared as `{declared}` with `{declared_mode}`, but was asked for as `{asked}` with `{asked_mode}`"
+    )]
     WrongTarget {
         /// The target.
         target: &'static str,
+        /// The type `uses` declares for it.
+        declared: &'static str,
+        /// The mode `uses` declares for it (`read` or `reference`).
+        declared_mode: &'static str,
+        /// The type it was asked for as.
+        asked: &'static str,
+        /// The mode it was asked for with.
+        asked_mode: &'static str,
     },
     /// A target of `uses` was not loaded.
     #[error("target `{target}` is missing")]
@@ -580,6 +652,9 @@ impl TargetType for NotAnObject {
     const NAME: Option<&'static str> = None;
     const PATH: Option<&'static str> = None;
 }
+
+/// What a target of principals holds, in [`HandlerStop::WrongTarget`].
+const NOT_AN_OBJECT: &str = "principals";
 
 /// The `to` of a Link to a principal: no Operation runs on it.
 #[derive(Clone, Copy, Debug)]

@@ -236,6 +236,7 @@ fn base_fix_writes_the_list_catalog_asks_for() {
         "triggers_missing",
         "triggers_missing_nested",
         "triggers_extra",
+        "triggers_unlisted_handler",
     ] {
         let source = fixture_text(&format!("fail/{case}.rs"));
         let stderr = fixture_text(&format!("fail/{case}.stderr"));
@@ -244,7 +245,7 @@ fn base_fix_writes_the_list_catalog_asks_for() {
         let mut asked = 0;
         for line in stderr.lines().filter(|l| l.contains("evaluation panicked")) {
             let (Some(operation), Some(list)) = (
-                between(line, "of Operation `", "`"),
+                between(line, "Operation `", "`"),
                 between(line, "write `triggers: [", "]`"),
             ) else {
                 continue;
@@ -302,4 +303,104 @@ fn a_declaration_it_cannot_read_is_reported() {
         text[1].starts_with("handlers.rs:") && text[1].contains("define_handler! `flag_it`"),
         "{text:?}"
     );
+}
+
+// A `catalog!` without `handlers` runs no handler: `triggers` is `[]`, as
+// `catalog!` asks (writing `[h]` would loop with it).
+#[test]
+fn a_catalog_without_handlers_wakes_none() {
+    let source =
+        fixture_text("fail/triggers_unlisted_handler.rs").replace("    handlers: [],\n", "");
+    assert!(!source.contains("handlers:"));
+    let (changed, fixed, unreadable) = fix_sources(&[("app.rs".to_owned(), source)]);
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(fixed.len(), 1, "{fixed:?}");
+    assert!(fixed[0].triggers.is_empty(), "{fixed:?}");
+    let text = changed.first().map(|(_, t)| t.clone()).unwrap_or_default();
+    assert!(text.contains("triggers: [],"), "{text}");
+}
+
+/// The reasons `fix_sources` gives for `sources`, with no change made.
+fn refused(sources: &[(&str, &str)]) -> Vec<String> {
+    let sources: Vec<(String, String)> = sources
+        .iter()
+        .map(|(f, t)| ((*f).to_owned(), (*t).to_owned()))
+        .collect();
+    let (changed, _, unreadable) = fix_sources(&sources);
+    assert!(changed.is_empty(), "{changed:?}");
+    unreadable.iter().map(ToString::to_string).collect()
+}
+
+const STALE: &str = "define_operation! { place on Order, group: sales, creates: true,\n    apply: |_, _| vec![],\n}\n";
+
+// Which handlers run is not known: nothing is written.
+#[test]
+fn a_catalog_it_cannot_read_or_two_catalogs_change_nothing() {
+    let handler = "define_handler! { h, on: Order.created, as: causer,\n    uses: { o: self => read },\n    do: |_ev, _o| Ok(()),\n}\n";
+    let bad = format!("{STALE}{handler}catalog! {{ operations: [order.place], handlers: h }}\n");
+    let text = refused(&[("app.rs", &bad)]);
+    assert_eq!(text.len(), 1, "{text:?}");
+    assert!(
+        text[0].contains("catalog!") && text[0].contains("handlers"),
+        "{text:?}"
+    );
+
+    let two =
+        format!("{STALE}{handler}catalog! {{ handlers: [h] }}\ncatalog! {{ handlers: [] }}\n");
+    let text = refused(&[("app.rs", &two)]);
+    assert_eq!(text.len(), 1, "{text:?}");
+    assert!(text[0].contains("more than one `catalog!`"), "{text:?}");
+}
+
+#[test]
+fn a_triggers_that_is_not_a_list_is_unreadable() {
+    let op = "define_operation! { place on Order, group: sales, creates: true,\n    triggers: h,\n    apply: |_, _| vec![],\n}\n";
+    let text = refused(&[("ops.rs", op), ("handlers.rs", HANDLERS)]);
+    assert_eq!(text.len(), 1, "{text:?}");
+    assert!(
+        text[0].contains("`place`") && text[0].contains("`triggers`"),
+        "{text:?}"
+    );
+}
+
+// The reason says what was missing, and never shows an empty name.
+#[test]
+fn an_unreadable_declaration_says_what_was_missing() {
+    let text = refused(&[
+        ("a.rs", "define_handler! { h, as: causer }\n"),
+        (
+            "b.rs",
+            "define_handler! { h, on: Order.created.now, as: causer }\n",
+        ),
+        ("c.rs", "define_handler! { , on: Order.created }\n"),
+        ("d.rs", "define_operation! { place Order, group: sales }\n"),
+    ]);
+    assert_eq!(text.len(), 4, "{text:?}");
+    assert!(
+        text[0].contains("`h`") && text[0].contains("no `on`"),
+        "{text:?}"
+    );
+    assert!(
+        text[1].contains("`h`") && text[1].contains("`<Subject>.<change>`"),
+        "{text:?}"
+    );
+    assert!(text[2].contains("(with no name)"), "{text:?}");
+    assert!(
+        text[3].contains("`place`") && text[3].contains("`<op> on <Type>,`"),
+        "{text:?}"
+    );
+    assert!(text.iter().all(|t| !t.contains("``")), "{text:?}");
+}
+
+// When it fails, it does not print the lists as if it wrote them.
+#[test]
+fn base_fix_prints_no_list_when_it_fails() {
+    let dir = std::env::temp_dir().join(format!("aprumo-fix-out-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("ops.rs"), format!("{STALE}{HANDLERS}"));
+    let _ = std::fs::write(dir.join("zz_broken.rs"), "fn {");
+    let (code, out, _) = aprumo_cli::fix::run(&dir.display().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, std::process::ExitCode::FAILURE);
+    assert_eq!(out, "", "{out}");
 }

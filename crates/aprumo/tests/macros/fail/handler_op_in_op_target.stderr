@@ -1,0 +1,5 @@
+error: no `op!` inside `op!(...)`: write it before, as its own statement, and pass what it needs as a value
+  --> tests/macros/fail/handler_op_in_op_target.rs:41:28
+   |
+41 |         op!(order.purge, { op!(invoice.touch, i)?; i }, OrderPurgeInput { total: 0 })
+   |                            ^^

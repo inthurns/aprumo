@@ -12,13 +12,13 @@ use aprumo::{catalog, define_handler, define_link, define_operation, define_role
 define_type! { Store {
     attrs: { name: Text },
     permissions: { read: stores, reference: stores, create: stores },
-    ops: [open],
+    ops: [open, touch],
 }}
 define_type! { Order {
     attrs: { total: Int, flagged: Bool init false },
     parent: Store,
     permissions: { read: sales, create: sales },
-    ops: [place, flag, recount, note, mark],
+    ops: [place, flag, recount, note, mark, poke, annotate],
 }}
 define_link! { Desk: Order -> Store, member_of, requires: [] }
 
@@ -43,7 +43,6 @@ define_operation! { flag on Order, group: review, callers: [Person, System],
     apply: |order, _input| order.set_flagged(true),
 }
 define_operation! { recount on Order, group: review, callers: [Person, System],
-    triggers: [flag_then_stop],
     input: { total: Int },
     apply: |order, input| order.set_total(input.total),
 }
@@ -65,7 +64,69 @@ define_handler! { recount_flagged, on: order.flag, as: system(owner: auditor, op
     },
 }
 
-define_handler! { flag_then_stop, on: order.recount, as: causer,
+define_operation! { touch on Store, group: stores,
+    apply: |store, _input| store.set_name("touched".to_owned()),
+}
+// Wakes the handlers below; none of them is woken through a `system`
+// handler (a `causer` whose causer is `System` is a pendência of R1b).
+define_operation! { poke on Order, group: sales,
+    triggers: [flag_then_stop, touch_stores, swallow_in_labeled_block, swallow_in_closure, swallow_in_if],
+    apply: |order, _input| order.set_total(2),
+}
+define_operation! { annotate on Order, group: sales,
+    input: { note: Text max 3 },
+    apply: |order, _input| order.set_total(3),
+}
+
+/// A note longer than `annotate` takes: its `op!` fails.
+const TOO_LONG: &str = "far too long";
+
+// One `op!` per Object of a target that follows a Link.
+define_handler! { touch_stores, on: order.poke, as: causer,
+    uses: { o: self => reference, stores: o.links(Desk).to => reference },
+    do: |_ev, _o, stores| {
+        for store in stores.iter() {
+            op!(store.touch, store)?;
+        }
+        Ok(())
+    },
+}
+
+// Each of these drops the `Result` of a failing `guard!` or `op!`, then
+// asks for more: the run fails all the same, with no call.
+define_handler! { swallow_in_labeled_block, on: order.poke, as: causer,
+    uses: { o: self => reference },
+    do: |_ev, o| {
+        let _ = 'dropped: {
+            if TOO_LONG.is_empty() {
+                break 'dropped Ok(());
+            }
+            op!(order.annotate, o, OrderAnnotateInput { note: TOO_LONG.to_owned() })
+        };
+        op!(order.mark, o)
+    },
+}
+define_handler! { swallow_in_closure, on: order.poke, as: causer,
+    uses: { o: self => reference },
+    do: |_ev, o| {
+        let check = || -> Result<(), aprumo::handler::HandlerStop> { guard!(false)?; Ok(()) };
+        let _ = check();
+        op!(order.mark, o)
+    },
+}
+define_handler! { swallow_in_if, on: order.poke, as: causer,
+    uses: { o: self => reference },
+    do: |_ev, o| {
+        let _ = if TOO_LONG.is_empty() {
+            Ok(())
+        } else {
+            op!(order.annotate, o, OrderAnnotateInput { note: TOO_LONG.to_owned() })
+        };
+        op!(order.mark, o)
+    },
+}
+
+define_handler! { flag_then_stop, on: order.poke, as: causer,
     uses: { o: self => read },
     do: |_ev, o| {
         op!(order.mark, o)?;
@@ -79,9 +140,9 @@ define_role! { auditor: [review] }
 catalog! {
     types: [Store, Order],
     links: [Desk],
-    operations: [store.open, order.place, order.flag, order.recount, order.note, order.mark],
+    operations: [store.open, store.touch, order.place, order.flag, order.recount, order.note, order.mark, order.poke, order.annotate],
     roles: [clerk, auditor],
-    handlers: [flag_large, recount_flagged, flag_then_stop],
+    handlers: [flag_large, recount_flagged, flag_then_stop, touch_stores, swallow_in_labeled_block, swallow_in_closure, swallow_in_if],
     role_admin: staff,
 }
 
@@ -149,7 +210,7 @@ fn a_guard_that_holds_lets_the_op_through() {
 fn a_run_that_stops_records_no_call_even_after_an_op() {
     // `op!` first, then a guard that does not hold: nothing is asked for.
     let targets = [vec![order(7, 10)]];
-    let (result, calls) = run::<flag_then_stop>(event("order", "recount"), &targets);
+    let (result, calls) = run::<flag_then_stop>(event("order", "poke"), &targets);
     assert_eq!(result, Err(HandlerStop::Guard));
     assert!(calls.is_empty());
 }
@@ -165,7 +226,19 @@ fn a_scope_hands_out_a_target_only_as_its_declared_type() {
             .one::<Store, aprumo::handler::Read>(0, "o")
             .map(|_| ())
     });
-    assert_eq!(wrong, Err(HandlerStop::WrongTarget { target: "o" }));
+    assert!(
+        matches!(
+            &wrong,
+            Err(HandlerStop::WrongTarget {
+                target: "o",
+                declared: "Order",
+                ..
+            })
+        ),
+        "{wrong:?}"
+    );
+    let text = wrong.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.contains("Store") && text.contains("Order"), "{text}");
     let right = cx.enter(&calls, specs, |scope| {
         scope
             .one::<Order, aprumo::handler::Read>(0, "o")
@@ -177,7 +250,27 @@ fn a_scope_hands_out_a_target_only_as_its_declared_type() {
             .all::<Order, aprumo::handler::Reference>(1, "stores")
             .map(|_| ())
     });
-    assert_eq!(wrong, Err(HandlerStop::WrongTarget { target: "stores" }));
+    assert!(
+        matches!(
+            &wrong,
+            Err(HandlerStop::WrongTarget {
+                target: "stores",
+                ..
+            })
+        ),
+        "{wrong:?}"
+    );
+    // The right type, but `read` where `uses` says `reference`.
+    let wrong = cx.enter(&calls, specs, |scope| {
+        scope
+            .all::<Store, aprumo::handler::Read>(1, "stores")
+            .map(|_| ())
+    });
+    let text = wrong.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        text.contains("read") && text.contains("reference"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -219,4 +312,42 @@ fn each_op_records_its_own_index_and_input() {
             Some(&InputValue::Value(Value::Int(1)))
         ]
     );
+}
+
+#[test]
+fn an_op_in_a_for_records_one_call_per_object() {
+    let targets = [vec![order(7, 0)], vec![store(2), store(5)]];
+    let (result, calls) = run::<touch_stores>(event("order", "poke"), &targets);
+    assert_eq!(result, Ok(()));
+    let objects: Vec<Id> = calls.iter().map(|c| c.object).collect();
+    assert_eq!(objects, [Id(2), Id(5)]);
+    // The same `op!`: the same static index (the key per iteration is
+    // R1b's).
+    let indexes: Vec<usize> = calls.iter().map(|c| c.index).collect();
+    assert_eq!(indexes, [0, 0]);
+    assert!(calls.iter().all(|c| c.run.meta.name == "store.touch"));
+}
+
+#[test]
+fn a_dropped_failure_still_fails_the_run_with_no_call() {
+    let targets = [vec![order(7, 0)]];
+    for (name, (result, calls)) in [
+        (
+            "labeled block",
+            run::<swallow_in_labeled_block>(event("order", "poke"), &targets),
+        ),
+        (
+            "if as a value",
+            run::<swallow_in_if>(event("order", "poke"), &targets),
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(HandlerStop::Input { index: 0, .. })),
+            "{name}: {result:?}"
+        );
+        assert!(calls.is_empty(), "{name}");
+    }
+    let (result, calls) = run::<swallow_in_closure>(event("order", "poke"), &targets);
+    assert_eq!(result, Err(HandlerStop::Guard), "closure");
+    assert!(calls.is_empty(), "closure");
 }

@@ -14,7 +14,9 @@ and the worker come in R1b.
   `as: system(owner: <role>, ops: [...])`, `uses` (`self` and structural
   Links from it, `read`/`reference`), and a `do` with only `guard!(cond)?`
   and `op!(<type>.<op>, target[, <Type><Op>Input { ... }])` (followed by
-  `?` or ending its block). Targets are `Handle`s branded with their run,
+  `?` or ending its block; neither inside another's arguments, no `async`;
+  the first that fails fails the run, even if its `Result` is dropped).
+  Targets are `Handle`s branded with their run,
   and an `Id` in an input comes only from `.id()` of one. A `system`
   handler's `ops` is exact, none of them is `sensitive`, structural, or
   without `System` among its `callers`, and its `owner` holds the group of
@@ -36,7 +38,9 @@ and the worker come in R1b.
   `[]`. A missing or extra handler is a compile error with the list to
   write.
 - **`base fix [--src <dir>]`**: rewrites the `triggers` lists from the
-  sources alone, leaving everything else as it is. When the app does not
+  sources alone, leaving everything else as it is (a `catalog!` without
+  `handlers` wakes none). When it cannot read a declaration, the catalog
+  (or finds two), it says what is missing and writes nothing. When the app does not
   compile, the `base-fix` binary of `aprumo-cli` does the same.
 - **`base explain`** shows the kinds each Operation may generate (and
   whether from the Operation, an Object or a Link) and the handlers it

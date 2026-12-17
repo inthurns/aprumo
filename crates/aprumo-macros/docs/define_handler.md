@@ -56,8 +56,12 @@ define_handler! { review_reassigned, on: order.reassign,
     values, 0.3 milestone R4); a list of them as
     `targets.iter().map(|t| t.id()).collect::<Vec<_>>()`. An `op!` without
     `?` may only end a block of the `do`, never sit inside `()`, `[]` or a
-    block used as a value. No attribute (`#[...]`) is allowed in the `do`.
-    If the `do` ends in an error, none of its calls is kept.
+    block used as a value. No `guard!` nor `op!` may sit inside the
+    arguments of another, and no attribute (`#[...]`) nor `async` is
+    allowed in the `do`. If the `do` ends in an error, none of its calls is
+    kept; and a `guard!` that did not hold or an `op!` that failed fails
+    the whole run even when its `Result` was dropped (in a closure, a
+    labeled block, an `if` used as a value).
   - The type an `op!` names must resolve, in the `do`, to the same type
     as in the handler's module (a `use` in the `do` cannot rename one).
 

@@ -10,7 +10,9 @@
 //!   `uses`, `<Link>.created`/`<Link>.removed` for each `link(L)` and
 //!   `unlink(L)`, and what the Operations it writes through write;
 //! - the handlers: those `catalog! { handlers: [...] }` lists, in its
-//!   order (every `define_handler!` found, when there is no catalog).
+//!   order (none when it has no `handlers`; every `define_handler!` found
+//!   when there is no catalog). With two catalogs, or one it cannot read,
+//!   it writes nothing.
 //!
 //! Only the list after `triggers:` is replaced (or the entry added before
 //! `check`/`apply`); comments and code elsewhere stay as they are. It runs
@@ -99,16 +101,12 @@ pub struct Unreadable {
     pub what: String,
 }
 
-/// The first identifier of a macro's body: the name of what it declares.
+/// The name of what a macro declares (its first token), for reports.
 fn first_name(tokens: &TokenStream) -> String {
-    tokens
-        .clone()
-        .into_iter()
-        .find_map(|t| match t {
-            TokenTree::Ident(i) => Some(i.to_string()),
-            _ => None,
-        })
-        .unwrap_or_default()
+    match tokens.clone().into_iter().next() {
+        Some(TokenTree::Ident(i)) => format!("`{i}`"),
+        _ => "(with no name)".to_owned(),
+    }
 }
 
 /// Works out every Operation's `triggers` from `sources` (`(file, text)`).
@@ -120,6 +118,7 @@ pub fn fix_sources(
     let mut operations = Vec::new();
     let mut handlers = Vec::new();
     let mut listed: Option<Vec<String>> = None;
+    let mut catalogs = 0_usize;
     let mut unreadable = Vec::new();
     for (index, (file, text)) in sources.iter().enumerate() {
         let Ok(parsed) = syn::parse_file(text) else {
@@ -137,28 +136,36 @@ pub fn fix_sources(
             };
             match name.as_str() {
                 "define_operation" => match read_operation(index, text, &mac.tokens) {
-                    Some(op) => operations.push(op),
-                    None => unreadable.push(Unreadable {
+                    Ok(op) => operations.push(op),
+                    Err(why) => unreadable.push(Unreadable {
                         file: file.clone(),
-                        what: format!(
-                            "define_operation! `{}` could not be read",
-                            first_name(&mac.tokens)
-                        ),
+                        what: format!("define_operation! {}: {why}", first_name(&mac.tokens)),
                     }),
                 },
                 "define_handler" => match read_handler(&mac.tokens) {
-                    Some(handler) => handlers.push(handler),
-                    None => unreadable.push(Unreadable {
+                    Ok(handler) => handlers.push(handler),
+                    Err(why) => unreadable.push(Unreadable {
                         file: file.clone(),
-                        what: format!(
-                            "define_handler! `{}` could not be read",
-                            first_name(&mac.tokens)
-                        ),
+                        what: format!("define_handler! {}: {why}", first_name(&mac.tokens)),
                     }),
                 },
                 "catalog" => {
-                    if let Some(list) = read_catalog_handlers(&mac.tokens) {
-                        listed = Some(list);
+                    catalogs += 1;
+                    // Which handlers run is the catalog's word: with two, or
+                    // one it cannot read, it does not know.
+                    if catalogs > 1 {
+                        unreadable.push(Unreadable {
+                            file: file.clone(),
+                            what: "more than one `catalog!`".to_owned(),
+                        });
+                        continue;
+                    }
+                    match read_catalog_handlers(&mac.tokens) {
+                        Ok(list) => listed = Some(list),
+                        Err(why) => unreadable.push(Unreadable {
+                            file: file.clone(),
+                            what: format!("catalog!: {why}"),
+                        }),
                     }
                 }
                 _ => {}
@@ -259,12 +266,12 @@ pub fn run(dir: &str) -> (std::process::ExitCode, String, String) {
             return (std::process::ExitCode::FAILURE, String::new(), err);
         }
     }
-    let mut out: String = fixed.iter().map(|f| format!("{f}\n")).collect();
     // A file it could not read may hold an Operation or a handler: the
-    // lists written may be incomplete, so it fails.
+    // lists may be incomplete, so it fails, writes nothing and prints none.
     if !unreadable.is_empty() {
-        return (std::process::ExitCode::FAILURE, out, err);
+        return (std::process::ExitCode::FAILURE, String::new(), err);
     }
+    let mut out: String = fixed.iter().map(|f| format!("{f}\n")).collect();
     if fixed.is_empty() {
         out.push_str("base fix: every `triggers` is up to date\n");
     }
@@ -344,7 +351,7 @@ fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>> {
     Ok(out)
 }
 
-fn read_operation(file: usize, text: &str, tokens: &TokenStream) -> Option<Operation> {
+fn read_operation(file: usize, text: &str, tokens: &TokenStream) -> Result<Operation, String> {
     let parser = |input: ParseStream<'_>| {
         let short: Ident = input.parse()?;
         let _on: Ident = input.parse()?;
@@ -352,7 +359,9 @@ fn read_operation(file: usize, text: &str, tokens: &TokenStream) -> Option<Opera
         let comma: Token![,] = input.parse()?;
         Ok((short, ty, comma.span, entries(input)?))
     };
-    let (short, ty, comma, body) = parser.parse2(tokens.clone()).ok()?;
+    let (short, ty, comma, body) = parser
+        .parse2(tokens.clone())
+        .map_err(|e| format!("expected `<op> on <Type>,` then `key: value` entries ({e})"))?;
     let (on, short) = (ty.to_string(), short.to_string());
     let mut op = Operation {
         file,
@@ -369,14 +378,17 @@ fn read_operation(file: usize, text: &str, tokens: &TokenStream) -> Option<Opera
         match key.to_string().as_str() {
             "creates" => op.creates = value.to_string() == "true",
             "uses" => read_uses(value, &mut op),
-            "triggers" => op.triggers = read_list(value),
+            "triggers" => {
+                let list = read_list(value).ok_or("`triggers` is not a list `[...]`")?;
+                op.triggers = Some(list);
+            }
             "check" | "apply" if matches!(op.insert_at.1, Placement::AfterHeader) => {
                 op.insert_at = entry_start(text, key.span());
             }
             _ => {}
         }
     }
-    Some(op)
+    Ok(op)
 }
 
 /// Where an entry starts, and how a new entry before it is laid out.
@@ -459,14 +471,16 @@ fn read_list(value: &TokenStream) -> Option<(Vec<String>, std::ops::Range<usize>
     Some((names, group.span().byte_range()))
 }
 
-fn read_handler(tokens: &TokenStream) -> Option<Handler> {
+fn read_handler(tokens: &TokenStream) -> Result<Handler, String> {
     let parser = |input: ParseStream<'_>| {
         let name: Ident = input.parse()?;
         input.parse::<Token![,]>()?;
         Ok((name, entries(input)?))
     };
-    let (name, body) = parser.parse2(tokens.clone()).ok()?;
-    let (_, on) = body.iter().find(|(k, _)| k == "on")?;
+    let (name, body) = parser
+        .parse2(tokens.clone())
+        .map_err(|e| format!("expected `<name>,` then `key: value` entries ({e})"))?;
+    let (_, on) = body.iter().find(|(k, _)| k == "on").ok_or("no `on`")?;
     let parts: Vec<String> = on
         .clone()
         .into_iter()
@@ -476,18 +490,29 @@ fn read_handler(tokens: &TokenStream) -> Option<Handler> {
         })
         .collect();
     let [subject, change] = parts.as_slice() else {
-        return None;
+        return Err(format!(
+            "`on: {on}` is not `<Subject>.<change>` (two parts, not {})",
+            parts.len()
+        ));
     };
-    Some(Handler {
+    Ok(Handler {
         name: name.to_string(),
         on: (subject.clone(), change.clone()),
     })
 }
 
-fn read_catalog_handlers(tokens: &TokenStream) -> Option<Vec<String>> {
-    let body = entries.parse2(tokens.clone()).ok()?;
-    let (_, value) = body.iter().find(|(k, _)| k == "handlers")?;
-    read_list(value).map(|(names, _)| names)
+/// The catalog's `handlers`; none when it has no such key (then no handler
+/// runs, as `catalog!` reads it).
+fn read_catalog_handlers(tokens: &TokenStream) -> Result<Vec<String>, String> {
+    let body = entries
+        .parse2(tokens.clone())
+        .map_err(|e| format!("expected `key: value` entries ({e})"))?;
+    let Some((_, value)) = body.iter().find(|(k, _)| k == "handlers") else {
+        return Ok(Vec::new());
+    };
+    read_list(value)
+        .map(|(names, _)| names)
+        .ok_or_else(|| "`handlers` is not a list `[...]`".to_owned())
 }
 
 fn snake(name: &str) -> String {

@@ -438,7 +438,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:**
   - O `define_handler!` grava, no nível do módulo, `__aprumo_calls_<handler>` com o caminho do tipo de cada `op!`; cada `op!` tem uma asserção constante de que o tipo que ele resolve no `do` é o mesmo. Nomes `__aprumo*` são recusados no `do` (sem distinguir maiúsculas), então ninguém sombreia essa constante.
   - Todos os locais gerados (`__aprumo_cx`, `__aprumo_calls`, `__aprumo_scope`, `'__aprumo_b`) têm span `mixed_site`; atributos (`#[...]`) no `do` não compilam (uma macro de atributo escreveria código não visto). `Scope::{one, all, call, field}` ficam `#[doc(hidden)]`, e `one`/`all` conferem nome e tipo do alvo contra o `uses` declarado (`HandlerContext::enter` recebe os `Target`s; erro `HandlerStop::WrongTarget`).
-  - `op!` sem `?` só fecha um bloco `{}` do `do` (o corpo da closure, ou um bloco que não é valor): dentro de `()`/`[]` e em `let _ = { .. }` não compila. Resta `let _ = if c { op!(..) } else { .. };`, que o compilador aceita; o worker do R1b descarta a execução inteira em erro, mas esse caso descarta só o `Result`: pendência no plano.
+  - `op!` sem `?` só fecha um bloco `{}` do `do` (o corpo da closure, ou um bloco que não é valor): dentro de `()`/`[]` e em `let _ = { .. }` não compila. Isso é só ajuda; a garantia vem da falha que gruda (revisão 3, abaixo), que não depende da sintaxe (`if`/`match` como valor, bloco rotulado, closure).
   - `enter` descarta as chamadas registradas quando o `do` termina em erro: uma execução pede todas ou nenhuma.
   - `OperationMeta.structural` passa a `Option<Structural>` (`Link`, `Access { ty, attr }`, `Nested`), e a mensagem do `system` nomeia o Link, o atributo ou a Operation.
   - `base fix` não escreve nada quando não lê um arquivo ou uma declaração (`define_operation!`/`define_handler!` que não entende, com arquivo e nome), e sai com erro.
@@ -446,4 +446,15 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Prova por mutação:** ver o diário; a higiene sozinha continua coberta pela recusa de `__aprumo*` antes dela.
 - **Muda:** `handler.rs`, `decl.rs`, `define_handler.rs`, `define_operation.rs`, `fix.rs`; plano (pendências do R1b).
 
-<!-- Próxima: D-0050 -->
+## D-0050 — Revisão 3 do R1a: `op!` dentro de `op!`, falha que gruda e o `catalog!` sem `handlers` (2026-12-17)
+- **Dúvida:** o índice de um `op!` era tomado antes de reescrever seus argumentos; um `op!` dentro do alvo ou de um campo da entrada ganhava o mesmo índice, e a asserção do de fora conferia o tipo do de dentro (com `use crate::{Invoice as Order, ..}`, rodava `Invoice.purge`, sensível). E o `Result` de `op!`/`guard!` ainda podia ser descartado por sintaxe que a macro não segue (bloco rotulado, closure, `if`/`match` como valor). Por fim, `base fix` lia um `catalog!` sem `handlers` como "todos os handlers" e escrevia o `triggers` que o `catalog!` recusa.
+- **Escolha (a mais restritiva, R1):**
+  - Nenhum `op!` nem `guard!` dentro dos argumentos de `op!` nem de `guard!` (erro de compilação); o índice é a posição em que o `op!` entra na lista, depois de lidos seus argumentos.
+  - Falha que gruda: `guard!` passa pelo `Scope` (`scope.guard(cond)`), e `guard`, `call`, `one` e `all` gravam o primeiro erro da execução; `enter` devolve esse erro e descarta todas as chamadas mesmo quando o `do` devolve `Ok`. `async` no `do` não compila (um `op!` num futuro que nunca roda). Closures continuam aceitas: chamadas, contam; com erro, a falha gruda.
+  - `one`/`all` conferem também o modo (`read` só quando o `uses` diz `read`), e `HandlerStop::WrongTarget` diz tipo e modo declarados e pedidos.
+  - `base fix`: `catalog!` sem `handlers` ⇒ nenhum handler; `handlers` que não é lista, `catalog!` ilegível ou mais de um `catalog!` ⇒ ilegível (não escreve nada); `triggers` que não é lista ⇒ ilegível; cada motivo diz o que faltou (sem `on`, `on` com três partes, cabeçalho) e nunca mostra nome vazio; quando falha, não imprime as listas.
+- **Por quê:** R1; a garantia não depende de a macro reconhecer toda forma de descartar um valor.
+- **Prova por mutação:** ver o diário.
+- **Muda:** `handler.rs`, `define_handler.rs`, `fix.rs`; plano (pendência do `if` como valor removida).
+
+<!-- Próxima: D-0051 -->
