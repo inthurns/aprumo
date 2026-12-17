@@ -29,6 +29,7 @@ cargo test --workspace --doc --locked
 cargo deny check
 cargo vet --locked
 cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
+cargo run -p sales --features base --bin base --locked -- check --src examples/sales/src --policies examples/sales/policies.cedar
 ```
 
 Os testes de banco leem `APRUMO_TEST_DATABASE_URL`, e falham (não pulam) se ela não estiver definida:
