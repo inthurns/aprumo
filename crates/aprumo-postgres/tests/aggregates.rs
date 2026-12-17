@@ -394,13 +394,34 @@ impl Shop {
 }
 
 /// Every recorded change leaves the grace: the owner of the database
-/// empties the record (no row trigger runs on TRUNCATE). Dating a change
-/// in the past would need SQL the lint keeps to the attack tests on the
-/// root checks (D-0024): the window's bound itself is a pending item.
+/// empties the record (no row trigger runs on TRUNCATE). The window's bound
+/// itself is tested by dating changes back (`age_changes`, D-0024).
 async fn past_the_grace(admin: &Client) -> TestResult {
     admin
         .batch_execute("TRUNCATE aprumo.dimension_changes")
         .await?;
+    Ok(())
+}
+
+/// Dates every recorded change of `root` `by` earlier (D-0024, the owner's
+/// named exception): the superuser fixes `app.root` for this transaction
+/// only, so the root checks still hold, and moves `changed_at` back. The
+/// lint sanctions this one `set_config` in this file alone, and CODEOWNERS
+/// covers the file.
+async fn age_changes(admin: &mut Client, root: RootId, hours: i32) -> TestResult {
+    let root = common::uuid(root.raw()).to_string();
+    let tx = admin.transaction().await?;
+    tx.execute("SELECT set_config('app.root', $1, true)", &[&root])
+        .await?;
+    // Hours, never days: a day of `interval` follows the session's time
+    // zone, the grace (`make_interval(secs => ...)`) does not.
+    tx.execute(
+        "UPDATE aprumo.dimension_changes SET changed_at = changed_at - make_interval(hours => $2)
+         WHERE root = $1::text::uuid",
+        &[&root, &hours],
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1039,6 +1060,53 @@ fn a_change_counts_only_after_the_grace() -> TestResult {
         assert_eq!(
             shop.regions(caller(ANA)).await?,
             vec![("ilha".to_owned(), 5)]
+        );
+        drop(admin);
+        db.drop().await
+    })
+}
+
+/// The `grace: 30d` of the `sales` aggregates, in hours.
+const GRACE_HOURS: i32 = 30 * 24;
+
+/// The bound of the window itself (D-0024): a change one hour short of
+/// `grace` still counts as it was; one hour past, as it is. This proves the
+/// window's length to the hour; `>` against `>=` at the exact bound (one
+/// microsecond) is out of reach without an injectable clock (R27).
+#[test]
+fn the_grace_ends_exactly_at_its_bound() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        let ids = shop.orders(north, "norte", 0..6).await?;
+        for id in &ids[..5] {
+            let input = app::OrderRelocateInput {
+                region: "ilha".into(),
+            };
+            shop.executor
+                .execute::<app::OrderRelocate>(
+                    &mut shop.client,
+                    ROOT_A,
+                    caller(ANA),
+                    Some(*id),
+                    &input,
+                )
+                .await?;
+        }
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS - 1).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("norte".to_owned(), 6)],
+            "one hour short of the grace, the old values count"
+        );
+        age_changes(&mut admin, ROOT_A, 2).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("ilha".to_owned(), 5)],
+            "one hour past the grace, the new values count"
         );
         drop(admin);
         db.drop().await

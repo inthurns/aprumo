@@ -5,15 +5,16 @@
 - [ ] No mesmo ruleset, em *Require status checks to pass*, adicionar `perf` e `tests-guard`.
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011), e a isenção da D-0024 fica sem o dono no meio.
 - [ ] No crates.io, a 0.1.0 dos cinco crates está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa. Conferir se foi de propósito (yank é seu, parada 1).
+- [ ] **PR #27 (D-0030) espera você:** o `tests-guard` acusa dois testes removidos, `a_row_whose_seller_left_counts_for_nobody_during_the_grace` e `residue_sealing_a_row_or_editing_a_sum_counts_at_once`. Os dois fixavam o resíduo que a sua D-0030 manda fechar, e os testes novos afirmam a regra mais restritiva no mesmo cenário (lista no PR). Declarar o renome no corpo do PR é decisão sua (remover teste de ataque é parada): se concordar, acrescente ao corpo do #27 as duas linhas `tests-guard: rename aprumo-postgres::aggregates::a_row_whose_seller_left_counts_for_nobody_during_the_grace -> aprumo-postgres::aggregates::a_row_whose_seller_left_counts_for_her_during_the_grace` e `tests-guard: rename aprumo-postgres::aggregates::residue_sealing_a_row_or_editing_a_sum_counts_at_once -> aprumo-postgres::aggregates::sealing_a_row_hides_its_groups_during_the_grace`. O PR também explica como "carência ao selar" foi lida (escopo oculto, não `forbid` atrasado).
 - [ ] Release 0.2.0: daqui não deu para rodar `gh attestation verify` (a rede da sessão não alcança `tuf-repo-cdn.sigstore.dev`). Se quiser a conferência completa: `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` nos cinco `.crate`. (O docs.rs já foi conferido: a doc da 0.2.0 dos cinco crates compilou, `doc_status: true`.)
 
 ---
 
 ## Próximo passo (para uma sessão nova, que só vê o GitHub)
 Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). Ordem de trabalho (D-0038):
-1. PR `post-0.2.0`: verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
-2. PR `d0024-grace-window`: isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
-3. PR `d0030-grace`: carência também para selar linha, editar valor somado e remover titular.
+1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
+2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
+3. PR #27 `d0030-grace`: carência também para selar linha, editar valor somado e remover titular. Revisado e verde no resto; espera o dono por causa do `tests-guard` ("Para o dono").
 4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36).
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
@@ -22,6 +23,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 - **Decisões:** D-0041. Última rodada (o roadmap limita a três).
 - **Pendências novas:** `on: <Tipo>.updated(attr)`.
 - **Dono precisa:** nada.
+
+## 2026-12-17 — D-0024: a janela da carência com prova por mutação (PR `d0024-grace-window`)
+- **Entrou:** `age_changes` (o superusuário data as mudanças para trás, com `app.root` da transação e as checagens de raiz ligadas); `the_grace_ends_exactly_at_its_bound` (uma hora antes do fim da carência valem os valores antigos, uma hora depois os novos); o `set_config` sancionado na lint só nesse arquivo, uma vez; `tests/aggregates.rs` e `tests/lint.rs` sob CODEOWNERS.
+- **Decisões:** D-0039.
+- **Pendências novas:** nenhuma.
+- **Dono precisa:** a revisão de CODEOWNERS no ruleset (já em "Para o dono") é o que faz a exceção ter o dono no meio.
 
 ## 2026-12-17 — Release 0.2.0 e decisões do dono (PR `post-0.2.0`)
 - **Release verificada:** a tag `v0.2.0` aponta para `1e3ade7` (merge do #23); o run `release` 50098135318 terminou verde (`package` e `publish`). O `cksum` da 0.2.0 no índice dos cinco crates é igual ao `SHA256SUMS` impresso pelo run, e igual ao SHA-256 dos `.crate` baixados de `static.crates.io`. Cada `.crate` tem atestação de proveniência no GitHub (`/attestations/sha256:<digest>`) feita pelo workflow em `refs/tags/v0.2.0`. A verificação criptográfica (`gh attestation verify`) e o docs.rs ficaram fora: a rede da sessão não alcança esses hosts (item em "Para o dono").

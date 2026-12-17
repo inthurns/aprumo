@@ -134,6 +134,9 @@ jobs:
             /supply-chain/ /deny.toml /.github/workflows/ \
             /crates/aprumo-postgres/migrations/ /crates/aprumo-macros/ \
             /.github/tests-guard.py /.github/tests-guard-test.py \
+            /crates/aprumo-postgres/tests/lint.rs /crates/aprumo-postgres/tests/aggregates.rs \
+            /crates/aprumo-postgres/tests/chain.rs /crates/aprumo-postgres/tests/isolation.rs \
+            /crates/aprumo-postgres/tests/schema.rs \
             /.config/ /.cargo/ /Cargo.toml /.github/CODEOWNERS; do
             grep -qE "^$(printf '%s' "$path" | sed 's/[.*]/\\&/g')[[:space:]]+@inthurns/maintainers\$" .github/CODEOWNERS \
               || { echo "::error::CODEOWNERS does not cover $path"; exit 1; }

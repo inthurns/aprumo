@@ -343,6 +343,15 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Ordem:** este PR (verificação da 0.2.0, data do CHANGELOG, D-0001), depois D-0024, depois D-0030, depois a revisão do plano da 0.3.
 - **Muda:** desenho v24 (B1); CHANGELOG (data da 0.2.0).
 
+## D-0039 — A isenção da D-0024: um `set_config` sancionado em `tests/aggregates.rs` (2026-12-17)
+- **Dúvida:** o dono aprovou "exceção nomeada em `tests/aggregates.rs` sob CODEOWNERS". Isentar o arquivo inteiro da lint ou sancionar só o comando que envelhece?
+- **Opções:** pôr o arquivo em `EXEMPT_FILES`; uma entrada em `SANCTIONED` só para esse arquivo, contada uma vez; desligar gatilhos no teste.
+- **Escolha:** uma entrada em `SANCTIONED`: `set_config('app.root', $1, true)`, exatamente uma vez, só em `tests/aggregates.rs`. O resto da lint continua valendo no arquivo (o teste da lint confere: duas chamadas, a mesma chamada noutro arquivo e um `DISABLE TRIGGER` junto falham). O superusuário fixa `app.root` só na transação do teste e faz `UPDATE ... changed_at = changed_at - intervalo`; as checagens de raiz continuam ligadas. `tests/aggregates.rs` e `tests/lint.rs` entram no CODEOWNERS e na conferência do `ci.yml` (só acrescenta).
+- **Por quê:** decisão do dono; R1 (a exceção mais estreita que serve); R27 (testes envelhecem dados pelo dono do banco, nunca pelo app).
+- **Prova por mutação:** com a janela pela metade, `the_grace_ends_exactly_at_its_bound` falha na primeira asserção; com ela dobrada, na segunda. Também com a carência 2 h mais curta ou mais longa. A prova vale para a duração da janela, com resolução de uma hora: `>` contra `>=` no limite exato difere em 1 µs e não tem teste sem relógio injetável (R27), mutante equivalente na prática.
+- **Revisão:** sem bloqueador. Aplicados: `WHERE root` no `UPDATE`, intervalo em horas (o dia de `interval` segue o fuso da sessão), `GRACE_HOURS` nomeado, e os outros arquivos isentos da lint (`chain.rs`, `isolation.rs`, `schema.rs`) também sob CODEOWNERS e na conferência do `ci.yml`.
+- **Muda:** `tests/lint.rs`, `tests/aggregates.rs`, `CODEOWNERS`, `ci.yml`; nada no desenho.
+
 ## D-0041 — Plano 0.3, revisão rodada 3 (2026-12-17)
 - **Dúvida:** os três revisores do plano (usuário, atacante, executor; 12 achados cada) acharam bloqueios: worker genérico impossível (o `do` é do app), laço de handlers, atomicidade de vários `op!`, descoberta de raízes sem furar o RLS, `Authored<T>` lavando autoria, `Tainted` meio estático meio dinâmico, `deliver` como oráculo.
 - **Opções:** para cada bloqueio, (a) manter o texto das rodadas 1 e 2 e deixar o problema para o marco; (b) decidir agora a forma mais restritiva que ainda deixa o recurso usável. Ficou (b) em todos (R1).
