@@ -5,16 +5,16 @@
 fn declarations() {
     let cases = trybuild::TestCases::new();
     cases.pass("tests/macros/pass/*.rs");
+    // The recipes that compile today run here, in the same trybuild run:
+    // two runs at once (nextest runs tests in parallel) share trybuild's
+    // project and overwrite each other's binaries.
+    cases.pass("tests/macros/recipes/approval_escalation.rs");
     cases.compile_fail("tests/macros/fail/*.rs");
 }
 
 // The recipes of the design (§5 and §14) that concern handlers (plan 0.3,
-// RV-14). Those that need a later release are ignored, with the release.
-
-#[test]
-fn recipe_approval_escalation() {
-    trybuild::TestCases::new().pass("tests/macros/recipes/approval_escalation.rs");
-}
+// RV-14). `approval_escalation` runs in `declarations`; those that need a
+// later release are ignored, with the release (run them one at a time).
 
 #[test]
 #[ignore = "needs `after` and `define_calendar!` (0.3, milestone R2)"]
