@@ -294,4 +294,20 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R9, R14, e o plano L5.
 - **Muda:** `aprumo-postgres/src/lib.rs`, `isolation.rs`, `.config/nextest.toml`, `ci.yml`, `release.yml`, versões.
 
-<!-- Próxima: D-0036 -->
+## D-0036 — Os testes de `perf` rodam um de cada vez (L5, 2026-12-17)
+- **Dúvida:** o job `perf` falhou na `main` desde o merge do PR #20, e falhou também em três dos quatro commits do PR #21.
+  - Na `main`, o teste com `forbid` em cada linha levou 1778 ms.
+  - No PR #21, os testes do agregado levaram de 1534 a 1722 ms.
+  - O teto é 1,5 s. Localmente, os mesmos testes levam de 0,86 a 1,2 s.
+
+  O nextest rodava os testes ignorados (todos de `perf`) em paralelo no mesmo runner: um carregava 100 mil linhas enquanto outro media o tempo do seu agregado.
+- **Opções:**
+  - subir o teto: afrouxa uma meta do plano, então não;
+  - medir o melhor de várias execuções: mede outra coisa;
+  - rodar um teste de cada vez: mede o que o plano pede, sem vizinho;
+  - baixar `MAX_AGG_ROWS_CEILING`, como o plano manda se o teto não couber.
+- **Escolha:** rodar um teste de cada vez (`--test-threads 1` no job `perf`). Se ainda passar de 1,5 s, baixar `MAX_AGG_ROWS_CEILING` e as linhas dos testes de `perf` juntos, como o plano manda ("esse teste define o valor final").
+- **Por quê:** R14, e o plano L4 ("Desempenho").
+- **Muda:** `ci.yml`.
+
+<!-- Próxima: D-0037 -->
