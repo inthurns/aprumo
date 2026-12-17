@@ -7,7 +7,8 @@ use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
 use aprumo::decl::{
     AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS,
-    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope,
+    MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
+    ReadModelMeta, ReadScope,
 };
 use aprumo::principal::PrincipalKind;
 use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
@@ -818,7 +819,7 @@ fn explain_aggregate(
         "  grace: {grace}; a change of a dimension or of the subject counts after it (a new row one creates as one's own, at once; in someone else's name, after it)"
     ));
     line(format!(
-        "  ceilings: {} groups (then truncated: true), {} rows a scope (then 422 aggregate_too_large), {} queries a person an hour (then 429)",
+        "  ceilings: {} groups (then truncated: true), {} rows a scope, {MAX_AGG_SCOPES_PER_QUERY} scopes and {MAX_AGG_ROWS_CEILING} rows a query (then 422 aggregate_too_large), {} queries a person an hour (then 429)",
         aggregate.max_groups, aggregate.max_rows, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR
     ));
     line(format!(
@@ -829,7 +830,7 @@ fn explain_aggregate(
         "  writes: one Event {AGGREGATE_EVENT} per accepted query, 422 and the first 429 of an hour, and the hourly counter"
     ));
     line(format!(
-        "  residues: {}; a new row of one's own counts at once; removing a subject with none put back, or changing what a forbid on the type's read reads, leaves a row out at once; a 422 tells a scope is large; each query writes an Event (never poll)",
+        "  residues: {}; a new row of one's own counts at once; removing a subject with none put back, or changing what a forbid on the type's read reads, leaves a row out at once; a summed value counts as it is now; a 422 tells a scope is large (or how varied its rows are to a forbid); each query writes an Event (never poll)",
         if aggregate.differencing {
             "subtracting combos may reveal a hidden group (differencing: accepted)"
         } else {

@@ -508,7 +508,12 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - não há teste HTTP de 422 e 429 com corpo fixo, e o teste HTTP do `sales` mostra só supressão e escopos (dominância, carência e Event estão provados no executor);
   - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar);
   - um `forbid` que nomeia uma única Order desliga a avaliação compartilhada do tipo inteiro: usar o id na chave só quando ele está entre os literais;
-  - um 500 (valor guardado ilegível, `Int` fora do JSON, `transaction_timeout`) desfaz a transação sem Event nem contador;
+  - um 500 (valor guardado ilegível, `transaction_timeout`) desfaz a transação sem Event nem contador;
+  - o 422 não diz qual teto passou (corpo fixo; um `reason` na variante e no Event ajudaria o log);
+  - um atributo com o mesmo nome do Link titular colidiria na coluna `attr` de `dimension_changes`: recusar no `catalog!` ou separar os nomes;
+  - o `explain` das Operations que criam ou removem o titular não mostra o `group` do agregado que elas passam a exigir (D-0034), e um grupo separado para "mover titular" fica para o dono decidir;
+  - o proptest não sorteia criação em nome de outro, remoção do titular nem vários grants (testes pontuais cobrem);
+  - não há teste de dimensão `Int`/`Bool` ilegível (o app de teste só tem dimensões Text).
   - `aprumo.aggregate_queries` e `aprumo.dimension_changes` crescem sem limpeza (o que passou de `MAX_GRACE_SECS` nunca mais é lido).
 
 - **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.

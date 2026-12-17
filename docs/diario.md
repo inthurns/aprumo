@@ -36,7 +36,14 @@
     - o teto somado entre escopos (D-0032);
     - o teste da parte "Links" da chave de deduplicação.
   - As mudanças que valem na hora viraram resíduos medidos (D-0030, do dono).
-- **Decisões:** D-0023 a D-0032.
+- **Revisão, rodada 3 (última):** sem bloqueador.
+  - Corrigidos:
+    - dois agregados do tipo podiam mostrar o que o outro esconde (titulares diferentes, ou o total geral com limites diferentes): agora todos os do tipo usam os mesmos limites e o mesmo titular (D-0033);
+    - teto de escopos por consulta;
+    - dimensão ilegível dá erro;
+    - a regra do dono vira Breaking (D-0034).
+  - Menores viraram pendências.
+- **Decisões:** D-0023 a D-0034.
 - **Pendências novas:** a janela da carência sem prova por mutação (D-0024) e a carência de somas e selos (D-0030), as duas do dono; os menores do L4 no plano.
 - **Dono precisa:** os itens de D-0024 e D-0030 em "Para o dono".
 

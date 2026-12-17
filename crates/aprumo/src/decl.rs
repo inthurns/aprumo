@@ -1032,8 +1032,12 @@ pub const MIN_GRACE_SECS: u64 = 86_400;
 pub const MAX_GRACE_SECS: u64 = 365 * 86_400;
 /// The most groups an aggregate's `max_groups` may answer per scope.
 pub const MAX_GROUPS_CEILING: u32 = 1_000;
-/// The most rows an aggregate's `max_rows` may aggregate per scope.
+/// The most rows an aggregate's `max_rows` may aggregate per scope, and
+/// the most rows one aggregate query reads across all its scopes.
 pub const MAX_AGG_ROWS_CEILING: u32 = 100_000;
+/// The most scopes (the root, or one per grant) one aggregate query
+/// answers: past it, the same 422 as `max_rows`.
+pub const MAX_AGG_SCOPES_PER_QUERY: usize = 50;
 /// The most distinct Cedar evaluations an aggregate query makes for a root
 /// `forbid` on `<type>.read` (rows Cedar sees alike share one; a forbid
 /// naming an Object of the type makes each row its own): past it, the same
@@ -1231,14 +1235,15 @@ pub const fn aggregate_differencing_missing(
     }
 }
 
-/// Another aggregate on the type of aggregate `index` that shares a
-/// dimension with it but not its `k`, `grace` or `dominance`: (its name,
-/// the dimension, the field that differs). `None` otherwise, and for any
-/// other read model.
-pub const fn aggregate_shared_dims_differ(
+/// Another aggregate on the type of aggregate `index` with another
+/// `subject`, `k`, `grace` or `dominance`: (its name, the field that
+/// differs). Every aggregate of a type answers groups of the same rows
+/// (the grand total `[]` at least), so one set of thresholds holds for all.
+/// `None` otherwise, and for any other read model.
+pub const fn aggregate_limits_differ(
     models: &[ReadModelMeta],
     index: usize,
-) -> Option<(&'static str, &'static str, &'static str)> {
+) -> Option<(&'static str, &'static str)> {
     let Some(meta) = aggregate_of(models, index) else {
         return None;
     };
@@ -1246,39 +1251,26 @@ pub const fn aggregate_shared_dims_differ(
     while m < models.len() {
         if let Some(other) = aggregate_of(models, m)
             && str_eq(models[m].on_path, models[index].on_path)
-            && let Some(dim) = shared_dim(meta, other)
         {
             let same_dominance = match (meta.dominance, other.dominance) {
                 (Dominance::Percent(a), Dominance::Percent(b)) => a == b,
                 (Dominance::Accepted, Dominance::Accepted) => true,
                 _ => false,
             };
+            if !str_eq(meta.subject, other.subject) {
+                return Some((models[m].name, "subject"));
+            }
             if meta.k != other.k {
-                return Some((models[m].name, dim, "k"));
+                return Some((models[m].name, "k"));
             }
             if meta.grace_secs != other.grace_secs {
-                return Some((models[m].name, dim, "grace"));
+                return Some((models[m].name, "grace"));
             }
             if !same_dominance {
-                return Some((models[m].name, dim, "dominance"));
+                return Some((models[m].name, "dominance"));
             }
         }
         m += 1;
-    }
-    None
-}
-
-const fn shared_dim(a: &AggregateMeta, b: &AggregateMeta) -> Option<&'static str> {
-    let mut i = 0;
-    while i < a.dims.len() {
-        let mut j = 0;
-        while j < b.dims.len() {
-            if str_eq(a.dims[i].name(), b.dims[j].name()) {
-                return Some(a.dims[i].name());
-            }
-            j += 1;
-        }
-        i += 1;
     }
     None
 }

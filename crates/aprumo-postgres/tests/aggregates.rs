@@ -396,7 +396,7 @@ impl Shop {
 /// Every recorded change leaves the grace: the owner of the database
 /// empties the record (no row trigger runs on TRUNCATE). Dating a change
 /// in the past would need SQL the lint keeps to the attack tests on the
-/// root checks (D-0023): the window's bound itself is a pending item.
+/// root checks (D-0024): the window's bound itself is a pending item.
 async fn past_the_grace(admin: &Client) -> TestResult {
     admin
         .batch_execute("TRUNCATE aprumo.dimension_changes")
@@ -1228,6 +1228,36 @@ fn residue_sealing_a_row_or_editing_a_sum_counts_at_once() -> TestResult {
         .await?;
         tx.commit().await?;
         assert_eq!(sealed - shop.total_of("sul").await?, 93);
+        db.drop().await
+    })
+}
+
+#[test]
+fn more_scopes_than_a_query_answers_are_the_same_422() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        // A manager of one store past `MAX_AGG_SCOPES_PER_QUERY`: refused
+        // before any row is read, with its Event.
+        let carla = seller(11);
+        let stores = aprumo::decl::MAX_AGG_SCOPES_PER_QUERY + 1;
+        for n in 0..stores {
+            let input = app::StoreOpenInput {
+                name: format!("store {n}"),
+            };
+            let made = shop
+                .executor
+                .execute::<app::StoreOpen>(&mut shop.client, ROOT_A, caller(ANA), None, &input)
+                .await?;
+            shop.entrust(made.created.ok_or("no store")?, carla).await?;
+        }
+        let before = shop.events().await?;
+        let answer = shop.ask(caller(carla), &["region"], &[]).await;
+        assert!(
+            matches!(answer, Err(ExecError::AggregateTooLarge)),
+            "{answer:?}"
+        );
+        assert_eq!(shop.events().await?, before + 1);
         db.drop().await
     })
 }

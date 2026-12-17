@@ -158,13 +158,19 @@ changed and how to move.
   - `catalog!`'s aggregate checks name the culprit (the Link, the other
     aggregate, the dimension); `decl::aggregate_scope_broken`,
     `aggregate_grant_outside`, `aggregate_differencing_missing` and
-    `aggregate_shared_dims_differ` say what they found.
+    `aggregate_limits_differ` say what they found;
+    `MAX_AGG_SCOPES_PER_QUERY` caps the scopes of one query.
   - **Breaking** (code that builds these by hand or matches them
     exhaustively adds the new parts):
     - `ReadScope` has a new variant, `Aggregate` (`decl::AggregateMeta`,
       `AggDim`, `Granularity`, `AggMeasure`, `Dominance`); `ListOrder` has
       `Dims`; `Catalog` has a new field, `aggregate_views`.
     - `PolicyError` has `PermitOnAggregate` and `ResourceForbidOnAggregate`.
+    - Declaring an aggregate can make existing Operations answer 403:
+      creating a row in someone else's name, or moving its subject, needs
+      the aggregate's `group` (move the role to it, or give the group).
+    - Aggregates on one type share `subject`, `k`, `grace` and `dominance`
+      (a compile error otherwise).
     - `ExecError` has `AggregateTooLarge` (422), `RateLimited` (429) and
       `StoredValue` (a summed value that does not read: 500, never a zero).
 - A path through `children(T)` or `links(L)` reads at most `MAX_READS + 1`

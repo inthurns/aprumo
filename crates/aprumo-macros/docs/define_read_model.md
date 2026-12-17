@@ -151,8 +151,9 @@ error:
 - `sum(attr)` takes a Money of fixed currency, a Qty or an Int.
 - `fields`, `filters`, `max_page`, `max_scan` and `own_group` do not exist
   in an aggregate.
-- Aggregates on one type that share a dimension use the same `k`, `grace`
-  and `dominance`. More than one combo among all of them needs
+- Aggregates on one type use the same `subject`, `k`, `grace` and
+  `dominance`: they answer groups of the same rows (the grand total at
+  least), so one could show what another hides. More than one combo among all of them needs
   `differencing: accepted` in each.
 
 **Asking.** `GET /r/{root}/views/<name>?by=region,created(month)&region=sul`:
@@ -221,8 +222,11 @@ error:
   `MAX_AGG_FORBID_EVALUATIONS` (10 000) rows apart: 422
   `{"error": "aggregate_too_large"}`. The two ceilings also hold for the
   query as a whole: rows read across its scopes past
-  `MAX_AGG_ROWS_CEILING`, or Cedar evaluations past
-  `MAX_AGG_FORBID_EVALUATIONS`, give the same 422.
+  `MAX_AGG_ROWS_CEILING`, Cedar evaluations past
+  `MAX_AGG_FORBID_EVALUATIONS`, or more than `MAX_AGG_SCOPES_PER_QUERY`
+  (50) scopes give the same 422.
+- A grouped value that does not read as its type (or an `Int` past
+  `MAX_JSON_INT`) is the same 500, never `null`.
 - Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` (60) queries in the
   clock hour, counting a person with its agents: 429
   `{"error": "rate_limited"}`.
@@ -238,7 +242,8 @@ error:
 - **New rows over time:** a row one creates as one's own has no grace (its
   values are its first), so two queries apart in time tell it apart.
 - **The size ceiling is a signal:** a 422 tells that a scope holds more
-  than `max_rows` rows.
+  than `max_rows` rows, or, with a root `forbid` on `<type>.read`, how
+  varied its rows are to that forbid.
 - **Leaving a row out, or editing a sum, takes effect at once:** removing
   a row's subject with none put back, or changing what a root `forbid` on
   `<type>.read` reads (an `access` attribute, a `cedar_attr` Link), takes

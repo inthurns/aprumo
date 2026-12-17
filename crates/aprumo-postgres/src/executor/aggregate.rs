@@ -14,13 +14,14 @@ use aprumo::authz::{self, Decision, Request};
 use aprumo::catalog::LinkKind;
 use aprumo::decl::{
     AggDim, AggMeasure, AggregateMeta, Dominance, Granularity, MAX_AGG_FORBID_EVALUATIONS,
-    MAX_AGG_ROWS_CEILING, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope,
-    TypeMeta, ValueType,
+    MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
+    ReadModelMeta, ReadScope, TypeMeta, ValueType,
 };
 use aprumo::event::Origin;
 use aprumo::id::RootId;
 use aprumo::money::REACHABLE;
 use aprumo::principal::PrincipalKind;
+use aprumo::wire::MAX_JSON_INT;
 use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
@@ -142,10 +143,11 @@ impl Executor {
     ///   dimension outside it or malformed (the same 400 for all).
     /// - `RateLimited`: past [`MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR`]
     ///   for the person (with its agents) in the hour.
-    /// - `AggregateTooLarge`: a scope with more than `max_rows` rows, a
-    ///   shown sum past 128 bits, or more than `MAX_AGG_FORBID_EVALUATIONS`
-    ///   rows a root forbid on `<type>.read` weighs apart.
-    /// - `StoredValue`: a summed value that does not read.
+    /// - `AggregateTooLarge`: a scope with more than `max_rows` rows, more
+    ///   than `MAX_AGG_SCOPES_PER_QUERY` scopes, more than
+    ///   `MAX_AGG_ROWS_CEILING` rows or `MAX_AGG_FORBID_EVALUATIONS` Cedar
+    ///   evaluations across the scopes, or a shown sum past 128 bits.
+    /// - `StoredValue`: a summed or grouped value that does not read.
     pub async fn aggregate(
         &self,
         client: &mut Client,
@@ -227,7 +229,14 @@ impl Executor {
             return Err(ExecError::RateLimited);
         }
 
-        // 4. Each scope's groups.
+        // 4. Each scope's groups; past the most scopes a query answers,
+        //    the same 422 (nothing read yet).
+        if reached.len() > MAX_AGG_SCOPES_PER_QUERY {
+            let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
+            chain::append(&tx, root, draft(caller, event)).await?;
+            tx.commit().await?;
+            return Err(ExecError::AggregateTooLarge);
+        }
         let read = format!("{}.read", snake(meta.name));
         let row_forbids = policies.forbid_names(&read);
         let mut scopes = Vec::with_capacity(reached.len());
@@ -389,7 +398,8 @@ impl Executor {
         Ok(reached)
     }
 
-    /// The rows of one scope as they count (`None`: more than `max_rows`).
+    /// The rows of one scope as they count (`None`: past `max_rows`, or past
+    /// a ceiling of the query, `spent` counting across scopes).
     /// A row without an effective subject counts for nothing; one a root
     /// `forbid` on `<type>.read` denies counts for nothing either.
     #[allow(clippy::too_many_arguments)]
@@ -683,7 +693,10 @@ impl Executor {
                     Some(old) => old.as_deref(),
                     None => row.try_get::<_, Option<&str>>(2 + position)?,
                 };
-                dims.push(dim_value(dim_types.get(position).copied().flatten(), text));
+                // A value that does not read is an error, never `null`.
+                let value = dim_value(dim_types.get(position).copied().flatten(), text)
+                    .ok_or(ExecError::StoredValue { attr })?;
+                dims.push(value);
                 position += 1;
             }
             // A value missing is nothing to add; one that does not read
@@ -933,20 +946,26 @@ fn parse_period(granularity: Granularity, value: &str) -> Option<DimValue> {
     well_formed.then(|| DimValue::Period(value.to_owned()))
 }
 
-/// A dimension's value from its text (as `->>` gives it).
-fn dim_value(ty: Option<ValueType>, text: Option<&str>) -> DimValue {
+/// A dimension's value from its text (as `->>` gives it): `None` when it
+/// does not read as its type (an `Int` past what JSON carries exactly
+/// included). A missing value is `Null`.
+fn dim_value(ty: Option<ValueType>, text: Option<&str>) -> Option<DimValue> {
     let Some(text) = text else {
-        return DimValue::Null;
+        return Some(DimValue::Null);
     };
-    match ty {
-        Some(ValueType::Text) => DimValue::Text(text.to_owned()),
-        Some(ValueType::Bool) => match text {
-            "true" => DimValue::Bool(true),
-            "false" => DimValue::Bool(false),
-            _ => DimValue::Null,
+    match ty? {
+        ValueType::Text => Some(DimValue::Text(text.to_owned())),
+        ValueType::Bool => match text {
+            "true" => Some(DimValue::Bool(true)),
+            "false" => Some(DimValue::Bool(false)),
+            _ => None,
         },
-        Some(ValueType::Int) => text.parse().map_or(DimValue::Null, DimValue::Int),
-        _ => DimValue::Null,
+        ValueType::Int => text
+            .parse::<i64>()
+            .ok()
+            .filter(|n| n.unsigned_abs() <= MAX_JSON_INT.unsigned_abs())
+            .map(DimValue::Int),
+        _ => None,
     }
 }
 

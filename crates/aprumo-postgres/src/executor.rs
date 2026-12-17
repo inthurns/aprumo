@@ -143,16 +143,19 @@ pub enum ExecError {
     /// context): checked after the `view` and the filters.
     #[error("bad cursor")]
     BadCursor,
-    /// An aggregate's scope holds more than `max_rows` rows, or a shown
-    /// group's sum passes what `i128` holds (plan-leitura L4): a fixed 422.
+    /// An aggregate query past a ceiling (plan-leitura L4): a scope with
+    /// more than `max_rows` rows, more than `MAX_AGG_SCOPES_PER_QUERY`
+    /// scopes, more than `MAX_AGG_ROWS_CEILING` rows or
+    /// `MAX_AGG_FORBID_EVALUATIONS` Cedar evaluations in all, or a shown
+    /// group's sum past what `i128` holds: a fixed 422.
     #[error("aggregate too large")]
     AggregateTooLarge,
     /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
     #[error("rate limited")]
     RateLimited,
-    /// A stored value an aggregate sums does not read as the attribute's
-    /// type (an integer within `aprumo::money::REACHABLE`): never counted
-    /// as zero.
+    /// A stored value an aggregate sums or groups by does not read as the
+    /// attribute's type (a sum within `aprumo::money::REACHABLE`, an `Int`
+    /// dimension within `MAX_JSON_INT`): never a zero nor a `null`.
     #[error("stored value of `{attr}` does not read")]
     StoredValue {
         /// The summed attribute.

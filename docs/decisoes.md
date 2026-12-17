@@ -247,4 +247,18 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R14, R22.
 - **Muda:** `aggregate.rs`, doc da macro, `design.md` §10, testes no `perf`.
 
-<!-- Próxima: D-0033 -->
+## D-0033 — Um conjunto de limites e um titular por tipo (L4, revisão 3, 2026-12-17)
+- **Dúvida:** o plano exige os mesmos `k`, `grace` e `dominance` só entre agregados do tipo que dividem uma dimensão. Dois agregados com titulares diferentes (dois Links `owner`), ou com dimensões disjuntas e ambos com `[]`, respondem grupos das mesmas linhas com regras diferentes: um mostra o que o outro esconde.
+- **Opções:** tratar `[]` como dimensão comum e comparar o `subject` entre quem divide; ou exigir de todos os agregados do tipo os mesmos `subject`, `k`, `grace` e `dominance`.
+- **Escolha:** todos os do tipo, com mensagem que nomeia o outro agregado e o campo (`aggregate_limits_differ`, que substitui `aggregate_shared_dims_differ`). Casos no `trybuild`: `read_model_aggregate_grand_total_other_k`, `read_model_aggregate_other_subject`.
+- **Por quê:** R1, R5. Completa a regra do plano (nada permitido antes fica aberto; só se recusa mais).
+- **Muda:** `decl.rs`, `catalog!`, doc da macro, `design.md` §10.
+
+## D-0034 — Mover o titular de outro exige o `group` do agregado (L4, revisão, 2026-12-17)
+- **Dúvida:** o L3 ("Criar e trocar o dono", item 2) pede o grupo de gestor de todos os read models `owner`/`aggregate` que usam o Link. Com o agregado, quem cria em nome de outro ou troca o titular passa a precisar do `group` do relatório, ou seja, de poder lê-lo (o contrário do menor privilégio para um despachante).
+- **Opções:** seguir o plano; um grupo próprio para "mover titular", separado do `view`.
+- **Escolha:** seguir o plano, que é do dono: mover um titular molda os grupos do relatório, e quem o faz precisa ver o que molda. O grupo separado fica como pendência. A regra entra como **Breaking** no CHANGELOG: declarar um agregado pode fazer Operations existentes darem 403 a cargos sem o `group`.
+- **Por quê:** R3, e o plano.
+- **Muda:** CHANGELOG; pendência (o `explain` das Operations que criam ou removem o titular mostrar o `group` exigido).
+
+<!-- Próxima: D-0035 -->

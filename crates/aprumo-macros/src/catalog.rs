@@ -383,15 +383,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     .push("` answer more than one combo; subtracting one from another can reveal a group `k` hides: write `differencing: accepted` in each")
                     .as_str());
             }
-            if let Some((other, dim, field)) = ::aprumo::decl::aggregate_shared_dims_differ(READ_MODELS, #model_indexes) {
+            if let Some((other, field)) = ::aprumo::decl::aggregate_limits_differ(READ_MODELS, #model_indexes) {
                 panic!("{}", ::aprumo::decl::Message::new()
                     .push(concat!("catalog!: aggregate `", stringify!(#read_models), "` and `"))
                     .push(other)
-                    .push("` share dimension `")
-                    .push(dim)
-                    .push("` but not `")
+                    .push("` differ in `")
                     .push(field)
-                    .push("`; aggregates on one type that share a dimension use the same `k`, `grace` and `dominance`")
+                    .push("`; the aggregates on one type answer groups of the same rows (the grand total at least): give them the same `subject`, `k`, `grace` and `dominance`")
                     .as_str());
             })*
             #(assert!(
