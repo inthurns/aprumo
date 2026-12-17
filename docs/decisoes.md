@@ -507,4 +507,12 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Prova por mutação:** cada conferência de `Call` desligada derruba o teste dos `HandlerRun` escritos à mão; a chave desligada (`None`) derruba o da repetição; a recusa de `aprumo/` no executor derruba o seu; a do HTTP sozinha sobrevive porque o executor também recusa (duas camadas; as duas desligadas, cai); a retenção das chaves desligada derruba o teste de retenção.
 - **Muda:** `worker.rs`, `executor.rs`, `routes.rs`, `openapi.rs`, desenho v26 §11.
 
-<!-- Próxima: D-0057 -->
+## D-0057 — R1b, parte 2: `aprumo.handler.retry`, o worker do exemplo e a policy de partição por consulta (2026-12-17)
+- **Escolha:**
+  - `Executor::retry_handler(client, root, caller, row)`: passo estrutural (pessoa no grupo `role_admin`, step-up, trava de associação exclusiva), uma linha `dead` por chamada de volta a `pending` (tentativas do zero, vence agora, contador +1 com o teto, Event `aprumo.handler.retry` com handler e id da linha). Linha nascida morta (`too_deep`, `system_causer`, `snapshot_too_large`, `snapshot_missing`) é recusada (`Conflict`): repetir não muda nada. Sem rota HTTP por enquanto (a API de admin dos handlers vem com o feed da 0.7).
+  - A policy restritiva de partição confere a partição do `app.root` (subselects que viram InitPlan, uma vez por consulta), não a de cada linha: a permissiva já exige `root = app.root`, então o efeito é o mesmo, e o SHA-256 por linha lida deixava a rodada de 51 linhas atrás de 10 000 em ~10 s (agora ~2 s em debug). Na `work_index`, a coluna gerada `partition`. Índice `outbox_pending` com `id` (a ordem do arrendamento).
+  - `examples/sales/examples/worker.rs`: cria e apaga um banco próprio com `APRUMO_TEST_DATABASE_URL`, migra, dá senha da execução ao app e ao worker da partição da raiz, faz um pedido grande e roda `run_pending`; falha se a linha não terminar `done`. Roda no job `test` da CI (sem segredo novo, sem permissão nova). README ganha o passo "rodar o worker".
+- **Prova por mutação:** recusa da linha nascida morta desligada e a conferência de admin trocada por `begin_root` derrubam o teste do `retry`; a policy de partição (forma nova) desligada derruba o teste de outra partição.
+- **Muda:** `executor/handler.rs`, migração 0012, `tests/worker.rs`, `examples/sales/examples/worker.rs`, `ci.yml`, README, desenho v26 §5.
+
+<!-- Próxima: D-0058 -->

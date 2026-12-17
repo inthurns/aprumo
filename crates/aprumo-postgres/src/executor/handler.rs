@@ -32,6 +32,16 @@ const SNAPSHOT_VERSION: i64 = 1;
 pub(crate) const DEAD_EVENT: &str = "aprumo.handler.dead";
 /// Kind of the Event of a row that ended with no effect (D6, RV-27).
 pub(crate) const SKIPPED_EVENT: &str = "aprumo.handler.skipped";
+/// The Event of [`Executor::retry_handler`].
+pub(crate) const RETRY_EVENT: &str = "aprumo.handler.retry";
+/// Why a row was born `dead`: retrying it changes nothing, so it is
+/// refused.
+const BORN_DEAD: [&str; 4] = [
+    "too_deep",
+    "system_causer",
+    "snapshot_too_large",
+    "snapshot_missing",
+];
 
 /// Whose authority a handler runs with, established in the worker's
 /// transaction.
@@ -687,5 +697,77 @@ impl Executor {
             Some(once),
         )
         .await
+    }
+
+    /// `aprumo.handler.retry`: puts one `dead` outbox row back to `pending`
+    /// (attempts from zero, due now), for the worker to run it again with
+    /// the authority of then. A structural step: a person in the catalog's
+    /// `role_admin` group, stepped up. A row born `dead` (too deep, caused
+    /// by the base, a snapshot too large) is refused (`Conflict`): retrying
+    /// it changes nothing. Not a `dead` row of the root: `NotFound`. Past
+    /// [`MAX_PENDING_PER_ROOT`]: `TooManyPending`. Returns the seq of its
+    /// Event.
+    pub async fn retry_handler(
+        &self,
+        client: &mut tokio_postgres::Client,
+        root: RootId,
+        caller: Caller,
+        row: u128,
+    ) -> Result<u64, ExecError> {
+        super::same_root(root, caller)?;
+        let tx = self.structural(client, root, caller).await?;
+        let root_text = uuid_text(root.raw());
+        let found = tx
+            .query_opt(
+                "SELECT handler, coalesce(reason, '') FROM aprumo.outbox
+                 WHERE root = $1::text::uuid AND id = $2::text::uuid AND state = 'dead'
+                 FOR UPDATE",
+                &[&root_text, &uuid_text(row)],
+            )
+            .await?;
+        let Some(found) = found else {
+            return Err(ExecError::NotFound);
+        };
+        let handler: String = found.try_get(0)?;
+        let reason: String = found.try_get(1)?;
+        if BORN_DEAD.contains(&reason.as_str()) {
+            return Err(ExecError::Conflict);
+        }
+        let counted = tx
+            .query_opt(
+                "INSERT INTO aprumo.work_index AS w (root, pending, next_due)
+                 VALUES ($1::text::uuid, 1, statement_timestamp())
+                 ON CONFLICT (root) DO UPDATE
+                     SET pending = w.pending + 1,
+                         next_due = CASE WHEN w.pending = 0 THEN EXCLUDED.next_due
+                                         ELSE least(w.next_due, EXCLUDED.next_due) END
+                     WHERE w.pending + 1 <= $2
+                 RETURNING pending",
+                &[&root_text, &MAX_PENDING_PER_ROOT],
+            )
+            .await?;
+        if counted.is_none() {
+            return Err(ExecError::TooManyPending);
+        }
+        tx.execute(
+            "UPDATE aprumo.outbox
+             SET state = 'pending', attempts = 0, due_at = statement_timestamp(),
+                 leased_until = NULL, lease_id = NULL, reason = NULL, finished_at = NULL
+             WHERE root = $1::text::uuid AND id = $2::text::uuid",
+            &[&root_text, &uuid_text(row)],
+        )
+        .await?;
+        let fields = BTreeMap::from([
+            ("handler".to_owned(), handler.into_bytes()),
+            ("row".to_owned(), uuid_text(row).into_bytes()),
+        ]);
+        let event = chain::append(
+            &tx,
+            root,
+            roles::structural_draft(RETRY_EVENT, caller.actor, None, fields),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(event.header.seq)
     }
 }

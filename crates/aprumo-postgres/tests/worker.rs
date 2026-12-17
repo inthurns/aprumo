@@ -1078,6 +1078,90 @@ fn the_bases_keys_are_refused_to_callers() -> TestResult {
     })
 }
 
+/// The id of `handler`'s row in root A.
+async fn row_id(s: &mut Shop, handler: &str) -> Result<u128, Box<dyn Error>> {
+    let tx = begin_root(&mut s.app, ROOT_A).await?;
+    let id: String = tx
+        .query_one(
+            "SELECT id::text FROM aprumo.outbox WHERE handler = $1",
+            &[&handler],
+        )
+        .await?
+        .try_get(0)?;
+    tx.commit().await?;
+    Ok(aprumo::wire::parse_uuid(&id).ok_or("bad id")?)
+}
+
+#[test]
+fn an_admin_retries_a_dead_row_and_only_one_that_can_change() -> TestResult {
+    run(async {
+        let declarations = with_handlers(vec![hand_written(
+            "mark_flagged",
+            FLAG,
+            Authority::Causer,
+            leak(vec![order_op("mark")]),
+            run_mark,
+        )]);
+        let mut s = shop_with(declarations, &[ROOT_A]).await?;
+        let order = s.place(ROOT_A, &[]).await?;
+        s.executor
+            .take_role(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), "clerk", BRUNO)
+            .await?;
+        s.work(ROOT_A).await?;
+        let dead = row_id(&mut s, "mark_big").await?;
+        // Only an admin, stepped up.
+        let bruno = s
+            .executor
+            .retry_handler(&mut s.app, ROOT_A, caller(ROOT_A, BRUNO), dead)
+            .await;
+        assert!(matches!(bruno, Err(ExecError::Denied)), "{bruno:?}");
+        let mut stale = caller(ROOT_A, BOSS);
+        stale.step_up_at = None;
+        let stale = s
+            .executor
+            .retry_handler(&mut s.app, ROOT_A, stale, dead)
+            .await;
+        assert!(matches!(stale, Err(ExecError::StepUpRequired)), "{stale:?}");
+        // The role back, the row back: it runs.
+        s.executor
+            .give_role(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), "clerk", BRUNO)
+            .await?;
+        s.executor
+            .retry_handler(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), dead)
+            .await?;
+        assert_eq!(s.events(ROOT_A, "aprumo.handler.retry").await?, 1);
+        assert_eq!(s.pending(ROOT_A).await?, 1);
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.done, 1, "{report:?}");
+        assert_eq!(s.events(ROOT_A, "order.mark").await?, 1);
+        // Not dead any more: nothing to retry.
+        let again = s
+            .executor
+            .retry_handler(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), dead)
+            .await;
+        assert!(matches!(again, Err(ExecError::NotFound)), "{again:?}");
+        // Born dead (a causer woken by the base): retrying changes nothing.
+        s.executor
+            .execute::<app::OrderSpin>(
+                &mut s.app,
+                ROOT_A,
+                caller(ROOT_A, BRUNO),
+                Some(order),
+                &app::OrderSpinInput {},
+            )
+            .await?;
+        s.work(ROOT_A).await?;
+        let born = row_id(&mut s, "mark_flagged").await?;
+        let refused = s
+            .executor
+            .retry_handler(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), born)
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        assert_eq!(s.events(ROOT_A, "aprumo.handler.retry").await?, 1);
+        s.db.drop().await
+    })
+}
+
 /// Dates every key and every `done` row of root A `days` back.
 async fn age(s: &mut Shop, days: i32) -> TestResult {
     s.as_app(
@@ -1177,6 +1261,7 @@ fn a_full_root_never_starves_another_of_its_partition() -> TestResult {
         let took = started.elapsed();
         let rows = s.rows(ROOT_C).await?;
         assert!(rows.iter().all(|r| r.state == "done"), "{rows:?}");
+        eprintln!("round took {took:?}");
         assert!(took < FAIRNESS_CEILING, "{took:?}");
         s.db.drop().await
     })

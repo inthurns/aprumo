@@ -149,7 +149,7 @@ CREATE TABLE aprumo.outbox (
     CHECK ((event_seq IS NULL) <> (tick_at IS NULL)),
     CHECK ((state = 'pending') = (finished_at IS NULL))
 );
-CREATE INDEX outbox_pending ON aprumo.outbox (root, due_at) WHERE state = 'pending';
+CREATE INDEX outbox_pending ON aprumo.outbox (root, due_at, id) WHERE state = 'pending';
 CREATE INDEX outbox_finished ON aprumo.outbox (root, finished_at) WHERE state IN ('done', 'skipped');
 
 CREATE TABLE aprumo.work_index (
@@ -177,7 +177,7 @@ CREATE POLICY root_isolation ON aprumo.work_index
 -- Só leitura, sem app.root, e só a própria partição (a restritiva abaixo
 -- vale junto).
 CREATE POLICY worker_discovery ON aprumo.work_index FOR SELECT TO aprumo_worker
-    USING (partition = aprumo.worker_partition());
+    USING (partition = (SELECT aprumo.worker_partition()));
 
 GRANT SELECT, INSERT, UPDATE ON aprumo.outbox TO aprumo_app;
 GRANT SELECT, INSERT, UPDATE ON aprumo.work_index TO aprumo_app;
@@ -197,45 +197,73 @@ CREATE CONSTRAINT TRIGGER root_unchanged AFTER INSERT OR UPDATE OR DELETE ON apr
 -- de app.root, a raiz precisa ser da sua partição. Restritiva: soma-se às
 -- permissivas, nunca as substitui. Um worker comprometido não alcança raiz
 -- de outra partição nem com app.root dela.
+-- Confere a partição do app.root, não a de cada linha: a permissiva já
+-- exige root = app.root, então é o mesmo, e os subselects viram InitPlan,
+-- calculados uma vez por consulta (por linha, o SHA-256 custava ~20 µs em
+-- cada linha lida). Sem app.root, nada passa (partition_of é STRICT).
 CREATE POLICY worker_partition ON aprumo.roots AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(id) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(id) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.objects AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.links AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.events AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.event_values AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.event_commitments AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.erasures AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.identities AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.idempotency AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.dimension_changes AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.aggregate_queries AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.outbox AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+           = (SELECT aprumo.worker_partition()))
+    WITH CHECK ((SELECT aprumo.partition_of(nullif(current_setting('app.root', true), '')::uuid))
+                = (SELECT aprumo.worker_partition()));
 CREATE POLICY worker_partition ON aprumo.work_index AS RESTRICTIVE TO aprumo_worker
-    USING (aprumo.partition_of(root) = aprumo.worker_partition())
-    WITH CHECK (aprumo.partition_of(root) = aprumo.worker_partition());
+    USING (partition = (SELECT aprumo.worker_partition()))
+    WITH CHECK (partition = (SELECT aprumo.worker_partition()));
 
 -- Vetor fixo (o mesmo do teste em Rust, `partition_of_matches_the_vector`):
 -- a função não muda por engano. 0x0b: 8 bytes acima de 2^63 (sem sinal).

@@ -80,6 +80,10 @@ Handlers, run (0.3, milestone R1b).
   finished rows older than that.
 - `catalog!` refuses a `system` handler that calls an Operation waking a
   `causer` handler (the base has no authority of its own to lend).
+- **`Executor::retry_handler`** (`aprumo.handler.retry`): a person of
+  `role_admin`, stepped up, puts one `dead` row back to `pending`; a row
+  born dead is refused (`Conflict`).
+- `examples/sales/examples/worker.rs` runs the worker end to end (in CI).
 - `ExecError` gains `TooManyPending`; `TRANSACTION_LIMIT_MS` is public.
 
 ### Changed

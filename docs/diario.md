@@ -15,8 +15,13 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a feito; R1b no branch `r1b-worker` (parte 1: outbox, worker, autoridade, chaves; parte 2: `aprumo.handler.retry` e o exemplo do worker na CI).
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a feito; R1b no branch `r1b-worker` (partes 1 e 2 feitas; falta a revisão independente e o PR).
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-17 — 0.3 R1b, parte 2: retry, exemplo do worker e policy por consulta (branch `r1b-worker`)
+- **Entrou:** `Executor::retry_handler` (`aprumo.handler.retry`), `examples/sales/examples/worker.rs` no job `test` da CI, passo "rodar o worker" no README; a policy de partição passa a conferir o `app.root` uma vez por consulta (a rodada de justiça caiu de ~10 s para ~2 s em debug).
+- **Decisões:** D-0057.
+- **Testes:** `an_admin_retries_a_dead_row_and_only_one_that_can_change`; mutações do `retry` (linha nascida morta, admin) e da policy nova derrubam seus testes.
 
 ## 2026-12-17 — 0.3 R1b, parte 1: handlers executados (branch `r1b-worker`)
 - **Entrou:** migração 0012 (outbox, `work_index`, `partition_of`, papéis `aprumo_worker*`, policy de partição em toda tabela de raiz); passo 10 do executor (linhas do outbox, retrato, tetos de profundidade e de pendentes); `aprumo_postgres::worker` (arrendamento, uma transação por linha, autoridade `causer`/`system` na hora, `do` com limite de tempo, reconferência de cada `Call`, chaves da base, retenção); `catalog!` recusa `system` que acorda `causer`; HTTP recusa chave `aprumo/` (400) e responde 429 fixo no teto.
