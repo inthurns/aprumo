@@ -221,6 +221,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             let models: &[::aprumo::decl::ReadModelMeta] =
                 &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
             let mut owned_views: Vec<::aprumo::catalog::OwnedViewDecl> = Vec::new();
+            let mut aggregate_views: Vec<&'static str> = Vec::new();
             for model in models {
                 // As declared: `callers:` and `agents:` decide who calls.
                 operations.push(::aprumo::catalog::OperationDecl {
@@ -232,6 +233,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     context: vec![],
                 });
                 rules.push((model.view, model.group));
+                if let ::aprumo::decl::ReadScope::Aggregate(_) = model.scope {
+                    aggregate_views.push(model.view);
+                }
                 // An owner read model: `view_own` too, in its own group.
                 if let ::aprumo::decl::ReadScope::Owner { owner_attr, own_group, view_own, .. } = model.scope {
                     operations.push(::aprumo::catalog::OperationDecl {
@@ -269,6 +273,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 groups,
                 roles: vec![#(<#roles as ::aprumo::decl::Role>::decl()),*],
                 owned_views,
+                aggregate_views,
             }
         }
 
@@ -330,6 +335,24 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             assert!(
                 ::aprumo::decl::own_group_mix(TYPES, OPERATIONS, READ_MODELS, #model_indexes, #role_admin_text).is_none(),
                 concat!("catalog!: read model `", stringify!(#read_models), "`: its `own_group` holds an Operation or a permission, or is `role_admin`; give it a group of views")
+            );)*
+            // Aggregates (L4): disjoint scopes, differencing across the type,
+            // one set of thresholds per dimension.
+            #(assert!(
+                ::aprumo::decl::aggregate_scope_ok(TYPES, READ_MODELS, #model_indexes),
+                concat!("catalog!: aggregate `", stringify!(#read_models), "`: `scope_type` is an ancestor of its type (by `parent`), once in the chain (scopes never nest)")
+            );
+            assert!(
+                ::aprumo::decl::aggregate_grants_ok(LINKS, READ_MODELS, #model_indexes),
+                concat!("catalog!: aggregate `", stringify!(#read_models), "`: a `grant` Link gives its group from a type other than its `scope_type` (scopes would overlap)")
+            );
+            assert!(
+                ::aprumo::decl::aggregate_differencing_ok(READ_MODELS, #model_indexes),
+                concat!("catalog!: aggregate `", stringify!(#read_models), "`: the aggregates on its type answer more than one combo; subtracting one from another can reveal a group `k` hides: write `differencing: accepted` in each")
+            );
+            assert!(
+                ::aprumo::decl::aggregate_shared_dims_ok(READ_MODELS, #model_indexes),
+                concat!("catalog!: aggregate `", stringify!(#read_models), "`: aggregates on one type that share a dimension use the same `k`, `grace` and `dominance`")
             );)*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),

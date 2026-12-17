@@ -1,0 +1,936 @@
+//! `Executor::aggregate`: a read model `scope: aggregate(...)`
+//! (plan-leitura L4), whole in this file.
+//!
+//! In order: who may ask (403 before anything is read), what is asked (the
+//! same 400 for anything malformed), the use ceiling (429), then per scope
+//! the rows (422 past `max_rows`), their values as they were `grace` ago
+//! where they changed since, the groups, the suppression and the
+//! truncation. Every accepted query, and the first refused by the ceiling
+//! in its hour, writes one Event; the answer leaves after the commit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aprumo::authz::{self, Decision, Request};
+use aprumo::catalog::LinkKind;
+use aprumo::decl::{
+    AggDim, AggMeasure, AggregateMeta, Dominance, Granularity,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope, TypeMeta, ValueType,
+};
+use aprumo::event::Origin;
+use aprumo::id::RootId;
+use aprumo::principal::PrincipalKind;
+use serde_json::Value as Json;
+use tokio_postgres::{Client, Transaction};
+
+use super::{Authority, Caller, ExecError, Executor, human_behind, same_root, snake};
+use crate::{begin_root, chain, parse_uuid, roles, uuid_text};
+
+/// The Event every accepted query writes.
+pub const AGGREGATE_EVENT: &str = "aprumo.aggregate.queried";
+
+/// One aggregate's answer: a block per scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aggregated {
+    /// The blocks, the root's alone or one per grant (by Object id).
+    pub scopes: Vec<ScopeBlock>,
+}
+
+/// Where a block's rows come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AggScope {
+    /// The whole root (the group by a role).
+    Root,
+    /// The subtree of the Object a grant was given on.
+    Object(u128),
+}
+
+/// The groups of one scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeBlock {
+    /// The scope.
+    pub scope: AggScope,
+    /// The groups that survived suppression, in the order of their
+    /// dimensions, at most `max_groups`.
+    pub groups: Vec<AggGroup>,
+    /// More groups survived than `max_groups`.
+    pub truncated: bool,
+}
+
+/// One group: its dimensions and its measures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggGroup {
+    /// The combo's dimensions, by canonical name.
+    pub dims: Vec<(&'static str, DimValue)>,
+    /// The measures, by canonical name (`count`, `sum(total)`).
+    pub measures: Vec<(String, Measured)>,
+}
+
+/// The value of a dimension in a group.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DimValue {
+    /// No value.
+    Null,
+    /// A `Bool`.
+    Bool(bool),
+    /// An `Int`.
+    Int(i64),
+    /// A `Text`.
+    Text(String),
+    /// A period of `created(...)`: `AAAA`, `AAAA-MM` or `AAAA-MM-DD`.
+    Period(String),
+}
+
+/// A measure of a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Measured {
+    /// `count`: rows.
+    Count(u64),
+    /// `sum` of an `Int` or a `Qty`.
+    Sum(i64),
+    /// `sum` of a `Money` in a fixed currency, in minor units.
+    Money {
+        /// Minor units.
+        minor: i64,
+        /// ISO code.
+        currency: &'static str,
+    },
+}
+
+/// How a query ended, as its Event says.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Ok,
+    TooLarge,
+    RateLimited,
+}
+
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::TooLarge => "too_large",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+}
+
+/// One row as it counts: its subject and its values, `grace` ago where
+/// they changed since.
+struct Row {
+    subject: u128,
+    dims: Vec<DimValue>,
+    sums: Vec<i128>,
+}
+
+/// A scope the caller reaches, with the path its rows sit under.
+struct Reached {
+    scope: AggScope,
+    path: Option<String>,
+}
+
+impl Executor {
+    /// Read model `read_model` (`scope: aggregate(...)`) as `caller`, by
+    /// combo `by` (canonical names, any order; empty: the grand total) and
+    /// equality `filters` on the combo's dimensions.
+    ///
+    /// - `Denied`: no person behind the caller, an agent without the group
+    ///   delegated, or no scope (the group by a role: the root; by a grant:
+    ///   that subtree), before anything else is read.
+    /// - `BadFilter`: `by` not a declared combo, repeated, or a filter on a
+    ///   dimension outside it or malformed (the same 400 for all).
+    /// - `RateLimited`: past [`MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR`]
+    ///   for the person (with its agents) in the hour.
+    /// - `AggregateTooLarge`: a scope with more than `max_rows` rows, or a
+    ///   sum past 64 bits.
+    pub async fn aggregate(
+        &self,
+        client: &mut Client,
+        root: RootId,
+        caller: Caller,
+        read_model: &str,
+        by: &[String],
+        filters: &[(String, String)],
+    ) -> Result<Aggregated, ExecError> {
+        same_root(root, caller)?;
+        let Some((model, aggregate)) =
+            self.declarations
+                .read_models
+                .iter()
+                .find_map(|m| match m.scope {
+                    ReadScope::Aggregate(a) if m.name == read_model => Some((m, a)),
+                    _ => None,
+                })
+        else {
+            return Err(ExecError::NotFound);
+        };
+        let Some(meta) = self.type_meta(model.on) else {
+            return Err(ExecError::NotFound);
+        };
+        let tx = begin_root(client, root).await?;
+        roles::lock_memberships(&tx, root, false).await?;
+        let policies = self.policies(&tx, root).await?;
+        let authority = self.authority(&tx, root, caller).await?;
+
+        // 1. Who: a person, or an agent acting for one with the group
+        //    delegated; then its scopes, each allowed by Cedar.
+        let person_behind = match caller.actor.principal.kind {
+            PrincipalKind::Person => true,
+            PrincipalKind::Agent => authority.agent.is_some() && model.agents,
+            _ => false,
+        };
+        if !person_behind || !model.callers.contains(&PrincipalKind::Person) {
+            return Err(ExecError::Denied);
+        }
+        let delegated = authority
+            .delegated
+            .as_ref()
+            .is_none_or(|groups| groups.contains(model.group));
+        if !delegated {
+            return Err(ExecError::Denied);
+        }
+        let reached = self
+            .scopes(&tx, root, &authority, &policies, meta, model, aggregate)
+            .await?;
+        if reached.is_empty() {
+            return Err(ExecError::Denied);
+        }
+
+        // 2. What: the combo and the filters.
+        let combo = combo_of(aggregate, by)?;
+        let filters = filters_of(meta, aggregate, &combo, filters)?;
+
+        // 3. The ceiling of use, for the person (its agents count with it).
+        let person = human_behind(caller.actor);
+        let queries: i32 = tx
+            .query_one(
+                "INSERT INTO aprumo.aggregate_queries (root, person, window_start, queries)
+                 VALUES ($1::text::uuid, $2::text::uuid, date_trunc('hour', statement_timestamp()), 1)
+                 ON CONFLICT (root, person, window_start)
+                 DO UPDATE SET queries = aprumo.aggregate_queries.queries + 1
+                 RETURNING queries",
+                &[&uuid_text(root.raw()), &uuid_text(person.id)],
+            )
+            .await?
+            .try_get(0)?;
+        let ceiling = i32::try_from(MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR).unwrap_or(i32::MAX);
+        if queries > ceiling {
+            // Only the first refusal of the hour writes (with the counter).
+            if queries == ceiling.saturating_add(1) {
+                let event = event(model, &combo, &reached, &filters, Outcome::RateLimited);
+                chain::append(&tx, root, draft(caller, event)).await?;
+                tx.commit().await?;
+            }
+            return Err(ExecError::RateLimited);
+        }
+
+        // 4. Each scope's groups.
+        let read = format!("{}.read", snake(meta.name));
+        let row_forbids = policies.forbid_names(&read);
+        let mut scopes = Vec::with_capacity(reached.len());
+        for scope in &reached {
+            let rows = self
+                .rows(
+                    &tx,
+                    root,
+                    caller,
+                    &authority,
+                    &policies,
+                    meta,
+                    model,
+                    aggregate,
+                    scope,
+                    row_forbids,
+                )
+                .await?;
+            let Some(rows) = rows else {
+                let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
+                chain::append(&tx, root, draft(caller, event)).await?;
+                tx.commit().await?;
+                return Err(ExecError::AggregateTooLarge);
+            };
+            let Some(block) = block(
+                meta,
+                scope.scope,
+                aggregate,
+                &combo,
+                &filters,
+                &rows,
+                person.id,
+            ) else {
+                let event = event(model, &combo, &reached, &filters, Outcome::TooLarge);
+                chain::append(&tx, root, draft(caller, event)).await?;
+                tx.commit().await?;
+                return Err(ExecError::AggregateTooLarge);
+            };
+            scopes.push(block);
+        }
+
+        // 5. The Event, then the answer (after the commit).
+        let event = event(model, &combo, &reached, &filters, Outcome::Ok);
+        chain::append(&tx, root, draft(caller, event)).await?;
+        tx.commit().await?;
+        Ok(Aggregated { scopes })
+    }
+
+    /// The scopes the caller reaches: the root, by a role that holds the
+    /// group; otherwise one per Object a grant of the group was given on
+    /// (all of `scope_type`, so disjoint). Each passes Cedar once, on an
+    /// entity of the type with its `access` attributes at their `init`:
+    /// a policy on an aggregate's `view` never looks at the resource
+    /// (`PolicyError::ResourceForbidOnAggregate`), so no row's values
+    /// could change the answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn scopes(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        authority: &Authority,
+        policies: &authz::RootPolicies,
+        meta: &'static TypeMeta,
+        model: &ReadModelMeta,
+        aggregate: &AggregateMeta,
+    ) -> Result<Vec<Reached>, ExecError> {
+        let by_role = authority
+            .roles
+            .iter()
+            .any(|r| self.catalog.groups_of_role(r).contains(&model.group));
+        let mut candidates = Vec::new();
+        if by_role {
+            candidates.push((AggScope::Root, None, root.raw()));
+        } else {
+            let grant_links: Vec<&str> = self
+                .declarations
+                .links
+                .iter()
+                .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&model.group))
+                .map(|l| l.name)
+                .collect();
+            let rows = tx
+                .query(
+                    "SELECT DISTINCT o.id::text, o.path::text FROM aprumo.links l
+                     JOIN aprumo.objects o ON o.root = l.root AND o.id = l.from_id
+                     WHERE l.root = $1::text::uuid AND l.to_id = $2::text::uuid
+                       AND l.type = ANY($3::text[]) AND o.type = $4",
+                    &[
+                        &uuid_text(root.raw()),
+                        &uuid_text(authority.holder.id),
+                        &grant_links,
+                        &aggregate.scope_type,
+                    ],
+                )
+                .await?;
+            for row in &rows {
+                let Some(id) = parse_uuid(&row.try_get::<_, String>(0)?) else {
+                    continue;
+                };
+                candidates.push((AggScope::Object(id), Some(row.try_get::<_, String>(1)?), id));
+            }
+            candidates.sort_by_key(|(scope, _, _)| *scope);
+        }
+        let mut reached = Vec::new();
+        for (scope, path, id) in candidates {
+            let grants = match scope {
+                AggScope::Root => Vec::new(),
+                AggScope::Object(at) => vec![authz::Held {
+                    group: model.group.to_owned(),
+                    at,
+                }],
+            };
+            let request = Request {
+                caller: authz::Caller {
+                    principal: authority.holder,
+                    root,
+                    roles: authority.roles.clone(),
+                    delegated: authority.delegated.clone(),
+                },
+                operation: model.view.to_owned(),
+                target: authz::Target {
+                    type_name: model.on.to_owned(),
+                    id,
+                    root,
+                    attrs: access_at_init(meta)?,
+                    contacts: BTreeSet::new(),
+                    grants,
+                },
+                context: BTreeMap::new(),
+            };
+            if !matches!(
+                self.authorizer.authorize(&request, policies),
+                Decision::Allow(_)
+            ) {
+                continue;
+            }
+            // An agent: also as itself, against the base forbids.
+            if let Some(agent) = authority.agent {
+                let as_agent = Request {
+                    caller: authz::Caller {
+                        principal: agent,
+                        root,
+                        roles: Vec::new(),
+                        delegated: None,
+                    },
+                    ..request
+                };
+                let forbidden = match self.authorizer.authorize(&as_agent, policies) {
+                    Decision::Deny(grounds) => {
+                        grounds.iter().any(|g| matches!(g, authz::Grounds::Base(_)))
+                    }
+                    Decision::Allow(_) => false,
+                };
+                if forbidden {
+                    continue;
+                }
+            }
+            reached.push(Reached { scope, path });
+        }
+        Ok(reached)
+    }
+
+    /// The rows of one scope as they count (`None`: more than `max_rows`).
+    /// A row without an effective subject counts for nothing; one a root
+    /// `forbid` on `<type>.read` denies counts for nothing either.
+    #[allow(clippy::too_many_arguments)]
+    async fn rows(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        caller: Caller,
+        authority: &Authority,
+        policies: &authz::RootPolicies,
+        meta: &'static TypeMeta,
+        model: &ReadModelMeta,
+        aggregate: &AggregateMeta,
+        scope: &Reached,
+        row_forbids: bool,
+    ) -> Result<Option<Vec<Row>>, ExecError> {
+        let limit = i64::from(aggregate.max_rows) + 1;
+        let fetched = tx
+            .query(
+                "SELECT o.id::text, o.attrs,
+                        (SELECT array_agg(l.to_id::text) FROM aprumo.links l
+                          WHERE l.root = o.root AND l.type = $2 AND l.from_id = o.id)
+                 FROM aprumo.objects o
+                 WHERE o.type = $1
+                   AND ($3::text IS NULL OR o.path OPERATOR(aprumo.<@) $3::text::aprumo.ltree)
+                 LIMIT $4",
+                &[&model.on, &aggregate.subject, &scope.path, &limit],
+            )
+            .await?;
+        if fetched.len() > aggregate.max_rows as usize {
+            return Ok(None);
+        }
+        // What changed within `grace`: the oldest change of each attribute
+        // of each row gives its value then.
+        let mut attrs: Vec<&str> = aggregate
+            .dims
+            .iter()
+            .filter_map(|d| match d {
+                AggDim::Attr(a) => Some(*a),
+                AggDim::Created(_) => None,
+            })
+            .collect();
+        attrs.push(aggregate.subject);
+        let grace = i64::try_from(aggregate.grace_secs).unwrap_or(i64::MAX);
+        let changes = tx
+            .query(
+                "SELECT DISTINCT ON (object_id, attr) object_id::text, attr, old_value
+                 FROM aprumo.dimension_changes
+                 WHERE attr = ANY($1::text[])
+                   AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
+                 ORDER BY object_id, attr, changed_at",
+                &[&attrs, &grace],
+            )
+            .await?;
+        let mut then: BTreeMap<(u128, String), Option<Json>> = BTreeMap::new();
+        for change in &changes {
+            let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
+                continue;
+            };
+            then.insert((id, change.try_get(1)?), change.try_get(2)?);
+        }
+        let read = format!("{}.read", snake(meta.name));
+        let mut rows = Vec::with_capacity(fetched.len());
+        for row in &fetched {
+            let Some(id) = parse_uuid(&row.try_get::<_, String>(0)?) else {
+                continue;
+            };
+            let current: Json = row.try_get(1)?;
+            let owners: Option<Vec<String>> = row.try_get(2)?;
+            // The subject: one owner (two, from old data, count as none),
+            // or its value `grace` ago.
+            let subject = match then.get(&(id, aggregate.subject.to_owned())) {
+                Some(old) => old.as_ref().and_then(Json::as_str).and_then(parse_uuid),
+                None => match owners.as_deref() {
+                    Some([one]) => parse_uuid(one),
+                    _ => None,
+                },
+            };
+            let Some(subject) = subject else {
+                continue;
+            };
+            if row_forbids
+                && self
+                    .row_forbidden(
+                        tx, root, caller, authority, policies, meta, &read, id, &current,
+                    )
+                    .await?
+            {
+                continue;
+            }
+            let value_of = |attr: &str| -> Option<Json> {
+                match then.get(&(id, attr.to_owned())) {
+                    Some(old) => old.clone(),
+                    None => current.get(attr).cloned(),
+                }
+            };
+            let dims = aggregate
+                .dims
+                .iter()
+                .map(|d| match d {
+                    AggDim::Attr(a) => dim_value(meta, a, value_of(a).as_ref()),
+                    AggDim::Created(g) => DimValue::Period(period(id, *g)),
+                })
+                .collect();
+            let mut sums = Vec::new();
+            for measure in aggregate.measures {
+                let AggMeasure::Sum(attr) = measure else {
+                    continue;
+                };
+                sums.push(sum_value(meta, attr, current.get(*attr)));
+            }
+            rows.push(Row {
+                subject,
+                dims,
+                sums,
+            });
+        }
+        Ok(Some(rows))
+    }
+
+    /// Whether a root `forbid` on `<type>.read` denies row `id` (its
+    /// attributes as they are now; Cedar, row by row).
+    #[allow(clippy::too_many_arguments)]
+    async fn row_forbidden(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        caller: Caller,
+        authority: &Authority,
+        policies: &authz::RootPolicies,
+        meta: &'static TypeMeta,
+        read: &str,
+        id: u128,
+        attrs: &Json,
+    ) -> Result<bool, ExecError> {
+        let scope = super::Scope {
+            tx,
+            root,
+            caller: authz::Caller {
+                principal: if authority.agent.is_some() {
+                    authority.holder
+                } else {
+                    caller.actor.principal
+                },
+                root,
+                roles: authority.roles.clone(),
+                delegated: authority.delegated.clone(),
+            },
+            agent: authority.agent,
+            policies: policies.clone(),
+            held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
+        };
+        let object = super::Loaded {
+            id,
+            attrs: super::decode_attrs(meta, attrs),
+        };
+        self.forbids(&scope, read, meta, &object).await
+    }
+}
+
+impl Executor {
+    /// The attributes of `type_name` that are a dimension of some
+    /// aggregate: a change to one is recorded (its grace).
+    pub(super) fn dimension_attrs(&self, type_name: &str) -> BTreeSet<&'static str> {
+        let Some(meta) = self.type_meta(type_name) else {
+            return BTreeSet::new();
+        };
+        self.aggregates_on(meta.path)
+            .flat_map(|a| a.dims.iter())
+            .filter_map(|d| match d {
+                AggDim::Attr(attr) => Some(*attr),
+                AggDim::Created(_) => None,
+            })
+            .collect()
+    }
+
+    /// Whether Link `link` from the type at `type_path` is the subject of
+    /// some aggregate: creating or removing it is recorded (its grace).
+    pub(super) fn is_subject(&self, type_path: &str, link: &str) -> bool {
+        self.aggregates_on(type_path).any(|a| a.subject == link)
+    }
+
+    /// The aggregates on the type at `type_path`.
+    fn aggregates_on<'a>(
+        &'a self,
+        type_path: &'a str,
+    ) -> impl Iterator<Item = &'static AggregateMeta> + 'a {
+        self.declarations
+            .read_models
+            .iter()
+            .filter(move |m| m.on_path == type_path)
+            .filter_map(|m| match m.scope {
+                ReadScope::Aggregate(a) => Some(a),
+                _ => None,
+            })
+    }
+}
+
+/// Records one change of a dimension (or of the subject: `attr` is the
+/// Link's name, the values the principal's id) on an Object that already
+/// existed, in the writing transaction. `changed_at` is the database's.
+pub(super) async fn record_change(
+    tx: &Transaction<'_>,
+    root: RootId,
+    object: u128,
+    attr: &str,
+    old: Option<Json>,
+    new: Option<Json>,
+) -> Result<(), ExecError> {
+    if old == new {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO aprumo.dimension_changes (root, object_id, attr, old_value, new_value)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
+        &[
+            &uuid_text(root.raw()),
+            &uuid_text(object),
+            &attr,
+            &old,
+            &new,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The value of a subject Link's end, as recorded.
+pub(super) fn subject_json(principal: u128) -> Json {
+    Json::String(uuid_text(principal))
+}
+
+/// The `access` attributes of `meta` at their `init` (the schema of the
+/// type requires them on every entity).
+fn access_at_init(meta: &TypeMeta) -> Result<BTreeMap<String, authz::Value>, ExecError> {
+    use aprumo::decl::Init;
+    let mut attrs = BTreeMap::new();
+    for attr in meta.attrs.iter().filter(|a| a.access) {
+        let value = match attr.init {
+            Some(Init::Text(t)) => authz::Value::Text(t.to_owned()),
+            Some(Init::Bool(b)) => authz::Value::Bool(b),
+            Some(Init::Int(n)) => authz::Value::Long(n),
+            // An `access` attribute is Text, Bool or Int, with `init`
+            // (`define_type!`); fail closed all the same.
+            _ => return Err(ExecError::Denied),
+        };
+        attrs.insert(attr.name.to_owned(), value);
+    }
+    Ok(attrs)
+}
+
+/// The declared combo `by` names (any order), as declared; else the 400.
+fn combo_of(aggregate: &AggregateMeta, by: &[String]) -> Result<Vec<&'static str>, ExecError> {
+    let asked: BTreeSet<&str> = by.iter().map(String::as_str).collect();
+    if asked.len() != by.len() {
+        return Err(ExecError::BadFilter);
+    }
+    aggregate
+        .combos
+        .iter()
+        .find(|combo| combo.len() == asked.len() && combo.iter().all(|d| asked.contains(d)))
+        .map(|combo| combo.to_vec())
+        .ok_or(ExecError::BadFilter)
+}
+
+/// The filters, each on a dimension of the combo, once, well formed.
+fn filters_of(
+    meta: &TypeMeta,
+    aggregate: &AggregateMeta,
+    combo: &[&'static str],
+    filters: &[(String, String)],
+) -> Result<BTreeMap<&'static str, DimValue>, ExecError> {
+    let mut parsed = BTreeMap::new();
+    for (name, value) in filters {
+        let Some(dim) = combo.iter().find(|d| **d == name.as_str()) else {
+            return Err(ExecError::BadFilter);
+        };
+        let Some(declared) = aggregate.dims.iter().find(|d| d.name() == *dim) else {
+            return Err(ExecError::BadFilter);
+        };
+        let wanted = match declared {
+            AggDim::Attr(attr) => parse_attr_filter(meta, attr, value),
+            AggDim::Created(g) => parse_period(*g, value),
+        }
+        .ok_or(ExecError::BadFilter)?;
+        if parsed.insert(*dim, wanted).is_some() {
+            return Err(ExecError::BadFilter);
+        }
+    }
+    Ok(parsed)
+}
+
+fn attr_type(meta: &TypeMeta, attr: &str) -> Option<ValueType> {
+    meta.attrs.iter().find(|a| a.name == attr).map(|a| a.ty)
+}
+
+fn parse_attr_filter(meta: &TypeMeta, attr: &str, value: &str) -> Option<DimValue> {
+    match attr_type(meta, attr)? {
+        ValueType::Text => Some(DimValue::Text(value.to_owned())),
+        ValueType::Bool => match value {
+            "true" => Some(DimValue::Bool(true)),
+            "false" => Some(DimValue::Bool(false)),
+            _ => None,
+        },
+        ValueType::Int => value.parse().ok().map(DimValue::Int),
+        _ => None,
+    }
+}
+
+/// `AAAA`, `AAAA-MM` or `AAAA-MM-DD`, as `created(...)` writes it.
+fn parse_period(granularity: Granularity, value: &str) -> Option<DimValue> {
+    let parts: Vec<&str> = value.split('-').collect();
+    let expected = match granularity {
+        Granularity::Year => 1,
+        Granularity::Month => 2,
+        Granularity::Day => 3,
+    };
+    let widths = [4, 2, 2];
+    let well_formed = parts.len() == expected
+        && parts
+            .iter()
+            .zip(widths)
+            .all(|(p, w)| p.len() == w && p.bytes().all(|b| b.is_ascii_digit()));
+    well_formed.then(|| DimValue::Period(value.to_owned()))
+}
+
+fn dim_value(meta: &TypeMeta, attr: &str, json: Option<&Json>) -> DimValue {
+    let Some(json) = json else {
+        return DimValue::Null;
+    };
+    match attr_type(meta, attr) {
+        Some(ValueType::Text) => json
+            .as_str()
+            .map_or(DimValue::Null, |t| DimValue::Text(t.to_owned())),
+        Some(ValueType::Bool) => json.as_bool().map_or(DimValue::Null, DimValue::Bool),
+        Some(ValueType::Int) => json
+            .as_str()
+            .and_then(|t| t.parse().ok())
+            .map_or(DimValue::Null, DimValue::Int),
+        _ => DimValue::Null,
+    }
+}
+
+/// A summed attribute's value (0 when absent).
+fn sum_value(meta: &TypeMeta, attr: &str, json: Option<&Json>) -> i128 {
+    let Some(json) = json else {
+        return 0;
+    };
+    let text = match attr_type(meta, attr) {
+        Some(ValueType::Money(_)) => json.get("minor").and_then(Json::as_str),
+        _ => json.as_str(),
+    };
+    text.and_then(|t| t.parse::<i64>().ok())
+        .map_or(0, i128::from)
+}
+
+/// The period of a UUIDv7 id's creation (UTC).
+fn period(id: u128, granularity: Granularity) -> String {
+    let millis = i64::try_from(id >> 80).unwrap_or(0);
+    let (year, month, day) = civil_from_days(millis.div_euclid(86_400_000));
+    match granularity {
+        Granularity::Year => format!("{year:04}"),
+        Granularity::Month => format!("{year:04}-{month:02}"),
+        Granularity::Day => format!("{year:04}-{month:02}-{day:02}"),
+    }
+}
+
+/// Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Per group: rows, subjects' weight, sums.
+#[derive(Default)]
+struct Tally {
+    count: u64,
+    by_subject: BTreeMap<u128, (u64, Vec<i128>)>,
+    sums: Vec<i128>,
+}
+
+/// The block of one scope (`None`: a sum past 64 bits).
+fn block(
+    meta: &TypeMeta,
+    scope: AggScope,
+    aggregate: &AggregateMeta,
+    combo: &[&'static str],
+    filters: &BTreeMap<&'static str, DimValue>,
+    rows: &[Row],
+    me: u128,
+) -> Option<ScopeBlock> {
+    let positions: Vec<usize> = combo
+        .iter()
+        .filter_map(|c| aggregate.dims.iter().position(|d| d.name() == *c))
+        .collect();
+    let sums = aggregate
+        .measures
+        .iter()
+        .filter(|m| matches!(m, AggMeasure::Sum(_)))
+        .count();
+    let mut groups: BTreeMap<Vec<DimValue>, Tally> = BTreeMap::new();
+    for row in rows {
+        let key: Vec<DimValue> = positions.iter().map(|p| row.dims[*p].clone()).collect();
+        let kept = combo
+            .iter()
+            .zip(&key)
+            .all(|(dim, value)| filters.get(dim).is_none_or(|wanted| wanted == value));
+        if !kept {
+            continue;
+        }
+        let tally = groups.entry(key).or_default();
+        tally.count += 1;
+        tally.sums.resize(sums, 0);
+        let weight = tally
+            .by_subject
+            .entry(row.subject)
+            .or_insert_with(|| (0, vec![0; sums]));
+        weight.0 += 1;
+        for (i, value) in row.sums.iter().enumerate() {
+            tally.sums[i] += value;
+            weight.1[i] += value.abs();
+        }
+    }
+    let mut kept = Vec::new();
+    for (key, tally) in groups {
+        if suppressed(aggregate, &tally, me) {
+            continue;
+        }
+        let mut measures = Vec::new();
+        let mut s = 0;
+        for measure in aggregate.measures {
+            match measure {
+                AggMeasure::Count => {
+                    measures.push(("count".to_owned(), Measured::Count(tally.count)))
+                }
+                AggMeasure::Sum(attr) => {
+                    let total = i64::try_from(*tally.sums.get(s)?).ok()?;
+                    s += 1;
+                    let value = match attr_type(meta, attr) {
+                        Some(ValueType::Money(currency)) => Measured::Money {
+                            minor: total,
+                            currency,
+                        },
+                        _ => Measured::Sum(total),
+                    };
+                    measures.push((format!("sum({attr})"), value));
+                }
+            }
+        }
+        kept.push(AggGroup {
+            dims: combo.iter().copied().zip(key).collect(),
+            measures,
+        });
+    }
+    let truncated = kept.len() > aggregate.max_groups as usize;
+    kept.truncate(aggregate.max_groups as usize);
+    Some(ScopeBlock {
+        scope,
+        groups: kept,
+        truncated,
+    })
+}
+
+/// Whether a group is hidden: fewer than `k` subjects other than the one
+/// asking, or one subject past `dominance` of the count or of a sum (of
+/// absolute values, so opposite signs never hide a dominant one).
+fn suppressed(aggregate: &AggregateMeta, tally: &Tally, me: u128) -> bool {
+    let others = tally.by_subject.keys().filter(|s| **s != me).count();
+    if others < aggregate.k as usize {
+        return true;
+    }
+    let Dominance::Percent(percent) = aggregate.dominance else {
+        return false;
+    };
+    let percent = u128::from(percent);
+    let count = u128::from(tally.count);
+    let over_count = tally
+        .by_subject
+        .values()
+        .any(|(n, _)| u128::from(*n) * 100 > percent * count);
+    if over_count {
+        return true;
+    }
+    let sums = tally.sums.len();
+    (0..sums).any(|i| {
+        let total: i128 = tally.by_subject.values().map(|(_, s)| s[i]).sum();
+        total > 0
+            && tally
+                .by_subject
+                .values()
+                .any(|(_, s)| s[i].unsigned_abs() * 100 > percent * total.unsigned_abs())
+    })
+}
+
+/// The Event's fields: what was asked, never what was answered.
+fn event(
+    model: &ReadModelMeta,
+    combo: &[&'static str],
+    reached: &[Reached],
+    filters: &BTreeMap<&'static str, DimValue>,
+    outcome: Outcome,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut scopes: Vec<String> = reached
+        .iter()
+        .map(|r| match r.scope {
+            AggScope::Root => "root".to_owned(),
+            AggScope::Object(id) => format!("{id:032x}"),
+        })
+        .collect();
+    scopes.sort();
+    let filters: Vec<String> = filters
+        .iter()
+        .map(|(name, value)| format!("{name}={}", canonical(value)))
+        .collect();
+    BTreeMap::from([
+        ("read_model".to_owned(), model.name.as_bytes().to_vec()),
+        ("combo".to_owned(), combo.join(",").into_bytes()),
+        ("scopes".to_owned(), scopes.join(",").into_bytes()),
+        ("filters".to_owned(), filters.join(",").into_bytes()),
+        ("outcome".to_owned(), outcome.name().as_bytes().to_vec()),
+    ])
+}
+
+/// A dimension's value as text (a filter, an Event field).
+pub fn canonical(value: &DimValue) -> String {
+    match value {
+        DimValue::Null => "null".to_owned(),
+        DimValue::Bool(b) => b.to_string(),
+        DimValue::Int(n) => n.to_string(),
+        DimValue::Text(t) | DimValue::Period(t) => t.clone(),
+    }
+}
+
+fn draft(caller: Caller, fields: BTreeMap<String, Vec<u8>>) -> aprumo::event::Draft {
+    let mut draft = roles::structural_draft(AGGREGATE_EVENT, caller.actor, None, fields);
+    draft.origin = Origin::System;
+    draft
+}

@@ -142,6 +142,7 @@ fn catalog() -> Catalog {
                 groups: vec!["branch"],
             },
         ],
+        aggregate_views: vec![],
         owned_views: vec![OwnedViewDecl {
             view_own: "mine.view_own",
             view: "mine.view",

@@ -904,6 +904,8 @@ pub struct AggregateMeta {
     pub subject_attr: &'static str,
     /// The type whose grants make the scopes (by name).
     pub scope_type: &'static str,
+    /// The same type, by path (identity).
+    pub scope_type_path: &'static str,
     /// The dimensions, as declared.
     pub dims: &'static [AggDim],
     /// The combinations a query may ask for, each a set of `dims` (by
@@ -1008,6 +1010,143 @@ pub const fn aggregate_bounds_ok(meta: &AggregateMeta) -> bool {
         && meta.max_groups <= MAX_GROUPS_CEILING
         && meta.max_rows >= 1
         && meta.max_rows <= MAX_AGG_ROWS_CEILING
+}
+
+/// The aggregate of read model `index`, if it is one.
+const fn aggregate_of(models: &[ReadModelMeta], index: usize) -> Option<&'static AggregateMeta> {
+    match models[index].scope {
+        ReadScope::Aggregate(meta) => Some(meta),
+        _ => None,
+    }
+}
+
+/// Whether the `scope_type` of aggregate `index` is an ancestor of its
+/// type, once in the chain of `parent` (scopes never nest). `true` for any
+/// other read model.
+pub const fn aggregate_scope_ok(
+    types: &[TypeMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+) -> bool {
+    let Some(meta) = aggregate_of(models, index) else {
+        return true;
+    };
+    let mut seen = 0;
+    let mut path = models[index].on_path;
+    // The chain is at most as long as the list of types.
+    let mut steps = 0;
+    while steps <= types.len() {
+        let mut parent = None;
+        let mut t = 0;
+        while t < types.len() {
+            if str_eq(types[t].path, path) {
+                parent = types[t].parent;
+            }
+            t += 1;
+        }
+        let Some(next) = parent else {
+            return seen == 1;
+        };
+        let mut u = 0;
+        while u < types.len() {
+            if str_eq(types[u].path, next) && str_eq(next, meta.scope_type_path) {
+                seen += 1;
+            }
+            u += 1;
+        }
+        path = next;
+        steps += 1;
+    }
+    false
+}
+
+/// Whether every `grant` Link that gives the group of aggregate `index`
+/// starts at its `scope_type` (its scopes stay disjoint). `true` for any
+/// other read model.
+pub const fn aggregate_grants_ok(
+    links: &[LinkMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+) -> bool {
+    let Some(meta) = aggregate_of(models, index) else {
+        return true;
+    };
+    let mut l = 0;
+    while l < links.len() {
+        let mut g = 0;
+        while g < links[l].grants.len() {
+            if str_eq(links[l].grants[g], models[index].group)
+                && !str_eq(links[l].from, meta.scope_type_path)
+            {
+                return false;
+            }
+            g += 1;
+        }
+        l += 1;
+    }
+    true
+}
+
+/// Whether aggregate `index` writes `differencing: accepted` when the
+/// aggregates on its type answer more than one combo in all. `true` for
+/// any other read model.
+pub const fn aggregate_differencing_ok(models: &[ReadModelMeta], index: usize) -> bool {
+    let Some(meta) = aggregate_of(models, index) else {
+        return true;
+    };
+    let mut combos = 0;
+    let mut m = 0;
+    while m < models.len() {
+        if let Some(other) = aggregate_of(models, m)
+            && str_eq(models[m].on_path, models[index].on_path)
+        {
+            combos += other.combos.len();
+        }
+        m += 1;
+    }
+    combos <= 1 || meta.differencing
+}
+
+/// Whether the aggregates on the type of aggregate `index` that share a
+/// dimension with it use its `k`, `grace` and `dominance`. `true` for any
+/// other read model.
+pub const fn aggregate_shared_dims_ok(models: &[ReadModelMeta], index: usize) -> bool {
+    let Some(meta) = aggregate_of(models, index) else {
+        return true;
+    };
+    let mut m = 0;
+    while m < models.len() {
+        if let Some(other) = aggregate_of(models, m)
+            && str_eq(models[m].on_path, models[index].on_path)
+            && shares_a_dim(meta, other)
+        {
+            let same_dominance = match (meta.dominance, other.dominance) {
+                (Dominance::Percent(a), Dominance::Percent(b)) => a == b,
+                (Dominance::Accepted, Dominance::Accepted) => true,
+                _ => false,
+            };
+            if meta.k != other.k || meta.grace_secs != other.grace_secs || !same_dominance {
+                return false;
+            }
+        }
+        m += 1;
+    }
+    true
+}
+
+const fn shares_a_dim(a: &AggregateMeta, b: &AggregateMeta) -> bool {
+    let mut i = 0;
+    while i < a.dims.len() {
+        let mut j = 0;
+        while j < b.dims.len() {
+            if str_eq(a.dims[i].name(), b.dims[j].name()) {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Whether attribute `name` of `meta` may be a dimension: `Text`, `Bool`

@@ -1,4 +1,4 @@
-// `scope: aggregate(...)` arrives later in the 0.2 (L4).
+// An aggregate names its subject (the owner Link that counts for `k`): nothing is implicit.
 use aprumo::{define_read_model, define_type};
 
 define_type! { Account {

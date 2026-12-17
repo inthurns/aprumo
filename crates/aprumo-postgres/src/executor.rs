@@ -48,7 +48,13 @@ use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
 use crate::roles::Identity;
+
+mod aggregate;
+
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
+pub use aggregate::{
+    AGGREGATE_EVENT, AggGroup, AggScope, Aggregated, DimValue, Measured, ScopeBlock,
+};
 
 /// Most Objects and Links one execution may write (design §4).
 pub const MAX_WRITES: usize = 500;
@@ -137,6 +143,13 @@ pub enum ExecError {
     /// context): checked after the `view` and the filters.
     #[error("bad cursor")]
     BadCursor,
+    /// An aggregate's scope holds more than `max_rows` rows, or a sum
+    /// passes 64 bits (plan-leitura L4): a fixed 422.
+    #[error("aggregate too large")]
+    AggregateTooLarge,
+    /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
+    #[error("rate limited")]
+    RateLimited,
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -1730,12 +1743,20 @@ impl Executor {
             .await?;
         }
         for id in written.iter().filter(|id| Some(**id) != created) {
-            let (_, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
+            let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
             tx.execute(
                 "UPDATE aprumo.objects SET attrs = $3 WHERE root = $1::text::uuid AND id = $2::text::uuid",
                 &[&root_text, &uuid_text(*id), &attrs_json(attrs)],
             )
             .await?;
+            // A dimension of an aggregate that changed: recorded, so the
+            // change counts only after the grace (plan-leitura L4).
+            let before = rows.get(id).map(|row| &row.attrs);
+            for attr in self.dimension_attrs(type_name) {
+                let old = before.and_then(|b| b.get(attr)).map(Value::to_json);
+                let new = attrs.get(attr).map(Value::to_json);
+                aggregate::record_change(&tx, root, *id, attr, old, new).await?;
+            }
         }
         // A Link exists at most once: creating one that exists, or removing
         // one that does not, is the generic conflict. Removals first, so an
@@ -1750,8 +1771,18 @@ impl Executor {
             if removed == 0 {
                 return Err(ExecError::Conflict);
             }
+            if self.is_subject(write.link.from, write.link.name) {
+                let old = Some(aggregate::subject_json(write.to));
+                aggregate::record_change(&tx, root, write.from, write.link.name, old, None).await?;
+            }
         }
         for write in links.iter().filter(|w| w.create) {
+            // The subject of an aggregate, on an Object that existed: its
+            // new owner counts only after the grace.
+            if Some(write.from) != created && self.is_subject(write.link.from, write.link.name) {
+                let new = Some(aggregate::subject_json(write.to));
+                aggregate::record_change(&tx, root, write.from, write.link.name, None, new).await?;
+            }
             // One owner per Object (L3): a `cedar_attr: owner` Link takes
             // the Object's owner slot, and finds it free first (old data
             // without the slot counts too). The root's write lock is held.

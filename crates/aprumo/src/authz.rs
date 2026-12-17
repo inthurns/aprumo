@@ -23,7 +23,7 @@ use std::str::FromStr;
 
 use cedar_policy::{
     ActionConstraint, Context, Entities, EntityId, EntityTypeName, EntityUid, PolicyId, PolicySet,
-    Schema, ValidationMode, Validator,
+    ResourceConstraint, Schema, ValidationMode, Validator,
 };
 use serde_json::{Value as Json, json};
 
@@ -252,6 +252,27 @@ pub enum PolicyError {
         /// The one missing.
         missing: String,
     },
+    /// The policy permits an aggregate's `view`: an aggregate is reached
+    /// by its group only (plan-leitura L4).
+    #[error("policy {policy} permits `{action}`: an aggregate is reached by its group only")]
+    PermitOnAggregate {
+        /// Position in the text.
+        policy: usize,
+        /// The action.
+        action: String,
+    },
+    /// The policy forbids an aggregate's `view` on a condition about the
+    /// resource: an aggregate's scope has no attributes, so it would never
+    /// fire (forbid rows with a forbid on `<type>.read` instead).
+    #[error(
+        "policy {policy} forbids `{action}` on a condition about the resource; an aggregate's scope has none: forbid `<type>.read` on those rows instead"
+    )]
+    ResourceForbidOnAggregate {
+        /// Position in the text.
+        policy: usize,
+        /// The action.
+        action: String,
+    },
     /// The Cedar validator refuses it against the schema.
     #[error("policies do not validate: {messages:?}")]
     Invalid {
@@ -292,6 +313,15 @@ pub struct Naming {
 }
 
 impl RootPolicies {
+    /// Whether some root `forbid` names `action` (an aggregate then checks
+    /// each row against `<type>.read`'s forbids, plan-leitura L4).
+    pub fn forbid_names(&self, action: &str) -> bool {
+        self.effects
+            .iter()
+            .zip(&self.unlocks)
+            .any(|((permit, _), (actions, _))| !permit && actions.contains(action))
+    }
+
     /// Whether some root `permit` names `operation` (it may allow it with
     /// no role nor grant).
     pub fn may_permit(&self, operation: &str) -> bool {
@@ -461,6 +491,28 @@ impl Authorizer {
                             missing: other.to_owned(),
                         });
                     }
+                }
+            }
+            // 5. Aggregates (L4): evaluated once per scope on an entity with
+            //    no attributes, so never a permit, and a forbid that holds
+            //    whatever the resource is.
+            for view in &self.catalog.aggregate_views {
+                if !actions.contains(*view) {
+                    continue;
+                }
+                if permit {
+                    return Err(PolicyError::PermitOnAggregate {
+                        policy: index,
+                        action: (*view).to_owned(),
+                    });
+                }
+                let on_resource = !matches!(policy.resource_constraint(), ResourceConstraint::Any)
+                    || json.get("conditions").is_some_and(reads_resource);
+                if on_resource {
+                    return Err(PolicyError::ResourceForbidOnAggregate {
+                        policy: index,
+                        action: (*view).to_owned(),
+                    });
                 }
             }
             if permit {
@@ -993,6 +1045,17 @@ fn named_policies(text: &str) -> Option<PolicySet> {
 /// `context.*`, and `access`/`cedar_attr` attributes read directly on
 /// `resource`.
 /// Whether a condition reads a context attribute (`context.x`).
+/// Whether a policy's conditions read `resource` at all.
+fn reads_resource(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            map.get("Var").is_some_and(|var| var == "resource") || map.values().any(reads_resource)
+        }
+        Json::Array(items) => items.iter().any(reads_resource),
+        _ => false,
+    }
+}
+
 fn reads_context(json: &Json) -> bool {
     match json {
         Json::Object(map) => {

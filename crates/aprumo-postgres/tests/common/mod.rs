@@ -224,6 +224,18 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         &[&seed.root, &seed.object, &vec![0u8; 32]],
     )
     .await?;
+    tx.execute(
+        "INSERT INTO aprumo.dimension_changes (root, object_id, attr, old_value, new_value)
+         VALUES ($1::text::uuid, $2::text::uuid, 'region', '\"a\"', '\"b\"')",
+        &[&seed.root, &seed.object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.aggregate_queries (root, person, window_start, queries)
+         VALUES ($1::text::uuid, $2::text::uuid, date_trunc('hour', now()), 1)",
+        &[&seed.root, &seed.object],
+    )
+    .await?;
     let person = Principal {
         kind: PrincipalKind::Person,
         id: base,
