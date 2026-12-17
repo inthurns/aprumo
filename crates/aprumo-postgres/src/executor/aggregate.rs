@@ -403,25 +403,10 @@ impl Executor {
         scope: &Reached,
         row_forbids: bool,
     ) -> Result<Option<Vec<Row>>, ExecError> {
-        let limit = i64::from(aggregate.max_rows) + 1;
-        let fetched = tx
-            .query(
-                "SELECT o.id::text, o.attrs,
-                        (SELECT array_agg(l.to_id::text) FROM aprumo.links l
-                          WHERE l.root = o.root AND l.type = $2 AND l.from_id = o.id)
-                 FROM aprumo.objects o
-                 WHERE o.type = $1
-                   AND ($3::text IS NULL OR o.path OPERATOR(aprumo.<@) $3::text::aprumo.ltree)
-                 LIMIT $4",
-                &[&model.on, &aggregate.subject, &scope.path, &limit],
-            )
-            .await?;
-        if fetched.len() > aggregate.max_rows as usize {
-            return Ok(None);
-        }
-        // What changed within `grace`: the oldest change of each attribute
-        // of each row gives its value then.
-        let mut attrs: Vec<&str> = aggregate
+        // Only what counts, as text: each attribute dimension, each summed
+        // attribute (a Money's minor units), the subject Links, and the
+        // whole row only when a forbid must see it.
+        let dim_attrs: Vec<&str> = aggregate
             .dims
             .iter()
             .filter_map(|d| match d {
@@ -429,7 +414,61 @@ impl Executor {
                 AggDim::Created(_) => None,
             })
             .collect();
-        attrs.push(aggregate.subject);
+        let sum_attrs: Vec<&str> = aggregate
+            .measures
+            .iter()
+            .filter_map(|m| match m {
+                AggMeasure::Sum(a) => Some(*a),
+                AggMeasure::Count => None,
+            })
+            .collect();
+        let limit = i64::from(aggregate.max_rows) + 1;
+        // One column per attribute (its name a parameter), so each value
+        // comes as text without decoding arrays: columns 0 id, 1 owners, 2
+        // one owner, 3 the row (only for a forbid), then the dimensions,
+        // then the sums.
+        let mut columns = Vec::new();
+        let mut next = 6;
+        for _ in &dim_attrs {
+            columns.push(format!("o.attrs ->> ${next}"));
+            next += 1;
+        }
+        for _ in &sum_attrs {
+            columns.push(format!(
+                "coalesce(o.attrs -> ${next} ->> 'minor', o.attrs ->> ${next})"
+            ));
+            next += 1;
+        }
+        let sql = format!(
+            "SELECT o.id::text, s.owners, s.one, CASE WHEN $5 THEN o.attrs END{}
+             FROM aprumo.objects o
+             LEFT JOIN LATERAL (
+                 SELECT count(*) AS owners, min(l.to_id::text) AS one FROM aprumo.links l
+                 WHERE l.root = o.root AND l.type = $2 AND l.from_id = o.id
+             ) s ON true
+             WHERE o.type = $1
+               AND ($3::text IS NULL OR o.path OPERATOR(aprumo.<@) $3::text::aprumo.ltree)
+             LIMIT $4",
+            columns.iter().map(|c| format!(", {c}")).collect::<String>()
+        );
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &model.on,
+            &aggregate.subject,
+            &scope.path,
+            &limit,
+            &row_forbids,
+        ];
+        for attr in dim_attrs.iter().chain(&sum_attrs) {
+            params.push(attr);
+        }
+        let fetched = tx.query(&sql, &params).await?;
+        if fetched.len() > aggregate.max_rows as usize {
+            return Ok(None);
+        }
+        // What changed within `grace`: the oldest change of each attribute
+        // of each row gives its value then.
+        let mut watched = dim_attrs.clone();
+        watched.push(aggregate.subject);
         let grace = i64::try_from(aggregate.grace_secs).unwrap_or(i64::MAX);
         let changes = tx
             .query(
@@ -438,65 +477,83 @@ impl Executor {
                  WHERE attr = ANY($1::text[])
                    AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
                  ORDER BY object_id, attr, changed_at",
-                &[&attrs, &grace],
+                &[&watched, &grace],
             )
             .await?;
-        let mut then: BTreeMap<(u128, String), Option<Json>> = BTreeMap::new();
+        // Per row: (attribute, its value as text then).
+        let mut then: BTreeMap<u128, Vec<(String, Option<String>)>> = BTreeMap::new();
         for change in &changes {
             let Some(id) = parse_uuid(&change.try_get::<_, String>(0)?) else {
                 continue;
             };
-            then.insert((id, change.try_get(1)?), change.try_get(2)?);
+            let old: Option<Json> = change.try_get(2)?;
+            then.entry(id)
+                .or_default()
+                .push((change.try_get(1)?, old.as_ref().and_then(json_text)));
         }
+        let dim_types: Vec<Option<ValueType>> =
+            dim_attrs.iter().map(|a| attr_type(meta, a)).collect();
         let read = format!("{}.read", snake(meta.name));
+        let first_sum = 4 + dim_attrs.len();
+        let mut periods = Periods::default();
         let mut rows = Vec::with_capacity(fetched.len());
         for row in &fetched {
-            let Some(id) = parse_uuid(&row.try_get::<_, String>(0)?) else {
+            let Some(id) = parse_uuid(row.try_get::<_, &str>(0)?) else {
                 continue;
             };
-            let current: Json = row.try_get(1)?;
-            let owners: Option<Vec<String>> = row.try_get(2)?;
+            let owners: i64 = row.try_get(1)?;
+            let one: Option<&str> = row.try_get(2)?;
+            let changed = then.get(&id);
+            let old_of = |attr: &str| -> Option<&Option<String>> {
+                changed?.iter().find(|(a, _)| a == attr).map(|(_, old)| old)
+            };
             // The subject: one owner (two, from old data, count as none),
             // or its value `grace` ago.
-            let subject = match then.get(&(id, aggregate.subject.to_owned())) {
-                Some(old) => old.as_ref().and_then(Json::as_str).and_then(parse_uuid),
-                None => match owners.as_deref() {
-                    Some([one]) => parse_uuid(one),
+            let subject = match old_of(aggregate.subject) {
+                Some(old) => old.as_deref().and_then(parse_uuid),
+                None => match owners {
+                    1 => one.and_then(parse_uuid),
                     _ => None,
                 },
             };
             let Some(subject) = subject else {
                 continue;
             };
-            if row_forbids
-                && self
+            if row_forbids {
+                let attrs: Option<Json> = row.try_get(3)?;
+                let attrs = attrs.unwrap_or(Json::Null);
+                let forbidden = self
                     .row_forbidden(
-                        tx, root, caller, authority, policies, meta, &read, id, &current,
+                        tx, root, caller, authority, policies, meta, &read, id, &attrs,
                     )
-                    .await?
-            {
-                continue;
-            }
-            let value_of = |attr: &str| -> Option<Json> {
-                match then.get(&(id, attr.to_owned())) {
-                    Some(old) => old.clone(),
-                    None => current.get(attr).cloned(),
+                    .await?;
+                if forbidden {
+                    continue;
                 }
-            };
-            let dims = aggregate
-                .dims
-                .iter()
-                .map(|d| match d {
-                    AggDim::Attr(a) => dim_value(meta, a, value_of(a).as_ref()),
-                    AggDim::Created(g) => DimValue::Period(period(id, *g)),
-                })
-                .collect();
-            let mut sums = Vec::new();
-            for measure in aggregate.measures {
-                let AggMeasure::Sum(attr) = measure else {
+            }
+            let mut position = 0;
+            let mut dims = Vec::with_capacity(aggregate.dims.len());
+            for dim in aggregate.dims {
+                let AggDim::Attr(attr) = dim else {
+                    if let AggDim::Created(g) = dim {
+                        dims.push(DimValue::Period(periods.of(id, *g)));
+                    }
                     continue;
                 };
-                sums.push(sum_value(meta, attr, current.get(*attr)));
+                let text = match old_of(attr) {
+                    Some(old) => old.as_deref(),
+                    None => row.try_get::<_, Option<&str>>(4 + position)?,
+                };
+                dims.push(dim_value(dim_types.get(position).copied().flatten(), text));
+                position += 1;
+            }
+            let mut sums = Vec::with_capacity(sum_attrs.len());
+            for i in 0..sum_attrs.len() {
+                let text: Option<&str> = row.try_get(first_sum + i)?;
+                sums.push(
+                    text.and_then(|t| t.parse::<i64>().ok())
+                        .map_or(0, i128::from),
+                );
             }
             rows.push(Row {
                 subject,
@@ -714,34 +771,54 @@ fn parse_period(granularity: Granularity, value: &str) -> Option<DimValue> {
     well_formed.then(|| DimValue::Period(value.to_owned()))
 }
 
-fn dim_value(meta: &TypeMeta, attr: &str, json: Option<&Json>) -> DimValue {
-    let Some(json) = json else {
+/// A dimension's value from its text (as `->>` gives it).
+fn dim_value(ty: Option<ValueType>, text: Option<&str>) -> DimValue {
+    let Some(text) = text else {
         return DimValue::Null;
     };
-    match attr_type(meta, attr) {
-        Some(ValueType::Text) => json
-            .as_str()
-            .map_or(DimValue::Null, |t| DimValue::Text(t.to_owned())),
-        Some(ValueType::Bool) => json.as_bool().map_or(DimValue::Null, DimValue::Bool),
-        Some(ValueType::Int) => json
-            .as_str()
-            .and_then(|t| t.parse().ok())
-            .map_or(DimValue::Null, DimValue::Int),
+    match ty {
+        Some(ValueType::Text) => DimValue::Text(text.to_owned()),
+        Some(ValueType::Bool) => match text {
+            "true" => DimValue::Bool(true),
+            "false" => DimValue::Bool(false),
+            _ => DimValue::Null,
+        },
+        Some(ValueType::Int) => text.parse().map_or(DimValue::Null, DimValue::Int),
         _ => DimValue::Null,
     }
 }
 
-/// A summed attribute's value (0 when absent).
-fn sum_value(meta: &TypeMeta, attr: &str, json: Option<&Json>) -> i128 {
-    let Some(json) = json else {
-        return 0;
-    };
-    let text = match attr_type(meta, attr) {
-        Some(ValueType::Money(_)) => json.get("minor").and_then(Json::as_str),
-        _ => json.as_str(),
-    };
-    text.and_then(|t| t.parse::<i64>().ok())
-        .map_or(0, i128::from)
+/// A stored value as `->>` would give it (a recorded `old_value`).
+fn json_text(json: &Json) -> Option<String> {
+    match json {
+        Json::Null => None,
+        Json::String(t) => Some(t.clone()),
+        Json::Bool(b) => Some(b.to_string()),
+        Json::Number(n) => Some(n.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// Periods already written, by day (rows of one day share theirs).
+#[derive(Default)]
+struct Periods {
+    by_day: BTreeMap<(i64, u8), String>,
+}
+
+impl Periods {
+    fn of(&mut self, id: u128, granularity: Granularity) -> String {
+        let millis = i64::try_from(id >> 80).unwrap_or(0);
+        let day = millis.div_euclid(86_400_000);
+        let which = match granularity {
+            Granularity::Year => 0,
+            Granularity::Month => 1,
+            Granularity::Day => 2,
+        };
+        self.by_day
+            .entry((day, which))
+            .or_insert_with(|| period(id, granularity))
+            .clone()
+    }
 }
 
 /// The period of a UUIDv7 id's creation (UTC).

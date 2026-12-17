@@ -5,13 +5,15 @@
 
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
+use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
 use aprumo_postgres::executor::{
-    AggScope, Aggregated, Caller, DimValue, ExecError, Executor, IdentityOf, Measured,
+    AggScope, Aggregated, Caller, DimValue, ExecError, Executor, IdentityOf, Measured, canonical,
 };
 use aprumo_postgres::roles::Identity;
 use common::{ROOT_A, Role, TestDb, TestResult, run};
@@ -82,6 +84,28 @@ mod app {
         agents: allow,
     }
 
+    // The perf model: the ceiling of rows (same `k`, `grace`, `dominance`:
+    // it shares dimensions with `sales`).
+    define_read_model! { big_sales on Order,
+        scope: aggregate(
+            subject: Seller,
+            scope_type: Store,
+            dims: [region, created(month)],
+            combos: [[region, created(month)]],
+            measures: [count, sum(total)],
+            k: 5,
+            dominance: 80,
+            grace: 30d,
+            differencing: accepted,
+            max_groups: 1_000,
+            max_rows: 100_000,
+        ),
+        group: report,
+        order: dims,
+        callers: [Person],
+        agents: allow,
+    }
+
     define_role! { owner: [opening, placing, managing, reading, granting, report, admin] }
     define_role! { analyst: [report] }
     define_role! { clerk: [managing, reading] }
@@ -91,7 +115,7 @@ mod app {
         links: [Seller, Manages],
         operations: [store.open, store.entrust, order.relocate, order.reassign],
         roles: [owner, analyst, clerk],
-        read_models: [sales],
+        read_models: [sales, big_sales],
         role_admin: admin,
     }
 }
@@ -997,5 +1021,508 @@ async fn agent(shop: &mut Shop, who: Principal, groups: &[&str]) -> Result<Calle
             on_behalf_of: Some(Delegator::Person(who.id)),
         },
         step_up_at: None,
+    })
+}
+
+// --- Equivalence (plan-leitura L4, R21) --------------------------------------
+
+/// Cases of the equivalence in the `test` job; the `perf` job runs more.
+const CASES: u32 = 200;
+const FULL_CASES: u32 = 2_000;
+/// Regions a case draws from (more than `max_groups`, to truncate).
+const REGIONS: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+/// Who sells an order in a case.
+#[derive(Clone, Copy, Debug)]
+enum Sold {
+    /// Seller `n` (0..8).
+    By(u128),
+    /// Whoever asks (left out of `k`).
+    Asker,
+    /// Nobody: the row counts for nothing.
+    Nobody,
+    /// Two sellers from old data (`n` and `n + 1`): counts for nothing.
+    Two(u128),
+}
+
+/// A random root: two stores, orders, who asks, the forbid on sealed rows,
+/// the changes made after the orders and whether their grace has passed.
+#[derive(Clone, Debug)]
+struct EqCase {
+    /// (store, region, sold, total, sealed).
+    orders: Vec<(usize, usize, Sold, i64, bool)>,
+    /// Ana asks (the root, by her role); else Carla, by grants on these
+    /// stores.
+    by_role: bool,
+    carla_stores: [bool; 2],
+    forbid_sealed: bool,
+    /// (order, new region) by `relocate`; (order, new seller) by `reassign`.
+    relocations: Vec<(usize, usize)>,
+    reassignments: Vec<(usize, u128)>,
+    /// Every change has left its grace (the record emptied).
+    past_grace: bool,
+    /// `by`: region, channel or the grand total.
+    combo: usize,
+}
+
+const CARLA: Principal = person(0x600 + 11);
+
+impl EqCase {
+    fn asker(&self) -> Principal {
+        if self.by_role { ANA } else { CARLA }
+    }
+
+    fn seller_of(&self, sold: Sold) -> Option<u128> {
+        match sold {
+            Sold::By(n) => Some(seller(n).id),
+            Sold::Asker => Some(self.asker().id),
+            Sold::Nobody | Sold::Two(_) => None,
+        }
+    }
+
+    /// The block of `store` (`None`: the root).
+    fn block(&self, store: Option<usize>, me: u128) -> (Vec<Group>, bool) {
+        let mut groups: BTreeMap<Vec<String>, Tally> = BTreeMap::new();
+        for (i, (at, region, sold, total, sealed)) in self.orders.iter().enumerate() {
+            if store.is_some_and(|s| s != *at) || (*sealed && self.forbid_sealed) {
+                continue;
+            }
+            // Within the grace, the values before the first change.
+            let region = match self.past_grace {
+                true => self
+                    .relocations
+                    .iter()
+                    .rev()
+                    .find(|(o, _)| *o == i)
+                    .map_or(*region, |(_, r)| *r),
+                false => *region,
+            };
+            let subject = match self.past_grace {
+                true => self
+                    .reassignments
+                    .iter()
+                    .rev()
+                    .find(|(o, _)| *o == i)
+                    .map(|(_, n)| seller(*n).id)
+                    .or_else(|| self.seller_of(*sold)),
+                false => self.seller_of(*sold),
+            };
+            let Some(subject) = subject else {
+                continue;
+            };
+            let key = match self.combo {
+                0 => vec![REGIONS[region].to_owned()],
+                1 => vec!["web".to_owned()],
+                _ => Vec::new(),
+            };
+            let group = groups.entry(key).or_default();
+            group.0 += 1;
+            group.1 += total;
+            let weight = group.2.entry(subject).or_default();
+            weight.0 += 1;
+            weight.1 += i128::from(total.abs());
+        }
+        let shown: Vec<Group> = groups
+            .into_iter()
+            .filter(|(_, (count, _, subjects))| {
+                let others = subjects.keys().filter(|s| **s != me).count();
+                let abs: i128 = subjects.values().map(|(_, a)| a).sum();
+                let dominant = subjects.values().any(|(n, a)| {
+                    u128::from(*n) * 100 > 80 * u128::from(*count)
+                        || (abs > 0 && a * 100 > 80 * abs)
+                });
+                others >= 5 && !dominant
+            })
+            .map(|(key, (count, sum, _))| (key, count, sum))
+            .collect();
+        let truncated = shown.len() > 3;
+        (shown.into_iter().take(3).collect(), truncated)
+    }
+}
+
+/// A group while counting: rows, sum, and per subject (rows, |sum|).
+type Tally = (u64, i64, BTreeMap<u128, (u64, i128)>);
+/// A group as compared: its dimensions as text, its count, its sum.
+type Group = (Vec<String>, u64, i64);
+/// A block as compared: its scope, its groups, whether truncated.
+type Seen = (AggScope, Vec<Group>, bool);
+
+fn eq_case() -> impl proptest::strategy::Strategy<Value = EqCase> {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    let sold = prop_oneof![
+        6 => (0..8u128).prop_map(Sold::By),
+        1 => Just(Sold::Asker),
+        1 => Just(Sold::Nobody),
+        1 => (0..7u128).prop_map(Sold::Two),
+    ];
+    (
+        prop::collection::vec(
+            (
+                0..2usize,
+                0..REGIONS.len(),
+                sold,
+                -300..300i64,
+                any::<bool>(),
+            ),
+            0..=60,
+        ),
+        any::<bool>(),
+        any::<[bool; 2]>(),
+        any::<bool>(),
+        prop::collection::vec((any::<Index>(), 0..REGIONS.len()), 0..3),
+        prop::collection::vec((any::<Index>(), 0..8u128), 0..3),
+        any::<bool>(),
+        0..3usize,
+    )
+        .prop_map(
+            |(
+                orders,
+                by_role,
+                carla_stores,
+                forbid_sealed,
+                relocations,
+                reassignments,
+                past_grace,
+                combo,
+            )| {
+                let n = orders.len();
+                let relocations = match n {
+                    0 => Vec::new(),
+                    // Two sellers from old data: nothing is allowed on the
+                    // order until cleaned (D-0019).
+                    _ => relocations
+                        .into_iter()
+                        .map(|(i, r)| (i.index(n), r))
+                        .filter(|(i, _)| !matches!(orders[*i].2, Sold::Two(_)))
+                        .collect(),
+                };
+                // A reassignment moves an order with one seller, once.
+                let mut moved = BTreeSet::new();
+                let reassignments = match n {
+                    0 => Vec::new(),
+                    _ => reassignments
+                        .into_iter()
+                        .map(|(i, s)| (i.index(n), s))
+                        .filter(|(i, _)| matches!(orders[*i].2, Sold::By(_) | Sold::Asker))
+                        .filter(|(i, _)| moved.insert(*i))
+                        .collect(),
+                };
+                EqCase {
+                    orders,
+                    by_role,
+                    carla_stores,
+                    forbid_sealed,
+                    relocations,
+                    reassignments,
+                    past_grace,
+                    combo,
+                }
+            },
+        )
+}
+
+impl EqCase {
+    /// The root's scopes as the executor answers them (Carla: one per
+    /// store she manages, by id).
+    fn scopes_with(&self, stores: [u128; 2]) -> Vec<(AggScope, Option<usize>)> {
+        if self.by_role {
+            return vec![(AggScope::Root, None)];
+        }
+        let mut scopes: Vec<(AggScope, Option<usize>)> = (0..2)
+            .filter(|s| self.carla_stores[*s])
+            .map(|s| (AggScope::Object(stores[s]), Some(s)))
+            .collect();
+        scopes.sort_by_key(|(scope, _)| *scope);
+        scopes
+    }
+}
+
+/// The root of a case, built through the executor where a change must be
+/// recorded (relocations, reassignments) and straight in storage
+/// elsewhere.
+async fn build_case(
+    executor: &Executor,
+    client: &mut Client,
+    root: RootId,
+    case: &EqCase,
+) -> Result<[u128; 2], Box<dyn Error>> {
+    let policies = match case.forbid_sealed {
+        true => {
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource.sealed };"#
+        }
+        false => "",
+    };
+    executor
+        .create_root(
+            client,
+            root,
+            policies,
+            ANA,
+            "owner",
+            Identity {
+                iss: ISSUER,
+                sub: "ana",
+            },
+        )
+        .await?;
+    let ana = Caller {
+        root,
+        ..caller(ANA)
+    };
+    let root_text = common::uuid(root.raw());
+    let tx = begin_root(client, root).await?;
+    for n in 0..16 {
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+            &[&root_text, &common::uuid(seller(n).id)],
+        )
+        .await?;
+    }
+    let mut stores = [0; 2];
+    for store in &mut stores {
+        *store = aprumo_postgres::new_id()?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Store', '{\"name\": \"s\"}')",
+            &[&root_text, &common::uuid(*store)],
+        )
+        .await?;
+    }
+    let mut ids = Vec::new();
+    for (store, region, sold, total, sealed) in &case.orders {
+        let id = aprumo_postgres::new_id()?;
+        let attrs = serde_json::json!({
+            "region": REGIONS[*region],
+            "channel": "web",
+            "total": { "minor": total.to_string(), "currency": "BRL" },
+            "sealed": sealed,
+        });
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Order', $3::text::uuid, $4)",
+            &[
+                &root_text,
+                &common::uuid(id),
+                &common::uuid(stores[*store]),
+                &attrs,
+            ],
+        )
+        .await?;
+        let sellers: Vec<(u128, bool)> = match sold {
+            Sold::By(n) => vec![(seller(*n).id, true)],
+            Sold::Asker => vec![(case.asker().id, true)],
+            Sold::Nobody => Vec::new(),
+            Sold::Two(n) => vec![(seller(*n).id, true), (seller(n + 1).id, false)],
+        };
+        for (who, slot) in sellers {
+            tx.execute(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Seller', $3::text::uuid, $4::text::uuid, $5)",
+                &[&root_text, &common::uuid(aprumo_postgres::new_id()?), &common::uuid(id), &common::uuid(who), &slot],
+            )
+            .await?;
+        }
+        ids.push(id);
+    }
+    for (s, store) in stores.iter().enumerate() {
+        if case.by_role || !case.carla_stores[s] {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Manages', $3::text::uuid, $4::text::uuid)",
+            &[
+                &root_text,
+                &common::uuid(aprumo_postgres::new_id()?),
+                &common::uuid(*store),
+                &common::uuid(CARLA.id),
+            ],
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    executor.give_role(client, root, ana, "clerk", ANA).await?;
+    for (order, region) in &case.relocations {
+        let input = app::OrderRelocateInput {
+            region: REGIONS[*region].into(),
+        };
+        executor
+            .execute::<app::OrderRelocate>(client, root, ana, Some(ids[*order]), &input)
+            .await?;
+    }
+    for (order, to) in &case.reassignments {
+        let from = case.seller_of(case.orders[*order].2).ok_or("no seller")?;
+        let input = app::OrderReassignInput {
+            from: Id(from),
+            to: Id(seller(*to).id),
+        };
+        match executor
+            .execute::<app::OrderReassign>(client, root, ana, Some(ids[*order]), &input)
+            .await
+        {
+            Ok(_) => {}
+            // To the same seller: the Link exists (the generic conflict),
+            // nothing changes.
+            Err(ExecError::Conflict) if from == seller(*to).id => {}
+            Err(other) => return Err(other.into()),
+        }
+    }
+    Ok(stores)
+}
+
+#[test]
+fn an_aggregate_is_exactly_what_the_rules_show() -> TestResult {
+    aggregate_equivalence(CASES)
+}
+
+#[test]
+#[ignore = "perf job: the full equivalence run"]
+fn an_aggregate_is_exactly_what_the_rules_show_in_2000_cases() -> TestResult {
+    aggregate_equivalence(FULL_CASES)
+}
+
+fn aggregate_equivalence(cases: u32) -> TestResult {
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let db = runtime.block_on(TestDb::fresh())?;
+    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    let next_root = std::cell::Cell::new(0x30_000u128);
+    let mut runner = TestRunner::new(Config::with_cases(cases));
+    let outcome = runner.run(&eq_case(), |case| {
+        next_root.set(next_root.get() + 1);
+        let root = RootId::from_raw(next_root.get());
+        let checked: TestResult = runtime.block_on(async {
+            let mut client = db.connect_as(Role::App).await?;
+            let stores = build_case(&executor, &mut client, root, &case).await?;
+            if case.past_grace {
+                let admin = db.connect_as(Role::Admin).await?;
+                past_the_grace(&admin).await?;
+            }
+            let asker = Caller {
+                root,
+                ..caller(case.asker())
+            };
+            let by: Vec<String> = match case.combo {
+                0 => vec!["region".to_owned()],
+                1 => vec!["channel".to_owned()],
+                _ => Vec::new(),
+            };
+            let got = executor
+                .aggregate(&mut client, root, asker, "sales", &by, &[])
+                .await;
+            let scopes = case.scopes_with(stores);
+            if scopes.is_empty() {
+                return match got {
+                    Err(ExecError::Denied) => Ok(()),
+                    other => Err(format!("expected 403, got {other:?}").into()),
+                };
+            }
+            let expected: Vec<Seen> = scopes
+                .into_iter()
+                .map(|(scope, store)| {
+                    let (groups, truncated) = case.block(store, case.asker().id);
+                    (scope, groups, truncated)
+                })
+                .collect();
+            let got: Vec<Seen> = got?
+                .scopes
+                .iter()
+                .map(|block| {
+                    let groups = block
+                        .groups
+                        .iter()
+                        .map(|g| {
+                            let key = g.dims.iter().map(|(_, v)| canonical(v)).collect();
+                            let count = g.measures.iter().find_map(|(_, m)| match m {
+                                Measured::Count(n) => Some(*n),
+                                _ => None,
+                            });
+                            let sum = g.measures.iter().find_map(|(_, m)| match m {
+                                Measured::Money { minor, .. } => Some(*minor),
+                                _ => None,
+                            });
+                            (key, count.unwrap_or(0), sum.unwrap_or(0))
+                        })
+                        .collect();
+                    (block.scope, groups, block.truncated)
+                })
+                .collect();
+            if got != expected {
+                return Err(format!("got {got:?}, expected {expected:?}").into());
+            }
+            Ok(())
+        });
+        checked.map_err(|e| TestCaseError::fail(e.to_string()))
+    });
+    runtime.block_on(db.drop())?;
+    outcome.map_err(|e| e.to_string().into())
+}
+
+// --- Performance (plan-leitura L4, the `perf` job) --------------------------
+
+/// Rows in the one scope of the perf test: `max_rows` of `big_sales`.
+const PERF_ROWS: i32 = 100_000;
+/// Rows written per transaction while seeding.
+const PERF_BATCH: i32 = 10_000;
+/// An aggregate over `PERF_ROWS` rows stays under this.
+const AGGREGATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+#[test]
+#[ignore = "perf job: an aggregate over 100 000 rows"]
+fn an_aggregate_over_max_rows_stays_fast() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let root_text = common::uuid(ROOT_A.raw());
+        // In batches (each transaction well under the app role's 5 s): ten
+        // regions, seven sellers in turn (each region has all seven).
+        let mut inserted = 0;
+        while inserted < PERF_ROWS {
+            let count = PERF_BATCH.min(PERF_ROWS - inserted);
+            let tx = begin_root(&mut shop.client, ROOT_A).await?;
+            tx.execute(
+                "WITH made AS (
+                     -- Like a UUIDv7: the time in the high 48 bits (`created`).
+                     SELECT n, (lpad(to_hex((extract(epoch FROM now()) * 1000)::bigint), 12, '0')
+                                || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid AS id
+                     FROM generate_series($3::int, $4::int) AS n
+                 ), orders AS (
+                     INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                     SELECT $1::text::uuid, id, 'Order', $2::text::uuid,
+                            jsonb_build_object(
+                                'region', 'r' || (n % 10), 'channel', 'web', 'sealed', false,
+                                'total', jsonb_build_object('minor', (n % 500)::text, 'currency', 'BRL'))
+                     FROM made
+                 )
+                 INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 SELECT $1::text::uuid, gen_random_uuid(), 'Seller', id,
+                        ('00000000-0000-0000-0000-' || lpad(to_hex(1536 + n % 7), 12, '0'))::uuid,
+                        true
+                 FROM made",
+                &[&root_text, &common::uuid(shop.north), &(inserted + 1), &(inserted + count)],
+            )
+            .await?;
+            tx.commit().await?;
+            inserted += count;
+        }
+        let by = vec!["region".to_owned(), "created(month)".to_owned()];
+        let started = std::time::Instant::now();
+        let answer = shop
+            .executor
+            .aggregate(&mut shop.client, ROOT_A, caller(ANA), "big_sales", &by, &[])
+            .await?;
+        let took = started.elapsed();
+        let groups: usize = answer.scopes.iter().map(|b| b.groups.len()).sum();
+        println!(
+            "perf: an aggregate over {PERF_ROWS} rows, {groups} groups, in {} ms",
+            took.as_millis()
+        );
+        assert_eq!(groups, 10);
+        assert!(took < AGGREGATE_BUDGET, "the aggregate took {took:?}");
+        db.drop().await
     })
 }

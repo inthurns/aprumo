@@ -53,7 +53,7 @@ mod aggregate;
 
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 pub use aggregate::{
-    AGGREGATE_EVENT, AggGroup, AggScope, Aggregated, DimValue, Measured, ScopeBlock,
+    AGGREGATE_EVENT, AggGroup, AggScope, Aggregated, DimValue, Measured, ScopeBlock, canonical,
 };
 
 /// Most Objects and Links one execution may write (design §4).
