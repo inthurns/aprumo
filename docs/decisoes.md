@@ -352,4 +352,14 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisão:** sem bloqueador. Aplicados: `WHERE root` no `UPDATE`, intervalo em horas (o dia de `interval` segue o fuso da sessão), `GRACE_HOURS` nomeado, e os outros arquivos isentos da lint (`chain.rs`, `isolation.rs`, `schema.rs`) também sob CODEOWNERS e na conferência do `ci.yml`.
 - **Muda:** `tests/lint.rs`, `tests/aggregates.rs`, `CODEOWNERS`, `ci.yml`; nada no desenho.
 
-<!-- Próxima: D-0040 -->
+## D-0041 — Plano 0.3, revisão rodada 3 (2026-12-17)
+- **Dúvida:** os três revisores do plano (usuário, atacante, executor; 12 achados cada) acharam bloqueios: worker genérico impossível (o `do` é do app), laço de handlers, atomicidade de vários `op!`, descoberta de raízes sem furar o RLS, `Authored<T>` lavando autoria, `Tainted` meio estático meio dinâmico, `deliver` como oráculo.
+- **Opções:** para cada bloqueio, (a) manter o texto das rodadas 1 e 2 e deixar o problema para o marco; (b) decidir agora a forma mais restritiva que ainda deixa o recurso usável. Ficou (b) em todos (R1).
+- **Escolha:** RV-19 a RV-36 no `docs/plan-0.3-reacoes.md` ("Decisões da revisão (rodada 3)"). Revêem: a RV-11 (worker vira função de biblioteca), a RV-13 (`Authored<T>` sem `From<T>` público), a RV-17 (retrato da autoridade do causer gravado já na 0.3), a D2 (sem `running`, uma linha por Event e handler, arrendamento), a D4 (lista fechada de transitórios), a D9 (destinatário só `Person`, `aprumo.inbox`), a D12 (`Tainted` estático) e os marcos (R1a/R1b, ordem nova).
+- **Revisores:** os três do plano (usuário, atacante, executor) e a revisão de coerência do PR, que pediu: partição dos workers de volta (B1), arrendamento escrito, retrato no outbox e não no Event, setter que aceita `T` com autores pela união, `self` e Links estruturais limpos também para `causer`, `System` sem cargo, chave do `trust.lock` com o ponto de uso; na rodada 2: partição na policy de toda tabela de raiz (não só na `work_index`), arrendamento com `due_at`, `lease_id` e `lease` acima do timeout, grants no retrato (senão "retrato ∩ atual" relaxaria o §5), schema do outbox consolidado; na rodada 3: arrendar uma linha por vez (o arrendamento do lote vencia antes da terceira linha), fórmula exata da partição, contador que desce, `work_index` além do B1 declarada. Todos aplicados.
+- **Numeração:** a D-0040 é do branch `d0030-grace` (PR aberto junto).
+- **Por quê:** R1 (alvo e entrega só com valor limpo; fora disso `skipped`), R2/R7 (`deliver` não diferencia ilegível), R9 (papel do worker sem `BYPASSRLS`, índice sem payload), R10 (formatos versionados, migração nova), R13/R18 (`WorkerSettings` sem `Default`), R14 (`MAX_HANDLER_DEPTH`, `MAX_EFFECTS_PER_RUN`, `MAX_PENDING_PER_ROOT`, `PARTITION_COUNT`, `MAX_SNAPSHOT_GRANTS`, `OUTBOX_RETENTION`), R16 (ciclo recusado com o caminho), R27 (domínio `aprumo/handler-input/v1`).
+- **Rodadas:** esta é a terceira e última (`docs/roadmap.md`). O que sobrar vira achado de marco, não nova rodada.
+- **Muda:** só o plano. O desenho muda no PR de cada marco (R30), com dois revisores onde tocar papel, `GRANT` ou policy.
+
+<!-- Próxima: D-0042 -->
