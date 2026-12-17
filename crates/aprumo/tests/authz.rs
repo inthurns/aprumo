@@ -984,6 +984,30 @@ fn root_policies_cannot_name_roles_or_groups() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// An agent is a principal only for the base's forbids (the person is the
+/// principal of root policies): a root policy naming `Agent` would hold on
+/// some paths and not others, so it is refused.
+#[test]
+fn root_policies_cannot_name_agents() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    for text in [
+        r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"account.open", resource);"#,
+        r#"forbid(principal, action == Aprumo::Action::"account.open", resource)
+           when { principal is Aprumo::Agent };"#,
+        r#"forbid(principal == Aprumo::Agent::"00000000000000000000000000000001", action == Aprumo::Action::"account.open", resource);"#,
+    ] {
+        let refused = authz.root_policies(ROOT_A, text);
+        assert!(
+            matches!(
+                &refused,
+                Err(PolicyError::ForbiddenEntity { policy: 0, entity_type }) if entity_type == "Aprumo::Agent"
+            ),
+            "{text}: {refused:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_forbid_lifted_by_a_cedar_attr_counts_as_unlocking() -> Result<(), Box<dyn std::error::Error>> {
     let authz = authorizer()?;

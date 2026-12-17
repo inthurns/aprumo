@@ -220,9 +220,11 @@ pub enum PolicyError {
         /// The attribute.
         attr: String,
     },
-    /// The policy names a role, grant or permission group. Roles and groups are
-    /// declared in code (one rule per Operation); root policies cannot
-    /// extend them.
+    /// The policy names a role, grant or permission group, or an agent. Roles
+    /// and groups are declared in code (one rule per Operation); root
+    /// policies cannot extend them. An agent is evaluated only against the
+    /// base's forbids (the person behind it is the principal of root
+    /// policies), so a root policy naming one would never hold.
     #[error("policy {policy} names `{entity_type}` entities")]
     ForbiddenEntity {
         /// Position in the text.
@@ -566,7 +568,8 @@ impl Authorizer {
                     attr,
                 });
             }
-            // 3. Roles and groups belong to the code, not to root policies.
+            // 3. Roles and groups belong to the code, not to root policies;
+            //    agents answer only to the base's forbids.
             if let Some(entity_type) = names_role_or_group(&json) {
                 return Err(PolicyError::ForbiddenEntity {
                     policy: index,
@@ -1264,6 +1267,9 @@ fn names_role_or_group(json: &Json) -> Option<String> {
         format!("{NAMESPACE}::Role"),
         format!("{NAMESPACE}::Group"),
         format!("{NAMESPACE}::Grant"),
+        // An agent is a principal only for the base's forbids: a root policy
+        // naming it would hold on some paths and not others (§12.1).
+        format!("{NAMESPACE}::Agent"),
     ];
     match json {
         Json::String(text) if reserved.contains(text) => Some(text.clone()),
