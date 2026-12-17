@@ -463,6 +463,8 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:** (c). O teto (R22) existe para ficar bem abaixo do `transaction_timeout` de 5 s em produção, que roda em release; no `dev` o próprio framework fica sem otimização e o tempo medido não é o de produção. Local: 955 ms no `dev`, 261 ms em release, para o mesmo teste. O teto continua 1,5 s; nenhum teto mudou.
 - **Por quê:** R22 (teto sobre o que roda), R1 (o teto fica igual, não afrouxa), autonomia ("teste instável: ache a causa").
 - **Verificação:** os 10 testes `#[ignore]` de `aprumo-postgres` em release, localmente: todos passam (o maior agregado, 377 ms; a página no teto de varredura, 418 ms).
+- **Revisão:** segurança aprovou; DX pediu que a corrida longa não perca guardas. O passo liga `overflow-checks` e `debug_assertions` no perfil `release` padrão do Cargo, de modo que as equivalências de 2 000 casos seguem guardando o que guardavam no `dev`. Custo medido: nenhum relevante (272 ms no teste das 5 000 avaliações).
+- **Linha de base em release** (local, para uma regressão grande ficar visível): agregado de 50 000 linhas 245 ms, com `forbid` em cada linha 397 ms, 5 000 avaliações 272 ms, página no teto de varredura 449 ms. A folga até 1,5 s cresceu (antes ~955 ms no `dev`); um teto próprio mais apertado para release fica como pendência da revisão final da 0.3 (R14), não aqui.
 - **Muda:** `.github/workflows/ci.yml` (job `perf`).
 
 <!-- Próxima: D-0052 -->
