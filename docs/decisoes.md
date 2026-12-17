@@ -348,7 +348,8 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Opções:** pôr o arquivo em `EXEMPT_FILES`; uma entrada em `SANCTIONED` só para esse arquivo, contada uma vez; desligar gatilhos no teste.
 - **Escolha:** uma entrada em `SANCTIONED`: `set_config('app.root', $1, true)`, exatamente uma vez, só em `tests/aggregates.rs`. O resto da lint continua valendo no arquivo (o teste da lint confere: duas chamadas, a mesma chamada noutro arquivo e um `DISABLE TRIGGER` junto falham). O superusuário fixa `app.root` só na transação do teste e faz `UPDATE ... changed_at = changed_at - intervalo`; as checagens de raiz continuam ligadas. `tests/aggregates.rs` e `tests/lint.rs` entram no CODEOWNERS e na conferência do `ci.yml` (só acrescenta).
 - **Por quê:** decisão do dono; R1 (a exceção mais estreita que serve); R27 (testes envelhecem dados pelo dono do banco, nunca pelo app).
-- **Prova por mutação:** com a janela pela metade, `the_grace_ends_exactly_at_its_bound` falha na primeira asserção; com ela dobrada, na segunda.
+- **Prova por mutação:** com a janela pela metade, `the_grace_ends_exactly_at_its_bound` falha na primeira asserção; com ela dobrada, na segunda. Também com a carência 2 h mais curta ou mais longa. A prova vale para a duração da janela, com resolução de uma hora: `>` contra `>=` no limite exato difere em 1 µs e não tem teste sem relógio injetável (R27), mutante equivalente na prática.
+- **Revisão:** sem bloqueador. Aplicados: `WHERE root` no `UPDATE`, intervalo em horas (o dia de `interval` segue o fuso da sessão), `GRACE_HOURS` nomeado, e os outros arquivos isentos da lint (`chain.rs`, `isolation.rs`, `schema.rs`) também sob CODEOWNERS e na conferência do `ci.yml`.
 - **Muda:** `tests/lint.rs`, `tests/aggregates.rs`, `CODEOWNERS`, `ci.yml`; nada no desenho.
 
 <!-- Próxima: D-0040 -->

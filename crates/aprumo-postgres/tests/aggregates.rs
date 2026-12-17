@@ -408,16 +408,17 @@ async fn past_the_grace(admin: &Client) -> TestResult {
 /// only, so the root checks still hold, and moves `changed_at` back. The
 /// lint sanctions this one `set_config` in this file alone, and CODEOWNERS
 /// covers the file.
-async fn age_changes(admin: &mut Client, root: RootId, by: &str) -> TestResult {
+async fn age_changes(admin: &mut Client, root: RootId, hours: i32) -> TestResult {
+    let root = common::uuid(root.raw()).to_string();
     let tx = admin.transaction().await?;
+    tx.execute("SELECT set_config('app.root', $1, true)", &[&root])
+        .await?;
+    // Hours, never days: a day of `interval` follows the session's time
+    // zone, the grace (`make_interval(secs => ...)`) does not.
     tx.execute(
-        "SELECT set_config('app.root', $1, true)",
-        &[&common::uuid(root.raw()).to_string()],
-    )
-    .await?;
-    tx.execute(
-        "UPDATE aprumo.dimension_changes SET changed_at = changed_at - $1::text::interval",
-        &[&by],
+        "UPDATE aprumo.dimension_changes SET changed_at = changed_at - make_interval(hours => $2)
+         WHERE root = $1::text::uuid",
+        &[&root, &hours],
     )
     .await?;
     tx.commit().await?;
@@ -1065,8 +1066,13 @@ fn a_change_counts_only_after_the_grace() -> TestResult {
     })
 }
 
+/// The `grace: 30d` of the `sales` aggregates, in hours.
+const GRACE_HOURS: i32 = 30 * 24;
+
 /// The bound of the window itself (D-0024): a change one hour short of
-/// `grace` (30 days) still counts as it was; one hour past, as it is.
+/// `grace` still counts as it was; one hour past, as it is. This proves the
+/// window's length to the hour; `>` against `>=` at the exact bound (one
+/// microsecond) is out of reach without an injectable clock (R27).
 #[test]
 fn the_grace_ends_exactly_at_its_bound() -> TestResult {
     run(async {
@@ -1090,13 +1096,13 @@ fn the_grace_ends_exactly_at_its_bound() -> TestResult {
                 .await?;
         }
         let mut admin = db.connect_as(Role::Admin).await?;
-        age_changes(&mut admin, ROOT_A, "29 days 23 hours").await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS - 1).await?;
         assert_eq!(
             shop.regions(caller(ANA)).await?,
             vec![("norte".to_owned(), 6)],
             "one hour short of the grace, the old values count"
         );
-        age_changes(&mut admin, ROOT_A, "2 hours").await?;
+        age_changes(&mut admin, ROOT_A, 2).await?;
         assert_eq!(
             shop.regions(caller(ANA)).await?,
             vec![("ilha".to_owned(), 5)],
