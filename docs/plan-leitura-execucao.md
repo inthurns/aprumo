@@ -553,9 +553,12 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - rodada 3: um teste que fixe o `forbid` que nomeia `Agent` valendo para o agente de cargo (o de pessoa já tem, D-0037 decidida).
   - PR #23: o gerador do proptest de `lists.rs` ganhar um `forbid` com `principal is Aprumo::Agent` (os testes por caminho já entraram);
   - PR #23: o `by` do OpenAPI do agregado é um `enum` numa ordem só, mas a rota aceita qualquer ordem; 422 e 429 sem esquema de corpo;
-  - PR #23: data no cabeçalho `## 0.2.0` do CHANGELOG quando a tag sair.
+  - ~~PR #23: data no cabeçalho `## 0.2.0` do CHANGELOG quando a tag sair~~ feito no PR #24.
 
-- **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
+- ~~**Do L4, revisão 2** (decisão do dono, D-0030): carência também aos valores somados, ao que um `forbid` lê e ao titular removido~~ feito (D-0040).
+- **Da D-0040:** a diferença entre perguntar como a pessoa e pelo agente dela (um `forbid` sobre `Agent`) e a renúncia de um cargo que um `forbid` lê mudam na hora o conjunto de linhas de quem pergunta; resíduo documentado. Fechar exigiria aplicar ao agregado sempre as duas avaliações; fica para a revisão final da 0.3.
+- **Da revisão 2 do PR da D-0040 (menores):** desfazer Links em empate de `changed_at` (um Link criado e removido no mesmo instante volta na reconstrução): desempatar por uma coluna `seq` numa migração nova; teste de um Link `cedar_attr` que não é o titular, mudado por uma ação, com o registro e a ocultação; teste que distinga o filtro de tipo em `is_graced_link` (hoje sem ele só se gravam registros a mais, inofensivos).
+- **Da D-0040:** `dimension_changes` passa a guardar também valores somados e atributos `access`; o `SHRED_INVENTORY` da 0.6 já lista a tabela (plan-0.6). Um `forbid` de `<tipo>.read` que leia `context` num tipo com agregado: hoje o agregado passa `context` vazio; se um dia passar tempo, vira erro no `base check` (R16b).
 
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.

@@ -1788,10 +1788,11 @@ impl Executor {
                 &[&root_text, &uuid_text(*id), &attrs_json(attrs)],
             )
             .await?;
-            // A dimension of an aggregate that changed: recorded, so the
-            // change counts only after the grace (plan-leitura L4).
+            // A dimension, a summed value or an `access` attribute of a
+            // type with an aggregate that changed: recorded, so the change
+            // counts only after the grace (plan-leitura L4, D-0030).
             let before = rows.get(id).map(|row| &row.attrs);
-            for attr in self.dimension_attrs(type_name) {
+            for attr in self.graced_attrs(type_name) {
                 let old = before.and_then(|b| b.get(attr)).map(Value::to_json);
                 let new = attrs.get(attr).map(Value::to_json);
                 aggregate::record_change(&tx, root, *id, attr, old, new).await?;
@@ -1810,7 +1811,7 @@ impl Executor {
             if removed == 0 {
                 return Err(ExecError::Conflict);
             }
-            if self.is_subject(write.link.from, write.link.name) {
+            if self.is_graced_link(write.link.from, write.link.name) {
                 let old = Some(aggregate::subject_json(write.to));
                 aggregate::record_change(&tx, root, write.from, write.link.name, old, None).await?;
             }
@@ -1820,10 +1821,15 @@ impl Executor {
             // one created in someone else's name: its new owner counts only
             // after the grace (D-0027). A row one creates as one's own
             // counts at once.
+            // Any other `cedar_attr` Link of such a type (a forbid may read
+            // it), on an Object that existed, waits the grace too (D-0030).
             let foreign = write.to != human_behind(caller.actor).id;
-            if (Some(write.from) != created || foreign)
-                && self.is_subject(write.link.from, write.link.name)
-            {
+            let existed = Some(write.from) != created;
+            let graced = match self.is_subject(write.link.from, write.link.name) {
+                true => existed || foreign,
+                false => existed && self.is_graced_link(write.link.from, write.link.name),
+            };
+            if graced {
                 let new = Some(aggregate::subject_json(write.to));
                 aggregate::record_change(&tx, root, write.from, write.link.name, None, new).await?;
             }
