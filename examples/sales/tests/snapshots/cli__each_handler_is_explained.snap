@@ -1,0 +1,61 @@
+---
+source: examples/sales/tests/cli.rs
+expression: text
+---
+handler mark_large_orders
+  on: Order.created (an Object's Event; kinds are case-sensitive)
+  as: causer (who caused the Event, with the authority it holds when the handler runs; never a step-up, so no sensitive Operation)
+  reads (again, when it runs):
+    o: self => read
+  calls (op!, in order): order.mark_large
+  woken by: order.place
+  a guard! that does not hold ends it with no effect (skipped, not an error)
+
+handler review_reassigned
+  on: order.reassign (an Operation's Event; kinds are case-sensitive)
+  as: system, with the groups of role director; ops (the exact ceiling): order.flag_review
+  reads (again, when it runs):
+    o: self => reference
+  calls (op!, in order): order.flag_review
+  woken by: order.reassign
+  a guard! that does not hold ends it with no effect (skipped, not an error)
+
+operation order.place on Order
+  group: sales
+  roles with it: seller, regional_manager, director
+  grants of it: none
+  callers: Person
+  agents: never
+  sensitive: no
+  route: POST /r/{root}/order/place (Idempotency-Key required)
+  creates: a new Order (id made by the server; parent: sales::Store)
+  input:
+    store: Id
+    total: Money(BRL)
+    region: Text max 20
+    channel: Text max 20
+  locks:
+    first, the root's membership lock: shared (roles are read)
+    then rows in id order (at most 1000 Objects, chains of at most 16):
+    self: new, not stored yet
+    store: FOR NO KEY UPDATE
+    me: FOR KEY SHARE
+    ancestors of every Object authorized: FOR SHARE (their grants count)
+  targets:
+    store: input.store => create
+      needs <its type>.reference (a principal is always referable) (or read): the new Object's parent
+    me: actor => reference + link(Seller)
+      needs <its type>.reference (a principal is always referable) (or read)
+      needs Link Seller: its end type, requires place
+  authorization:
+    refused before any Object (403) unless a role, a grant or a root permit can give group sales
+    order.place: the rule of group sales
+    on the new Order: order.create, as it will be stored
+    Links written: "do not escalate" for grants and cedar_attr (role(...) never to oneself); never by an agent acting for a role
+    root policies: not given (--policies <file>)
+  possible writes (at most 500 Objects and Links):
+    Order (new)
+    Seller to me: created
+    Events: order.place; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
+  kinds handlers may listen to (an over-approximation): order.place (Operation), Order.created (Object), Seller.created (Link)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): mark_large_orders (on Order.created, as causer)

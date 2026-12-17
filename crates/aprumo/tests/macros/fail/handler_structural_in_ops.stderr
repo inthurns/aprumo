@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as `system`: `order.reassign` in its `ops` is structural: it creates or removes Link `Seller`, which is structural; in 0.3 a `system` handler never changes who may do what; remove it
+  --> tests/macros/fail/handler_structural_in_ops.rs:30:1
+   |
+30 | / define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.reassign]),
+31 | |     uses: { o: self => reference },
+32 | |     do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: o.id() }),
+33 | | }
+   | |_^ evaluation of `_` failed here

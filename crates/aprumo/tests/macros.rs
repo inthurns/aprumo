@@ -5,5 +5,37 @@
 fn declarations() {
     let cases = trybuild::TestCases::new();
     cases.pass("tests/macros/pass/*.rs");
+    // The recipes that compile today run here, in the same trybuild run:
+    // two runs at once (nextest runs tests in parallel) share trybuild's
+    // project and overwrite each other's binaries.
+    cases.pass("tests/macros/recipes/approval_escalation.rs");
     cases.compile_fail("tests/macros/fail/*.rs");
+}
+
+// The recipes of the design (§5 and §14) that concern handlers (plan 0.3,
+// RV-14). `approval_escalation` runs in `declarations`; those that need a
+// later release are ignored, with the release (run them one at a time).
+
+#[test]
+#[ignore = "needs `after` and `define_calendar!` (0.3, milestone R2)"]
+fn recipe_escalate_sla() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/escalate_sla.rs");
+}
+
+#[test]
+#[ignore = "needs `deliver` (0.3, milestone R3) and `Tainted` targets (0.3, milestone R4)"]
+fn recipe_notify_mention() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/notify_mention.rs");
+}
+
+#[test]
+#[ignore = "needs `call` (0.8)"]
+fn recipe_send_sefaz() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/send_sefaz.rs");
+}
+
+#[test]
+#[ignore = "needs `call` (0.8) and numbering (`n.void`): pendência in docs/plan-0.3-reacoes.md, no release plans it yet"]
+fn recipe_abandon_invoice() {
+    trybuild::TestCases::new().pass("tests/macros/recipes/abandon_invoice.rs");
 }

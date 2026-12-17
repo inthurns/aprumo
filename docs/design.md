@@ -1,4 +1,4 @@
-# aprumo — desenho (v24)
+# aprumo — desenho (v25)
 
 Framework público (MIT), todo em Rust, para sistemas de negócio (CRUD com permissões, auditoria e integrações). Não é para simuladores. Postgres 17+ (ltree, btree_gist), base dedicada; Cedar.
 
@@ -80,7 +80,7 @@ define_operation! { make on Transfer, group: payments, creates: true,
 ```
 - Cargos são dados e tirados por `role.give`/`role.take`, oferecidas pela base: `sensitive` (pessoa com step-up), "não escalar", e só para quem tem o grupo que o app declara em `catalog! { role_admin: <grupo> }` (obrigatório; algum cargo precisa incluí-lo). Dar cargo já dado ou tirar cargo ausente é conflito. Renunciar ao próprio cargo é sempre permitido (com step-up), salvo se a raiz ficaria sem nenhum membro com `role_admin` (conflito, conferido sob o lock exclusivo de `member_of`). Grant de grupo com poder estrutural da raiz (`role_admin`, e depois policies e cargos em runtime) não compila: subárvore não se aplica a poderes da raiz.
 - `group:` obrigatório e único: o grupo de permissões da Operation é a regra dela (§7). `define_role! { nome: [grupos] }` declara os cargos padrão que toda raiz recebe ao nascer; grupo inexistente é erro de compilação. Cargos criados por raiz em runtime também são compostos de grupos.
-- `catalog! { types: [...], links: [...], operations: [...], roles: [...] }`: lista explícita de tudo o que o app declara. Item citado e ausente da lista é erro de compilação; `define_*!` fora da lista é acusado pelo `base check`.
+- `catalog! { types: [...], links: [...], operations: [...], roles: [...], handlers: [...] }`: lista explícita de tudo o que o app declara. Item citado e ausente da lista é erro de compilação; `define_*!` fora da lista é acusado pelo `base check`.
 - **Modelo de ameaça das macros:** as regras de compilação protegem contra **erro** do autor do app, não contra o autor burlando de propósito (ele já controla o código e o banco). Uma declaração "sombra" escrita de propósito num bloco local (mesmo nome, mesmo `module_path!`) pode enganar as conferências de compilação; não engana o que roda: a autorização vem só do catálogo do `catalog!`, e o executor recusa iniciar se alguma Operation resolve um Link diferente do listado (`DECLARATIONS.check_links()`). O `base check` acusa `define_*!` fora do nível de módulo.
 - **`input: { ... }`** explícito e tipado, com todo limite escrito (`Text max N`, `[Id] max N`), opcionais com `?`, e `personal` marcado (o Event da Operation guarda o input); é a fonte do schema da API.
 - **`creates: true`**: `self` é novo, id UUIDv7 gerado pelo servidor; atributos iniciais vêm do input ou do `init` do tipo; invariantes conferidas no Object novo. Criar um `T` exige a regra da Operation **e** `T.create`, avaliada sobre o Object novo como será gravado (posicionado sob o pai, com atributos e Links de `cedar_attr` que a Operation cria), para policies da raiz com `access`/`cedar_attr`; `T` sem `create` declarado não compila. O modo `create` no alvo pai exige `reference` (ou `read`) nele.
@@ -132,11 +132,16 @@ define_operation! { make on Transfer, group: payments, creates: true,
 ## 5. Handlers (`define_handler!`)
 ```
 define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(br), as: system(owner: gestor, ops: [approval.escalate]),
-  do: |a| { guard!(a.state == Pending)?; op!(approval.escalate, a) } }
+  uses: { a: self => read },
+  do: |_ev, a| { guard!(a.view().state().as_deref() == Some("pending"))?; op!(approval.escalate, a) } }
 ```
 - Nome obrigatório (é o que `triggers` cita). `on`: Event ou `Tick(cron)`. `after`: duração ou `business_days(calendário)`. O disparo relê e reautoriza.
-- `as: causer` (retrato ∩ estado atual; nunca step-up) ou `system(owner: <cargo>, ops: [<operations>])`: `owner` é o cargo humano responsável (qualquer membro do cargo confirma; a leitura usada nas interseções é a de quem confirma, ou a do cargo quando não há confirmação); `ops` é o teto, a lista exata de Operations que o handler pode chamar (nenhuma `sensitive`).
-- `do`: `op!(...)`, `deliver(caminho)`, `call(...)`.
+- **Tipos de Event** (sensíveis a maiúsculas): `<tipo>.<op>` (a Operation rodou; `self` é o Object dela), `<Tipo>.created`, `<Tipo>.<mudança>` (uma só action ou Operation aninhada), `<Tipo>.updated` (as demais), `<Link>.created`/`<Link>.removed` (`self` é a ponta `from`). Nunca `aprumo.*` (são da base). Tipo que nenhuma Operation listada gera é erro de compilação, com o mais próximo sugerido.
+- **`triggers: [...]`** na Operation: exatamente os handlers listados cujo `on` ela pode gerar (aproximação por cima: o próprio Event, `created`/`updated` de `self`, cada escrita nomeada e seu `updated`, cada `link`/`unlink`, e o que as Operations aninhadas geram). Faltando ou sobrando, o `catalog!` diz a lista a colar; `base fix` reescreve só essas listas lendo só o fonte (o app não precisa compilar). Omitido vale `[]`.
+- **`uses`** do handler: `self` e `self.links(L).to` por Link estrutural (`parent`, `member_of`, `grant`, `cedar_attr`), só `read`/`reference`; o handler nunca escreve, só as Operations que chama.
+- **`do`** (0.3) só aceita `guard!(cond)?` (falso: a execução termina sem efeito, `skipped`, não é erro) e `op!(<tipo>.<op>, alvo[, input])` seguido de `?` ou fechando o bloco (o tipo do alvo é o da Operation, conferido em compilação; o alvo é um handle da execução, com marca própria, e um `Id` no input só vem de `.id()` de um alvo); outra macro não compila, para todo `op!` ser visto. `system` exige ainda que `owner` tenha o grupo de cada Operation de `ops`. Ciclo de handlers (um `op!` que leva de volta a uma Operation que acorda o handler) é erro de compilação com o caminho.
+- `as: causer` (retrato ∩ estado atual; nunca step-up) ou `system(owner: <cargo>, ops: [<operations>])`: `owner` é o cargo humano responsável (qualquer membro do cargo confirma; a leitura usada nas interseções é a de quem confirma, ou a do cargo quando não há confirmação); `ops` é o teto, a lista exata de Operations que o handler chama (cada uma chamada por algum `op!`; nenhuma `sensitive`, nenhuma estrutural, que cria ou remove Link estrutural ou escreve Object com atributo `access`; todas com `System` em `callers`); `owner` é cargo listado. `causer` não chama Operation `sensitive`.
+- `do`: `op!(...)` (0.3), `deliver(caminho)` (0.3, interno; e-mail na 0.8), `call(...)` (0.8). Em cada release, só as macros dela compilam no `do`; outra não compila.
 - **Proveniência (inferida pela base, por autor):** um valor é confiável se foi escrito pelo próprio causer, por system **a partir de fontes confiáveis**, ou é Link estrutural/atributo `access`/`cedar_attr`. **Toda escrita** (de system, de pessoa, de agente) carrega o **conjunto de autores** das fontes de onde o valor veio: copiar, citar ou encaminhar texto de um cliente pela UI mantém o cliente como autor. Só o texto que o humano digitou no próprio input é dele. Saída de LLM e escritas `by_agent` (confirmadas ou não) têm como autores a união dos autores lidos na execução mais o agente. Read models carregam autores por célula de texto. Linhas importadas ficam marcadas "importado de Blob" (não confiáveis); para usá-las como destinatário de `deliver`, a importação declara `contacts: confirmed_by_importer`, e o primeiro envio a cada destinatário importado exige opt-in dele (link de confirmação). Validação por tipo **não** torna um valor confiável.
 - Valor não confiável chega como `Tainted<T>`: pode ser comparado em `guard`/`check` e usado como input comum; usá-lo como **alvo, destinatário ou chave de busca** exige `.trust("motivo")` (listado pelo `base check`, sob CODEOWNERS).
 - `suppressible` marca handlers que a importação pode suprimir.
@@ -225,7 +230,8 @@ define_operation!{ post on Comment, group: commenting, creates: true,
   triggers:[notify_mention],
   input:{ body: Text max 2000 personal, post: Id, mentions: [Id] max 20 },
   apply:|_c, _input, _post, who| for person in who.iter() { person.link_mention() } }
-define_handler!{ notify_mention, on: Mention.created, as: causer, do: deliver(to) }
+define_handler!{ notify_mention, on: Mention.created, as: causer,
+  uses:{ c: self => read, to: c.links(Mention).to => reference }, do:|_ev, _c, to| deliver(to, fields: [body], channel: inbox) }
 
 // Pedido com estoque
 define_type!{ Product { attrs:{ stock: Qty }, invariants:[stock >= 0],
@@ -240,8 +246,8 @@ define_operation!{ approve on Approval, group: approvals, uses:{ others: parent.
   check: guard!(self.state == Pending), apply:|a| a.state = Approved }
 
 // NF: rejeição mantém o número; abandono inutiliza
-define_handler!{ send_sefaz, on: Invoice.issued, as: system(owner: fiscal, ops: [invoice.authorize, invoice.reject]),
-  do: call(sefaz.send, on_response: invoice.authorize, on_reject: invoice.reject, on_unknown: reconcile(sefaz.status)) }
+define_handler!{ send_sefaz, on: invoice.issue, as: system(owner: fiscal, ops: [invoice.authorize, invoice.reject]),
+  uses:{ i: self => read }, do:|_ev, i| call(sefaz.send, i, on_response: invoice.authorize, on_reject: invoice.reject, on_unknown: reconcile(sefaz.status)) }
 define_operation!{ abandon on Invoice, group: invoicing, triggers:[inutilizar_sefaz], apply:|i| n.void(i.number) }
 ```
 Demais: transferência (acima), reserva com dono (`owner("booked_by")`), CPF único, compartilhar (`grant`), vendas (`scope: owner(Seller)` com `own_group` + `group` do gestor, `examples/sales`), campo personalizado (`dims`, `personal: false`), pagamento (`call` + `route`), chat (efêmero `typing.emit`), importação, agente que resume (escrita `by_agent`) e responde (`deliver` com confirmação, ou `off` dentro das condições de §4.1).

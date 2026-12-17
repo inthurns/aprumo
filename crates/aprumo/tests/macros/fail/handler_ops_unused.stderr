@@ -1,0 +1,5 @@
+error: handler `h` lists `order.place` in `ops`, but never calls it with `op!`; `ops` is exact: remove it
+  --> tests/macros/fail/handler_ops_unused.rs:28:84
+   |
+28 | define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.flag, order.place]),
+   |                                                                                    ^^^^^

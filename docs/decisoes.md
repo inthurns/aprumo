@@ -381,4 +381,80 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Rodadas:** esta é a terceira e última (`docs/roadmap.md`). O que sobrar vira achado de marco, não nova rodada.
 - **Muda:** só o plano. O desenho muda no PR de cada marco (R30), com dois revisores onde tocar papel, `GRANT` ou policy.
 
-<!-- Próxima: D-0042 -->
+## D-0042 — `triggers` omitido vale `[]`; exatidão conferida no `catalog!` (2026-12-17)
+- **Dúvida:** o plano pede `triggers` exato e transitivo. Exigir `triggers: []` em toda Operation sem handler? Conferir onde: no `define_operation!` ou no `catalog!`?
+- **Opções:** (a) obrigatório sempre; (b) omitido vale `[]`, e o `catalog!` acusa o que falta; conferir (c) na Operation, que não conhece os handlers listados, ou (d) no `catalog!`, que conhece todos.
+- **Escolha:** (b) e (d). Omitido é `[]`; o `catalog!` acusa handler faltando, sobrando ou não listado, com a lista a colar e "run `base fix`", e o erro aponta a Operation na lista `operations:`. A ordem não importa. A Operation só confere, localmente, que cada nome é um handler (`<h as Handler>::META`).
+- **Por quê:** R1 (a omissão não esconde nada: o `catalog!` a recusa quando há handler); exigir `[]` em todo app sem handlers só faria barulho (bank inteiro). Localidade (o erro diz o que escrever na Operation).
+- **D8 ("`base check` com `triggers` desatualizado: falha"):** vale porque o app não compila (o `base check` roda do binário do app, que linka a lib); conferido no `examples/sales`.
+- **Muda:** `define_operation.rs`, `catalog.rs`, `handler.rs` (`triggers_mismatch`), desenho v25 §5.
+
+## D-0043 — Tipos de Event que uma Operation gera: aproximação por cima, com aninhadas (2026-12-17)
+- **Dúvida:** o executor grava `<tipo>.<op>`, e por Object `<Tipo>.created`, `<Tipo>.<mudança>` ou `<Tipo>.updated`, e por Link `<L>.created/removed`. Qual conjunto a macro usa para `triggers`, `on` desconhecido e ciclos, sem rodar o `apply`?
+- **Opções:** (a) o conjunto exato (impossível sem rodar); (b) por cima: o próprio Event; `created` ou `updated` de `self`; cada escrita nomeada `m.s` como `M.s` e `M.updated`; `link(L)`/`unlink(L)`; e, até `MAX_NESTING_DEPTH = 4`, o que as Operations aninhadas geram (sem o Event próprio delas, RV-24).
+- **Escolha:** (b). `on` é sensível a maiúsculas; minúscula é Operation. O `self` do handler é o Object da Operation, o Object mudado, ou a ponta `from` do Link (trait `Subject`). Um `on` que nenhuma Operation listada gera recusa, sugerindo o mais próximo (Levenshtein). Ciclo: busca em largura de Operation a handler a `op!`, com o caminho na mensagem.
+- **Por quê:** R1 (por cima: um handler pode ficar em `triggers` sem acordar, nunca acordar sem estar). R16 (ciclo com o caminho). O `explain` mostra a lista, marcada como aproximação.
+- **Prova por mutação:** cortar a recursão nas aninhadas não derruba teste: hoje uma Operation aninhada não tem `uses` nem `create` (`nestable`), então só gera `<Tipo>.<op>` e `<Tipo>.updated`, que a de fora já conta pelo modo de escrita. Mutante equivalente; a recursão fica para quando a aninhada puder mais.
+- **Muda:** `decl.rs` (`EventKind`, `OperationMeta.kinds/event`), `handler.rs`, `define_operation.rs`, `define_type.rs`, `define_link.rs`, `explain.rs`.
+
+## D-0044 — `system`: `ops` exato, sem estrutural nem `sensitive`, com `System` em `callers` (2026-12-17)
+- **Dúvida:** o que é "estrutural" para o teto de um handler `system`, e o que mais o teto exige?
+- **Opções:** estrutural só por Link estrutural criado/removido; ou também quem escreve Object com atributo `access` e quem escreve por Operation aninhada estrutural.
+- **Escolha:** a segunda (por cima). Cada entrada de `ops` é chamada por algum `op!` e cada `op!` está em `ops` (exato nos dois sentidos); nenhuma é `sensitive` nem estrutural; cada uma tem `System` em `callers`; `owner` é cargo listado. `causer` não chama Operation `sensitive`. `op!` sem `input` usa `<Tipo><Op>Input {}`; o tipo do alvo é conferido contra o da Operation (`AsHandle<'b, Object = T>` em `Scope::call`, desde a D-0048).
+- **Por quê:** R1 (um `system` nunca muda quem pode o quê na 0.3); RV-25.
+- **Muda:** `define_handler.rs`, `define_operation.rs` (`structural`, `system`), `define_link.rs` (`structural`).
+
+## D-0045 — Alvos do handler e o que o `do` aceita (2026-12-17)
+- **Dúvida:** sem `Tainted` (R4), que caminhos um handler lê? E como garantir que todo `op!` é visto na compilação?
+- **Opções:** caminhos do `define_operation!`; ou só `self` e `self.links(L).to` por Link estrutural (`parent`, `member_of`, `grant`, `cedar_attr`), com `read`/`reference`.
+- **Escolha:** a segunda. `o.links(L).to` com `o` sendo o alvo `self` vale como `self.links(L).to`. `read` numa ponta principal não compila. O `do` só aceita `guard!(cond)?` e `op!(...)`; outra macro (que poderia esconder chamadas) e nomes `__aprumo*` não compilam. `guard!` falso termina sem efeito (`skipped`, não é erro).
+- **Por quê:** R1 (valor limpo só de `self` e de Links estruturais, RV-14/RV-27); outros caminhos chegam com `Tainted` no R4.
+- **Muda:** `define_handler.rs`, `handler.rs`; desenho v25 §5 e receitas §14 (sintaxe com `uses` e `|ev, ...|`; `send_sefaz` em `invoice.issue`, pois `Invoice.issued` não é tipo que a base gere).
+
+## D-0046 — Nomes da base reservados (2026-12-17)
+- **Dúvida:** quais nomes o app não pode usar?
+- **Escolha:** qualquer nome que comece com `aprumo` (sem distinguir maiúsculas) em tipos, Links, Operations, cargos e grupos, read models e grupos, handlers e grupos de permissões e grants; e as Operations da base (`role.give`, `role.take`, `grant.renounce`, `identity.add`, `identity.remove`, `delegation.give`, `delegation.take`). `on: aprumo.*` e `Tick` (R2) não compilam no handler.
+- **Por quê:** R1; os Events `aprumo.*` e a fila de handlers são da base.
+- **Muda:** `decl.rs` (`BASE_OPERATIONS`, `base_name_taken`), `catalog.rs`, `define_handler.rs`.
+
+## D-0047 — `base fix` lê só o fonte, e há um binário `base-fix` (2026-12-17)
+- **Dúvida:** com `triggers` desatualizado o app não compila, e com ele o binário `base` do app. Como o `base fix` roda?
+- **Opções:** (a) só `base fix` no binário do app; (b) também um binário `base-fix` no `aprumo-cli`, que não depende do app.
+- **Escolha:** (b). `aprumo_cli::fix` lê o fonte com `syn` (feature `span-locations` do `proc-macro2`, já dependência: nenhuma dependência nova, R24), refaz a mesma aproximação da D-0043 sintaticamente, pega os handlers na ordem do `catalog!`, e troca só o `[...]` de `triggers` (ou insere a entrada antes do primeiro `check`/`apply`, ou depois do cabeçalho). Comentários e código fora da lista ficam. Arquivo que não é Rust é relatado e não muda; módulos `#[cfg(test)]` são ignorados. Conferido no `examples/sales`: apagar os `triggers`, o build falha; `base-fix` os reescreve idênticos.
+- **Por quê:** RV-34; localidade (o erro diz `run base fix`).
+- **Muda:** `aprumo-cli` (`fix.rs`, `src/bin/base-fix.rs`, `lib.rs`, `Cargo.toml`).
+
+## D-0048 — Revisão 1 do R1a: o `do` só chama pelo `op!` (2026-12-17)
+- **Dúvida:** os revisores mostraram que o `do` alcançava o registro de chamadas com `r#__aprumo_calls`, e que um alvo ou um `Id` podiam ser inventados (`impl HandlerTarget` próprio; `Id(7)` no input). Conferir pelo texto ou pelo compilador?
+- **Opções:** (a) mais conferências de texto na macro; (b) tipos que o compilador confere.
+- **Escolha:** os dois, com (b) como garantia. Texto: `__aprumo*` recusado também cru (`unraw`). Compilador: os locais gerados têm span `mixed_site` (higiene: um nome do app nunca os alcança); handles são tipos da `aprumo` (`Handle<'b, T, Read|Reference>`, `Handles`), feitos só por `Scope<'b>`, que só existe dentro de `HandlerContext::enter` com uma marca `'b` invariante e nova a cada execução; `AsHandle` e `IntoField` são selados; o input do `op!` é escrito como `<Tipo><Op>Input { campo: valor }` e cada valor passa por `Scope::field`, que só aceita `Id` de `HandleId<'b>` (de `.id()` de um alvo). Um handle feito sobre Objects inventados, num `Scope` próprio, tem outra marca e não compila no `op!` da execução.
+- **Também:** `guard!` sem `?` e `op!` que não termina o bloco nem tem `?` não compilam; `owner` de `system` precisa ter o grupo de cada Operation de `ops` (conferido no `catalog!`); `HandlerEvent.at: EventAt` (`Seq`, `#[non_exhaustive]`, para o `Tick` do R2); `base fix` sai com erro quando não lê um arquivo; handlers com o mesmo nome dizem qual (defesa: o `catalog!` já recusa alias e repetição, então não há teste que chegue lá).
+- **Por quê:** R1 (o compilador confere, não o texto); desenho §4 (macros protegem contra erro; o worker reconfere cada `Call` no R1b, pendência no plano).
+- **Prova por mutação:** cada conferência nova desligada derruba um caso; a higiene sozinha não, porque o texto (`__aprumo*`) recusa antes: são duas camadas de propósito.
+- **Muda:** `handler.rs`, `define_handler.rs`, `catalog.rs`, `fix.rs`; desenho v25 §5; plano (pendências do R1b).
+
+## D-0049 — Revisão 2 do R1a: o tipo do `op!`, posições do `op!` e `base fix` que não escreve pela metade (2026-12-17)
+- **Dúvida:** um `use` dentro do `do` (`use crate::{Invoice as Order, ...}`) fazia o `op!` chamar outro tipo que o conferido no módulo. Como amarrar os dois? E onde um `op!` sem `?` pode ficar sem engolir o `Result`?
+- **Escolha:**
+  - O `define_handler!` grava, no nível do módulo, `__aprumo_calls_<handler>` com o caminho do tipo de cada `op!`; cada `op!` tem uma asserção constante de que o tipo que ele resolve no `do` é o mesmo. Nomes `__aprumo*` são recusados no `do` (sem distinguir maiúsculas), então ninguém sombreia essa constante.
+  - Todos os locais gerados (`__aprumo_cx`, `__aprumo_calls`, `__aprumo_scope`, `'__aprumo_b`) têm span `mixed_site`; atributos (`#[...]`) no `do` não compilam (uma macro de atributo escreveria código não visto). `Scope::{one, all, call, field}` ficam `#[doc(hidden)]`, e `one`/`all` conferem nome e tipo do alvo contra o `uses` declarado (`HandlerContext::enter` recebe os `Target`s; erro `HandlerStop::WrongTarget`).
+  - `op!` sem `?` só fecha um bloco `{}` do `do` (o corpo da closure, ou um bloco que não é valor): dentro de `()`/`[]` e em `let _ = { .. }` não compila. Isso é só ajuda; a garantia vem da falha que gruda (revisão 3, abaixo), que não depende da sintaxe (`if`/`match` como valor, bloco rotulado, closure).
+  - `enter` descarta as chamadas registradas quando o `do` termina em erro: uma execução pede todas ou nenhuma.
+  - `OperationMeta.structural` passa a `Option<Structural>` (`Link`, `Access { ty, attr }`, `Nested`), e a mensagem do `system` nomeia o Link, o atributo ou a Operation.
+  - `base fix` não escreve nada quando não lê um arquivo ou uma declaração (`define_operation!`/`define_handler!` que não entende, com arquivo e nome), e sai com erro.
+- **Por quê:** R1 (o compilador amarra o que roda ao que foi conferido); localidade (a mensagem diz o porquê).
+- **Prova por mutação:** ver o diário; a higiene sozinha continua coberta pela recusa de `__aprumo*` antes dela.
+- **Muda:** `handler.rs`, `decl.rs`, `define_handler.rs`, `define_operation.rs`, `fix.rs`; plano (pendências do R1b).
+
+## D-0050 — Revisão 3 do R1a: `op!` dentro de `op!`, falha que gruda e o `catalog!` sem `handlers` (2026-12-17)
+- **Dúvida:** o índice de um `op!` era tomado antes de reescrever seus argumentos; um `op!` dentro do alvo ou de um campo da entrada ganhava o mesmo índice, e a asserção do de fora conferia o tipo do de dentro (com `use crate::{Invoice as Order, ..}`, rodava `Invoice.purge`, sensível). E o `Result` de `op!`/`guard!` ainda podia ser descartado por sintaxe que a macro não segue (bloco rotulado, closure, `if`/`match` como valor). Por fim, `base fix` lia um `catalog!` sem `handlers` como "todos os handlers" e escrevia o `triggers` que o `catalog!` recusa.
+- **Escolha (a mais restritiva, R1):**
+  - Nenhum `op!` nem `guard!` dentro dos argumentos de `op!` nem de `guard!` (erro de compilação); o índice é a posição em que o `op!` entra na lista, depois de lidos seus argumentos.
+  - Falha que gruda: `guard!` passa pelo `Scope` (`scope.guard(cond)`), e `guard`, `call`, `one` e `all` gravam o primeiro erro da execução; `enter` devolve esse erro e descarta todas as chamadas mesmo quando o `do` devolve `Ok`. `async` no `do` não compila (um `op!` num futuro que nunca roda). Closures continuam aceitas: chamadas, contam; com erro, a falha gruda.
+  - `one`/`all` conferem também o modo (`read` só quando o `uses` diz `read`), e `HandlerStop::WrongTarget` diz tipo e modo declarados e pedidos.
+  - `base fix`: `catalog!` sem `handlers` ⇒ nenhum handler; `handlers` que não é lista, `catalog!` ilegível ou mais de um `catalog!` ⇒ ilegível (não escreve nada); `triggers` que não é lista ⇒ ilegível; cada motivo diz o que faltou (sem `on`, `on` com três partes, cabeçalho) e nunca mostra nome vazio; quando falha, não imprime as listas.
+- **Por quê:** R1; a garantia não depende de a macro reconhecer toda forma de descartar um valor.
+- **Prova por mutação:** ver o diário.
+- **Muda:** `handler.rs`, `define_handler.rs`, `fix.rs`; plano (pendência do `if` como valor removida).
+
+<!-- Próxima: D-0051 -->

@@ -482,6 +482,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
         }
 
+        impl ::aprumo::handler::Subject for #name {
+            type Object = Self;
+            const SOURCE: ::aprumo::handler::KindSource = ::aprumo::handler::KindSource::Object;
+        }
+
         impl ::aprumo::decl::Type for #name {
             const PATH: &'static str = concat!(module_path!(), "::", #type_name);
             const META: ::aprumo::decl::TypeMeta = ::aprumo::decl::TypeMeta {

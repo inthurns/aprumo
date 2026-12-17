@@ -1,0 +1,80 @@
+Declares a handler: a reaction to an Event, run after the commit, in a
+transaction of its own (since 0.3).
+
+```rust,ignore
+// As whoever caused the Event, with her permissions when it runs.
+define_handler! { mark_large_orders, on: Order.created, as: causer,
+    uses: { o: self => read, stores: o.links(Desk).to => reference },
+    do: |_ev, o, _stores| {
+        guard!(o.view().total().is_some_and(|t| t.minor >= LARGE_ORDER_MINOR))?;
+        op!(order.mark_large, o)
+    },
+}
+
+// As the base, with the groups of `director`, calling only what `ops` lists.
+define_handler! { review_reassigned, on: order.reassign,
+    as: system(owner: director, ops: [order.flag_review]),
+    uses: { o: self => reference },
+    do: |_ev, o| op!(order.flag_review, o),
+}
+```
+
+- **`on`** (required): the kind of Event it listens to, case-sensitive.
+  - `<type>.<op>` (lower case): an Operation ran; `self` is its Object.
+  - `<Type>.created`, `<Type>.updated`, `<Type>.<change>`: an Object of
+    the type changed; `self` is that Object.
+  - `<Link>.created`, `<Link>.removed`: a Link changed; `self` is its
+    `from` end.
+  - Never a kind of the base (`aprumo.*`); `catalog!` refuses a kind no
+    listed Operation generates, and names the closest one.
+- **`as`** (required): whose authority its Operations run with.
+  - `causer`: whoever caused the Event, with her permissions when the
+    handler runs. It calls no `sensitive` Operation.
+  - `system(owner: <role>, ops: [<type.op>, ...])`: the base, with the
+    groups of the role `owner` (a listed role). `ops` is exact: every
+    `op!` names one of them, and each of them is called. None is
+    `sensitive` or structural (creates or removes a structural Link, or
+    writes an Object with an `access` attribute), each has `System` among
+    its `callers`, and `owner` holds the group of each.
+- **`uses { name: path => modes }`**: what the `do` reads. Paths are
+  `self` and `<target>.links(L).to`, where `<target>` is `self` (or the
+  name given to it) and `L` is a structural Link (`parent`, `grant`,
+  `member_of`, `cedar_attr`) from `self`'s type; modes are `read` and `reference`. A
+  handler never writes: only the Operations it calls do.
+- **`do: |ev, targets...| ...`**: gets the Event (a `HandlerEvent`: root,
+  position, kind, causer) and one handle per target (a `Handle`, or
+  `Handles` for a Link followed; `view()` when `read`, `id()` always);
+  returns `Result<(), HandlerStop>`. Only two macros are allowed in it:
+  - `guard!(cond)?`: when `cond` does not hold, the run ends with no
+    effect. That is *skipped*, not an error (an Operation's `check` that
+    refuses is the error, 422). The `?` is required.
+  - `op!(<type>.<op>, target[, <Type><Op>Input { field: value, ... }])`,
+    followed by `?` or ending its block: calls an Operation on a target of
+    this handler (whose type must be the Operation's); without an input,
+    the Operation's input is empty. Each field takes a value of its own
+    type, and an `Id` only from `.id()` of a target (until `Tainted`
+    values, 0.3 milestone R4); a list of them as
+    `targets.iter().map(|t| t.id()).collect::<Vec<_>>()`. An `op!` without
+    `?` may only end a block of the `do`, never sit inside `()`, `[]` or a
+    block used as a value. No `guard!` nor `op!` may sit inside the
+    arguments of another, and no attribute (`#[...]`) nor `async` is
+    allowed in the `do`. If the `do` ends in an error, none of its calls is
+    kept; and a `guard!` that did not hold or an `op!` that failed fails
+    the whole run even when its `Result` was dropped (in a closure, a
+    labeled block, an `if` used as a value).
+  - The type an `op!` names must resolve, in the `do`, to the same type
+    as in the handler's module (a `use` in the `do` cannot rename one).
+
+  Handles and ids carry a brand of their run: the compiler refuses one
+  made elsewhere as a target or an input (E0521, "borrowed data escapes
+  outside of closure"). Names starting with
+  `__aprumo` (raw or not) are reserved.
+
+Every Operation that can generate the kind lists the handler in its
+`triggers: [...]`, exactly; `catalog!` names what is missing or extra, and
+`base fix` rewrites those lists from the sources. Handlers whose calls lead
+back to an Operation that wakes them form a cycle, refused with its path.
+
+Listed in [`catalog!`](macro.catalog.html) under `handlers`. `base explain
+<handler>` shows its kind, authority, reads and calls, and `base explain
+<type.op>` the handlers an Operation wakes.

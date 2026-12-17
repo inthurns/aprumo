@@ -1,0 +1,15 @@
+error[E0271]: type mismatch resolving `<&Handle<'_, Shop, Reference> as AsHandle<'_>>::Object == Order`
+  --> tests/macros/fail/handler_op_on_another_type.rs:11:18
+   |
+11 |     do: |_ev, s| op!(order.pay, s),
+   |                  ^^ expected `Order`, found `Shop`
+   |
+note: required by a bound in `aprumo::handler::Scope::<'b>::call`
+  --> src/handler.rs
+   |
+   | impl<'b> Scope<'b> {
+...
+   |     pub fn call<T, const K: u64, H>(
+...
+   |         H: AsHandle<'b, Object = T> + ?Sized,
+   |                         ^^^^^^^^^^ required by this bound in `Scope::<'b>::call`

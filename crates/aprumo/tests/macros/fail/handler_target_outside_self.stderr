@@ -1,0 +1,5 @@
+error: handler `h`, target `p`: `parent` is not `self` nor `self.links(L).to`; in 0.3 a handler reads `self` and structural Links from it (other paths need `Tainted` values, which arrive later)
+  --> tests/macros/fail/handler_target_outside_self.rs:29:35
+   |
+29 |     uses: { o: self => reference, p: parent => read },
+   |                                   ^

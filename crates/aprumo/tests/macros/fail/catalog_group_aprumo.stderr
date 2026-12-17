@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: `aprumo_notes` is a name of the base (it starts with `aprumo`, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it
+  --> tests/macros/fail/catalog_group_aprumo.rs:14:1
+   |
+14 | / catalog! {
+15 | |     types: [Note],
+16 | |     links: [],
+17 | |     operations: [note.post],
+18 | |     roles: [writer],
+19 | |     role_admin: staff,
+20 | | }
+   | |_^ evaluation of `_` failed here

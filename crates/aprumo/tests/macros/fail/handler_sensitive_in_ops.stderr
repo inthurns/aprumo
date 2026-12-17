@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as `system`: `order.purge` in its `ops` is sensitive, which needs a person's step-up (design §5); remove it
+  --> tests/macros/fail/handler_sensitive_in_ops.rs:29:1
+   |
+29 | / define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.purge]),
+30 | |     uses: { o: self => reference },
+31 | |     do: |_ev, o| op!(order.purge, o),
+32 | | }
+   | |_^ evaluation of `_` failed here

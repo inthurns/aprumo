@@ -1,0 +1,37 @@
+error[E0277]: the trait bound `Fake: handler::sealed::MadeByAprumo` is not satisfied
+  --> tests/macros/fail/handler_forged_target.rs:31:44
+   |
+31 | impl<'b> aprumo::handler::AsHandle<'b> for Fake {
+   |                                            ^^^^ unsatisfied trait bound
+   |
+help: the trait `handler::sealed::MadeByAprumo` is not implemented for `Fake`
+  --> tests/macros/fail/handler_forged_target.rs:30:1
+   |
+30 | struct Fake;
+   | ^^^^^^^^^^^
+   = help: the following other types implement trait `handler::sealed::MadeByAprumo`:
+             &H
+             Handle<'_, T, M>
+             HandleId<'_>
+             Option<V>
+             String
+             Vec<V>
+             aprumo::money::Money
+             aprumo::money::MoneyDelta
+           and $N others
+note: required by a bound in `AsHandle`
+  --> src/handler.rs
+   |
+   | pub trait AsHandle<'b>: sealed::MadeByAprumo {
+   |                         ^^^^^^^^^^^^^^^^^^^^ required by this bound in `AsHandle`
+   = note: `AsHandle` is a "sealed trait", because to implement it you also need to implement `aprumo::handler::sealed::MadeByAprumo`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             aprumo::handler::Handle<'_, T, M>
+             &H
+             std::string::String
+             bool
+             i64
+             aprumo::money::Money
+             aprumo::money::MoneyDelta
+             aprumo::money::Qty
+           and $N others

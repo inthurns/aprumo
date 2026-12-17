@@ -7,9 +7,15 @@
 //! - a director lists every order;
 //! - the report "sales by region and month" (`sales_report`): counts and
 //!   sums of groups of at least five sellers, for a director over the root
-//!   and for a regional manager store by store.
+//!   and for a regional manager store by store;
+//! - reactions (handlers): a large order is marked as such, as the seller
+//!   who placed it; a reassigned order goes back to review, as the base
+//!   with the director's groups.
 
-use aprumo::{catalog, define_link, define_operation, define_read_model, define_role, define_type};
+use aprumo::{
+    catalog, define_handler, define_link, define_operation, define_read_model, define_role,
+    define_type,
+};
 
 define_type! { Store {
     attrs: { name: Text },
@@ -18,10 +24,16 @@ define_type! { Store {
 }}
 
 define_type! { Order {
-    attrs: { total: Money(BRL), region: Text, channel: Text },
+    attrs: {
+        total: Money(BRL),
+        region: Text,
+        channel: Text,
+        large: Bool init false,
+        needs_review: Bool init false,
+    },
     parent: Store,
     permissions: { read: sales_admin, create: sales },
-    ops: [place, reassign, relocate],
+    ops: [place, reassign, relocate, mark_large, flag_review],
     expose: http(read),
 }}
 
@@ -48,6 +60,7 @@ define_operation! { assign_manager on Store, group: stores,
 define_operation! { place on Order, group: sales, creates: true,
     input: { store: Id, total: Money(BRL), region: Text max 20, channel: Text max 20 },
     uses: { store: input.store => create, me: actor => reference + link(Seller) },
+    triggers: [mark_large_orders],
     apply: |order, input, _store, me| {
         order.set_total(input.total);
         order.set_region(input.region.clone());
@@ -62,6 +75,7 @@ define_operation! { reassign on Order, group: sales_admin,
         from: input.from => reference + unlink(Seller),
         to: input.to => reference + link(Seller),
     },
+    triggers: [review_reassigned],
     apply: |_order, _input, from, to| {
         from.unlink_seller();
         to.link_seller();
@@ -71,6 +85,34 @@ define_operation! { reassign on Order, group: sales_admin,
 define_operation! { relocate on Order, group: sales_admin,
     input: { region: Text max 20 },
     apply: |order, input| order.set_region(input.region.clone()),
+}
+
+// Called by the handlers below only (no route).
+define_operation! { mark_large on Order, group: sales, expose: none,
+    apply: |order, _input| order.set_large(true),
+}
+define_operation! { flag_review on Order, group: sales_admin, callers: [Person, System], expose: none,
+    apply: |order, _input| order.set_needs_review(true),
+}
+
+/// An order at or above this total (in centavos) is large.
+pub const LARGE_ORDER_MINOR: i128 = 1_000_000;
+
+// As the seller who placed it, with her authority when it runs (plan 0.3,
+// D7): `order.mark_large` is in `sales`, which she holds.
+define_handler! { mark_large_orders, on: Order.created, as: causer,
+    uses: { o: self => read },
+    do: |_ev, o| {
+        guard!(o.view().total().is_some_and(|t| t.minor >= LARGE_ORDER_MINOR))?;
+        op!(order.mark_large, o)
+    },
+}
+
+// As the base, with the groups of `director`, calling only `order.flag_review`.
+define_handler! { review_reassigned, on: order.reassign,
+    as: system(owner: director, ops: [order.flag_review]),
+    uses: { o: self => reference },
+    do: |_ev, o| op!(order.flag_review, o),
 }
 
 // The sales a caller may see (`GET /r/{root}/views/my_sales`): her own (by
@@ -125,8 +167,17 @@ define_role! { director: [sales, selling, sales_view, sales_admin, sales_report,
 catalog! {
     types: [Store, Order],
     links: [Seller, Manages],
-    operations: [store.open, store.assign_manager, order.place, order.reassign, order.relocate],
+    operations: [
+        store.open,
+        store.assign_manager,
+        order.place,
+        order.reassign,
+        order.relocate,
+        order.mark_large,
+        order.flag_review,
+    ],
     roles: [seller, regional_manager, director],
     read_models: [my_sales, sales_report],
+    handlers: [mark_large_orders, review_reassigned],
     role_admin: staff,
 }

@@ -587,6 +587,12 @@ expression: document
                         },
                         "channel": {
                           "type": "string"
+                        },
+                        "large": {
+                          "type": "boolean"
+                        },
+                        "needs_review": {
+                          "type": "boolean"
                         }
                       },
                       "additionalProperties": false
