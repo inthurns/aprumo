@@ -26,13 +26,13 @@ mod app {
         ops: [open, entrust],
     }}
     define_type! { Order {
-        attrs: { note: Text access },
+        attrs: { note: Text access init "" },
         parent: Store,
         permissions: { read: reading, create: placing },
-        ops: [place, assign],
+        ops: [place, assign, sell, reassign],
     }}
-    define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"),
-    requires: [assign(from)] }
+    // No `requires`: who may write it is the owner rule alone.
+    define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [] }
     // A manager of a store lists its orders (a grant of the manager's group).
     define_link! { Manages: Store -> Person, grant(sales_view), requires: [] }
 
@@ -56,6 +56,25 @@ mod app {
         apply: |_order, _input, who| who.link_seller(),
     }
 
+    // A new order, sold by `me` (the caller, or someone else). It writes
+    // no `access` attribute, so an agent may call it too.
+    define_operation! { sell on Order, group: placing, creates: true, agents: allow,
+        input: { store: Id, me: Id },
+        uses: { store: input.store => create, me: input.me => reference + link(Seller) },
+        apply: |_order, _input, _store, me| me.link_seller(),
+    }
+    define_operation! { reassign on Order, group: managing,
+        input: { from: Id, to: Id },
+        uses: {
+            from: input.from => reference + unlink(Seller),
+            to: input.to => reference + link(Seller),
+        },
+        apply: |_order, _input, from, to| {
+            from.unlink_seller();
+            to.link_seller();
+        },
+    }
+
     define_read_model! { sales on Order, scope: owner(Seller), own_group: own_sales,
     group: sales_view, order: id_asc, callers: [Person], agents: allow,
     fields: [note], filters: [], max_page: 50, max_scan: 200 }
@@ -63,12 +82,23 @@ mod app {
     define_role! { owner: [opening, placing, managing, reading, granting, sales_view, own_sales, admin] }
     define_role! { seller: [own_sales] }
     define_role! { reader: [reading] }
+    // Sells (opens orders in any store) and lists what it sold.
+    define_role! { vendor: [placing, opening, reading, own_sales] }
+    // Calls the owner Operations, with no manager group of its own.
+    define_role! { clerk: [managing] }
 
     catalog! {
         types: [Store, Order],
         links: [Seller, Manages],
-        operations: [store.open, store.entrust, order.place, order.assign],
-        roles: [owner, seller, reader],
+        operations: [
+            store.open,
+            store.entrust,
+            order.place,
+            order.assign,
+            order.sell,
+            order.reassign,
+        ],
+        roles: [owner, seller, reader, vendor, clerk],
         read_models: [sales],
         role_admin: admin,
     }
@@ -402,6 +432,143 @@ fn an_agent_without_the_own_group_lists_nothing() -> TestResult {
         let reading = shop.agent(BRUNO, &["reading"]).await?;
         let listed = shop.listed(reading).await;
         assert!(matches!(listed, Err(ExecError::Denied)), "{listed:?}");
+        db.drop().await
+    })
+}
+
+// --- Who may change the owner (plan-leitura L3) -----------------------------
+
+impl Shop {
+    async fn assign(
+        &mut self,
+        who: Principal,
+        order: usize,
+        to: Principal,
+    ) -> Result<(), ExecError> {
+        let input = app::OrderAssignInput { who: Id(to.id) };
+        let order = self.orders[order];
+        self.executor
+            .execute::<app::OrderAssign>(&mut self.client, ROOT_A, caller(who), Some(order), &input)
+            .await
+            .map(|_| ())
+    }
+
+    async fn reassign(
+        &mut self,
+        who: Principal,
+        order: usize,
+        from: Principal,
+        to: Principal,
+    ) -> Result<(), ExecError> {
+        let input = app::OrderReassignInput {
+            from: Id(from.id),
+            to: Id(to.id),
+        };
+        let order = self.orders[order];
+        self.executor
+            .execute::<app::OrderReassign>(
+                &mut self.client,
+                ROOT_A,
+                caller(who),
+                Some(order),
+                &input,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn sell(&mut self, who: Caller, seller: Principal) -> Result<u128, ExecError> {
+        let input = app::OrderSellInput {
+            store: Id(self.north),
+            me: Id(seller.id),
+        };
+        let made = self
+            .executor
+            .execute::<app::OrderSell>(&mut self.client, ROOT_A, who, None, &input)
+            .await?;
+        made.created.ok_or(ExecError::NotFound)
+    }
+
+    async fn entrust(&mut self, who: Principal) -> TestResult {
+        let input = app::StoreEntrustInput { who: Id(who.id) };
+        let north = self.north;
+        self.executor
+            .execute::<app::StoreEntrust>(
+                &mut self.client,
+                ROOT_A,
+                caller(ANA),
+                Some(north),
+                &input,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_seller_never_takes_or_gives_an_existing_order() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        shop.give("seller", BRUNO).await?;
+        shop.give("clerk", BRUNO).await?;
+        // `c` has no seller: Bruno may call `assign`, not become its owner.
+        let taken = shop.assign(BRUNO, 2, BRUNO).await;
+        assert!(matches!(taken, Err(ExecError::Denied)), "{taken:?}");
+        let given = shop.assign(BRUNO, 2, CARLA).await;
+        assert!(matches!(given, Err(ExecError::Denied)), "{given:?}");
+        // Nor hand his own order to a colleague.
+        let handed = shop.reassign(BRUNO, 0, BRUNO, CARLA).await;
+        assert!(matches!(handed, Err(ExecError::Denied)), "{handed:?}");
+        assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[0, 3]));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_seller_owns_what_it_sells_and_only_that() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        shop.give("vendor", BRUNO).await?;
+        let sold = shop.sell(caller(BRUNO), BRUNO).await?;
+        let mut mine = vec![shop.orders[0], shop.orders[3], sold];
+        mine.sort_unstable();
+        assert_eq!(shop.listed(caller(BRUNO)).await?, mine);
+        // A new order sold "by" a colleague is giving it away.
+        let for_carla = shop.sell(caller(BRUNO), CARLA).await;
+        assert!(matches!(for_carla, Err(ExecError::Denied)), "{for_carla:?}");
+        // An owner Link is structural (design §4.1): Bruno's agent, with
+        // every group of the sale delegated, never writes one, even for him.
+        let agent = shop
+            .agent(BRUNO, &["placing", "opening", "reading", "own_sales"])
+            .await?;
+        let by_agent = shop.sell(agent, BRUNO).await;
+        assert!(matches!(by_agent, Err(ExecError::Denied)), "{by_agent:?}");
+        // It still lists Bruno's rows.
+        assert_eq!(shop.listed(agent).await?, mine);
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_store_manager_moves_owners_inside_its_store_only() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        shop.give("seller", BRUNO).await?;
+        shop.give("seller", CARLA).await?;
+        shop.give("clerk", CARLA).await?;
+        shop.entrust(CARLA).await?;
+        // `a` is in the north store: Carla moves it from Bruno to herself.
+        shop.reassign(CARLA, 0, BRUNO, CARLA).await?;
+        assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[3]));
+        // `d` is in the south store: not hers to move.
+        let south = shop.reassign(CARLA, 3, BRUNO, CARLA).await;
+        assert!(matches!(south, Err(ExecError::Denied)), "{south:?}");
+        let unowned = shop.assign(CARLA, 2, CARLA).await;
+        assert!(matches!(unowned, Err(ExecError::Denied)), "{unowned:?}");
+        assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[3]));
         db.drop().await
     })
 }

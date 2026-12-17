@@ -1630,7 +1630,7 @@ impl Executor {
         // principal follows "do not escalate" (design §3.2).
         for write in &links {
             if !self.structural_allowed(caller.actor, write)
-                || !self.cedar_attr_allowed(&scope, caller.actor, write)
+                || !self.cedar_attr_allowed(&scope, caller.actor, write, created)
                 || !self.grant_allowed(&scope, caller.actor, write)
             {
                 return Err(ExecError::Denied);
@@ -2251,10 +2251,16 @@ impl Executor {
     }
 
     /// Whether creating or removing `write` respects its `cedar_attr`:
-    /// `owner(...)` may point at oneself, `role(...)` never; pointing at
-    /// someone else needs the groups the attribute unlocks (`may_give`).
-    /// Removing one's own is always allowed.
-    fn cedar_attr_allowed(&self, scope: &Scope<'_, '_>, actor: Actor, write: &LinkWrite) -> bool {
+    /// `role(...)` never points at oneself, and pointing at someone else
+    /// needs the groups the attribute unlocks (`may_give`); removing one's
+    /// own is always allowed. `owner(...)`: see [`Self::owner_allowed`].
+    fn cedar_attr_allowed(
+        &self,
+        scope: &Scope<'_, '_>,
+        actor: Actor,
+        write: &LinkWrite,
+        created: Option<u128>,
+    ) -> bool {
         let Some(decl) = self
             .catalog
             .links
@@ -2273,11 +2279,49 @@ impl Executor {
         let is_self = target == human_behind(actor);
         let by_itself = actor.on_behalf_of.is_none();
         match (write.create, cedar_attr, is_self) {
+            (_, CedarAttr::Owner(attr), _) => {
+                let own_new = write.create && is_self && created == Some(write.from);
+                own_new || self.owner_allowed(scope, write, attr)
+            }
             (true, CedarAttr::Role(_), true) => false,
-            (true, CedarAttr::Owner(_), true) => true,
             (false, _, true) if by_itself => true,
             _ => self.may_give(scope, &Gift::CedarAttr(cedar_attr.name())),
         }
+    }
+
+    /// Creating or removing an owner Link other than for oneself on an
+    /// Object this Operation creates (plan-leitura L3: becoming the owner of
+    /// someone else's row, giving a row away, renouncing it): whoever does
+    /// it holds, valid on that Object (by a role, or by a grant on it or on
+    /// an ancestor), the manager group of every read model
+    /// `scope: owner(<that Link>)` and every group root policies unlock
+    /// through the attribute.
+    fn owner_allowed(&self, scope: &Scope<'_, '_>, write: &LinkWrite, attr: &str) -> bool {
+        let Ok(mut needed) = self
+            .authorizer
+            .gift_groups(&Gift::CedarAttr(attr), &scope.policies)
+        else {
+            return false;
+        };
+        for model in self.declarations.read_models {
+            if let ReadScope::Owner { link, .. } = model.scope
+                && link == write.link.name
+            {
+                needed.insert(model.group.to_owned());
+            }
+        }
+        let by_role: BTreeSet<&str> = scope
+            .caller
+            .roles
+            .iter()
+            .flat_map(|r| self.catalog.groups_of_role(r))
+            .collect();
+        let on_x = scope.held.get(&write.from);
+        needed.iter().all(|group| {
+            let held = by_role.contains(group.as_str())
+                || on_x.into_iter().flatten().any(|h| h.group == group);
+            held && scope.caller.may_use(group)
+        })
     }
 
     /// Whether Link `name` is a `cedar_attr: owner` Link (one per Object).
