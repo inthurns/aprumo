@@ -63,7 +63,7 @@ fn explain_shows_the_reports_scopes_suppression_and_residues()
             "a group hides with: fewer than 5 distinct subjects besides whoever asks; one subject past 80% of the count or of a sum (of absolute values)",
             "grace: 30d;",
             "ceilings: 500 groups (then truncated: true), 50000 rows a scope, 50 scopes and 50000 rows a query (then 422 aggregate_too_large), 60 queries a person an hour (then 429)",
-            "residues: subtracting combos may reveal a hidden group (differencing: accepted); a new row of one's own counts at once; removing a subject with none put back, or changing what a forbid on the type's read reads, leaves a row out at once; a summed value counts as it is now; a 422 tells a scope is large (or how varied its rows are to a forbid); each query writes an Event (never poll)",
+            "residues: subtracting combos may reveal a hidden group (differencing: accepted); a new row of one's own counts at once; grace delays a change, never erases it (two queries across its end tell the row apart); a group hidden by a sealing tells a row of it was sealed, and whoever may seal may keep groups hidden; a root policy edited and the asker's own roles or agent count at once; a 422 tells a scope is large (or how varied its rows are to a forbid); each query writes an Event (never poll)",
         ] {
             assert!(text.contains(expected), "{expected}\n---\n{text}");
         }

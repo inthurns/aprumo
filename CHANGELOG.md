@@ -3,6 +3,19 @@
 Every `0.x` may break the API: pin the exact version. This file says what
 changed and how to move.
 
+## Unreleased
+
+### Changed
+- **Aggregates (`scope: aggregate`):** the grace now also covers editing a
+  summed value, removing the subject, and changing what a root `forbid` on
+  `<type>.read` reads (an `access` attribute or a `cedar_attr` Link). A
+  row sealed within the grace never counts, and the groups it could fall
+  in are hidden until the grace passes. Before: these took effect at once.
+  Nothing to change in code: reports may hide groups for `grace` after a
+  sealing, and a removed subject keeps counting until `grace` passes.
+  `aprumo.dimension_changes` now also records these changes (no migration:
+  same table).
+
 ## 0.2.0 — 2026-12-17
 
 Reading: one Object (`GET`), lists (`scope: read` and `scope: owner`) and

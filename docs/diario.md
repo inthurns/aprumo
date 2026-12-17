@@ -17,6 +17,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 4. 0.3 (`docs/plan-0.3-reacoes.md`): primeiro a revisão do plano (passo 2 do `docs/roadmap.md`), num PR só de docs; depois os marcos.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
+## 2026-12-17 — D-0030: carência ao selar, à soma e ao titular removido (PR `d0030-grace`)
+- **Entrou:** o registro de mudanças passa a ter valores somados, atributos `access` e Links `cedar_attr`; na consulta, soma e titular valem como eram `grace` atrás; o `forbid` vê a linha agora e antes; uma linha selada na carência nunca conta e oculta, em todo combo, os grupos de todo valor que teve desde `2 × grace` atrás. Desenho §10, doc da macro, `explain`, CHANGELOG (`Unreleased`).
+- **Decisões:** D-0040 (com dois revisores da escolha).
+- **Pendências novas:** a pessoa × o próprio agente no agregado; `dimension_changes` com mais dados no shredding (0.6).
+- **Dono precisa:** nada.
+
 ## 2026-12-17 — D-0024: a janela da carência com prova por mutação (PR `d0024-grace-window`)
 - **Entrou:** `age_changes` (o superusuário data as mudanças para trás, com `app.root` da transação e as checagens de raiz ligadas); `the_grace_ends_exactly_at_its_bound` (uma hora antes do fim da carência valem os valores antigos, uma hora depois os novos); o `set_config` sancionado na lint só nesse arquivo, uma vez; `tests/aggregates.rs` e `tests/lint.rs` sob CODEOWNERS.
 - **Decisões:** D-0039.
