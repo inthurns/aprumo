@@ -263,3 +263,68 @@ Três revisores (executor, atacante, usuário do framework) leram o plano; estas
   - A 0.4 grava o retrato reduzido do agente e o conjunto confirmado.
   - A 0.9 grava L e A.
 - **RV-18. `define_agent!` (0.9)** entra em `triggers` e na cadeia de confirmação como um handler `system` do seu `owner`.
+
+## Decisões da revisão (rodada 3)
+
+Rodada final (o `docs/roadmap.md` limita a três). Os mesmos três papéis; achados repetidos entre eles viraram uma decisão só. Estas respostas valem sobre o texto acima e sobre as rodadas 1 e 2. O que muda o desenho entra em `docs/design.md` no PR do marco que o implementa (R30), com os dois revisores quando tocar papel, `GRANT` ou policy (B1).
+
+- **RV-19. Worker é função de biblioteca** (revê RV-11). O `do` é código do app, então não existe binário genérico em `aprumo-postgres`.
+  - API: `aprumo_postgres::worker::run(WorkerSettings, &catalog)`; `WorkerSettings::new(...) -> Result`, sem `Default` (R18): tamanho de lote, intervalo, `lease`, teto de tentativas e índice da partição, tudo escrito. Na partida, o índice é conferido contra `current_user` (`aprumo_worker_<n>`): diferente, erro. `lease` precisa passar do `transaction_timeout` com margem (`lease ≥ 2 × 5 s`), conferido em `new`. Lote e tentativas são conferidos na partida contra `MAX_BATCH_PER_ROOT` e `MAX_ATTEMPTS` (D4).
+  - O binário de exemplo fica em `examples/bank/examples/worker.rs` e roda no CI; o README ganha o passo "rodar o worker".
+  - Para teste: `worker::run_pending(&mut client, &executor, root) -> Report`, com teto de linhas, sem laço nem sono (R23).
+- **RV-20. Uma transação por linha do outbox** (revê a D2 e a D4). Reler `uses`, rodar todos os `op!` e marcar `done` numa transação só, no `transaction_timeout` de 5 s (R9).
+  - Tudo ou nada: falha de qualquer `op!` desfaz os outros. Não existe estado `running` nem efeito parcial.
+  - Arrendamento de **uma linha por vez**, logo antes da transação dela (o lote da D4 é só a ordem de visita), em commit próprio: CTE `SELECT ... WHERE state = 'pending' AND due_at <= now() AND (leased_until IS NULL OR leased_until < now()) FOR UPDATE SKIP LOCKED` seguido de `UPDATE ... SET attempts = attempts + 1, leased_until = now() + lease, lease_id = <uuid novo>, due_at = now() + RETRY_BASE · 2^(attempts − 1)`; a transação do trabalho só pega a linha com o seu `lease_id` e `leased_until > now()`. Com isso, conexão perdida também respeita a espera da D4, e o sucesso marca `done` de qualquer forma. A linha que passaria de `MAX_ATTEMPTS` vira `dead` nesse mesmo `UPDATE`, com o Event `aprumo.handler.dead` (D4) na mesma transação. Dois workers nunca contam a mesma tentativa, e uma linha que sempre derruba o processo morre (`dead`) ao passar do teto, sem atrasar as outras (teste do lote envenenado).
+  - Entrada nova no executor que recebe a transação aberta; a chave de idempotência da RV-4 fica como defesa extra, não como mecanismo.
+  - Transitório (volta para `pending`) é lista fechada de SQLSTATE: `40001`, `40P01`, `57014` e `25P04` (`transaction_timeout`). Transitório volta com `due_at = now() + RETRY_BASE · 2^(attempts − 1)` (D4). Conexão perdida (o `transaction_timeout` do PG17 encerra a sessão) é tratada pela expiração do arrendamento, com a tentativa já contada. Todo o resto é erro definitivo: `dead`.
+  - Schema do outbox consolidado (revê a lista da D2): `root`, `id`, `event_seq` (anulável), `tick_at`, `handler`, `state` (`pending`, `done`, `skipped`, `dead`), `attempts`, `due_at`, `leased_until`, `lease_id`, `depth`, `authority_snapshot`, `confirmed_set`. Linhas `done` e `skipped` ficam `OUTBOX_RETENTION` (30 dias, R14) e só então são apagadas.
+- **RV-21. Descobrir raízes sem furar o RLS.** Tabela `aprumo.work_index(root, next_due)`, sem payload, mantida pelo executor na mesma transação que grava o outbox ou o `Tick`.
+  - Papel `aprumo_worker` sem `BYPASSRLS` (R9); policy de `SELECT` só nessa tabela; o resto ele lê com `app.root` da transação, como o app.
+  - Partição (B1: "workers particionados por grupo de raízes"): função `aprumo.partition_of(root) IMMUTABLE` = os 8 primeiros bytes de `sha256(uuid_send(root))` lidos como inteiro sem sinal big-endian, `mod PARTITION_COUNT` (constante da base, R14; nunca `hashtext`; nunca negativo), com vetor de teste fixo (uuid → partição) em SQL e em Rust. `aprumo_worker` é o papel-grupo (`NOLOGIN`) de que os `aprumo_worker_<n>` são membros. Um papel por partição (`aprumo_worker_<n>`); a policy de **toda** tabela de raiz exige, para esses papéis, `aprumo.partition_of(root) = n` além de `app.root`. Um processo comprometido não alcança raiz de outra partição nem com `SET LOCAL app.root`.
+  - Testes: o papel do worker sem `app.root` lê zero linhas do outbox; o worker 0 com `app.root` de uma raiz da partição 1 lê zero linhas e não grava.
+  - Papel, `GRANT` e policy novos: B1 do desenho, dois revisores no R1.
+- **RV-22. Laço e amplificação** (os três revisores).
+  - O `catalog!` monta o grafo Operation → kinds que ela pode gerar → handlers → `op!` e recusa ciclo na compilação, com o caminho na mensagem (R16).
+  - "Pode gerar" é sobre-aproximação estática: os modos do `uses` mais `<Tipo>.updated`. O que escapar disso (não deveria) é contido em execução por `MAX_HANDLER_DEPTH` (coluna `depth` no outbox; passou, `dead`).
+  - `MAX_EFFECTS_PER_RUN` (64) por linha: passou, a linha vira `dead` (o estouro é no worker). `MAX_PENDING_PER_ROOT` (10 000), contado num contador da `work_index` (não `count(*)`), que sobe na transação que cria a linha e desce na que a marca `done`, `skipped` ou `dead`: passou, a Operation que geraria a linha é recusada com 429 fixo. `MAX_HANDLER_DEPTH` (8). Valores conferidos no R1b (R14).
+  - 429 recebido por um `op!` dentro de handler é erro definitivo (`dead`).
+  - A `work_index` guarda `next_due` e o contador, além de `(raiz, id)` do B1 ("fila global só com `(raiz, id)`"): nenhum conteúdo, mas é divergência; vai escrita no B1 no R1b, com os dois revisores.
+  - Resíduos documentados (R7): o 429 diz que a raiz chegou ao teto de pendentes; quem enche a fila de uma raiz bloqueia as Operations com handler dos outros membros dela (negação de serviço dentro da raiz, nunca entre raízes).
+  - Testes: ciclo direto, ciclo por dois handlers, profundidade.
+- **RV-23. Uma linha do outbox por (Event, handler)**, não por Operation: vinte menções geram vinte linhas (teste).
+- **RV-24. Kinds.** Como hoje: o executor grava `<Tipo>.<mudança>` para uma mudança e `<Tipo>.updated` para várias; o R1a só escreve isso no desenho. Operation aninhada não grava `<tipo>.<op>` própria.
+  - `on:` aceita só kinds do app; `aprumo.*` não compila.
+  - Os nomes já publicados da base (`role.give`, `grant.renounce`, `identity.*`, `delegation.give`, `delegation.take`) ficam reservados; a RV-15 vale para nomes novos. O `catalog!` recusa nome do app com prefixo `aprumo` ou colisão com esses (trybuild, no R1).
+- **RV-25. `as: system` tem principal.** Um principal `System` por raiz, criado no `create_root` (e por backfill nas raízes que existem), sem cargo nem grant: a autoridade é calculada a cada execução a partir dos grupos do `owner` daquele handler, com o teto `ops`. `System` precisa estar em `callers` de cada Operation que o handler chama.
+  - Teste: um handler com `owner: A` não usa os grupos do cargo B.
+  - `Tick` não tem causer nem `self`: `Tick` com `as: causer` não compila.
+- **RV-26. Autoridade do `causer` = retrato ∩ atual** (o §5 do desenho). A coluna `authority_snapshot` do outbox (RV-17; os Events não mudam) já é gravada na 0.3, v1: os grupos dos cargos do causer e, se for agente, a delegação; e os ids dos grants vigentes do causer (teto `MAX_SNAPSHOT_GRANTS` = 1 000; passou, a linha nasce `dead`). Na execução vale a interseção: grant ganho depois do Event não amplia nada. Revê a RV-17 só no "nula na 0.3".
+  - Delegação diferente da do retrato: `dead`. `context` fixo (`via: handler`). Erro ao avaliar um `forbid` fecha (D-0037).
+- **RV-27. `skipped` só na releitura.** Alvo ausente ou ilegível na releitura do `uses`, antes de qualquer `op!`: `skipped`. Erro definitivo de `op!` depois disso: `dead` (transitório: RV-20). `guard!` falso em handler também é `skipped` (numa Operation é 409); a doc da macro diz a diferença.
+  - O `ev` do `do` é `HandlerEvent { root, seq | tick_at, kind, causer }`, sem valores do Object: o que se lê vem do `uses`.
+- **RV-28. Idempotência fora do alcance do cliente.** O HTTP recusa chave com prefixo `aprumo/` (400). O hash do input do handler é SHA-256 da codificação canônica do input, domínio `aprumo/handler-input/v1` (R27). O registro da chave vive enquanto a linha do outbox existir, não só as 24 h do §11 (completa o desenho no R1b, R30).
+- **RV-29. `Tainted` estático e conservador** (os três revisores; resolve a D12 que misturava execução e compilação).
+  - Na compilação: `self` e Links estruturais não escritos por agente são limpos (§5, RV-16), para `causer` e para `system`; o resto que se lê é `Tainted`. Para `as: system`, vale ainda a RV-7 (Link `ref` e ids de outros principais chegam `Tainted`). Assim o código do R1b (alvos `self` e Links estruturais) compila igual no R4.
+  - Afunilamento em execução: `x.if_authored_by_causer()?` e `x.if_trusted()?`; falhou, `skipped`. `.trust` continua, com o motivo.
+  - Campo de input de `op!` usado na Operation chamada como origem de caminho (`uses input.src`, `[attr == input.x]`) exige valor limpo ou `.trust` (teste).
+  - O §4.1 ("ids não carregam autoria") não vale para alvo de handler.
+- **RV-30. `Authored<T>` não lava autoria** (revê a RV-13).
+  - Sem `From<T>` público: só o executor monta um `Authored<T>`. `Clone` devolve `Authored<T>`; `Deref` continua. O setter aceita `T`, `Input<T>` ou `Authored<T>` (o `set_frozen(true)` do §4 segue igual). `Input<T>` é tipo novo no `apply`: quebra apps da 0.2, com antes/depois no CHANGELOG.
+  - Valor `T` (literal ou derivado: `format!`, `to_string`, conta): o executor grava como autores a união de quem chama com os autores de todo Object lido no `apply`/`do`. Nunca sai mais limpo do que o que se leu. Vale também em Operations humanas; um literal (um enum de status) fica com os autores da união, o que diverge do §4.1 ("enums não carregam autoria") e vai escrito lá no R4 (mais restritivo, R1). O R4 escreve isso no §4 do desenho (R30).
+  - Testes: `clone`, `to_string` e `format!` não saem limpos.
+  - O CHANGELOG lista o que passa a chegar `Tainted` e o antes/depois de cada setter.
+- **RV-31. Proveniência de Links.** `links` ganha `created_by` e `origin` (migração nova, R10). Backfill em lotes por raiz, retomável, com teste de desempenho (R22): `origin` = `direct` ou `by_agent` (RV-6), pelo `act` do Event de criação; `authors` = quem chamou quando o valor veio do input daquele Event, senão `"many"`. A consulta que conta `many`/`by_agent` fica documentada.
+- **RV-32. `trust.lock` estável.** Chave = handler + ponto de uso (o `op!` ou `deliver` e a posição do argumento) + índice da ocorrência + hash da expressão + motivo (não arquivo/linha, que mudam com qualquer edição); copiar um `.trust` para outro alvo pede entrada nova, sob CODEOWNERS; arquivo e linha vão só como informação. `.trust` só existe dentro do `do` (token da macro).
+- **RV-33. `deliver` não é oráculo** (revê a D9). Só entrega se o destinatário tem `read` em todo valor que o handler leu antes (`guard!`, `uses`); senão `skipped`, com o mesmo Event de qualquer `skipped` (R2, R7).
+  - Na 0.3, destinatário só `Person`; `Contact` não compila até a 0.8.
+  - Grupos `aprumo.inbox_own` e `aprumo.inbox` em algum `define_role!` quando há `deliver` (o `catalog!` confere; a base não dá a toda Person em silêncio, R13). Agente: `never` até a 0.4.
+  - `aprumo.MessageTo` é Link da base fora do §3.2 (desenho, dois revisores no R3). Rotas `views/aprumo.inbox` e a do `GET` da mensagem escritas, com trybuild; prefixos `messages` e `handlers` em `RESERVED_PREFIXES` (R17).
+  - Resíduo documentado: o corpo lido na hora pode ter sido editado pelo remetente depois do envio.
+- **RV-34. `triggers` e `base fix`.** O erro de `triggers` aponta o span da Operation. `base fix` corrige todas de uma vez, lê só as fontes (não precisa que o app compile) e preserva comentários fora da lista que edita. O CHANGELOG avisa o custo de `<Tipo>.updated`; filtrar por atributo (`on: Order.updated(attr)`) fica como pendência.
+- **RV-35. Operar.** Read model da base `aprumo.dead_handlers` (grupo `aprumo.ops_view`); `worker::lag(root)` para métrica; o `explain` mostra só o próximo disparo teórico de cada `Tick` (sem banco). Os nomes `dead`, `failed` e `skipped` ficam numa tabela da doc, por público (admin, feed).
+- **RV-36. Marcos** (revê a seção "Marcos" acima). O R1 vira **R1a** (declaração: macros, `catalog!`, grafo, trybuild, receitas) e **R1b** (execução: outbox, worker, `op!`). Ordem: R1a → R1b → R2 → R4 → R3, porque o `deliver` depende de `Tainted` e da proveniência.
+  - No R1b, alvos só `self` e Links estruturais; o R4 abre o resto com `Tainted`.
+  - "Pronto" do R1b inclui justiça medida: o tempo de uma linha da raiz B com 10 mil pendentes na raiz A, com teto escrito (R22).
+
+### Pendências da rodada 3
+- `on: <Tipo>.updated(attr)`: filtro por atributo, para não acordar handlers à toa. Fica para depois da 0.3 (R29).
