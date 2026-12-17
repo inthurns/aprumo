@@ -71,8 +71,11 @@ pub struct HttpSettings {
     /// The key list cursors are sealed with (32 bytes, from the app's secret
     /// store; never logged).
     pub cursor_key: CursorKey,
-    /// The key before a rotation: cursors it sealed still open (for at
-    /// most [`crate::cursor::CURSOR_TTL`]); new ones use `cursor_key`.
+    /// A second key cursors may be opened with; new ones use `cursor_key`.
+    /// Rotate in three deploys, so no instance meets a cursor it cannot
+    /// open: (1) the new key here, the old one still in `cursor_key`;
+    /// (2) swap them; (3) after [`crate::cursor::CURSOR_TTL`], remove the
+    /// old one.
     pub previous_cursor_key: Option<CursorKey>,
 }
 

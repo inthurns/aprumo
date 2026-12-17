@@ -377,7 +377,7 @@ impl Executor {
             ) {
                 continue;
             }
-            // An agent: also as itself, against the base forbids.
+            // An agent: also as itself, against every forbid (base and root).
             if let Some(agent) = authority.agent {
                 let as_agent = Request {
                     caller: authz::Caller {
@@ -386,10 +386,15 @@ impl Executor {
                         roles: Vec::new(),
                         delegated: None,
                     },
+                    // As in `allows`: the agent, as itself, holds no grant.
+                    target: authz::Target {
+                        grants: Vec::new(),
+                        ..request.target
+                    },
                     ..request
                 };
                 // An evaluation error counts as forbidden (D-0021).
-                if self.authorizer.forbidden(&as_agent, policies) {
+                if self.authorizer.forbidden_for_agent(&as_agent, policies) {
                     continue;
                 }
             }

@@ -337,8 +337,9 @@ struct Authority {
     roles: Vec<String>,
     /// For an agent acting for a person: its delegation's groups.
     delegated: Option<BTreeSet<String>>,
-    /// For an agent acting for a person: the agent, checked against the
-    /// base forbids (the person is the principal of the policies).
+    /// For an agent acting for a person: the agent, checked as itself
+    /// against every forbid but the base owner one (the person is the
+    /// principal of the policies).
     agent: Option<Principal>,
 }
 
@@ -459,7 +460,8 @@ impl Executor {
             tx: &tx,
             root,
             // As in an Operation: an agent acting for a person is checked
-            // as the person, and again, as itself, against the base forbids.
+            // as the person, and again, as itself, against every forbid but
+            // the owner one.
             caller: authz::Caller {
                 principal: if authority.agent.is_some() {
                     holder
@@ -1339,7 +1341,7 @@ impl Executor {
             root,
             // The principal of the policies is whom the caller acts for: an
             // agent acting for a person is checked as the person, and again,
-            // as itself, against the base forbids.
+            // as itself, against every forbid but the owner one.
             caller: authz::Caller {
                 principal: if authority.agent.is_some() {
                     holder
@@ -2626,14 +2628,19 @@ impl Executor {
         ) {
             return Ok(false);
         }
-        // An agent acting for a person: the same request as the agent, only
-        // for the base forbids (agents outside `agents: allow`, sensitive
-        // Operations, across roots). The decision is the intersection. The
-        // owner of a row is checked as the person (`base:owner:*`): the
-        // agent's own principal never owns anything.
+        // An agent acting for a person: the same request as the agent, for
+        // every forbid, of the base (agents outside `agents: allow`,
+        // sensitive Operations, across roots) and of the root (D-0037). The
+        // decision is the intersection. The owner of a row is checked as the
+        // person (`base:owner:*`): the agent's own principal never owns
+        // anything.
         let Some(agent) = scope.agent else {
             return Ok(true);
         };
+        // The agent holds no group as itself: no role, and no grant (the
+        // person's grants count in the person's evaluation).
+        let mut target = request.target;
+        target.grants = Vec::new();
         let as_agent = Request {
             caller: authz::Caller {
                 principal: agent,
@@ -2641,15 +2648,14 @@ impl Executor {
                 roles: Vec::new(),
                 delegated: None,
             },
+            target,
             ..request
         };
-        let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
-            Decision::Deny(grounds) => grounds.iter().any(|g| {
-                matches!(g, authz::Grounds::Base(id) if !id.starts_with(authz::BASE_OWNER_PREFIX))
-            }),
-            Decision::Allow(_) => false,
-        };
-        Ok(!forbidden)
+        // Every forbid but the owner one; one that fails to evaluate counts
+        // as forbidden (D-0021).
+        Ok(!self
+            .authorizer
+            .forbidden_for_agent(&as_agent, &scope.policies))
     }
 
     /// Whether some `forbid` (of the base or of the root) denies `action` on
@@ -2683,9 +2689,16 @@ impl Executor {
                 roles: Vec::new(),
                 delegated: None,
             },
+            // As in `allows`: the agent, as itself, holds no grant.
+            target: authz::Target {
+                grants: Vec::new(),
+                ..request.target
+            },
             ..request
         };
-        Ok(self.authorizer.forbidden(&as_agent, &scope.policies))
+        Ok(self
+            .authorizer
+            .forbidden_for_agent(&as_agent, &scope.policies))
     }
 
     /// The Cedar request for `action` on `object`: its `access` attributes,

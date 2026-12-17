@@ -987,6 +987,87 @@ async fn agent_list(
         .await
 }
 
+/// With `policy`, how many rows Bruno's agent (`listing` and `reading`
+/// delegated) and Bruno himself see in `folders` (the top and one child).
+async fn agent_and_person_rows(policy: &str) -> Result<(usize, usize), Box<dyn Error>> {
+    let db = TestDb::fresh().await?;
+    let (executor, mut client, top) = root(&db, policy).await?;
+    nest(&executor, &mut client, top, "a").await?;
+    give(&executor, &mut client, "lister", BRUNO).await?;
+    give(&executor, &mut client, "reader", BRUNO).await?;
+    for (sub, of) in [
+        (
+            "bruno",
+            aprumo_postgres::executor::IdentityOf::Existing(BRUNO),
+        ),
+        (
+            "bruno-agent",
+            aprumo_postgres::executor::IdentityOf::New(PrincipalKind::Agent),
+        ),
+    ] {
+        let (_, who) = executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Identity { iss: ISSUER, sub },
+                of,
+            )
+            .await?;
+        if who.kind != PrincipalKind::Agent {
+            continue;
+        }
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                who,
+                &["listing", "reading"],
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            )
+            .await?;
+        let for_bruno = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: who,
+                on_behalf_of: Some(aprumo::principal::Delegator::Person(BRUNO.id)),
+            },
+            step_up_at: None,
+        };
+        let agent = agent_list(&executor, &mut client, for_bruno)
+            .await?
+            .rows
+            .len();
+        let person = agent_list(&executor, &mut client, caller(BRUNO))
+            .await?
+            .rows
+            .len();
+        db.drop().await?;
+        return Ok((agent, person));
+    }
+    Err("no agent".into())
+}
+
+#[test]
+fn a_root_forbid_hides_rows_from_an_agent_in_a_read_list() -> TestResult {
+    run(async {
+        // The positive control: no forbid, the agent sees what Bruno sees.
+        assert_eq!(agent_and_person_rows("").await?, (2, 2));
+        // A forbid on `folder.read` for agents, plainly or failing to
+        // evaluate (D-0021): the rows hide from the agent alone, with no
+        // refusal (the same answer as no rows).
+        for policy in [
+            r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"folder.read", resource);"#,
+            r#"forbid(principal, action == Aprumo::Action::"folder.read", resource)
+               when { principal is Aprumo::Agent && 9223372036854775807 + 1 > 0 };"#,
+        ] {
+            assert_eq!(agent_and_person_rows(policy).await?, (0, 2), "{policy}");
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn an_agent_lists_only_within_its_delegation() -> TestResult {
     run(async {

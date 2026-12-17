@@ -10,9 +10,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+# Tests and their fixtures (a test TLS key among them) stay out of the package.
+exclude = ["tests/", "testdata/"]
 
 [dependencies]
-aprumo-macros = { path = "../aprumo-macros", version = "0.2.0" }
+# Exact: the macros emit paths into this crate, the two move together.
+aprumo-macros = { path = "../aprumo-macros", version = "=0.2.0" }
 cedar-policy = "4"
 ed25519-dalek = "3"
 getrandom = "0.4"

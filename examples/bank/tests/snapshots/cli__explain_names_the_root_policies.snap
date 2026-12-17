@@ -29,7 +29,7 @@ operation account.open on Account
     account.open: the rule of group accounts
     on the new Account: account.create, as it will be stored
     Links written: "do not escalate" for grants and cedar_attr (role(...) never to oneself); never by an agent acting for a role
-    an agent acting for a person: the person as the principal (within the delegation), the agent only against the base forbids
+    an agent acting for a person: the person as the principal (within the delegation), the agent, as itself, against every forbid of the base and of the root but the owner one
     root policy #0 on account.create: forbid, reads holder
   possible writes (at most 500 Objects and Links):
     Account (new)
