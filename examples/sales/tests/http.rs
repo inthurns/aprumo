@@ -556,5 +556,20 @@ fn the_openapi_document_describes_the_report() -> TestResult {
         list["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["rows"]
             .is_object()
     );
+    // An owner list: by `view_own` (the owner) or `view` (a manager), and
+    // never a row's `read`.
+    let summary = list["summary"].as_str().ok_or("no summary")?;
+    assert!(summary.contains("my_sales.view_own"), "{summary}");
+    assert!(summary.contains("my_sales.view`"), "{summary}");
+    assert!(!summary.contains("each row needs its `read`"), "{summary}");
+    // A short or empty page may still have `next`.
+    let page = list["responses"]["200"]["description"]
+        .as_str()
+        .ok_or("no 200")?;
+    assert!(page.contains("follow `next` until it is null"), "{page}");
+    let refused = list["responses"]["403"]["description"]
+        .as_str()
+        .ok_or("no 403")?;
+    assert!(refused.contains("view_own"), "{refused}");
     Ok(())
 }

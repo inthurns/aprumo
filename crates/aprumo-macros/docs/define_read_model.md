@@ -1,5 +1,7 @@
-Declares a read model: a list of one type's Objects, served at
-`GET /r/{root}/views/<name>`. Every key is required: nothing is implicit.
+Declares a read model of one type, served at `GET /r/{root}/views/<name>`:
+a list of its Objects (`scope: read` or `scope: owner(<Link>)`) or an
+aggregate report of groups (`scope: aggregate(...)`). Every key is
+required: nothing is implicit.
 
 ```rust,ignore
 define_read_model! { accounts on Account,
@@ -37,15 +39,18 @@ define_read_model! { accounts on Account,
   That is the documented residue, and it has limits worth knowing:
   - it is per page and adds up across pages: someone who may list can
     count hidden matches roughly, in units of `max_scan`;
-  - it follows the filters (they apply before the row-by-row decision), so
-    a filter narrows what is counted;
+  - it never depends on the filters: they apply after the row-by-row
+    decision, so a filter matching only hidden rows answers exactly like
+    one matching nothing, page after page;
   - a page that examines more rows takes longer.
 
-  Below `max_scan` hidden matches, nothing shows: a filter matching only
-  hidden rows answers exactly like one matching nothing. Keep `max_scan`
-  low where hidden rows are sensitive.
+  The price: a filter does not narrow the scan. A filter matching few rows
+  of a large list may give short or empty pages with `next`; follow it.
+  Keep `max_scan` low where hidden rows are sensitive.
 - Filters: at most `MAX_FILTERS` (8) declared, each value at most
   `MAX_FILTER_VALUE_BYTES` (256); `cursor` is never a filter.
+  In `scope: owner` every filter is one of the `fields` (a row shows there
+  without `read`: a filter on another attribute would tell its value).
 - Rows and answers may gain keys in later versions (`provenance` is
   reserved): clients ignore keys they do not know.
 - Until `Tainted` exists, a list does not mark values an agent wrote:
@@ -231,8 +236,9 @@ error:
   clock hour, counting a person with its agents: 429
   `{"error": "rate_limited"}`.
 - Every accepted query writes one Event `aprumo.aggregate.queried`
-  (`read_model`, `combo`, `scopes` as 32 hex digits, `filters`,
-  `outcome`; never the answer). A 422 also writes one, and so does the first 429 of an hour; a
+  (`read_model`, `combo`, `scopes` as 32 hex digits, `filters` as a JSON
+  object of the filters asked, `outcome`; never the answer). A filter value
+  is at most `MAX_FILTER_VALUE_BYTES` (256): past it, the same 400. A 422 also writes one, and so does the first 429 of an hour; a
   403 or a 400 writes nothing. The answer leaves after the commit.
 
 **Residues** (what an aggregate still tells; accept them knowingly):

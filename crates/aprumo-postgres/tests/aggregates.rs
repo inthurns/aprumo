@@ -16,7 +16,7 @@ use aprumo_postgres::executor::{
     AggScope, Aggregated, Caller, DimValue, ExecError, Executor, IdentityOf, Measured, canonical,
 };
 use aprumo_postgres::roles::Identity;
-use common::{ROOT_A, Role, TestDb, TestResult, run};
+use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run};
 use tokio_postgres::Client;
 
 mod app {
@@ -842,8 +842,18 @@ fn anything_malformed_is_the_same_bad_request() -> TestResult {
                 "{by:?} {filters:?}: {answer:?}"
             );
         }
+        // A filter value past `MAX_FILTER_VALUE_BYTES` too (it would go to
+        // the Event, kept for good); one at the ceiling is asked.
+        let past = "a".repeat(aprumo::decl::MAX_FILTER_VALUE_BYTES + 1);
+        let refused = shop
+            .ask(caller(ANA), &["region"], &[("region", &past)])
+            .await;
+        assert!(matches!(refused, Err(ExecError::BadFilter)), "{refused:?}");
         // A 400 writes nothing.
         assert_eq!(shop.events().await?, before);
+        let at = "a".repeat(aprumo::decl::MAX_FILTER_VALUE_BYTES);
+        let asked = shop.ask(caller(ANA), &["region"], &[("region", &at)]).await;
+        assert!(asked.is_ok(), "{asked:?}");
         db.drop().await
     })
 }
@@ -1270,6 +1280,141 @@ fn more_scopes_than_a_query_answers_are_the_same_422() -> TestResult {
 }
 
 #[test]
+fn a_mirrored_root_never_counts_and_never_asks() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            ids.push(shop.order(north, "sul", 100, seller(n)).await?);
+        }
+        let before = shop.ask(caller(ANA), &["region"], &[]).await?;
+        assert_eq!(groups_of(&before), vec![("sul".to_owned(), 6)]);
+
+        // Root B mirrors A: the same people, an Order with each of A's ids
+        // (other region, other seller), more sellers in A's region, and a
+        // recent change of region on each of A's ids. Nothing of it counts
+        // in A.
+        let in_b = Caller {
+            root: ROOT_B,
+            ..caller(ANA)
+        };
+        shop.executor
+            .create_root(
+                &mut shop.client,
+                ROOT_B,
+                "",
+                ANA,
+                "owner",
+                Identity {
+                    iss: ISSUER,
+                    sub: "ana",
+                },
+            )
+            .await?;
+        let tx = begin_root(&mut shop.client, ROOT_B).await?;
+        for n in 0..16 {
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type, attrs)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+                &[&common::uuid(ROOT_B.raw()), &common::uuid(seller(n).id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let input = app::StoreOpenInput {
+            name: "mirror".into(),
+        };
+        let store_b = shop
+            .executor
+            .execute::<app::StoreOpen>(&mut shop.client, ROOT_B, in_b, None, &input)
+            .await?
+            .created
+            .ok_or("no store in B")?;
+        let mut mirrored: Vec<(u128, &str, Principal)> =
+            ids.iter().map(|id| (*id, "norte", seller(15))).collect();
+        for n in 6..14 {
+            mirrored.push((aprumo_postgres::new_id()?, "sul", seller(n)));
+        }
+        let tx = begin_root(&mut shop.client, ROOT_B).await?;
+        for (id, region, who) in &mirrored {
+            let attrs = serde_json::json!({
+                "region": region, "channel": "web", "sealed": false,
+                "units": "1", "items": "1",
+                "total": { "minor": "1000", "currency": "BRL" },
+            });
+            tx.execute(
+                "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Order', $3::text::uuid, $4)",
+                &[
+                    &common::uuid(ROOT_B.raw()),
+                    &common::uuid(*id),
+                    &common::uuid(store_b),
+                    &attrs,
+                ],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Seller', $3::text::uuid, $4::text::uuid, true)",
+                &[
+                    &common::uuid(ROOT_B.raw()),
+                    &common::uuid(aprumo_postgres::new_id()?),
+                    &common::uuid(*id),
+                    &common::uuid(who.id),
+                ],
+            )
+            .await?;
+        }
+        for id in &ids {
+            tx.execute(
+                "INSERT INTO aprumo.dimension_changes (root, object_id, attr, old_value, new_value)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'region', '\"leste\"', '\"norte\"')",
+                &[&common::uuid(ROOT_B.raw()), &common::uuid(*id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        // B's own view sees B (the mirror is real).
+        let b_answer = shop
+            .executor
+            .aggregate(
+                &mut shop.client,
+                ROOT_B,
+                in_b,
+                "sales",
+                &["region".to_owned()],
+                &[],
+            )
+            .await?;
+        assert_eq!(groups_of(&b_answer), vec![("sul".to_owned(), 8)]);
+
+        // The queries name the root themselves: with row-level security
+        // opened on the tables they read (this database only), A still
+        // counts only A. Without the root in the queries, B's rows count.
+        let admin = db.connect_as(Role::Admin).await?;
+        for table in ["objects", "links", "dimension_changes"] {
+            admin
+                .execute(
+                    &format!(
+                        "ALTER POLICY root_isolation ON aprumo.{table} USING (true) WITH CHECK (true)"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
+        let after = shop.ask(caller(ANA), &["region"], &[]).await?;
+        assert_eq!(groups_of(&after), groups_of(&before));
+        assert_eq!(shop.total_of("sul").await?, 600);
+        // A caller of B never asks in A.
+        let crossed = shop.ask(in_b, &["region"], &[]).await;
+        assert!(matches!(crossed, Err(ExecError::Denied)), "{crossed:?}");
+        db.drop().await
+    })
+}
+
+#[test]
 fn a_sealed_row_never_counts() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
@@ -1473,8 +1618,11 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
         let north = shop.north;
         shop.orders(north, "sul", 0..5).await?;
         let before = state(&mut shop.client).await?;
-        shop.ask(caller(ANA), &["region"], &[("region", "sul")])
+        let answer = shop
+            .ask(caller(ANA), &["region"], &[("region", "sul")])
             .await?;
+        // An answer with a group, so "never the answer" is about one.
+        assert_eq!(groups_of(&answer), vec![("sul".to_owned(), 5)]);
         let after = state(&mut shop.client).await?;
         assert_eq!(
             (after.0, after.1, after.2, after.3),
@@ -1482,14 +1630,7 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
         );
         // The Event says what was asked, by whom, and never the answer.
         let tx = begin_root(&mut shop.client, ROOT_A).await?;
-        let rows = tx
-            .query(
-                "SELECT e.kind, e.actor_id::text, v.field, convert_from(v.value, 'UTF8')
-                 FROM aprumo.events e JOIN aprumo.event_values v ON v.root = e.root AND v.seq = e.seq
-                 WHERE e.seq = (SELECT max(seq) FROM aprumo.events) ORDER BY v.field",
-                &[],
-            )
-            .await?;
+        let rows = tx.query(LAST_EVENT, &[]).await?;
         tx.commit().await?;
         let fields: Vec<(String, String)> = rows
             .iter()
@@ -1501,17 +1642,37 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
             fields,
             vec![
                 ("combo".to_owned(), "region".to_owned()),
-                ("filters".to_owned(), "region=sul".to_owned()),
+                ("filters".to_owned(), r#"{"region":"sul"}"#.to_owned()),
                 ("outcome".to_owned(), "ok".to_owned()),
                 ("read_model".to_owned(), "sales".to_owned()),
                 ("scopes".to_owned(), "root".to_owned()),
             ]
         );
+        // JSON: a value with `,` or `=` reads back as itself.
+        shop.ask(caller(ANA), &["region"], &[("region", "sul,x=y")])
+            .await?;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        let filters: String = tx
+            .query(LAST_EVENT, &[])
+            .await?
+            .iter()
+            .find_map(|r| {
+                let field: String = r.try_get(2).ok()?;
+                (field == "filters").then(|| r.try_get(3).ok()).flatten()
+            })
+            .ok_or("no filters field")?;
+        tx.commit().await?;
+        assert_eq!(filters, r#"{"region":"sul,x=y"}"#);
         // The chain still verifies with the new kind.
         aprumo_postgres::chain::verify(&mut shop.client, ROOT_A, &[]).await?;
         db.drop().await
     })
 }
+
+/// The fields of the root's last Event: kind, actor, field, value.
+const LAST_EVENT: &str = "SELECT e.kind, e.actor_id::text, v.field, convert_from(v.value, 'UTF8')
+     FROM aprumo.events e JOIN aprumo.event_values v ON v.root = e.root AND v.seq = e.seq
+     WHERE e.seq = (SELECT max(seq) FROM aprumo.events) ORDER BY v.field";
 
 /// The SQLSTATE a statement failed with (`None` when it did not fail).
 fn sqlstate<T>(result: &Result<T, tokio_postgres::Error>) -> Option<String> {
@@ -1532,6 +1693,11 @@ async fn last_outcome(client: &mut Client) -> Result<String, Box<dyn Error>> {
         .await?;
     tx.commit().await?;
     Ok(row.try_get(0)?)
+}
+
+/// The groups of every block of an answer, as (region, count).
+fn groups_of(answer: &Aggregated) -> Vec<(String, u64)> {
+    answer.scopes.iter().flat_map(shown).collect()
 }
 
 /// Objects, Links, recorded changes and Events in the root.

@@ -446,9 +446,11 @@ impl Executor {
         // One column per attribute (its name a parameter), so each value
         // comes as text without decoding arrays: columns 0 id, 1 the row's
         // `access` attributes (only for a forbid: the rest is removed, $5),
-        // then the dimensions, then the sums.
+        // then the dimensions, then the sums. Every query names the root
+        // ($6 here) besides RLS, as the rest of the executor does.
+        let root_text = uuid_text(root.raw());
         let mut columns = Vec::new();
-        let mut next = 6;
+        let mut next = 7;
         for _ in &dim_attrs {
             columns.push(format!("o.attrs ->> ${next}"));
             next += 1;
@@ -462,13 +464,19 @@ impl Executor {
         let sql = format!(
             "SELECT o.id::text, CASE WHEN $4 THEN (o.attrs - $5::text[])::text END{}
              FROM aprumo.objects o
-             WHERE o.type = $1
+             WHERE o.root = $6::text::uuid AND o.type = $1
                AND ($2::text IS NULL OR o.path OPERATOR(aprumo.<@) $2::text::aprumo.ltree)
              LIMIT $3",
             columns.iter().map(|c| format!(", {c}")).collect::<String>()
         );
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            vec![&model.on, &scope.path, &limit, &row_forbids, &not_access];
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &model.on,
+            &scope.path,
+            &limit,
+            &row_forbids,
+            &not_access,
+            &root_text,
+        ];
         for attr in dim_attrs.iter().chain(&sum_attrs) {
             params.push(attr);
         }
@@ -491,7 +499,7 @@ impl Executor {
         // A forbid also looks at the type's `cedar_attr` Links (the subject
         // is one): then all are read at once, never one query per row.
         let cedar_links = match row_forbids {
-            true => self.cedar_links_of(tx, meta, &ids).await?,
+            true => self.cedar_links_of(tx, &root_text, meta, &ids).await?,
             false => BTreeMap::new(),
         };
         let mut owners_of: BTreeMap<u128, Vec<u128>> = BTreeMap::new();
@@ -507,8 +515,9 @@ impl Executor {
             let links = tx
                 .query(
                     "SELECT from_id::text, to_id::text FROM aprumo.links
-                     WHERE type = $1 AND from_id = ANY($2::text[]::uuid[])",
-                    &[&aggregate.subject, &ids],
+                     WHERE root = $3::text::uuid AND type = $1
+                       AND from_id = ANY($2::text[]::uuid[])",
+                    &[&aggregate.subject, &ids, &root_text],
                 )
                 .await?;
             for link in &links {
@@ -532,11 +541,11 @@ impl Executor {
             .query(
                 "SELECT DISTINCT ON (object_id, attr) object_id::text, attr, old_value
                  FROM aprumo.dimension_changes
-                 WHERE attr = ANY($1::text[])
+                 WHERE root = $4::text::uuid AND attr = ANY($1::text[])
                    AND object_id = ANY($3::text[]::uuid[])
                    AND changed_at > statement_timestamp() - make_interval(secs => $2::bigint)
                  ORDER BY object_id, attr, changed_at, old_value IS NULL",
-                &[&watched, &grace, &ids],
+                &[&watched, &grace, &ids, &root_text],
             )
             .await?;
         // The caller as Cedar sees it on `<type>.read` (the person behind an
@@ -738,6 +747,7 @@ impl Executor {
     async fn cedar_links_of(
         &self,
         tx: &Transaction<'_>,
+        root_text: &str,
         meta: &TypeMeta,
         ids: &[&str],
     ) -> Result<BTreeMap<u128, Vec<(String, u128)>>, ExecError> {
@@ -756,8 +766,9 @@ impl Executor {
         let rows = tx
             .query(
                 "SELECT from_id::text, type, to_id::text FROM aprumo.links
-                 WHERE type = ANY($1::text[]) AND from_id = ANY($2::text[]::uuid[])",
-                &[&names, &ids],
+                 WHERE root = $3::text::uuid AND type = ANY($1::text[])
+                   AND from_id = ANY($2::text[]::uuid[])",
+                &[&names, &ids, &root_text],
             )
             .await?;
         for row in &rows {
@@ -894,6 +905,10 @@ fn filters_of(
 ) -> Result<BTreeMap<&'static str, DimValue>, ExecError> {
     let mut parsed = BTreeMap::new();
     for (name, value) in filters {
+        // The value goes to the Event, kept for good: the lists' ceiling.
+        if value.len() > aprumo::decl::MAX_FILTER_VALUE_BYTES {
+            return Err(ExecError::BadFilter);
+        }
         let Some(dim) = combo.iter().find(|d| **d == name.as_str()) else {
             return Err(ExecError::BadFilter);
         };
@@ -1207,15 +1222,17 @@ fn event(
         })
         .collect();
     scopes.sort();
-    let filters: Vec<String> = filters
+    // A JSON object, so a value holding `,` or `=` reads back as itself.
+    let filters: serde_json::Map<String, serde_json::Value> = filters
         .iter()
-        .map(|(name, value)| format!("{name}={}", canonical(value)))
+        .map(|(name, value)| ((*name).to_owned(), canonical(value).into()))
         .collect();
+    let filters = serde_json::Value::Object(filters).to_string().into_bytes();
     BTreeMap::from([
         ("read_model".to_owned(), model.name.as_bytes().to_vec()),
         ("combo".to_owned(), combo.join(",").into_bytes()),
         ("scopes".to_owned(), scopes.join(",").into_bytes()),
-        ("filters".to_owned(), filters.join(",").into_bytes()),
+        ("filters".to_owned(), filters),
         ("outcome".to_owned(), outcome.name().as_bytes().to_vec()),
     ])
 }

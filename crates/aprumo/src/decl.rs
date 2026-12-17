@@ -861,9 +861,11 @@ pub struct Declarations {
     pub read_models: &'static [ReadModelMeta],
 }
 
-/// A read model declared with `define_read_model!` (plan-leitura L2): a
-/// list of one type's Objects at `GET /r/{root}/views/<name>`. Calling it
-/// needs `<name>.view` (its own group); each row needs `<type>.read`.
+/// A read model declared with `define_read_model!`, at
+/// `GET /r/{root}/views/<name>`: a list of one type's Objects or an
+/// aggregate report. Calling it needs `<name>.view` (its own group), or in
+/// `scope: owner` either `<name>.view_own` or `<name>.view`; what each row
+/// needs depends on [`ReadScope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadModelMeta {
     /// Name (`accounts`): its route and its action `<name>.view`.
@@ -876,16 +878,21 @@ pub struct ReadModelMeta {
     pub group: &'static str,
     /// The Cedar action: `<name>.view`.
     pub view: &'static str,
-    /// The attributes each row shows.
+    /// The attributes each row shows (empty for an aggregate: it shows
+    /// groups).
     pub fields: &'static [&'static str],
-    /// The attributes a call may filter on (equality).
+    /// The attributes a call may filter on (equality; empty for an
+    /// aggregate, which filters on its dimensions).
     pub filters: &'static [&'static str],
-    /// Most rows a page returns (at most [`MAX_PAGE_CEILING`]).
+    /// Most rows a page returns (at most [`MAX_PAGE_CEILING`]; 0 for an
+    /// aggregate, whose ceilings are in [`AggregateMeta`]).
     pub max_page: u32,
     /// Most rows a page examines (at least `max_page`, at most
-    /// [`MAX_SCAN_CEILING`]).
+    /// [`MAX_SCAN_CEILING`]; 0 for an aggregate).
     pub max_scan: u32,
-    /// Who decides each row (`scope: read`: `<type>.read`, row by row).
+    /// Who decides each row: `<type>.read` (`scope: read`), the owner or a
+    /// manager (`scope: owner`), or groups past k distinct holders
+    /// (`scope: aggregate`).
     pub scope: ReadScope,
     /// The order of the rows (the cursor is bound to it).
     pub order: ListOrder,

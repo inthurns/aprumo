@@ -241,6 +241,18 @@ pub enum PolicyError {
         /// The action.
         action: String,
     },
+    /// The policy puts the resource `in` an entity (in its scope or a
+    /// condition). Resources carry no parents in Cedar (a grant reaches a
+    /// subtree through the executor), so it would hold only on that entity
+    /// itself, never under it: use `==`, or an `access` attribute. A subtree
+    /// is reached by grants; a root policy cannot say "under X".
+    #[error(
+        "policy {policy} puts the resource `in` an entity: resources have no parents here, so it would never mean \"under it\"; use `==`, or an `access` attribute"
+    )]
+    ResourceIn {
+        /// Position in the text.
+        policy: usize,
+    },
     /// The policy names one action of an owned view but not the other: a
     /// `forbid` must hold on both paths to the rows.
     #[error("policy {policy} names `{named}` but not `{missing}`: name both")]
@@ -572,6 +584,14 @@ impl Authorizer {
                     policy: index,
                     entity_type,
                 });
+            }
+            // 3b. The resource has no parents: `in` would never mean "under".
+            let in_scope = matches!(
+                policy.resource_constraint(),
+                ResourceConstraint::In(_) | ResourceConstraint::IsIn(_, _)
+            );
+            if in_scope || json.get("conditions").is_some_and(puts_resource_in) {
+                return Err(PolicyError::ResourceIn { policy: index });
             }
             let permit = policy.effect() == cedar_policy::Effect::Permit;
             // 4. Owned views (L3): never a permit, and both actions or none.
@@ -1196,6 +1216,49 @@ fn reads_resource(json: &Json) -> bool {
             map.get("Var").is_some_and(|var| var == "resource") || map.values().any(reads_resource)
         }
         Json::Array(items) => items.iter().any(reads_resource),
+        _ => false,
+    }
+}
+
+/// Whether a condition puts the resource itself on either side of `in`,
+/// or on the left of `is ... in` (`principal in resource.attr` is fine: an
+/// attribute). Objects have neither parents nor children in Cedar.
+fn puts_resource_in(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            let side_of = |op: &str, side: &str| {
+                map.get(op)
+                    .and_then(|node| node.get(side))
+                    .is_some_and(bare_resource)
+            };
+            let is_in = map.get("is").is_some_and(|node| node.get("in").is_some());
+            side_of("in", "left")
+                || side_of("in", "right")
+                || (is_in && side_of("is", "left"))
+                || map.values().any(puts_resource_in)
+        }
+        Json::Array(items) => items.iter().any(puts_resource_in),
+        _ => false,
+    }
+}
+
+/// Whether an expression holds the resource itself, not only an attribute
+/// of it (`resource.x`, `resource has x`).
+fn bare_resource(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            if map.get("Var").is_some_and(|var| var == "resource") {
+                return true;
+            }
+            map.iter()
+                .any(|(key, value)| match (key.as_str(), value.get("left")) {
+                    (".", Some(left)) | ("has", Some(left)) => {
+                        left.get("Var").is_none_or(|var| var != "resource") && bare_resource(left)
+                    }
+                    _ => bare_resource(value),
+                })
+        }
+        Json::Array(items) => items.iter().any(bare_resource),
         _ => false,
     }
 }

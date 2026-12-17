@@ -4,8 +4,8 @@
 //! six primitives — Object, Blob, Link, Event, Run and Policy — so that code
 //! stays in shape (*aprumado*) as the system grows.
 //!
-//! This is an early release. It currently ships the building blocks that the
-//! rest of the framework depends on:
+//! Not yet 1.0: see the README for what exists and what does not. This
+//! crate ships the building blocks the rest of the framework depends on:
 //!
 //! - [`id`]: typed identifiers that always carry their root (tenant), so a
 //!   reference to another tenant's data cannot be built by accident.
@@ -18,6 +18,8 @@
 //! - [`catalog`](mod@catalog) and [`authz`]: what an app declares, and authorization in
 //!   Cedar built from it (deny by default, base forbids no root policy can
 //!   override).
+//! - [`decl`]: what the macros declare (types, Links, Operations, roles and
+//!   read models: lists by `read` or by owner, and aggregate reports).
 //!
 //! The design document lives in the repository under `docs/`.
 

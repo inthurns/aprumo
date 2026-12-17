@@ -390,12 +390,16 @@ fn filters_are_equalities_on_declared_attributes() -> TestResult {
         )
         .await;
         assert!(matches!(twice, Err(ExecError::BadFilter)), "{twice:?}");
-        // The rows carry their attributes.
+        // The rows carry the read model's `fields`, nothing else (`open`
+        // is an attribute of Folder, not a field of `folders`): the
+        // executor's answer is the same rules without HTTP.
         let first = page(&executor, &mut client, ANA, &[("name", "b")], None).await?;
         assert_eq!(
             first.rows[0].attrs.get("name"),
             Some(&Value::Text("b".into()))
         );
+        let keys: Vec<&str> = first.rows[0].attrs.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["name"]);
         db.drop().await
     })
 }
@@ -1093,6 +1097,20 @@ fn a_list_never_shows_another_roots_rows() -> TestResult {
             filter: None,
         };
         let there = build(&executor, &mut client, other, &case).await?;
+        // The list's query names the root itself: with row-level security
+        // opened on the tables it reads (this database only), the other
+        // root's folders still never come.
+        let admin = db.connect_as(Role::Admin).await?;
+        for table in ["objects", "links"] {
+            admin
+                .execute(
+                    &format!(
+                        "ALTER POLICY root_isolation ON aprumo.{table} USING (true) WITH CHECK (true)"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
         let (ids, _) = all(&executor, &mut client, ANA, &[]).await?;
         assert!(!ids.iter().any(|id| there.contains(id)), "{ids:?}");
         assert_eq!(ids.len(), 2);
@@ -1383,8 +1401,10 @@ fn a_filter_matching_only_hidden_rows_answers_like_one_matching_nothing() -> Tes
         .await?;
         let mine = nest(&executor, &mut client, top, "mine").await?;
         nest(&executor, &mut client, mine, "open").await?;
-        // Fewer hidden matches than `max_scan` (6): no residue at all.
-        for _ in 0..5 {
+        // Every folder fits in one scan (`max_scan` 6: top, mine, open and
+        // three hidden matches): no residue at all. Past the scan, the next
+        // test.
+        for _ in 0..3 {
             nest(&executor, &mut client, top, "secret").await?;
         }
         give(&executor, &mut client, "lister", CARLA).await?;
@@ -1397,6 +1417,54 @@ fn a_filter_matching_only_hidden_rows_answers_like_one_matching_nothing() -> Tes
         assert_eq!(hidden.rows.len(), nothing.rows.len());
         let open = page(&executor, &mut client, CARLA, &[("name", "open")], None).await?;
         assert_eq!(open.rows.len(), 1);
+        db.drop().await
+    })
+}
+
+/// The filter runs after the row-by-row decision: more hidden matches than
+/// `max_scan` still answer like a filter matching nothing (else a page with
+/// `next` would count hidden rows holding that value).
+#[test]
+fn more_hidden_matches_than_the_scan_still_answer_like_none() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = root(
+            &db,
+            r#"permit(principal, action == Aprumo::Action::"folder.read", resource) when { resource.open };"#,
+        )
+        .await?;
+        let mine = nest(&executor, &mut client, top, "mine").await?;
+        nest(&executor, &mut client, mine, "open").await?;
+        // More hidden matches than `max_scan` (6).
+        for _ in 0..8 {
+            nest(&executor, &mut client, top, "secret").await?;
+        }
+        give(&executor, &mut client, "lister", CARLA).await?;
+        grant_read(&executor, &mut client, mine, CARLA).await?;
+        let mut hidden = page(&executor, &mut client, CARLA, &[("name", "secret")], None).await?;
+        let mut nothing = page(&executor, &mut client, CARLA, &[("name", "nowhere")], None).await?;
+        loop {
+            assert!(hidden.rows.is_empty(), "{:?}", hidden.rows);
+            assert_eq!(hidden.rows.len(), nothing.rows.len());
+            assert_eq!(hidden.next, nothing.next);
+            let Some(after) = hidden.next else { break };
+            hidden = page(
+                &executor,
+                &mut client,
+                CARLA,
+                &[("name", "secret")],
+                Some(after),
+            )
+            .await?;
+            nothing = page(
+                &executor,
+                &mut client,
+                CARLA,
+                &[("name", "nowhere")],
+                Some(after),
+            )
+            .await?;
+        }
         db.drop().await
     })
 }

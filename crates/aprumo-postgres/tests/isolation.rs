@@ -925,3 +925,85 @@ fn the_read_transaction_is_read_only() -> TestResult {
         db.drop().await
     })
 }
+
+mod notes {
+    use aprumo::{catalog, define_read_model, define_role, define_type};
+
+    define_type! { Note {
+        attrs: { text: Text },
+        permissions: { read: reading },
+    }}
+    define_read_model! { notes on Note, scope: read, order: id_asc, callers: [Person], agents: never, group: noting,
+    fields: [text], filters: [], max_page: 3, max_scan: 6 }
+    define_role! { owner: [reading, noting, admin] }
+
+    catalog! {
+        types: [Note],
+        links: [],
+        operations: [],
+        roles: [owner],
+        read_models: [notes],
+        role_admin: admin,
+    }
+}
+
+/// Policies stored before a rule refused them (here `resource in`, which
+/// never held under the entity) deny everything in the root, and say why:
+/// never a silent 403 the operator cannot trace.
+#[test]
+fn stored_policies_a_new_rule_refuses_deny_and_say_so() -> TestResult {
+    use aprumo::principal::{Actor, Principal, PrincipalKind};
+    use aprumo_postgres::executor::{Caller, ExecError, Executor, ListFrom};
+    use aprumo_postgres::roles::Identity;
+    run(async {
+        let db = TestDb::fresh().await?;
+        let executor = Executor::new(notes::DECLARATIONS, notes::catalog())?;
+        let mut app = db.connect_as(Role::App).await?;
+        let ana = Principal {
+            kind: PrincipalKind::Person,
+            id: 0x700,
+        };
+        executor
+            .create_root(
+                &mut app,
+                ROOT_A,
+                "",
+                ana,
+                "owner",
+                Identity {
+                    iss: "https://idp.example",
+                    sub: "ana",
+                },
+            )
+            .await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        let tx = superuser_tx(&mut admin, ROOT_A).await?;
+        tx.execute(
+            r#"UPDATE aprumo.roots SET policies = 'forbid(principal, action == Aprumo::Action::"note.read", resource in Aprumo::Note::"x");'
+               WHERE id = $1::text::uuid"#,
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        tx.commit().await?;
+        let caller = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: ana,
+                on_behalf_of: None,
+            },
+            step_up_at: None,
+        };
+        let listed = executor
+            .list(&mut app, ROOT_A, caller, "notes", &[], ListFrom::Start)
+            .await;
+        assert!(
+            matches!(
+                &listed,
+                Err(ExecError::StoredPolicies { root, error: aprumo::authz::PolicyError::ResourceIn { policy: 0 } })
+                    if *root == ROOT_A.raw()
+            ),
+            "{listed:?}"
+        );
+        db.drop().await
+    })
+}

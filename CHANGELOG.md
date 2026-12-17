@@ -27,6 +27,40 @@ changed and how to move.
   naming each culprit (up to `MAX_REPORTED_CULPRITS`, then `and N more`), `UnknownLogin`, `TriggersOff`,
   `NoTimeLimits { limit_ms }`), and its message says it. Match it as
   `Error::UnsafeSession { .. }`.
+- **Breaking:** root policies that put the resource `in` an entity (in the
+  scope, `is ... in`, or a condition) are refused with
+  `PolicyError::ResourceIn`: resources carry no parents in Cedar, so such a
+  policy held only on that entity, never under it. Use `==`, or an
+  `access` attribute. A subtree is reached by grants; a root policy cannot
+  say "under X". The resource on the right (`principal in resource`) is
+  refused too: Objects have no children either.
+
+  How to move: before upgrading, find the roots it affects. With the
+  migration login, read `id, policies` from `aprumo.roots` and pass each
+  text to `aprumo::authz::Authorizer::new(catalog())?.root_policies(root,
+  &policies)`: the ones that fail are the ones to rewrite. `create_root`
+  refuses such a policy. A root created before
+  with one refuses every request with `ExecError::StoredPolicies { root,
+  error }` (a 500 the app reports, naming the root and the policy) until
+  its stored policies are rewritten; there is no Operation for that yet, so
+  rewrite `aprumo.roots.policies` with the migration login.
+- **Breaking:** `ExecError` has `StoredPolicies`; stored policies that no
+  longer pass used to be a silent 403.
+- **Breaking:** `aprumo_axum::routes::Failure` is `#[non_exhaustive]` and
+  has `Cursor` and `Grouped` (500s that reported nothing before). Match it
+  with a `_` arm.
+- Lists apply their filters after the row-by-row decision, never in the
+  SQL: what a page examines does not depend on them, so a filter matching
+  only hidden rows answers like one matching nothing, page after page. A
+  selective filter on a large list may give short or empty pages with
+  `next`: follow it.
+- `Executor::list` answers only the read model's `fields` (`scope: owner`
+  rows show without `read`).
+- In `scope: owner`, every filter is one of the `fields` (compile error).
+- An aggregate's filter value is at most `MAX_FILTER_VALUE_BYTES`, and its
+  Event's `filters` field is a JSON object.
+- The aggregate and list queries name the root besides row-level
+  security.
 
 - **Reading one Object** (plan-leitura L1): `Executor::read` reads an
   Object for whoever may `<type>.read` it, by the same rules as an

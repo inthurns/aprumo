@@ -5,7 +5,8 @@
 //!   `grant(groups)`, `ref`).
 //! - `define_operation!`: an Operation, its group, targets and modes.
 //! - `define_role!`: a default role, made of permission groups.
-//! - `define_read_model!`: a list of one type's Objects.
+//! - `define_read_model!`: a read model of one type: a list (`scope: read`
+//!   or `owner(<Link>)`) or an aggregate report (`scope: aggregate(...)`).
 //! - `catalog!`: the explicit list of all of the above.
 //!
 //! Rules that cross declarations are checked when the app compiles; see each

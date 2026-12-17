@@ -161,6 +161,16 @@ pub enum ExecError {
         /// The summed attribute.
         attr: &'static str,
     },
+    /// The root's stored policies no longer pass `root_policies` (a rule
+    /// added after they were written): nothing in the root is allowed until
+    /// they are rewritten. A 500, so the operator sees the root and why.
+    #[error("the stored policies of root {root:032x} are refused: {error}")]
+    StoredPolicies {
+        /// The root, raw.
+        root: u128,
+        /// Why `root_policies` refuses them.
+        error: authz::PolicyError,
+    },
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -594,7 +604,7 @@ impl Executor {
                 },
             },
         };
-        let candidates = list_candidates(&tx, meta, model, &filters, after, &reach).await?;
+        let candidates = list_candidates(&tx, root, meta, model, after, &reach).await?;
         let more = candidates.len() > model.max_scan as usize;
         let examined = &candidates[..candidates.len().min(model.max_scan as usize)];
 
@@ -700,13 +710,22 @@ impl Executor {
                     seen && !read_forbids
                 }
             };
-            if !shown {
+            // The filters after the decision (never in the SQL): what was
+            // examined does not depend on them, so a page with `next` says
+            // nothing about the values of hidden rows.
+            if !shown || !matches_filters(&candidate.attrs, &filters) {
                 continue;
             }
             if rows.len() == model.max_page as usize {
                 overflow = true;
                 break;
             }
+            // Only the read model's `fields` leave the executor: in
+            // `scope: owner` the row shows without `read`.
+            let mut object = object;
+            object
+                .attrs
+                .retain(|name, _| model.fields.contains(&name.as_str()));
             rows.push(object);
             if rows.len() == model.max_page as usize {
                 boundary = Some(candidate.id);
@@ -2046,8 +2065,9 @@ impl Executor {
         Ok(seq)
     }
 
-    /// The root's policies, merged with the base ones. Unparseable policies
-    /// deny everything.
+    /// The root's policies, merged with the base ones. Policies that no
+    /// longer pass deny everything, as `StoredPolicies` (reported, never a
+    /// silent 403).
     async fn policies(
         &self,
         tx: &Transaction<'_>,
@@ -2063,7 +2083,10 @@ impl Executor {
         let text: String = row.try_get(0)?;
         self.authorizer
             .root_policies(root, &text)
-            .map_err(|_| ExecError::Denied)
+            .map_err(|error| ExecError::StoredPolicies {
+                root: root.raw(),
+                error,
+            })
     }
 
     fn type_meta(&self, name: &str) -> Option<&'static TypeMeta> {
@@ -3611,8 +3634,8 @@ pub enum ListFrom {
 /// A page of a read model's list (plan-leitura L2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
-    /// The rows the caller may see, in id order (every attribute; the HTTP
-    /// layer shows the read model's `fields`).
+    /// The rows the caller may see, in the declared order, each with the
+    /// read model's `fields` only.
     pub rows: Vec<Loaded>,
     /// Where the next page starts (the last row examined), when more rows
     /// remain to examine.
@@ -3645,6 +3668,13 @@ fn list_filters(
         if out.iter().any(|(n, _)| n == declared) {
             return Err(ExecError::BadFilter);
         }
+        // `scope: owner` shows rows without `read`: a filter on an attribute
+        // it does not show would tell its value (the macro refuses it; a
+        // hand-written `ReadModelMeta` is refused here).
+        let owner = matches!(model.scope, ReadScope::Owner { .. });
+        if owner && !model.fields.contains(declared) {
+            return Err(ExecError::BadFilter);
+        }
         let Some(attr) = meta.attrs.iter().find(|a| a.name == *declared) else {
             return Err(ExecError::BadFilter);
         };
@@ -3663,6 +3693,20 @@ fn list_filters(
         out.push((declared, canonical));
     }
     Ok(out)
+}
+
+/// Whether a row's stored attributes equal each filter, as their canonical
+/// text: a string as is (Int and Qty are stored as canonical text), a
+/// boolean as `true` or `false`; a missing attribute matches nothing.
+/// Called only after the row's decision, on purpose: filtering first would
+/// spare evaluations, and the time saved would tell hidden values.
+fn matches_filters(attrs: &Json, filters: &[(&'static str, String)]) -> bool {
+    filters.iter().all(|(name, value)| match attrs.get(*name) {
+        Some(Json::String(text)) => text == value,
+        Some(Json::Bool(flag)) => flag.to_string() == *value,
+        Some(Json::Number(number)) => number.to_string() == *value,
+        _ => false,
+    })
 }
 
 /// Where the rows of a page may be, for the SQL pre-filter (it may include
@@ -3695,18 +3739,21 @@ fn same_root(root: RootId, caller: Caller) -> Result<(), ExecError> {
 }
 
 /// The candidate rows of a page: of the read model's type, past `after` in
-/// the declared order, matching the filters, where `reach` says they may
-/// be, at most `max_scan + 1` (the last one only tells that more remain).
+/// the declared order, where `reach` says they may (the filters apply
+/// later, after the decision), at most `max_scan + 1` (the last one only
+/// tells that more remain).
 async fn list_candidates(
     tx: &Transaction<'_>,
+    root: RootId,
     meta: &TypeMeta,
     model: &ReadModelMeta,
-    filters: &[(&'static str, String)],
     after: Option<u128>,
     reach: &ListReach,
 ) -> Result<Vec<Candidate>, ExecError> {
     let type_name = meta.name.to_owned();
     let after = after.map(uuid_text);
+    // The root besides RLS, as every other query of the executor.
+    let root_text = uuid_text(root.raw());
     let limit = i64::from(model.max_scan) + 1;
     // The declared order; `after` is the last row of the page before.
     let (past, direction) = match model.order {
@@ -3716,19 +3763,11 @@ async fn list_candidates(
     };
     let mut sql = format!(
         "SELECT id::text, attrs, path::text FROM aprumo.objects
-         WHERE type = $1 AND ($2::text IS NULL OR id {past} $2::text::uuid)"
+         WHERE root = $3::text::uuid AND type = $1
+           AND ($2::text IS NULL OR id {past} $2::text::uuid)"
     );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&type_name, &after];
-    let names: Vec<String> = filters.iter().map(|(n, _)| (*n).to_owned()).collect();
-    for ((_, value), name) in filters.iter().zip(&names) {
-        sql.push_str(&format!(
-            " AND attrs ->> ${} = ${}",
-            params.len() + 1,
-            params.len() + 2
-        ));
-        params.push(name);
-        params.push(value);
-    }
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        vec![&type_name, &after, &root_text];
     // `<@ ANY(...)`: the form the path's GiST index serves.
     let under = |n: usize| format!("path OPERATOR(aprumo.<@) ANY(${n}::text[]::aprumo.ltree[])");
     let (owner_link, owner) = match reach {

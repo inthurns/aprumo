@@ -984,6 +984,67 @@ fn root_policies_cannot_name_roles_or_groups() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Resources carry no parents (a grant reaches a subtree through the
+/// executor, not through Cedar): a root policy putting the resource `in`
+/// an entity would never mean "under it", so it is refused rather than
+/// left to hold only on that entity itself.
+#[test]
+fn root_policies_cannot_put_the_resource_in_an_entity() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let id = format!("{:032x}/{:032x}", ROOT_A.raw(), 7);
+    for text in [
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource in Aprumo::Account::"{id}");"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource in Aprumo::Transfer::"{id}");"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource is Aprumo::Transfer in Aprumo::Account::"{id}");"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ resource in Aprumo::Account::"{id}" }};"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ resource is Aprumo::Transfer in Aprumo::Account::"{id}" }};"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ (if context.amount > 0 then resource else resource) in Aprumo::Account::"{id}" }};"#
+        ),
+        // The resource on the right: no Object has children either.
+        r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when { principal in resource };"#
+            .to_owned(),
+    ] {
+        let refused = authz.root_policies(ROOT_A, &text);
+        assert!(
+            matches!(refused, Err(PolicyError::ResourceIn { policy: 0 })),
+            "{text}: {refused:?}"
+        );
+    }
+    // `==` and a Contact in the resource's attribute stay.
+    // `==`, and an attribute of the resource on either side of `in`, stay.
+    for kept in [
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource == Aprumo::Transfer::"{id}");"#
+        ),
+        r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           unless { resource has approvers && principal in resource.approvers };"#
+            .to_owned(),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ resource has approvers && resource.approvers.contains(Aprumo::Person::"{id}") }};"#
+        ),
+    ] {
+        let accepted = authz.root_policies(ROOT_A, &kept);
+        assert!(accepted.is_ok(), "{kept}: {accepted:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_forbid_lifted_by_a_cedar_attr_counts_as_unlocking() -> Result<(), Box<dyn std::error::Error>> {
     let authz = authorizer()?;
