@@ -642,8 +642,7 @@ fn expand_aggregate(
     }
 }
 
-/// `scope: read` or `scope: owner(<Link>)` (`aggregate(...)` comes later in
-/// the 0.2, L4).
+/// `scope: read`, `scope: owner(<Link>)` or `scope: aggregate(...)`.
 fn parse_scope(value: &TokenStream) -> syn::Result<Scope> {
     parse_with(value.clone(), |input: ParseStream<'_>| {
         let word: Ident = input.parse()?;

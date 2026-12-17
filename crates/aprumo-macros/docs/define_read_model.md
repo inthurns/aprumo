@@ -111,9 +111,111 @@ define_read_model! { my_sales on Order,
   `permit(principal, action == Aprumo::Action::"order.read", resource) when { resource has seller && resource.seller == principal };`
   (see `examples/sales`).
 
-### `scope: aggregate(...)` (from the 0.2, L4)
+### `scope: aggregate(...)`
 
-Counts and sums by declared combinations of dimensions, with suppression of
-small groups. Not available yet: it is a compile error.
+Counts and sums by declared combinations of dimensions, never rows. A group
+that could single people out is hidden.
+
+```rust,ignore
+define_read_model! { sales_report on Order,
+    scope: aggregate(
+        subject: Seller,              // the owner Link: whose rows they are (one per row)
+        scope_type: Store,            // grants of the report count only on a Store
+        dims: [region, channel, created(month)],
+        combos: [[region], [region, created(month)], [channel, created(month)]],
+        measures: [count, sum(total)],
+        k: 5,                         // distinct subjects a group needs (at least MIN_K = 5)
+        dominance: 80,                // the most one subject may weigh, in %; or `accepted`
+        grace: 30d,                   // a change counts after this (1d to 365d)
+        differencing: accepted,       // required with more than one combo (see residues)
+        max_groups: 500,              // groups a block shows (at most MAX_GROUPS_CEILING)
+        max_rows: 100_000,            // rows a scope may hold (at most MAX_AGG_ROWS_CEILING)
+    ),
+    group: sales_report,
+    order: dims,                      // the only order of an aggregate
+    callers: [Person],                // a Person only: someone to leave out of `k`
+    agents: allow,
+}
+```
+
+**Declaring it.** Every key is required, and each rule below is a compile
+error:
+- `subject` follows the rules of `owner(<Link>)`.
+- `scope_type` is an ancestor of the type by `parent`, once in the chain.
+  Every `grant` Link that gives `group` starts from it, so the scopes never
+  overlap.
+- A dimension is an attribute of type Text, Bool or Int (never `unique`,
+  money or quantity), or `created(day|month|year)`, from the id's time
+  (immutable).
+- A combo is a set of declared dimensions; `[]` is the grand total.
+- `sum(attr)` takes a Money of fixed currency, a Qty or an Int.
+- `fields`, `filters`, `max_page`, `max_scan` and `own_group` do not exist
+  in an aggregate.
+- Aggregates on one type that share a dimension use the same `k`, `grace`
+  and `dominance`. More than one combo among all of them needs
+  `differencing: accepted` in each.
+
+**Asking.** `GET /r/{root}/views/<name>?by=region,created(month)&region=sul`:
+- `by` is required, once: a declared combo, its names in any order (`by=`
+  is the grand total).
+- Filters are equalities on the combo's dimensions. A missing, repeated or
+  undeclared `by`, a filter outside the combo, a `cursor` or any other
+  parameter: the same 400.
+- **Who:** `<name>.view`, in `group`.
+  - By a role: one scope, the whole root.
+  - Otherwise: one scope per grant of `group`, each the subtree of its
+    `scope_type` Object.
+  - None: 403, before anything is read.
+  - An agent needs `group` delegated; an agent for a role (no person
+    behind it) gets 403.
+  - A root policy may not `permit` the view, nor `forbid` it on a condition
+    about the resource (refused when the root's policies are set). A
+    `forbid` of the whole action holds.
+
+**The answer.**
+
+```json
+{"scopes": [{"scope": "root",
+  "groups": [{"dims": {"region": "sul", "created(month)": "2026-11"},
+              "measures": {"count": "42", "sum(total)": {"minor": "1234500", "currency": "BRL"}}}],
+  "truncated": false}]}
+```
+
+- One block per scope (`"root"` or the Object's id), never their union.
+- Counts and sums are decimal strings; `count` counts rows. How many
+  subjects a group has is never told.
+- **A group is hidden** when it has fewer than `k` distinct subjects
+  besides whoever asks (and the person an agent acts for). It is also
+  hidden when one subject weighs more than `dominance`% of the count or of
+  a sum; a sum's weight is the sum of absolute values, so entries of
+  opposite sign never hide a dominant subject.
+- A row without a subject (none, or two from old data) counts for nothing.
+  So does a row a root `forbid` on `<type>.read` denies (checked row by row).
+- **Grace:** a change of a dimension or of the subject, on a row that
+  already existed, counts only after `grace`. Until then the row counts
+  with its value before the first change in the window. The change is
+  recorded in the same transaction, dated by the database.
+- Past `max_groups` visible groups (after hiding), the first ones in order,
+  with `"truncated": true`.
+- A scope with more than `max_rows` rows, or a sum past 64 bits: 422
+  `{"error": "aggregate_too_large"}`.
+- Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` (60) queries in the
+  clock hour, counting a person with its agents: 429
+  `{"error": "rate_limited"}`.
+- Every accepted query writes one Event `aprumo.aggregate.queried`
+  (`read_model`, `combo`, `scopes`, `filters`, `outcome`; never the
+  answer). A 422 also writes one, and so does the first 429 of an hour; a
+  403 or a 400 writes nothing. The answer leaves after the commit.
+
+**Residues** (what an aggregate still tells; accept them knowingly):
+- **Subtraction between combos:** with `[region]` and `[]`, the grand total
+  minus the regions shown is the count of the hidden ones. That is why more
+  than one combo needs `differencing: accepted`.
+- **New rows over time:** a new row has no grace (its values are its
+  first), so two queries apart in time tell it apart.
+- **The size ceiling is a signal:** a 422 tells that a scope holds more
+  than `max_rows` rows.
+- **Every query writes an Event:** do not poll an aggregate; the ceiling of
+  use and the chain both grow with each call.
 
 Listed in [`catalog!`](macro.catalog.html) under `read_models`.

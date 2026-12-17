@@ -125,6 +125,33 @@ changed and how to move.
   not the root it acts on, before reading or locking anything (`read`
   too: nothing about the Object is known yet). `aprumo-axum` fills it; a `Caller` built by hand
   (tests) adds `root: <the root>`.
+- **Aggregates** (plan-leitura L4): `scope: aggregate(...)` counts and
+  sums by declared combinations of dimensions at
+  `GET /r/{root}/views/<name>?by=<combo>&<dim>=<value>`. A group with
+  fewer than `k` (at least 5) distinct subjects besides whoever asks, or
+  with one subject past `dominance`%, is hidden. A change of a dimension or
+  of the subject counts after `grace`. By a role, one block (the root);
+  otherwise a block per grant on the `scope_type`, never their union. Each
+  accepted query writes an Event `aprumo.aggregate.queried`. Past
+  `max_rows` (or a sum past 64 bits): 422 `aggregate_too_large`; past 60
+  queries a person an hour: 429 `rate_limited`. The macro's doc lists the
+  residues it accepts. `base explain <name>` shows scopes, suppression,
+  ceilings and residues. `examples/sales` has the report "sales by region
+  and month".
+  - **Migration 11**: `aprumo.dimension_changes` (the record of changes
+    the grace reads; the app only inserts, dated by the database) and
+    `aprumo.aggregate_queries` (the hourly counter), both per root with RLS.
+  - Every write records, in its transaction, a change of an aggregate's
+    dimension or subject on an Object that already existed.
+  - `RootPolicies::forbid_names(action)` tells whether a root `forbid`
+    names an action.
+  - **Breaking** (code that builds these by hand or matches them
+    exhaustively adds the new parts):
+    - `ReadScope` has a new variant, `Aggregate` (`decl::AggregateMeta`,
+      `AggDim`, `Granularity`, `AggMeasure`, `Dominance`); `ListOrder` has
+      `Dims`; `Catalog` has a new field, `aggregate_views`.
+    - `PolicyError` has `PermitOnAggregate` and `ResourceForbidOnAggregate`.
+    - `ExecError` has `AggregateTooLarge` (422) and `RateLimited` (429).
 - A path through `children(T)` or `links(L)` reads at most `MAX_READS + 1`
   rows per step (past `MAX_READS`, `TooManyReads`, as before, without
   reading the rest).

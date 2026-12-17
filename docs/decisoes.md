@@ -165,4 +165,32 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R25 (o marco não cria um comando novo para uma linha), e quem lê o read model é quem decide a visibilidade.
 - **Muda:** nada além do texto do explain.
 
-<!-- Próxima: D-0023 -->
+## D-0023 — A entidade sintética do `view` de um agregado (L4, 2026-12-17)
+- **Dúvida:** o plano pede a entidade do tipo "sem atributos", válida no schema "com `root`, `linked_contacts: []` e nenhum atributo opcional"; o schema do Cedar exige os atributos `access` do tipo (obrigatórios), e sem eles a entrada é malformada e toda consulta dá 403.
+- **Opções:** tornar os `access` opcionais no schema; pôr os `access` com o `init` declarado na entidade sintética.
+- **Escolha:** a entidade leva os atributos `access` com o `init` (todo `access` tem `init`; sem ele, 403). Como `root_policies` recusa `forbid` com condição sobre o recurso na action de um agregado (e nenhum `permit` nela), esses valores não mudam nenhuma decisão.
+- **Por quê:** R1 (falhar fechado) e o desenho só completado; afrouxar o schema mudaria a validação de todas as policies.
+- **Muda:** desenho §10 (v21: "os atributos `access` no `init`").
+
+## D-0024 — Envelhecer `changed_at` nos testes (L4, 2026-12-17)
+- **Dúvida:** o plano manda envelhecer `changed_at` com `UPDATE` "pelo papel dono do banco"; o `aprumo_owner` é NOLOGIN e sem membros (de propósito), e o superusuário só escreve numa tabela de raiz fixando `app.root` ou desligando gatilhos, o que a lint (B1) proíbe fora dos testes de ataque das checagens de raiz.
+- **Opções:** isentar `tests/aggregates.rs` na lint; um comando sancionado novo na lint; esvaziar o registro com `TRUNCATE` (que não dispara gatilho de linha).
+- **Escolha:** `TRUNCATE` ("toda mudança passou da carência"), nos testes de ataque e no proptest. O limite da janela em si (`changed_at > agora - grace`) fica sem prova por mutação: pendência para o dono decidir se aceita uma isenção na lint.
+- **Por quê:** R1; isentar ou sancionar na lint é afrouxar uma guarda (parada 5).
+- **Muda:** pendência no plano de execução.
+
+## D-0025 — Conferências repetidas antes do Cedar no agregado (L4, 2026-12-17)
+- **Dúvida:** o `aggregate` recusa antes do Cedar o agente sem o `group` delegado e roda o agente contra os `forbid` da base; o Cedar já nega os dois (`may_use` e `base:agents`), então a mutação de cada conferência sozinha não é pega.
+- **Opções:** tirar as conferências repetidas; mantê-las.
+- **Escolha:** mantê-las, como no `callable` das listas: a recusa sai antes de qualquer leitura, e o Cedar segue como segunda barreira. Os testes de ataque cobrem o comportamento (agente sem o grupo: 403).
+- **Por quê:** R1 (defesa em profundidade), localidade (o mesmo desenho das listas).
+- **Muda:** nada.
+
+## D-0026 — Agrupar em Rust (L4, 2026-12-17)
+- **Dúvida:** o plano diz que, sem `forbid` por linha, "o agrupamento é só em SQL".
+- **Opções:** agrupar em SQL (repetindo em SQL a carência, os titulares e a dominância); trazer só os valores de cada linha, como texto, e agrupar em Rust.
+- **Escolha:** em Rust, num caminho só, com ou sem `forbid` por linha. O SQL traz, por linha, só o id, o titular e as colunas das dimensões e somas. No `perf` local (build de debug), 100 000 linhas num escopo, combo de duas dimensões: 525 ms, abaixo de 1,5 s.
+- **Por quê:** localidade (a supressão e a carência num arquivo, testadas contra o modelo puro), R21; o teto de 1,5 s vale do mesmo jeito.
+- **Muda:** nada no comportamento. `MAX_AGG_ROWS_CEILING` fica em 100 000 se o `perf` do CI confirmar.
+
+<!-- Próxima: D-0027 -->

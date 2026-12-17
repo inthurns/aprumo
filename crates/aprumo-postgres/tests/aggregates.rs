@@ -869,6 +869,34 @@ fn a_scope_past_max_rows_is_the_fixed_422_and_writes_its_event() -> TestResult {
     })
 }
 
+#[test]
+fn a_sum_past_64_bits_is_the_same_422() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        // Five sellers at i64::MAX each: the group's sum passes 64 bits.
+        let ids = shop.orders(north, "sul", 0..5).await?;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        for id in &ids {
+            tx.execute(
+                "UPDATE aprumo.objects
+                 SET attrs = jsonb_set(attrs, '{total,minor}', '\"9223372036854775807\"')
+                 WHERE id = $1::text::uuid",
+                &[&common::uuid(*id)],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let answer = shop.ask(caller(ANA), &["region"], &[]).await;
+        assert!(
+            matches!(answer, Err(ExecError::AggregateTooLarge)),
+            "{answer:?}"
+        );
+        db.drop().await
+    })
+}
+
 // --- Use and audit ------------------------------------------------------------
 
 #[test]
