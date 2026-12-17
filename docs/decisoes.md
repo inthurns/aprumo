@@ -312,4 +312,18 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **O mesmo para as avaliações:** localmente, 10 000 avaliações distintas no Cedar levaram 1054 ms. O CI tem sido cerca de 1,45 vez mais lento, o que daria uns 1,5 s. `MAX_AGG_FORBID_EVALUATIONS` baixou para 5 000 (o valor era escolha de D-0029, e baixar só aperta).
 - **Muda:** `ci.yml`, `MAX_AGG_ROWS_CEILING`, `MAX_AGG_FORBID_EVALUATIONS`, o exemplo `sales`, a doc da macro, os testes.
 
-<!-- Próxima: D-0037 -->
+## D-0037 — Revisão final da leitura (L5, 2026-12-17)
+- **Dúvida:** os quatro revisores (segurança, isolamento entre raízes, DX e cadeia de suprimentos) acharam, sem bloqueador de código, importantes que pedem escolhas.
+- **Escolhas:**
+  - **Filtro depois da decisão** (segurança 1): o plano L2 diz "o filtro roda depois da autorização", e o código filtrava no SQL. Os filtros saíram do SQL. O preço é que um filtro seletivo numa lista grande dá páginas curtas ou vazias com `next`. Fica documentado na macro. A alternativa (filtrar no SQL só quando o pré-filtro é exato) exigiria provar a exatidão para cada combinação de policies, e um erro ali vazaria. O teste antigo (`a_filter_matching_only_hidden_rows...`) manteve todas as asserções; mudou só a montagem, para caber numa varredura. O caso maior está no teste novo.
+  - **Policy da raiz que nomeia `Agent`** (segurança 2): recusada. O §12.1 já diz que o agente é avaliado só contra os `forbid` da base. Avaliar os `forbid` da raiz também como agente contradiria o desenho, e deixar passar mantinha um `forbid` que valia só em alguns caminhos. Recusar completa o desenho.
+  - **`resource in` nas policies da raiz** (segurança, menor 6): recusado. Os recursos não têm pais no Cedar, então um `forbid` com `in` não valia onde quem o escreveu queria, e isso acontecia em silêncio. Por isso não fica como pendência.
+  - **Filtro de lista `owner` só sobre `fields`** (segurança 3): erro de compilação.
+  - **Raiz explícita nas consultas do agregado e de `list_candidates`** (isolamento 1): é defesa em profundidade. Com o RLS ligado, o resultado é o mesmo com ou sem o filtro, então não há prova por mutação. O teste da raiz espelhada guarda a garantia observável.
+  - **`#[non_exhaustive]`** (DX, menor 10): só em `Failure`. Em `ExecError`, `ReadScope` e `ListOrder`, os `match` exaustivos do executor e da rota garantem que uma variante nova seja tratada de propósito (uma recusa nova mapeada, um escopo novo decidido). Com `_`, ela cairia num ramo genérico sem aviso.
+  - **Isenções do `cargo vet` do cursor** (cadeia 5): receberam `notes` com a origem e o motivo. A auditoria própria dos crates RustCrypto fica pendente.
+  - **Ruleset e revisão de CODEOWNERS** (cadeia 1 e 2): são configuração do GitHub (parada 3). Já estão em "Para o dono" desde o L2. O guard passou a ver o `default-filter`, e `/.config/` entrou no CODEOWNERS; só acrescenta.
+- **Por quê:** R14 (o plano e o desenho decidem), R19 e R20.
+- **Muda:** `executor.rs`, `executor/aggregate.rs`, `authz.rs`, `define_read_model.rs`, `routes.rs`, `openapi.rs`, `tests-guard.py`, `release.yml`, `ci.yml`, `CODEOWNERS`, `supply-chain/config.toml`, as docs e o CHANGELOG.
+
+<!-- Próxima: D-0038 -->

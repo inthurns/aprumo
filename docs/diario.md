@@ -11,6 +11,25 @@
 
 ---
 
+## 2026-12-17 — L5: revisão final da leitura (PR `review-leitura`)
+- **Revisores:** quatro, independentes, sobre a `main` depois do PR #21: segurança, isolamento entre raízes, DX e cadeia de suprimentos. Nenhum bloqueador de código.
+- **Corrigido, com teste antes e prova por mutação onde dá:**
+  - os filtros da lista rodavam antes do Cedar, e um `next` contava linhas ocultas com o valor filtrado; agora rodam depois da decisão, como o plano manda;
+  - numa lista `owner`, um filtro fora de `fields` revelava o atributo: erro de compilação;
+  - uma policy da raiz que nomeia `Agent` valia só em alguns caminhos: recusada;
+  - `resource in` nas policies da raiz nunca valia abaixo da entidade: recusado;
+  - `Executor::list` devolvia todos os atributos, e só o HTTP recortava: agora devolve só os `fields`;
+  - o filtro do agregado não tinha teto e ia para a cadeia, num formato ambíguo: agora tem teto, e o campo do Event é JSON;
+  - as consultas do agregado e de `list_candidates` dependiam só do RLS: agora filtram pela raiz, com teste de raiz espelhada;
+  - o OpenAPI da lista `owner` descrevia a autorização errada;
+  - o `tests-guard` não via um `default-filter`;
+  - a release atestava o artefato inteiro, não só o que reproduziu;
+  - as docs de crate e das macros ainda descreviam a 0.1;
+  - dois 500 não eram relatados.
+- **Decisões:** D-0037.
+- **Pendências novas:** as menores da revisão final, no plano.
+- **Dono precisa:** os bloqueadores da cadeia de suprimentos são os itens de ruleset e CODEOWNERS já em "Para o dono": `tests-guard` e `perf` como checks obrigatórios, e revisão de code owner. Sem isso, um PR pode editar o próprio guard.
+
 ## 2026-12-17 — L5: endurecimento (PR `l5-hardening`)
 - **Entrou:**
   - `begin_root` recusa um login que consegue contornar o RLS (papel, privilégio de tabela além do papel base, `CREATE` no schema, app e shredder juntos), mesmo depois de trocar de papel ou de usuário de sessão; o erro diz o login e cada culpado (teste de ataque antes, prova por mutação);

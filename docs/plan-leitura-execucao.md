@@ -506,7 +506,6 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.
 
 - **Menores da revisão do L4** (L5, ou depois da 0.2):
-  - o campo `filters` do Event junta `nome=valor` com vírgula, sem escape: um valor Text com `,` ou `=` deixa o registro ambíguo (escapar, ou um campo por filtro);
   - no Event, `canonical(Null)` (`"null"`) colide com o Text `"null"`;
   - uma dimensão chamada `by` ou `cursor` colide com os parâmetros da rota, e `measures` repetidas (`[count, count]`) dão chave duplicada no JSON: recusar na compilação;
   - casos de `trybuild` que faltam: `combos: []`; `filters`, `max_page`, `max_scan` e `own_group` dentro do aggregate;
@@ -522,6 +521,29 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - o proptest não sorteia criação em nome de outro, remoção do titular nem vários grants (testes pontuais cobrem);
   - não há teste de dimensão `Int`/`Bool` ilegível (o app de teste só tem dimensões Text).
   - `aprumo.aggregate_queries` e `aprumo.dimension_changes` crescem sem limpeza (o que passou de `MAX_GRACE_SECS` nunca mais é lido).
+
+- **Menores da revisão final da leitura** (D-0037; depois da 0.2, salvo os dois do preparo):
+  - isolamento: conferir no `bind_root` os logs do servidor que o B1 pede (`log_error_verbosity = terse`, `log_parameter_max_length(_on_error) = 0`); hoje só o README do `aprumo-postgres` fala deles;
+  - isolamento: `create_root` aceita qualquer `RootId` do app, e o 23505 de `roots_pkey` diria que outra raiz existe se o app derivasse o id de algo do usuário (gerar o id, ou mapear a colisão para um erro fixo);
+  - isolamento: `aprumo.changed_at_from_the_database()` (0011) sem `SET search_path = pg_catalog`, que todas as outras funções têm (nova migração e uma trava no teste de schema);
+  - isolamento: o teste HTTP de outra raiz passa pelo 404 do token; falta o caso com identidade válida em B pedindo um id de A, e a lista com filtro igual a um valor de B;
+  - isolamento: índice `(root, type, id)` em `objects` para listas por cargo e agregados (vizinho barulhento);
+  - isolamento: amarrar issuers a raízes (§8) é da 0.10; documentar para apps com um IdP por inquilino;
+  - segurança: um Contact ligado por qualquer grant lê a subárvore toda pelo que a policy ou um cargo liberam (derivar `linked_contacts` pelo grupo da action, ou recusar cargo para Contact);
+  - segurança: oráculo de tempo no GET (um id inexistente responde antes da cadeia e do Cedar) e na lista (uma linha oculta custa uma avaliação): documentar ou igualar;
+  - DX: no OpenAPI do agregado, o `enum` de `by` lista só a ordem declarada (o servidor aceita qualquer ordem), e o 422 e o 403 omitem casos;
+  - DX: `aggregate_on` força o 400 com um valor sentinela; passar um `enum` explícito ao executor;
+  - DX: um aggregate declarado hoje não tem o histórico das mudanças anteriores, que valem na hora nos primeiros `grace` dias (documentar entre os resíduos);
+  - DX: `base new read_model` só gera `scope: read` (`--scope owner|aggregate`, e conferir `read` antes);
+  - DX: o teste de cursor adulterado do bank troca o último caractere do base64 e às vezes testa o decodificador, não o AEAD;
+  - DX: "15 min" escrito à mão no `base explain` e nas docs, em vez de derivar de `CURSOR_TTL`;
+  - DX: `read` e `list` em `executor/list.rs`, no molde de `executor/aggregate.rs`;
+  - DX: o §7 diz que um Contact lê o que foi ligado a ele por Links ou grants; hoje só grants contam (falha fechada; documentar ou completar);
+  - cadeia (entra no preparo da 0.2): `aprumo` depende de `aprumo-macros = "0.2.0"` (`^`): fixar `=0.2.0`;
+  - cadeia (entra no preparo da 0.2): `LICENSE` e `include`/`exclude` nos crates (a chave de teste `testdata/leaf.key.der` iria para o crates.io);
+  - cadeia: o checksum do índice é conferido depois de publicar (mitigado pela reprodução antes); `strict_required_status_checks_policy`, `prevent_self_review` e os checks no commit da tag são configuração do dono;
+  - cadeia: `cargo-deny-action` é action Docker (fixar a imagem, ou instalar o `cargo-deny` com versão fixa), e falta um job de MSRV (1.89);
+  - cadeia: auditoria própria dos crates RustCrypto do cursor (`cargo vet certify`).
 
 - **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
 
