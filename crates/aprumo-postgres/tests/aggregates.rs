@@ -124,7 +124,7 @@ mod app {
             grace: 30d,
             differencing: accepted,
             max_groups: 1_000,
-            max_rows: 100_000,
+            max_rows: 50_000,
         ),
         group: report,
         order: dims,
@@ -1086,7 +1086,7 @@ fn the_app_never_dates_a_change_itself() -> TestResult {
                 &[&common::uuid(ROOT_A.raw()), &common::uuid(id)],
             )
             .await;
-        assert!(dated.is_err(), "{dated:?}");
+        assert_eq!(sqlstate(&dated).as_deref(), Some("AP009"), "{dated:?}");
         drop(tx);
         // Nor rewrites or erases one.
         let tx = begin_root(&mut shop.client, ROOT_A).await?;
@@ -1096,7 +1096,13 @@ fn the_app_never_dates_a_change_itself() -> TestResult {
                 &[],
             )
             .await;
-        assert!(aged.is_err(), "{aged:?}");
+        assert_eq!(sqlstate(&aged).as_deref(), Some("42501"), "{aged:?}");
+        drop(tx);
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        let erased = tx
+            .execute("DELETE FROM aprumo.dimension_changes", &[])
+            .await;
+        assert_eq!(sqlstate(&erased).as_deref(), Some("42501"), "{erased:?}");
         drop(tx);
         db.drop().await
     })
@@ -1258,6 +1264,7 @@ fn more_scopes_than_a_query_answers_are_the_same_422() -> TestResult {
             "{answer:?}"
         );
         assert_eq!(shop.events().await?, before + 1);
+        assert_eq!(last_outcome(&mut shop.client).await?, "too_large");
         db.drop().await
     })
 }
@@ -1504,6 +1511,27 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
         aprumo_postgres::chain::verify(&mut shop.client, ROOT_A, &[]).await?;
         db.drop().await
     })
+}
+
+/// The SQLSTATE a statement failed with (`None` when it did not fail).
+fn sqlstate<T>(result: &Result<T, tokio_postgres::Error>) -> Option<String> {
+    let error = result.as_ref().err()?;
+    error.code().map(|code| code.code().to_owned())
+}
+
+/// The `outcome` of the last Event in the root.
+async fn last_outcome(client: &mut Client) -> Result<String, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let row = tx
+        .query_one(
+            "SELECT convert_from(v.value, 'UTF8')
+             FROM aprumo.events e JOIN aprumo.event_values v ON v.root = e.root AND v.seq = e.seq
+             WHERE e.seq = (SELECT max(seq) FROM aprumo.events) AND v.field = 'outcome'",
+            &[],
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(row.try_get(0)?)
 }
 
 /// Objects, Links, recorded changes and Events in the root.
@@ -2058,21 +2086,22 @@ fn aggregate_equivalence(cases: u32) -> TestResult {
 
 // --- Performance (plan-leitura L4, the `perf` job) --------------------------
 
-/// Rows in the one scope of the perf test: `max_rows` of `big_sales`.
-const PERF_ROWS: i32 = 100_000;
+/// Rows in the one scope of the perf test: `max_rows` of `big_sales`, the
+/// ceiling itself.
+const PERF_ROWS: i32 = 50_000;
 /// Rows written per transaction while seeding.
 const PERF_BATCH: i32 = 10_000;
 /// An aggregate over `PERF_ROWS` rows stays under this.
 const AGGREGATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 #[test]
-#[ignore = "perf job: an aggregate over 100 000 rows"]
+#[ignore = "perf job: an aggregate over max_rows rows"]
 fn an_aggregate_over_max_rows_stays_fast() -> TestResult {
     run(over_max_rows("", "no forbid"))
 }
 
 #[test]
-#[ignore = "perf job: an aggregate over 100 000 rows, each through a forbid"]
+#[ignore = "perf job: an aggregate over max_rows rows, each through a forbid"]
 fn an_aggregate_whose_rows_pass_a_forbid_stays_fast() -> TestResult {
     // Every row through Cedar, its `cedar_attr` Links read in one query.
     run(over_max_rows(

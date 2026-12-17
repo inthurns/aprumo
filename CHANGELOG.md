@@ -5,6 +5,29 @@ changed and how to move.
 
 ## Unreleased
 
+- **Breaking:** `begin_root` (and `begin_root_read_only`) refuse a session
+  whose login (the authenticated user, whatever role or session user it
+  switched to) can get around row-level security:
+  - it reaches, directly or through another role, a superuser, a
+    `BYPASSRLS` or `REPLICATION` role, or one of `ESCAPING_ROLES`
+    (`aprumo_owner` and the server file and program roles);
+  - it can use a grant on the `aprumo` schema, its tables, sequences or
+    columns that is not one of the migrations' own (`BASE_GRANTS`): its
+    own, a role's it can become even without inheriting, `PUBLIC`'s, or one
+    added to its base role later (a `GRANT ALL ... TO aprumo_app` is
+    refused);
+  - it belongs to both, or neither, of `aprumo_app` and `aprumo_shredder`.
+
+  How to move: log in as `aprumo_app` (or `aprumo_shredder`), or as a role
+  that is a member of it and reaches nothing above, and migrate with a separate
+  login (step 1 of "Getting started" in the README). A single superuser URL
+  with `SET ROLE aprumo_app` is now refused.
+- **Breaking:** `Error::UnsafeSession` carries `reason: UnsafeReason`
+  (`#[non_exhaustive]`: `BypassesRls`, `PrivilegedLogin { login, via }`
+  naming each culprit (up to `MAX_REPORTED_CULPRITS`, then `and N more`), `UnknownLogin`, `TriggersOff`,
+  `NoTimeLimits { limit_ms }`), and its message says it. Match it as
+  `Error::UnsafeSession { .. }`.
+
 - **Reading one Object** (plan-leitura L1): `Executor::read` reads an
   Object for whoever may `<type>.read` it, by the same rules as an
   Operation's `read` target, in a read-only transaction. A type opts in to

@@ -261,4 +261,55 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R3, e o plano.
 - **Muda:** CHANGELOG; pendência (o `explain` das Operations que criam ou removem o titular mostrar o `group` exigido).
 
-<!-- Próxima: D-0035 -->
+## D-0035 — Endurecimento do L5: sessão, checksum e empacotamento (2026-12-17)
+- **Sessão (item 1):** `begin_root` recusa a sessão cujo login, o usuário autenticado (`usesysid` de `pg_catalog.pg_stat_get_activity` do próprio backend), consegue contornar o RLS. Isso inclui quatro casos:
+  - alcança, direto ou herdado, um papel superusuário, `BYPASSRLS` ou `REPLICATION`, ou um de `ESCAPING_ROLES` (`aprumo_owner` e os papéis de arquivos e programas do servidor);
+  - pode usar um grant no schema `aprumo` que não esteja em `BASE_GRANTS`, o mapa escrito dos grants das migrações. Isso vale para tabelas, sequências, colunas e o próprio schema, e para o grant dado a ele mesmo, a um papel que ele alcança (mesmo sem herança), a `PUBLIC` ou acrescentado depois ao papel base. `TRUNCATE` ignora o RLS, `TRIGGER` roda código nas escritas de outras raízes e `REFERENCES` revela se um id existe. Os grants são lidos das ACLs (`aclexplode`), e não por `has_table_privilege`, que só conta o herdado, só olha a tabela inteira e aceita o que o papel base tiver agora (revisão 3);
+  - pertence aos dois papéis base, ou a nenhum.
+
+  Sem login reportado, a sessão é recusada (`UnknownLogin`). O erro diz o motivo e, em `PrivilegedLogin`, o login e cada culpado (até `MAX_REPORTED_CULPRITS`). Os nomes do catálogo vêm qualificados com `pg_catalog.`, porque uma view temporária de mesmo nome os sombrearia.
+  - **Diferença do plano:** o plano pede "`session_user` ou `current_user` membro de `aprumo_owner`". A regra é mais estrita, nunca mais frouxa, e chegou a essa forma em três passos.
+    - O `current_user` é inalcançável sozinho.
+    - O `session_user` um superusuário troca (revisão 1 do PR #21).
+    - Só `aprumo_owner` deixava passar os outros papéis que fogem do RLS (revisão 1) e os privilégios de tabela concedidos por um papel comum (revisão 2).
+    - Comparar com o papel base deixava passar o papel com `INHERIT FALSE`, o grant a `PUBLIC` ou ao próprio `aprumo_app`, o `REFERENCES` por coluna e as sequências (revisão 3). Daí o mapa escrito.
+  - **Provas por mutação:** cada termo derruba o teste: `rolsuper`, `rolbypassrls`, `rolreplication`, a lista de nomes, "app e shredder", "nenhum dos dois", o grant a `PUBLIC`, o grant alcançável, a comparação do privilégio com o mapa, as ACLs de coluna e de schema, um grant a menos no mapa, o "and N more", um nome a menos na constante e a escolha do motivo.
+    - Uma cláusula sobre o `session_user` sobreviveu à mutação, porque é inalcançável, e saiu do código.
+    - O `UnknownLogin` é falha fechada que nenhum teste consegue provocar, e ficou.
+  - **Teste:** `begin_root_refuses_logins_that_can_escape_rls`.
+    - Tem um login por nome da lista, escrita no teste, que também confere a constante.
+    - Tem logins com pertença herdada, só de sessão, a papel `BYPASSRLS`, a papel superusuário, com `REPLICATION`, com `TRUNCATE`/`TRIGGER`/`REFERENCES` concedidos por um papel comum, com `CREATE` no schema e no app e no shredder ao mesmo tempo.
+    - Cobre um superusuário que trocou para `aprumo_app` ou para um login comum.
+    - Dois controles são aceitos (um login do app, um do shredder).
+    - Os papéis são criados numa transação e apagados antes das asserções.
+    - Os prazos estão ligados, então a recusa só pode vir do login.
+    - O teste roda sozinho (override do nextest), porque a migração 0001 de uma base paralela revoga `aprumo_owner`.
+- **Checksum (item 2):** já feito. O job `publish` do `release.yml` reempacota e confere `sha256sum --check --strict` contra o artefato antes de atestar e publicar, e depois compara o checksum do índice com o atestado.
+  - Achado ao conferir: o empacotamento excluía só o `bank`, então o `sales` (`publish = false`) entrava em `dist/` e na atestação. Corrigido com `--exclude sales` nos dois `cargo package`.
+- **`cargo package` no CI (item 3):** é o mesmo comando do release (`cargo fetch` e `cargo package --workspace --exclude bank --exclude sales --locked --offline`) no job `cli`. Um comentário pede que os dois mudem juntos.
+  - Com o workspace numa versão já publicada (0.1.0), a verificação compila contra a cópia do crates.io, e a 0.1.0 do `aprumo-macros` não tem as macros novas. Por isso a versão sobe para 0.2.0 neste PR, e não no de release. Nada sai sem a tag do dono.
+  - A armadilha volta depois de cada release. Por isso `docs/release.md` ganhou o passo 5: subir a versão da `main` logo depois da tag.
+  - O plano fala num "job de CI que roda só o empacotamento". O empacotamento entrou como passos do job `cli`, que o item 3 pede, e não num job próprio. O caminho do `publish` (reempacotar com `--no-verify` e conferir o `SHA256SUMS`) não roda no CI; ficou como pendência.
+- **`actionlint`:** passa nos três workflows. O único aviso que deu era antigo (shellcheck SC2035, `sha256sum *.crate`) e foi corrigido com `--`, sem mudar os nomes no `SHA256SUMS`.
+- **Por quê:** R9, R14, e o plano L5.
+- **Muda:** `aprumo-postgres/src/lib.rs`, `isolation.rs`, `.config/nextest.toml`, `ci.yml`, `release.yml`, versões.
+
+## D-0036 — Os testes de `perf` rodam um de cada vez (L5, 2026-12-17)
+- **Dúvida:** o job `perf` falhou na `main` desde o merge do PR #20, e falhou também em três dos quatro commits do PR #21.
+  - Na `main`, o teste com `forbid` em cada linha levou 1778 ms.
+  - No PR #21, os testes do agregado levaram de 1534 a 1722 ms.
+  - O teto é 1,5 s. Localmente, os mesmos testes levam de 0,86 a 1,2 s.
+
+  O nextest rodava os testes ignorados (todos de `perf`) em paralelo no mesmo runner: um carregava 100 mil linhas enquanto outro media o tempo do seu agregado.
+- **Opções:**
+  - subir o teto: afrouxa uma meta do plano, então não;
+  - medir o melhor de várias execuções: mede outra coisa;
+  - rodar um teste de cada vez: mede o que o plano pede, sem vizinho;
+  - baixar `MAX_AGG_ROWS_CEILING`, como o plano manda se o teto não couber.
+- **Escolha:** rodar um teste de cada vez (`--test-threads 1` no job `perf`). Se ainda passar de 1,5 s, baixar `MAX_AGG_ROWS_CEILING` e as linhas dos testes de `perf` juntos, como o plano manda ("esse teste define o valor final").
+- **Por quê:** R14, e o plano L4 ("Desempenho").
+- **Resultado:** rodando um de cada vez, o agregado sem `forbid` levou 1230 ms e o com `forbid` em cada linha 1722 ms. Então, como o plano manda, `MAX_AGG_ROWS_CEILING` baixou de 100 000 para 50 000, e com ele o `max_rows` do `big_sales` e do `sales` e as linhas dos testes de `perf`. A 17 µs por linha no CI, 50 000 linhas dão cerca de 0,9 s, com folga para a variação do runner. Um `max_rows` acima de 50 000 passa a ser erro de compilação; o `aggregate` é novo na 0.2, então nada publicado quebra.
+- **O mesmo para as avaliações:** localmente, 10 000 avaliações distintas no Cedar levaram 1054 ms. O CI tem sido cerca de 1,45 vez mais lento, o que daria uns 1,5 s. `MAX_AGG_FORBID_EVALUATIONS` baixou para 5 000 (o valor era escolha de D-0029, e baixar só aperta).
+- **Muda:** `ci.yml`, `MAX_AGG_ROWS_CEILING`, `MAX_AGG_FORBID_EVALUATIONS`, o exemplo `sales`, a doc da macro, os testes.
+
+<!-- Próxima: D-0037 -->

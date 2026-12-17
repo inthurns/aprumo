@@ -494,6 +494,14 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - a passagem do agente em `allows` não distingue erro de avaliação de negação padrão (D-0021);
   - mudar o pré-filtro do dono para "sem condição" não quebra teste nenhum (a regra por linha refaz tudo; só o `max_scan` sentiria): um teste de que o pré-filtro corta.
 
+- **Menores da revisão do L5 (endurecimento):**
+  - o passo de `cargo package` do CI usa o toolchain `stable`, e o release fixa `RUST_TOOLCHAIN`; o CI também não reempacota com `--no-verify` contra o `SHA256SUMS`;
+  - "mude os dois" (`ci.yml` e `release.yml`) é só um comentário: uma checagem que compare as exclusões, ou que as tire de `publish = false` via `cargo metadata`;
+  - defesa no banco, além do `begin_root`: `BEFORE TRUNCATE` nas tabelas de raiz que não têm (`objects`, `links`, `identities`, `idempotency`, `dimension_changes`, `aggregate_queries`, `roots`) e `refuse_change` em `UPDATE`/`DELETE` de `dimension_changes`. O teste de aggregates que envelhece com `TRUNCATE` (D-0024) precisa de outro caminho;
+  - o `begin_root` não confere o dono dos objetos do schema (funções, tipos, sequências) além de `aprumo_owner`: o dono de uma função de gatilho poderia mudar o `search_path` dela. Recusar o login que alcança o dono de qualquer objeto de `aprumo`;
+  - os grants em funções do schema (`EXECUTE`) ficam fora do mapa `BASE_GRANTS`;
+  - os testes de `perf` do agregado têm pouca folga no CI (1,2 s a 1,7 s contra o teto de 1,5 s; o PR #21 precisou rodar o job de novo): medir o melhor de algumas execuções ou compilar o teste em release.
+
 - **Do L4** (decisão do dono):
   - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.
 
@@ -503,8 +511,7 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - uma dimensão chamada `by` ou `cursor` colide com os parâmetros da rota, e `measures` repetidas (`[count, count]`) dão chave duplicada no JSON: recusar na compilação;
   - casos de `trybuild` que faltam: `combos: []`; `filters`, `max_page`, `max_scan` e `own_group` dentro do aggregate;
   - o teste dos 60/61 pode falhar se as consultas atravessarem a virada da hora;
-  - `the_app_never_dates_a_change_itself` só confere `is_err()`: conferir o SQLSTATE e testar `DELETE`;
-  - o teste do Event não conta `idempotency` (G7), e o 422 não confere `outcome=too_large`;
+  - o teste do Event não conta `idempotency` (G7);
   - não há teste HTTP de 422 e 429 com corpo fixo, e o teste HTTP do `sales` mostra só supressão e escopos (dominância, carência e Event estão provados no executor);
   - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar);
   - um `forbid` que nomeia uma única Order desliga a avaliação compartilhada do tipo inteiro: usar o id na chave só quando ele está entre os literais;

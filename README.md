@@ -173,10 +173,13 @@ declarations with every limit written.
 [`examples/bank/examples/server.rs`](https://github.com/inthurns/aprumo/blob/main/examples/bank/examples/server.rs)
 is a whole `main`, compiled in CI. In order:
 
-1. **Migrate** as a superuser, once per deploy:
+1. **Migrate** as a superuser, once per deploy, with its own connection:
    `aprumo_postgres::migrate(&mut admin)`. The first migration creates the
    roles `aprumo_app` (the app) and `aprumo_shredder` (deletes erased
    values and expired idempotency keys); give them passwords yourself.
+   Everything after this step logs in as one of them, never as the
+   superuser (not even with `SET ROLE aprumo_app`): the executor refuses
+   any other login.
 2. **Build the executor** from the app's declarations:
    `Executor::new(app::DECLARATIONS, app::catalog())`.
 3. **Create a root** with its policies and first admin, as `aprumo_app`:

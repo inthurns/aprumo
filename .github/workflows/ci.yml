@@ -81,8 +81,10 @@ jobs:
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.152
-      # Every ignored test of the crate is a perf test (G11).
-      - run: cargo nextest run -p aprumo-postgres --run-ignored only --locked --no-capture
+      # Every ignored test of the crate is a perf test (G11). One at a time:
+      # a test loading 100 000 rows must not run beside another one timing
+      # its query on the same runner (D-0036).
+      - run: cargo nextest run -p aprumo-postgres --run-ignored only --locked --no-capture --test-threads 1
 
   # The base command, in parallel: its tests (trybuild compiles a generated
   # app) and `base check` on the example apps (no database, no network).
@@ -105,6 +107,11 @@ jobs:
       - run: cargo nextest run -p aprumo-cli --locked
       - run: cargo run -p bank --features base --bin base --locked -- check --src examples/bank/src --policies examples/bank/policies.cedar
       - run: cargo run -p sales --features base --bin base --locked -- check --src examples/sales/src --policies examples/sales/policies.cedar
+      # The release's packaging (release.yml, job package), offline after the
+      # fetch: the published crates package and build from their .crate
+      # files alone. Change both.
+      - run: cargo fetch --locked
+      - run: cargo package --workspace --exclude bank --exclude sales --locked --offline
 
   # Every dependency is audited (imported public audits) or exempted in
   # supply-chain/config.toml; a new exemption is justified in its PR.

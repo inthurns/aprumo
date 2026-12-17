@@ -6,9 +6,28 @@
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011).
 - [ ] D-0024: a carência do agregado (L4) tem o limite da janela sem prova por mutação; decidir se a lint isenta `tests/aggregates.rs` (ou sanciona um `UPDATE` de envelhecer) para o teste envelhecer `changed_at`.
 - [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
+- [ ] No crates.io, a 0.1.0 dos cinco crates (`aprumo-macros`, `aprumo`, `aprumo-postgres`, `aprumo-axum`, `aprumo-cli`) está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa (yank da 0.0.1 depois da 0.1.0). Conferir se foi de propósito (yank é seu, parada 1).
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
 
 ---
+
+## 2026-12-17 — L5: endurecimento (PR `l5-hardening`)
+- **Entrou:**
+  - `begin_root` recusa um login que consegue contornar o RLS (papel, privilégio de tabela além do papel base, `CREATE` no schema, app e shredder juntos), mesmo depois de trocar de papel ou de usuário de sessão; o erro diz o login e cada culpado (teste de ataque antes, prova por mutação);
+  - o `release.yml` já conferia o checksum antes de publicar; agora o `sales` fica fora do artefato e da atestação;
+  - o job `cli` empacota como o release;
+  - versão 0.2.0 no workspace (D-0035);
+  - duas pendências triviais do L4: o SQLSTATE do registro de mudanças e o `outcome=too_large`.
+- **Revisão, rodada 1:** dois importantes de cada lado, corrigidos com teste antes e prova por mutação:
+  - um superusuário escapava trocando o usuário da sessão;
+  - logins membros de outros papéis que fogem do RLS passavam;
+  - o caso do superusuário no teste passava por acaso (sem os prazos);
+  - o erro não dizia o motivo.
+- **Revisão, rodada 2:** um importante de segurança (privilégios de tabela concedidos ao login passavam: `TRUNCATE` apagava outras raízes, `TRIGGER` vazava as escritas delas) e três de DX (dois nomes sem teste, docs antigas, erro sem culpado), corrigidos com teste antes e prova por mutação.
+- **Revisão, rodada 3 (última):** os dois revisores reproduziram que comparar com o papel base deixava passar um papel com `INHERIT FALSE`, grants a `PUBLIC` ou ao próprio app, `REFERENCES` por coluna e sequências. Agora o login é comparado com o mapa escrito dos grants das migrações (`BASE_GRANTS`), lido das ACLs, com teste antes e prova por mutação. Os menores restantes (dono de objetos do schema, `EXECUTE` em funções) viraram pendências.
+- **Diferença do plano:** a checagem olha o login autenticado e tudo o que contorna o RLS, não só `aprumo_owner` no `session_user`/`current_user`. É mais estrita (D-0035).
+- **Decisões:** D-0035.
+- **Dono precisa:** conferir o yank da 0.1.0 (item em "Para o dono").
 
 ## 2026-12-17 — L4: escopo `aggregate` (PR #20)
 - **Entrou:**
