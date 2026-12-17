@@ -11,4 +11,6 @@
 /.config/                                         @inthurns/maintainers
 /.cargo/                                          @inthurns/maintainers
 /Cargo.toml                                       @inthurns/maintainers
+/crates/aprumo-postgres/tests/lint.rs              @inthurns/maintainers
+/crates/aprumo-postgres/tests/aggregates.rs        @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

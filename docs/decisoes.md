@@ -343,4 +343,12 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Ordem:** este PR (verificação da 0.2.0, data do CHANGELOG, D-0001), depois D-0024, depois D-0030, depois a revisão do plano da 0.3.
 - **Muda:** desenho v24 (B1); CHANGELOG (data da 0.2.0).
 
-<!-- Próxima: D-0039 -->
+## D-0039 — A isenção da D-0024: um `set_config` sancionado em `tests/aggregates.rs` (2026-12-17)
+- **Dúvida:** o dono aprovou "exceção nomeada em `tests/aggregates.rs` sob CODEOWNERS". Isentar o arquivo inteiro da lint ou sancionar só o comando que envelhece?
+- **Opções:** pôr o arquivo em `EXEMPT_FILES`; uma entrada em `SANCTIONED` só para esse arquivo, contada uma vez; desligar gatilhos no teste.
+- **Escolha:** uma entrada em `SANCTIONED`: `set_config('app.root', $1, true)`, exatamente uma vez, só em `tests/aggregates.rs`. O resto da lint continua valendo no arquivo (o teste da lint confere: duas chamadas, a mesma chamada noutro arquivo e um `DISABLE TRIGGER` junto falham). O superusuário fixa `app.root` só na transação do teste e faz `UPDATE ... changed_at = changed_at - intervalo`; as checagens de raiz continuam ligadas. `tests/aggregates.rs` e `tests/lint.rs` entram no CODEOWNERS e na conferência do `ci.yml` (só acrescenta).
+- **Por quê:** decisão do dono; R1 (a exceção mais estreita que serve); R27 (testes envelhecem dados pelo dono do banco, nunca pelo app).
+- **Prova por mutação:** com a janela pela metade, `the_grace_ends_exactly_at_its_bound` falha na primeira asserção; com ela dobrada, na segunda.
+- **Muda:** `tests/lint.rs`, `tests/aggregates.rs`, `CODEOWNERS`, `ci.yml`; nada no desenho.
+
+<!-- Próxima: D-0040 -->
