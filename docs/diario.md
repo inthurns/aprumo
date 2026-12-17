@@ -17,6 +17,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 4. 0.3 (`docs/plan-0.3-reacoes.md`): primeiro a revisão do plano (passo 2 do `docs/roadmap.md`), num PR só de docs; depois os marcos.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
+## 2026-12-17 — D-0024: a janela da carência com prova por mutação (PR `d0024-grace-window`)
+- **Entrou:** `age_changes` (o superusuário data as mudanças para trás, com `app.root` da transação e as checagens de raiz ligadas); `the_grace_ends_exactly_at_its_bound` (uma hora antes do fim da carência valem os valores antigos, uma hora depois os novos); o `set_config` sancionado na lint só nesse arquivo, uma vez; `tests/aggregates.rs` e `tests/lint.rs` sob CODEOWNERS.
+- **Decisões:** D-0039.
+- **Pendências novas:** nenhuma.
+- **Dono precisa:** a revisão de CODEOWNERS no ruleset (já em "Para o dono") é o que faz a exceção ter o dono no meio.
+
 ## 2026-12-17 — Release 0.2.0 e decisões do dono (PR `post-0.2.0`)
 - **Release verificada:** a tag `v0.2.0` aponta para `1e3ade7` (merge do #23); o run `release` 50098135318 terminou verde (`package` e `publish`). O `cksum` da 0.2.0 no índice dos cinco crates é igual ao `SHA256SUMS` impresso pelo run, e igual ao SHA-256 dos `.crate` baixados de `static.crates.io`. Cada `.crate` tem atestação de proveniência no GitHub (`/attestations/sha256:<digest>`) feita pelo workflow em `refs/tags/v0.2.0`. A verificação criptográfica (`gh attestation verify`) e o docs.rs ficaram fora: a rede da sessão não alcança esses hosts (item em "Para o dono").
 - **CHANGELOG:** `## 0.2.0 — 2026-12-17`.

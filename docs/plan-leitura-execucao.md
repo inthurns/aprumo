@@ -503,7 +503,7 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - os testes de `perf` do agregado têm pouca folga no CI (1,2 s a 1,7 s contra o teto de 1,5 s; o PR #21 precisou rodar o job de novo): medir o melhor de algumas execuções ou compilar o teste em release.
 
 - **Do L4** (decisão do dono):
-  - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.
+  - ~~o limite da janela de carência sem prova por mutação (D-0024)~~ feito (D-0039): `age_changes` em `tests/aggregates.rs`, sancionado na lint só ali, e `the_grace_ends_exactly_at_its_bound`.
 
 - **Menores da revisão do L4** (L5, ou depois da 0.2):
   - no Event, `canonical(Null)` (`"null"`) colide com o Text `"null"`;

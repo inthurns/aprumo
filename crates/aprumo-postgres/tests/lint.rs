@@ -35,11 +35,12 @@ const SEPARATOR: &str = r"(?:\s|/\*.*?\*/|--[^\n]*)";
 const MIGRATION: &str = "crates/aprumo-postgres/migrations/0001_root_isolation.sql";
 const MIGRATION_9: &str = "crates/aprumo-postgres/migrations/0009_object_path.sql";
 const LIB: &str = "crates/aprumo-postgres/src/lib.rs";
+const AGGREGATES_TEST: &str = "crates/aprumo-postgres/tests/aggregates.rs";
 
 /// The only statements allowed to touch protected settings: each one in one
 /// file, exactly that many times. They are removed from that file's text
 /// before the rules run.
-const SANCTIONED: [(&str, &str, usize); 6] = [
+const SANCTIONED: [(&str, &str, usize); 7] = [
     // The 0009 backfill writes `path` with the root checks off, in the
     // migration's one transaction (a failure rolls the switch back too);
     // nowhere else turns a trigger off.
@@ -48,6 +49,11 @@ const SANCTIONED: [(&str, &str, usize); 6] = [
         r"alter table aprumo\.objects disable trigger (one_root_per_transaction|root_unchanged);",
         2,
     ),
+    // D-0024 (owner's named exception): the aggregate tests date recorded
+    // changes back, as the superuser with app.root for one transaction, to
+    // test the bound of the grace. Only there, only once; CODEOWNERS covers
+    // the file.
+    (AGGREGATES_TEST, r"set_config\('app\.root', \$1, true\)", 1),
     // begin_root: app.root for one transaction.
     (LIB, r"set_config\('app\.root', \$1, true\)", 1),
     // one_root_per_transaction: first root written by the transaction.
@@ -290,6 +296,28 @@ fn lint_catches_each_planted_pattern() -> Result<(), Box<dyn Error>> {
     );
     let twice = format!("{begin_root_call}\n{begin_root_call}");
     assert!(!lint.violations(LIB, &twice).is_empty());
+    // D-0024: the aggregate tests' one call, there and nowhere else.
+    assert_eq!(
+        lint.violations(AGGREGATES_TEST, begin_root_call),
+        Vec::<String>::new()
+    );
+    assert!(!lint.violations(AGGREGATES_TEST, &twice).is_empty());
+    assert!(
+        !lint
+            .violations("crates/aprumo-postgres/tests/lists.rs", begin_root_call)
+            .is_empty()
+    );
+    // Only that call: the rest of the rules still hold in that file.
+    assert!(
+        !lint
+            .violations(
+                AGGREGATES_TEST,
+                &format!(
+                    "{begin_root_call}\nALTER TABLE aprumo.dimension_changes DISABLE TRIGGER ALL"
+                )
+            )
+            .is_empty()
+    );
 
     let allowed = [
         "SELECT current_setting('app.root', true)",
