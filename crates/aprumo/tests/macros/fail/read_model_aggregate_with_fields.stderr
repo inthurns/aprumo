@@ -1,0 +1,5 @@
+error: `fields` does not exist in `scope: aggregate(...)`: an aggregate answers groups, never rows (its ceilings are `max_groups` and `max_rows`)
+  --> tests/macros/fail/read_model_aggregate_with_fields.rs:14:22
+   |
+14 | define_read_model! { report_rm on Order, scope: aggregate(subject: Seller, scope_type: Store, dims: [region], combos: [[region]], me...
+   |                      ^^^^^^^^^

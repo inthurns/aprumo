@@ -1,7 +1,14 @@
 ---
 source: crates/aprumo-postgres/tests/schema.rs
+assertion_line: 229
 expression: rendered
 ---
+aggregate_queries.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+dimension_changes.root_isolation (PERMISSIVE to public for ALL)
+  using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
+  with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
 erasures.root_isolation (PERMISSIVE to public for ALL)
   using:      (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)
   with check: (root = (NULLIF(current_setting('app.root'::text, true), ''::text))::uuid)

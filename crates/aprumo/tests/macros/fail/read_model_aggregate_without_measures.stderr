@@ -1,0 +1,5 @@
+error: `measures` lists at least one measure (`count`)
+  --> tests/macros/fail/read_model_aggregate_without_measures.rs:14:49
+   |
+14 | define_read_model! { report_rm on Order, scope: aggregate(subject: Seller, scope_type: Store, dims: [region], combos: [[region]], me...
+   |                                                 ^^^^^^^^^

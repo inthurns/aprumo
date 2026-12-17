@@ -221,6 +221,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             let models: &[::aprumo::decl::ReadModelMeta] =
                 &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*];
             let mut owned_views: Vec<::aprumo::catalog::OwnedViewDecl> = Vec::new();
+            let mut aggregate_views: Vec<&'static str> = Vec::new();
             for model in models {
                 // As declared: `callers:` and `agents:` decide who calls.
                 operations.push(::aprumo::catalog::OperationDecl {
@@ -232,6 +233,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     context: vec![],
                 });
                 rules.push((model.view, model.group));
+                if let ::aprumo::decl::ReadScope::Aggregate(_) = model.scope {
+                    aggregate_views.push(model.view);
+                }
                 // An owner read model: `view_own` too, in its own group.
                 if let ::aprumo::decl::ReadScope::Owner { owner_attr, own_group, view_own, .. } = model.scope {
                     operations.push(::aprumo::catalog::OperationDecl {
@@ -269,6 +273,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 groups,
                 roles: vec![#(<#roles as ::aprumo::decl::Role>::decl()),*],
                 owned_views,
+                aggregate_views,
             }
         }
 
@@ -339,6 +344,54 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 !matches!(::aprumo::decl::own_group_reach(LINKS, READ_MODELS, #model_indexes), Some(::aprumo::decl::OwnGroupReach::Manages)),
                 concat!("catalog!: read model `", stringify!(#read_models), "`: its `own_group` is the `group` of a read model (who sees its own rows would see every row there); give it a group of its own")
             );)*
+            // Aggregates (L4): disjoint scopes, differencing across the type,
+            // one set of thresholds per dimension.
+            #(match ::aprumo::decl::aggregate_scope_broken(TYPES, READ_MODELS, #model_indexes) {
+                Some(::aprumo::decl::AggregateScopeBroken::NotAncestor) => panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: `scope_type: "))
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.scope_type_name())
+                    .push("` is not an ancestor of `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.on)
+                    .push("` by `parent`; scope it by a type above it")
+                    .as_str()),
+                Some(::aprumo::decl::AggregateScopeBroken::Repeated) => panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: `scope_type: "))
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.scope_type_name())
+                    .push("` appears more than once in the `parent` chain of `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.on)
+                    .push("` (its scopes would nest); scope it by a type the chain holds once")
+                    .as_str()),
+                None => {}
+            }
+            if let Some(link) = ::aprumo::decl::aggregate_grant_outside(LINKS, READ_MODELS, #model_indexes) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: `grant` Link `"))
+                    .push(link.name)
+                    .push("` gives its group from `")
+                    .push(::aprumo::decl::type_name_of(link.from))
+                    .push("`, not from its `scope_type` `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.scope_type_name())
+                    .push("` (scopes would overlap); give the group from the `scope_type`")
+                    .as_str());
+            }
+            if let Some(other) = ::aprumo::decl::aggregate_differencing_missing(READ_MODELS, #model_indexes) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "`: with `"))
+                    .push(other)
+                    .push("`, the aggregates on `")
+                    .push(<#read_models as ::aprumo::decl::ReadModel>::META.on)
+                    .push("` answer more than one combo; subtracting one from another can reveal a group `k` hides: write `differencing: accepted` in each")
+                    .as_str());
+            }
+            if let Some((other, field)) = ::aprumo::decl::aggregate_limits_differ(READ_MODELS, #model_indexes) {
+                panic!("{}", ::aprumo::decl::Message::new()
+                    .push(concat!("catalog!: aggregate `", stringify!(#read_models), "` and `"))
+                    .push(other)
+                    .push("` differ in `")
+                    .push(field)
+                    .push("`; the aggregates on one type answer groups of the same rows (the grand total at least): give them the same `subject`, `k`, `grace` and `dominance`")
+                    .as_str());
+            })*
             #(assert!(
                 ::aprumo::decl::type_listed(TYPES, <#read_models as ::aprumo::decl::ReadModel>::META.on_path),
                 concat!("catalog!: read model `", stringify!(#read_models), "` lists a type missing from `types`")

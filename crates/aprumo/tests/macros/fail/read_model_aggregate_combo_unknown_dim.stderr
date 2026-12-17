@@ -1,0 +1,5 @@
+error: combo `[note]`: `note` is not in `dims`
+  --> tests/macros/fail/read_model_aggregate_combo_unknown_dim.rs:14:49
+   |
+14 | define_read_model! { report_rm on Order, scope: aggregate(subject: Seller, scope_type: Store, dims: [region], combos: [[note]], meas...
+   |                                                 ^^^^^^^^^

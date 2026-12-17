@@ -184,6 +184,10 @@ pub struct Catalog {
     pub roles: Vec<RoleDecl>,
     /// The two actions of each read model `scope: owner(<Link>)`.
     pub owned_views: Vec<OwnedViewDecl>,
+    /// The `<rm>.view` of every read model `scope: aggregate(...)` (L4):
+    /// root policies never permit it, and forbid it only unconditionally
+    /// on the resource.
+    pub aggregate_views: Vec<&'static str>,
 }
 
 /// The two actions of a read model `scope: owner(<Link>)` (plan-leitura

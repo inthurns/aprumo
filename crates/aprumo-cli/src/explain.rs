@@ -5,10 +5,16 @@ use std::fmt::Write as _;
 
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
-use aprumo::decl::{Declarations, ReadModelMeta, ReadScope};
+use aprumo::decl::{
+    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS,
+    MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR,
+    ReadModelMeta, ReadScope,
+};
 use aprumo::principal::PrincipalKind;
 use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
-use aprumo_postgres::executor::{MAX_DEPTH, MAX_READS, MAX_WRITES, Strength, target_strength};
+use aprumo_postgres::executor::{
+    AGGREGATE_EVENT, MAX_DEPTH, MAX_READS, MAX_WRITES, Strength, target_strength,
+};
 
 /// The explanation of `operation`, or `None` if the app has no such
 /// Operation. Deterministic: the same declarations give the same text.
@@ -606,6 +612,9 @@ fn explain_list(
             policies,
         ));
     }
+    if let ReadScope::Aggregate(aggregate) = model.scope {
+        return Some(explain_aggregate(model, aggregate, catalog, policies));
+    }
     let read = declarations
         .types
         .iter()
@@ -708,6 +717,144 @@ fn explain_list(
         }
     }
     Some(out)
+}
+
+/// `base explain` of a read model `scope: aggregate(...)` (plan-leitura
+/// L4): who asks and over which scopes, what is asked, what hides a group,
+/// the ceilings, what each query writes, and the residues it accepts.
+fn explain_aggregate(
+    model: &ReadModelMeta,
+    aggregate: &AggregateMeta,
+    catalog: &Catalog,
+    policies: Option<&RootPolicies>,
+) -> String {
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line(format!(
+        "read model {} on {} (aggregate)",
+        model.name, model.on
+    ));
+    line(format!(
+        "  route: GET /r/{{root}}/views/{}?by=<combo>&<dim>=<value> (no Idempotency-Key; never cached)",
+        model.name
+    ));
+    line(format!(
+        "  calling it: {} (group {})",
+        model.view, model.group
+    ));
+    line(format!(
+        "    callers: Person; agents: {}",
+        if model.agents {
+            "allow (with the group delegated; the Event names agent and person)"
+        } else {
+            "never"
+        }
+    ));
+    line("    an agent for a role (no person behind it): 403".to_owned());
+    let roles: Vec<&str> = catalog
+        .roles
+        .iter()
+        .filter(|r| r.groups.contains(&model.group))
+        .map(|r| r.name)
+        .collect();
+    line(format!(
+        "  scopes: by a role, the whole root: {}",
+        list(&roles)
+    ));
+    let grants: Vec<String> = catalog
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Grant && l.grants.contains(&model.group))
+        .map(|l| l.name.to_owned())
+        .collect();
+    line(format!(
+        "    without one, a block per grant on a {} (disjoint subtrees, never their union): {}",
+        aggregate.scope_type,
+        list(&grants)
+    ));
+    line("    no scope: 403 before anything is read, whatever is asked".to_owned());
+    let dims: Vec<&str> = aggregate.dims.iter().map(|d| d.name()).collect();
+    line(format!("  dimensions: {}", dims.join(", ")));
+    let combos: Vec<String> = aggregate
+        .combos
+        .iter()
+        .map(|c| format!("[{}]", c.join(", ")))
+        .collect();
+    line(format!(
+        "  combos (`by`, any order; empty: the grand total): {}",
+        combos.join(" ")
+    ));
+    line("    filters: equality on the combo's dimensions; anything else, the same 400".to_owned());
+    let measures: Vec<String> = aggregate
+        .measures
+        .iter()
+        .map(|m| match m {
+            AggMeasure::Count => "count (rows)".to_owned(),
+            AggMeasure::Sum(attr) => format!("sum({attr})"),
+        })
+        .collect();
+    line(format!("  measures: {}", measures.join(", ")));
+    line(format!(
+        "  subject: {} (one per row; none, two from old data, or removed within the grace with none put back: the row counts for nothing)",
+        aggregate.subject
+    ));
+    let dominance = match aggregate.dominance {
+        Dominance::Percent(p) => {
+            format!("one subject past {p}% of the count or of a sum (of absolute values)")
+        }
+        Dominance::Accepted => "dominance accepted (no check)".to_owned(),
+    };
+    line(format!(
+        "  a group hides with: fewer than {} distinct subjects besides whoever asks; {dominance}, whoever asks left out",
+        aggregate.k
+    ));
+    let grace = match aggregate.grace_secs % 86_400 {
+        0 => format!("{}d", aggregate.grace_secs / 86_400),
+        _ => format!("{}s", aggregate.grace_secs),
+    };
+    line(format!(
+        "  grace: {grace}; a change of a dimension or of the subject counts after it (a new row one creates as one's own, at once; in someone else's name, after it)"
+    ));
+    line(format!(
+        "  ceilings: {} groups (then truncated: true), {} rows a scope, {MAX_AGG_SCOPES_PER_QUERY} scopes and {MAX_AGG_ROWS_CEILING} rows a query (then 422 aggregate_too_large), {} queries a person an hour (then 429)",
+        aggregate.max_groups, aggregate.max_rows, MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR
+    ));
+    line(format!(
+        "  rows a root forbid on the type's read denies: left out, Cedar row by row (rows it sees alike share one evaluation; past {MAX_AGG_FORBID_EVALUATIONS}, 422)"
+    ));
+    line("  sums: exact (128 bits; past them, 422 aggregate_too_large)".to_owned());
+    line(format!(
+        "  writes: one Event {AGGREGATE_EVENT} per accepted query, 422 and the first 429 of an hour, and the hourly counter"
+    ));
+    line(format!(
+        "  residues: {}; a new row of one's own counts at once; removing a subject with none put back, or changing what a forbid on the type's read reads, leaves a row out at once; a summed value counts as it is now; a 422 tells a scope is large (or how varied its rows are to a forbid); each query writes an Event (never poll)",
+        if aggregate.differencing {
+            "subtracting combos may reveal a hidden group (differencing: accepted)"
+        } else {
+            "one combo, no subtraction"
+        }
+    ));
+    let read = format!("{}.read", snake(model.on));
+    match policies {
+        None => line("  root policies: not given (--policies <file>)".to_owned()),
+        Some(policies) => {
+            if policies.forbid_names(&read) {
+                line(format!(
+                    "  a root forbid names {read}: rows pass Cedar one by one"
+                ));
+            }
+            for n in policies.naming(model.view) {
+                line(format!(
+                    "  root policy #{}: forbid {} (on the whole action)",
+                    n.index, model.view
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The owner side of a read model `scope: owner(<Link>)`.

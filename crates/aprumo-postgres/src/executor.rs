@@ -48,7 +48,13 @@ use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
 use crate::roles::Identity;
+
+mod aggregate;
+
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
+pub use aggregate::{
+    AGGREGATE_EVENT, AggGroup, AggScope, Aggregated, DimValue, Measured, ScopeBlock, canonical,
+};
 
 /// Most Objects and Links one execution may write (design §4).
 pub const MAX_WRITES: usize = 500;
@@ -137,6 +143,24 @@ pub enum ExecError {
     /// context): checked after the `view` and the filters.
     #[error("bad cursor")]
     BadCursor,
+    /// An aggregate query past a ceiling (plan-leitura L4): a scope with
+    /// more than `max_rows` rows, more than `MAX_AGG_SCOPES_PER_QUERY`
+    /// scopes, more than `MAX_AGG_ROWS_CEILING` rows or
+    /// `MAX_AGG_FORBID_EVALUATIONS` Cedar evaluations in all, or a shown
+    /// group's sum past what `i128` holds: a fixed 422.
+    #[error("aggregate too large")]
+    AggregateTooLarge,
+    /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
+    #[error("rate limited")]
+    RateLimited,
+    /// A stored value an aggregate sums or groups by does not read as the
+    /// attribute's type (a sum within `aprumo::money::REACHABLE`, an `Int`
+    /// dimension within `MAX_JSON_INT`): never a zero nor a `null`.
+    #[error("stored value of `{attr}` does not read")]
+    StoredValue {
+        /// The summed attribute.
+        attr: &'static str,
+    },
     /// The `Idempotency-Key` was used for another call (another body).
     #[error("idempotency key reused")]
     IdempotencyMismatch,
@@ -487,11 +511,13 @@ impl Executor {
         from: ListFrom,
     ) -> Result<Page, ExecError> {
         same_root(root, caller)?;
+        // An aggregate is not a list (`Executor::aggregate`): the same
+        // answer as a name that is not declared.
         let Some(model) = self
             .declarations
             .read_models
             .iter()
-            .find(|m| m.name == read_model)
+            .find(|m| m.name == read_model && !matches!(m.scope, ReadScope::Aggregate(_)))
         else {
             return Err(ExecError::NotFound);
         };
@@ -508,6 +534,7 @@ impl Executor {
         let view_own = match model.scope {
             ReadScope::Owner { view_own, .. } => Some(view_own),
             ReadScope::Read => None,
+            ReadScope::Aggregate(_) => return Err(ExecError::NotFound),
         };
         // An agent acting for a role has no person behind it: it owns
         // nothing and manages nothing in an owner read model (R1, R4).
@@ -546,6 +573,7 @@ impl Executor {
             .reach(&tx, root, &authority, &policies, model.view)
             .await?;
         let reach = match model.scope {
+            ReadScope::Aggregate(_) => return Err(ExecError::NotFound),
             ReadScope::Read => ListReach::Read {
                 view: view_paths,
                 read: self.reach(&tx, root, &authority, &policies, &read).await?,
@@ -1733,12 +1761,20 @@ impl Executor {
             .await?;
         }
         for id in written.iter().filter(|id| Some(**id) != created) {
-            let (_, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
+            let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
             tx.execute(
                 "UPDATE aprumo.objects SET attrs = $3 WHERE root = $1::text::uuid AND id = $2::text::uuid",
                 &[&root_text, &uuid_text(*id), &attrs_json(attrs)],
             )
             .await?;
+            // A dimension of an aggregate that changed: recorded, so the
+            // change counts only after the grace (plan-leitura L4).
+            let before = rows.get(id).map(|row| &row.attrs);
+            for attr in self.dimension_attrs(type_name) {
+                let old = before.and_then(|b| b.get(attr)).map(Value::to_json);
+                let new = attrs.get(attr).map(Value::to_json);
+                aggregate::record_change(&tx, root, *id, attr, old, new).await?;
+            }
         }
         // A Link exists at most once: creating one that exists, or removing
         // one that does not, is the generic conflict. Removals first, so an
@@ -1753,8 +1789,23 @@ impl Executor {
             if removed == 0 {
                 return Err(ExecError::Conflict);
             }
+            if self.is_subject(write.link.from, write.link.name) {
+                let old = Some(aggregate::subject_json(write.to));
+                aggregate::record_change(&tx, root, write.from, write.link.name, old, None).await?;
+            }
         }
         for write in links.iter().filter(|w| w.create) {
+            // The subject of an aggregate, on an Object that existed, or on
+            // one created in someone else's name: its new owner counts only
+            // after the grace (D-0027). A row one creates as one's own
+            // counts at once.
+            let foreign = write.to != human_behind(caller.actor).id;
+            if (Some(write.from) != created || foreign)
+                && self.is_subject(write.link.from, write.link.name)
+            {
+                let new = Some(aggregate::subject_json(write.to));
+                aggregate::record_change(&tx, root, write.from, write.link.name, None, new).await?;
+            }
             // One owner per Object (L3): a `cedar_attr: owner` Link takes
             // the Object's owner slot, and finds it free first (old data
             // without the slot counts too). An owner Link goes to a Person,
@@ -2331,8 +2382,9 @@ impl Executor {
     /// someone else's row, giving a row away, renouncing it): whoever does
     /// it holds, valid on that Object (by a role, or by a grant on it or on
     /// an ancestor), the manager group of every read model
-    /// `scope: owner(<that Link>)` and every group root policies unlock
-    /// through the attribute.
+    /// `scope: owner(<that Link>)`, the group of every read model
+    /// `scope: aggregate(subject: <that Link>, ...)`, and every group root
+    /// policies unlock through the attribute.
     fn owner_allowed(&self, scope: &Scope<'_, '_>, write: &LinkWrite, attr: &str) -> bool {
         let Ok(mut needed) = self
             .authorizer
@@ -2340,10 +2392,15 @@ impl Executor {
         else {
             return false;
         };
+        // Each read model the Link is the owner or the subject of: moving
+        // it shapes what that model shows (plan-leitura L3, L4).
         for model in self.declarations.read_models {
-            if let ReadScope::Owner { link, .. } = model.scope
-                && link == write.link.name
-            {
+            let shapes = match model.scope {
+                ReadScope::Owner { link, .. } => link == write.link.name,
+                ReadScope::Aggregate(a) => a.subject == write.link.name,
+                _ => false,
+            };
+            if shapes {
                 needed.insert(model.group.to_owned());
             }
         }
@@ -3655,6 +3712,7 @@ async fn list_candidates(
     let (past, direction) = match model.order {
         ListOrder::IdAsc => (">", "ASC"),
         ListOrder::IdDesc => ("<", "DESC"),
+        ListOrder::Dims => return Err(ExecError::NotFound),
     };
     let mut sql = format!(
         "SELECT id::text, attrs, path::text FROM aprumo.objects

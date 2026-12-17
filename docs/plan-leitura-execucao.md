@@ -494,6 +494,30 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - a passagem do agente em `allows` não distingue erro de avaliação de negação padrão (D-0021);
   - mudar o pré-filtro do dono para "sem condição" não quebra teste nenhum (a regra por linha refaz tudo; só o `max_scan` sentiria): um teste de que o pré-filtro corta.
 
+- **Do L4** (decisão do dono):
+  - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.
+
+- **Menores da revisão do L4** (L5, ou depois da 0.2):
+  - o campo `filters` do Event junta `nome=valor` com vírgula, sem escape: um valor Text com `,` ou `=` deixa o registro ambíguo (escapar, ou um campo por filtro);
+  - no Event, `canonical(Null)` (`"null"`) colide com o Text `"null"`;
+  - uma dimensão chamada `by` ou `cursor` colide com os parâmetros da rota, e `measures` repetidas (`[count, count]`) dão chave duplicada no JSON: recusar na compilação;
+  - casos de `trybuild` que faltam: `combos: []`; `filters`, `max_page`, `max_scan` e `own_group` dentro do aggregate;
+  - o teste dos 60/61 pode falhar se as consultas atravessarem a virada da hora;
+  - `the_app_never_dates_a_change_itself` só confere `is_err()`: conferir o SQLSTATE e testar `DELETE`;
+  - o teste do Event não conta `idempotency` (G7), e o 422 não confere `outcome=too_large`;
+  - não há teste HTTP de 422 e 429 com corpo fixo, e o teste HTTP do `sales` mostra só supressão e escopos (dominância, carência e Event estão provados no executor);
+  - com um `forbid` da raiz em `<tipo>.read`, a checagem por linha também roda os `forbid` da base para o agente: o resultado do agente muda conforme exista uma policy sem relação (falha fechada; alinhar ou documentar);
+  - um `forbid` que nomeia uma única Order desliga a avaliação compartilhada do tipo inteiro: usar o id na chave só quando ele está entre os literais;
+  - um 500 (valor guardado ilegível, `transaction_timeout`) desfaz a transação sem Event nem contador;
+  - o 422 não diz qual teto passou (corpo fixo; um `reason` na variante e no Event ajudaria o log);
+  - um atributo com o mesmo nome do Link titular colidiria na coluna `attr` de `dimension_changes`: recusar no `catalog!` ou separar os nomes;
+  - o `explain` das Operations que criam ou removem o titular não mostra o `group` do agregado que elas passam a exigir (D-0034), e um grupo separado para "mover titular" fica para o dono decidir;
+  - o proptest não sorteia criação em nome de outro, remoção do titular nem vários grants (testes pontuais cobrem);
+  - não há teste de dimensão `Int`/`Bool` ilegível (o app de teste só tem dimensões Text).
+  - `aprumo.aggregate_queries` e `aprumo.dimension_changes` crescem sem limpeza (o que passou de `MAX_GRACE_SECS` nunca mais é lido).
+
+- **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
+
 - **Dados pessoais:** `personal` proibido em `fields`, `filters` e `dims` (G4), e a tabela `dimension_changes` entra no shredding (0.4).
 - **Proveniência na leitura** (`Tainted`, 0.3): enquanto não existir, a doc avisa que valores escritos por agente não são confiáveis.
 - **Histórico de atributos que ainda não são dimensão:** um `aggregate` novo sobre um atributo antigo começa a carência no deploy, não antes. Fica como resíduo documentado; gravar todo atributo elegível é uma possibilidade futura.

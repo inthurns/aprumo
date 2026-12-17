@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: aggregate `by_region` and `by_region_k6` differ in `k`; the aggregates on one type answer groups of the same rows (the grand total at least): give them the same `subject`, `k`, `grace` and `dominance`
+  --> tests/macros/fail/read_model_aggregate_shared_dim_other_k.rs:18:1
+   |
+18 | / catalog! {
+19 | |     types: [Store, Order],
+20 | |     links: [Seller, Helper],
+21 | |     operations: [],
+...  |
+24 | |     role_admin: staff,
+25 | | }
+   | |_^ evaluation of `_` failed here

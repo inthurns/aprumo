@@ -165,4 +165,100 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R25 (o marco não cria um comando novo para uma linha), e quem lê o read model é quem decide a visibilidade.
 - **Muda:** nada além do texto do explain.
 
-<!-- Próxima: D-0023 -->
+## D-0023 — A entidade sintética do `view` de um agregado (L4, 2026-12-17)
+- **Dúvida:** o plano pede a entidade do tipo "sem atributos", válida no schema "com `root`, `linked_contacts: []` e nenhum atributo opcional"; o schema do Cedar exige os atributos `access` do tipo (obrigatórios), e sem eles a entrada é malformada e toda consulta dá 403.
+- **Opções:** tornar os `access` opcionais no schema; pôr os `access` com o `init` declarado na entidade sintética.
+- **Escolha:** a entidade leva os atributos `access` com o `init` (todo `access` tem `init`; sem ele, 403). Como `root_policies` recusa `forbid` com condição sobre o recurso na action de um agregado (e nenhum `permit` nela), esses valores não mudam nenhuma decisão.
+- **Por quê:** R1 (falhar fechado) e o desenho só completado; afrouxar o schema mudaria a validação de todas as policies.
+- **Muda:** desenho §10 (v21: "os atributos `access` no `init`").
+
+## D-0024 — Envelhecer `changed_at` nos testes (L4, 2026-12-17)
+- **Dúvida:** o plano manda envelhecer `changed_at` com `UPDATE` "pelo papel dono do banco"; o `aprumo_owner` é NOLOGIN e sem membros (de propósito), e o superusuário só escreve numa tabela de raiz fixando `app.root` ou desligando gatilhos, o que a lint (B1) proíbe fora dos testes de ataque das checagens de raiz.
+- **Opções:** isentar `tests/aggregates.rs` na lint; um comando sancionado novo na lint; esvaziar o registro com `TRUNCATE` (que não dispara gatilho de linha).
+- **Escolha:** `TRUNCATE` ("toda mudança passou da carência"), nos testes de ataque e no proptest. O limite da janela em si (`changed_at > agora - grace`) fica sem prova por mutação: pendência para o dono decidir se aceita uma isenção na lint.
+- **Por quê:** R1; isentar ou sancionar na lint é afrouxar uma guarda (parada 5).
+- **Muda:** pendência no plano de execução.
+
+## D-0025 — Conferências repetidas antes do Cedar no agregado (L4, 2026-12-17)
+- **Dúvida:** o `aggregate` recusa antes do Cedar o agente sem o `group` delegado e roda o agente contra os `forbid` da base; o Cedar já nega os dois (`may_use` e `base:agents`), então a mutação de cada conferência sozinha não é pega.
+- **Opções:** tirar as conferências repetidas; mantê-las.
+- **Escolha:** mantê-las, como no `callable` das listas: a recusa sai antes de qualquer leitura, e o Cedar segue como segunda barreira. Os testes de ataque cobrem o comportamento (agente sem o grupo: 403).
+- **Por quê:** R1 (defesa em profundidade), localidade (o mesmo desenho das listas).
+- **Muda:** nada.
+
+## D-0026 — Agrupar em Rust (L4, 2026-12-17)
+- **Dúvida:** o plano diz que, sem `forbid` por linha, "o agrupamento é só em SQL".
+- **Opções:** agrupar em SQL (repetindo em SQL a carência, os titulares e a dominância); trazer só os valores de cada linha, como texto, e agrupar em Rust.
+- **Escolha:** em Rust, num caminho só, com ou sem `forbid` por linha. O SQL traz, por linha, só o id, o titular e as colunas das dimensões e somas. No `perf` local (build de debug), 100 000 linhas num escopo, combo de duas dimensões: 525 ms, abaixo de 1,5 s.
+- **Por quê:** localidade (a supressão e a carência num arquivo, testadas contra o modelo puro), R21; o teto de 1,5 s vale do mesmo jeito.
+- **Muda:** nada no comportamento. `MAX_AGG_ROWS_CEILING` fica em 100 000 se o `perf` do CI confirmar.
+
+## D-0027 — Linha criada em nome de outro espera a carência (L4, revisão, 2026-12-17)
+- **Dúvida:** o plano diz que "a criação não grava" e que linha nova vale na hora. A revisão de segurança mostrou que quem cria linhas com o Link titular apontando para outra pessoa (permitido pelo "não escalar" do dono) completa `k` e tira um titular da dominância numa consulta só, isolando um valor que conhece.
+- **Opções:** só documentar o resíduo; gravar a mudança do titular (`old = null`) quando o titular criado não é a pessoa por trás de quem cria.
+- **Escolha:** gravar. A linha fica fora dos grupos durante a carência (sem titular efetivo). A linha que alguém cria como sua continua valendo na hora.
+- **Por quê:** R1, R7; completa o desenho sem afrouxar nada (correção de segurança achada no caminho, R29).
+- **Muda:** `executor.rs` (registro na criação), doc da macro, `design.md` §10.
+
+## D-0028 — A dominância também deixa de fora quem pergunta (L4, revisão, 2026-12-17)
+- **Dúvida:** o desenho diz "um titular acima de `dominance`%" sem dizer se as linhas de quem pergunta contam no total. Contando, quem pergunta dilui o dominante com linhas próprias (que valem na hora) e o faz aparecer; subtrai o que é seu e acha o valor dele.
+- **Opções:** contar todos; contar só os titulares diferentes de quem pergunta, como o `k` já faz.
+- **Escolha:** só os outros, na contagem e nas somas. O modelo puro do proptest segue a mesma regra.
+- **Por quê:** R1; completa o desenho.
+- **Muda:** `suppressed` virou `hidden_by_k` + `dominated`; doc da macro, `design.md` §10.
+
+## D-0029 — `forbid` por linha no agregado: avaliação compartilhada e teto (L4, revisão, 2026-12-17)
+- **Dúvida:** com um `forbid` da raiz em `<tipo>.read`, cada linha passava pelo Cedar montando todas as entidades em JSON e reanalisando o conjunto de policies: cerca de 250 µs por linha, ou seja, 25 s em 100 000 linhas (`transaction_timeout`, 500 em vez de 422).
+- **Opções:** um teto menor de linhas só para esse caminho; acelerar.
+- **Escolha:** acelerar, com teto para o pior caso:
+  - o conjunto "forbids sobre um permit de tudo" é montado uma vez por `RootPolicies`;
+  - `ForbidChecks` monta uma vez o que não muda entre linhas (raízes, grupos, cargos, quem chama);
+  - linhas que o Cedar vê iguais (mesmos atributos `access`, mesmos Links `cedar_attr`) dividem uma avaliação. Isso é exato porque, sem `forbid` que nomeie uma entidade do tipo (`Policy::entity_literals`), o id não muda a resposta. Com um que nomeie, cada linha é avaliada;
+  - mais de `MAX_AGG_FORBID_EVALUATIONS` (10 000) avaliações: o mesmo 422.
+- Na mesma revisão:
+  - a busca das linhas deixou de juntar os Links: um `LEFT JOIN` dependia das estatísticas (sem `ANALYZE`, laço aninhado: 87 s em 20 000 linhas). Os titulares vêm por `from_id = ANY(ids)`;
+  - o registro de mudanças é lido só para as linhas buscadas.
+- **Perf local (debug):** 805 ms sem `forbid`, 1162 ms com `forbid` em cada linha, ambos com 100 000 linhas.
+- **Por quê:** R14, R22, R1 (um JSON que não lê conta como proibido).
+- **Muda:** `authz.rs` (`ForbidChecks`, `forbids` montado uma vez), `aggregate.rs`, `decl.rs` (constante), doc da macro, `design.md` §10.
+
+## D-0030 — O que sai do agregado na hora (L4, revisão 2, 2026-12-17)
+- **Dúvida:** a segunda revisão mostrou três mudanças que valem na hora e, comparando duas consultas, isolam o valor de uma linha:
+  - selar uma linha (um atributo que um `forbid` da raiz em `<tipo>.read` lê);
+  - editar um valor somado;
+  - remover o titular sem pôr outro.
+
+  O plano manda a terceira ("fica fora") e não dá carência às duas primeiras.
+- **Opções:** gravar também os atributos somados e os que um `forbid` lê, dar carência a eles e excluir a linha se o valor atual ou o antigo proibir (muda o desenho); ou deixar como está e escrever os três como resíduos, medidos em teste (R7).
+- **Escolha:** os resíduos, medidos em teste (`residue_sealing_a_row_or_editing_a_sum_counts_at_once`, `a_row_whose_seller_left_counts_for_nobody_during_the_grace`), escritos na doc da macro e no `explain`, com o conselho de dar essas Operations só a quem pode ler as linhas. Estender a carência é pendência para o dono.
+- **Por quê:** a mudança de regra contraria o plano em execução (só o dono); R7 cobre o que fica.
+- **Muda:** doc da macro, `explain`, pendência para o dono.
+
+## D-0031 — Dimensão `Int` como número JSON (L4, revisão, 2026-12-17)
+- **Dúvida:** o G5 diz que `Int` vai como string decimal nos campos; o L4 diz que as dimensões saem no "JSON estrito dos atributos".
+- **Escolha:** as dimensões `Int` saem como número JSON dentro de `MAX_JSON_INT` (o JSON estrito dos atributos), e fora disso dão 500, nunca arredondadas. Contagens e somas continuam strings decimais (R12). O OpenAPI descreve as duas coisas.
+- **Por quê:** o texto do L4 e `encode_object`, que já fazem assim.
+- **Muda:** `routes.rs`, `openapi.rs`.
+
+## D-0032 — Tetos do agregado por consulta (L4, revisão 2, 2026-12-17)
+- **Dúvida:** `max_rows` e `MAX_AGG_FORBID_EVALUATIONS` valiam por escopo, e o número de escopos (grants) não tem teto: um gerente de N lojas faria N vezes o trabalho, até o `transaction_timeout` (500, sem Event nem contador).
+- **Escolha:** além de `max_rows` por escopo, as linhas lidas somadas entre os escopos de uma consulta não passam de `MAX_AGG_ROWS_CEILING`, e as avaliações do Cedar somadas não passam de `MAX_AGG_FORBID_EVALUATIONS`. Passou: o mesmo 422, com Event.
+- **Perf local (debug):** dois escopos acima do teto recusados em 476 ms; 10 000 avaliações distintas em 1050 ms.
+- **Por quê:** R14, R22.
+- **Muda:** `aggregate.rs`, doc da macro, `design.md` §10, testes no `perf`.
+
+## D-0033 — Um conjunto de limites e um titular por tipo (L4, revisão 3, 2026-12-17)
+- **Dúvida:** o plano exige os mesmos `k`, `grace` e `dominance` só entre agregados do tipo que dividem uma dimensão. Dois agregados com titulares diferentes (dois Links `owner`), ou com dimensões disjuntas e ambos com `[]`, respondem grupos das mesmas linhas com regras diferentes: um mostra o que o outro esconde.
+- **Opções:** tratar `[]` como dimensão comum e comparar o `subject` entre quem divide; ou exigir de todos os agregados do tipo os mesmos `subject`, `k`, `grace` e `dominance`.
+- **Escolha:** todos os do tipo, com mensagem que nomeia o outro agregado e o campo (`aggregate_limits_differ`, que substitui `aggregate_shared_dims_differ`). Casos no `trybuild`: `read_model_aggregate_grand_total_other_k`, `read_model_aggregate_other_subject`.
+- **Por quê:** R1, R5. Completa a regra do plano (nada permitido antes fica aberto; só se recusa mais).
+- **Muda:** `decl.rs`, `catalog!`, doc da macro, `design.md` §10.
+
+## D-0034 — Mover o titular de outro exige o `group` do agregado (L4, revisão, 2026-12-17)
+- **Dúvida:** o L3 ("Criar e trocar o dono", item 2) pede o grupo de gestor de todos os read models `owner`/`aggregate` que usam o Link. Com o agregado, quem cria em nome de outro ou troca o titular passa a precisar do `group` do relatório, ou seja, de poder lê-lo (o contrário do menor privilégio para um despachante).
+- **Opções:** seguir o plano; um grupo próprio para "mover titular", separado do `view`.
+- **Escolha:** seguir o plano, que é do dono: mover um titular molda os grupos do relatório, e quem o faz precisa ver o que molda. O grupo separado fica como pendência. A regra entra como **Breaking** no CHANGELOG: declarar um agregado pode fazer Operations existentes darem 403 a cargos sem o `group`.
+- **Por quê:** R3, e o plano.
+- **Muda:** CHANGELOG; pendência (o `explain` das Operations que criam ou removem o titular mostrar o `group` exigido).
+
+<!-- Próxima: D-0035 -->

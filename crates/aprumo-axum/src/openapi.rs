@@ -1,6 +1,9 @@
 //! The OpenAPI 3.1 description of the routes, from the `input:` blocks.
 
-use aprumo::decl::{Declarations, ReadModelMeta, TypeMeta, ValueType};
+use aprumo::decl::{
+    AggDim, AggMeasure, AggregateMeta, Declarations, MAX_AGG_FORBID_EVALUATIONS,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope, TypeMeta, ValueType,
+};
 use aprumo::run::{InputField, InputKind, Runnable};
 use aprumo::wire::MAX_JSON_INT;
 use serde_json::{Map, Value, json};
@@ -33,9 +36,13 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
         let Some(meta) = declarations.types.iter().find(|t| t.path == model.on_path) else {
             continue;
         };
+        let get = match model.scope {
+            ReadScope::Aggregate(aggregate) => aggregate_view(model, meta, aggregate),
+            _ => list(model, meta),
+        };
         paths.insert(
             format!("/r/{{root}}/views/{}", model.name),
-            json!({ "get": list(model, meta) }),
+            json!({ "get": get }),
         );
     }
     paths.insert(
@@ -194,6 +201,111 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
             "401": error("Not authenticated."),
             "403": error("No chance of the read model's view, whatever is asked."),
             "404": error("A malformed root, or a token of another root."),
+            "500": error("An internal error."),
+        },
+    })
+}
+
+/// A read model `scope: aggregate(...)`: `by`, equality filters on the
+/// dimensions, and blocks of groups.
+fn aggregate_view(model: &ReadModelMeta, meta: &TypeMeta, aggregate: &AggregateMeta) -> Value {
+    let combos: Vec<String> = aggregate.combos.iter().map(|c| c.join(",")).collect();
+    let mut parameters = vec![
+        path_param("root"),
+        json!({
+            "name": "by", "in": "query", "required": true,
+            "description": "A declared combo: its dimensions, comma-separated, in any order (empty: the grand total).",
+            "schema": { "type": "string", "enum": combos },
+        }),
+    ];
+    let mut dims = Map::new();
+    for dim in aggregate.dims {
+        let (filter, value) = match dim {
+            AggDim::Attr(attr) => {
+                let ty = meta.attrs.iter().find(|a| a.name == *attr).map(|a| a.ty);
+                match ty {
+                    Some(ValueType::Bool) => (
+                        json!({ "type": "string", "enum": ["true", "false"] }),
+                        json!({ "type": ["boolean", "null"] }),
+                    ),
+                    Some(ValueType::Int) => (
+                        json!({ "type": "string", "pattern": DECIMAL }),
+                        json!({ "type": ["integer", "null"], "minimum": -MAX_JSON_INT, "maximum": MAX_JSON_INT }),
+                    ),
+                    _ => (
+                        json!({ "type": "string" }),
+                        json!({ "type": ["string", "null"] }),
+                    ),
+                }
+            }
+            AggDim::Created(_) => (
+                json!({ "type": "string", "pattern": "^[0-9]{4}(-[0-9]{2}){0,2}$" }),
+                json!({ "type": "string", "description": "`AAAA`, `AAAA-MM` or `AAAA-MM-DD` (UTC), from the id's time." }),
+            ),
+        };
+        parameters.push(json!({
+            "name": dim.name(), "in": "query", "required": false,
+            "description": "Equality on a dimension of the combo asked (any other: 400).",
+            "schema": filter,
+        }));
+        dims.insert(dim.name().to_owned(), value);
+    }
+    let mut measures = Map::new();
+    for measure in aggregate.measures {
+        match measure {
+            AggMeasure::Count => {
+                measures.insert(
+                    "count".to_owned(),
+                    json!({ "type": "string", "pattern": DECIMAL }),
+                );
+            }
+            AggMeasure::Sum(attr) => {
+                let ty = meta.attrs.iter().find(|a| a.name == *attr).map(|a| a.ty);
+                let schema = match ty {
+                    Some(ValueType::Money(code)) => money(DECIMAL, Some(code)),
+                    _ => json!({ "type": "string", "pattern": DECIMAL }),
+                };
+                measures.insert(format!("sum({attr})"), schema);
+            }
+        }
+    }
+    let error = |description: &str| json!({ "description": description });
+    json!({
+        "operationId": model.view,
+        "summary": format!(
+            "Aggregate {} by a declared combo (who may `{}`). A group with fewer than {} distinct subjects besides the caller, or with a dominant one, is hidden. At most {} groups a block.",
+            meta.name, model.view, aggregate.k, aggregate.max_groups
+        ),
+        "parameters": parameters,
+        "responses": {
+            "200": { "description": "One block per scope (the root, or each Object a grant was given on; never their union). Never cached. Each query writes an Event: do not poll.", "content": { "application/json": { "schema": {
+                "type": "object",
+                "properties": {
+                    "scopes": { "type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string", "description": "`root` or the Object's id." },
+                            "groups": { "type": "array", "maxItems": aggregate.max_groups, "items": {
+                                "type": "object",
+                                "properties": {
+                                    "dims": { "type": "object", "properties": dims, "additionalProperties": false },
+                                    "measures": { "type": "object", "properties": measures, "additionalProperties": false },
+                                },
+                                "required": ["dims", "measures"],
+                            }},
+                            "truncated": { "type": "boolean" },
+                        },
+                        "required": ["scope", "groups", "truncated"],
+                    }},
+                },
+                "required": ["scopes"],
+            }}}},
+            "400": error("`by` missing, repeated or not a declared combo, a filter outside the combo, or any other parameter (the same answer)."),
+            "401": error("Not authenticated."),
+            "403": error("No scope: no role with the group and no grant of it, whatever is asked."),
+            "404": error("A malformed root, or a token of another root."),
+            "422": error(&format!("`aggregate_too_large`: a scope holds more than {} rows, a shown sum passes 128 bits, or a root forbid on the type's read must weigh more than {MAX_AGG_FORBID_EVALUATIONS} rows apart.", aggregate.max_rows)),
+            "429": error(&format!("`rate_limited`: more than {MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR} queries by the person (with its agents) in the clock hour.")),
             "500": error("An internal error."),
         },
     })

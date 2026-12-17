@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `report_rm`: `dominance` is a percent from MIN_DOMINANCE (50) to MAX_DOMINANCE (100), or `accepted`
+  --> tests/macros/fail/read_model_aggregate_dominance_out_of_range.rs:14:1
+   |
+14 | define_read_model! { report_rm on Order, scop...der: dims, callers: [Person], agents: never }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

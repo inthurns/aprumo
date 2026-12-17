@@ -401,7 +401,7 @@ pub const fn own_group_mix(
 ) -> Option<ViewGroupMix> {
     match models[index].scope {
         ReadScope::Owner { own_group, .. } => group_mix(types, operations, own_group, role_admin),
-        ReadScope::Read => None,
+        ReadScope::Read | ReadScope::Aggregate(_) => None,
     }
 }
 
@@ -931,6 +931,392 @@ pub enum ReadScope {
         /// `<name>.view_own`.
         view_own: &'static str,
     },
+    /// `scope: aggregate(...)` (plan-leitura L4): counts and sums by
+    /// declared combinations of dimensions, per scope, with suppression.
+    Aggregate(&'static AggregateMeta),
+}
+
+/// What a read model `scope: aggregate(...)` declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggregateMeta {
+    /// The owner Link whose `to` is each row's subject (its Rust name).
+    pub subject: &'static str,
+    /// That Link's `cedar_attr: owner(...)` attribute.
+    pub subject_attr: &'static str,
+    /// The type whose grants make the scopes (by name).
+    pub scope_type: &'static str,
+    /// The same type, by path (identity).
+    pub scope_type_path: &'static str,
+    /// The dimensions, as declared.
+    pub dims: &'static [AggDim],
+    /// The combinations a query may ask for, each a set of `dims` (by
+    /// canonical name, in declaration order).
+    pub combos: &'static [&'static [&'static str]],
+    /// What each group measures.
+    pub measures: &'static [AggMeasure],
+    /// Least distinct subjects per group (at least [`MIN_K`]).
+    pub k: u32,
+    /// The most a single subject may weigh in a group.
+    pub dominance: Dominance,
+    /// How long a change of a dimension or of the subject waits before it
+    /// counts (seconds, between [`MIN_GRACE_SECS`] and [`MAX_GRACE_SECS`]).
+    pub grace_secs: u64,
+    /// `differencing: accepted`: the residue between combos is accepted.
+    pub differencing: bool,
+    /// Most groups a scope answers (at most [`MAX_GROUPS_CEILING`]).
+    pub max_groups: u32,
+    /// Most rows a scope aggregates (at most [`MAX_AGG_ROWS_CEILING`]).
+    pub max_rows: u32,
+}
+
+/// A dimension of an aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggDim {
+    /// An attribute of the type (`Text`, `Bool` or `Int`, never unique).
+    Attr(&'static str),
+    /// When the Object was created (from its UUIDv7, immutable).
+    Created(Granularity),
+}
+
+impl AggDim {
+    /// Its canonical name: the attribute, or `created(month)`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Attr(name) => name,
+            Self::Created(Granularity::Day) => "created(day)",
+            Self::Created(Granularity::Month) => "created(month)",
+            Self::Created(Granularity::Year) => "created(year)",
+        }
+    }
+}
+
+/// How finely `created(...)` groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Granularity {
+    /// `AAAA-MM-DD`.
+    Day,
+    /// `AAAA-MM`.
+    Month,
+    /// `AAAA`.
+    Year,
+}
+
+/// What an aggregate measures per group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggMeasure {
+    /// `count`: rows.
+    Count,
+    /// `sum(attr)`: of a `Money` in a fixed currency, a `Qty` or an `Int`.
+    Sum(&'static str),
+}
+
+/// `dominance:` of an aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dominance {
+    /// A group where one subject passes this share (percent) of the count
+    /// or of a sum (of absolute values) is suppressed.
+    Percent(u8),
+    /// `dominance: accepted`: no such suppression.
+    Accepted,
+}
+
+/// Least distinct subjects an aggregate's `k` may ask for.
+pub const MIN_K: u32 = 5;
+/// The least `dominance:` percent.
+pub const MIN_DOMINANCE: u8 = 50;
+/// The most `dominance:` percent.
+pub const MAX_DOMINANCE: u8 = 100;
+/// The shortest `grace:` (one day).
+pub const MIN_GRACE_SECS: u64 = 86_400;
+/// The longest `grace:` (365 days).
+pub const MAX_GRACE_SECS: u64 = 365 * 86_400;
+/// The most groups an aggregate's `max_groups` may answer per scope.
+pub const MAX_GROUPS_CEILING: u32 = 1_000;
+/// The most rows an aggregate's `max_rows` may aggregate per scope, and
+/// the most rows one aggregate query reads across all its scopes.
+pub const MAX_AGG_ROWS_CEILING: u32 = 100_000;
+/// The most scopes (the root, or one per grant) one aggregate query
+/// answers: past it, the same 422 as `max_rows`.
+pub const MAX_AGG_SCOPES_PER_QUERY: usize = 50;
+/// The most distinct Cedar evaluations an aggregate query makes for a root
+/// `forbid` on `<type>.read` (rows Cedar sees alike share one; a forbid
+/// naming an Object of the type makes each row its own): past it, the same
+/// 422 as `max_rows`.
+pub const MAX_AGG_FORBID_EVALUATIONS: usize = 10_000;
+/// Aggregate queries per person per hour, in a root (with its agents).
+pub const MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR: u32 = 60;
+
+/// A bound an aggregate breaks (one message each in `define_read_model!`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateBound {
+    /// `k` under [`MIN_K`].
+    K,
+    /// `dominance` outside [`MIN_DOMINANCE`]..=[`MAX_DOMINANCE`].
+    Dominance,
+    /// `grace` outside [`MIN_GRACE_SECS`]..=[`MAX_GRACE_SECS`].
+    Grace,
+    /// `max_groups` outside 1..=[`MAX_GROUPS_CEILING`].
+    MaxGroups,
+    /// `max_rows` outside 1..=[`MAX_AGG_ROWS_CEILING`].
+    MaxRows,
+}
+
+/// The first bound `meta` breaks, if any.
+pub const fn aggregate_bound_broken(meta: &AggregateMeta) -> Option<AggregateBound> {
+    let dominance = match meta.dominance {
+        Dominance::Percent(p) => p >= MIN_DOMINANCE && p <= MAX_DOMINANCE,
+        Dominance::Accepted => true,
+    };
+    if meta.k < MIN_K {
+        return Some(AggregateBound::K);
+    }
+    if !dominance {
+        return Some(AggregateBound::Dominance);
+    }
+    if meta.grace_secs < MIN_GRACE_SECS || meta.grace_secs > MAX_GRACE_SECS {
+        return Some(AggregateBound::Grace);
+    }
+    if meta.max_groups < 1 || meta.max_groups > MAX_GROUPS_CEILING {
+        return Some(AggregateBound::MaxGroups);
+    }
+    if meta.max_rows < 1 || meta.max_rows > MAX_AGG_ROWS_CEILING {
+        return Some(AggregateBound::MaxRows);
+    }
+    None
+}
+
+/// The last segment of a type's path (`a::b::Order` gives `Order`): for
+/// the messages of `catalog!`.
+#[doc(hidden)]
+pub const fn type_name_of(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1] != b':' {
+        start -= 1;
+    }
+    let (_, tail) = bytes.split_at(start);
+    match core::str::from_utf8(tail) {
+        Ok(name) => name,
+        Err(_) => path,
+    }
+}
+
+impl ReadModelMeta {
+    /// An aggregate's `scope_type` (empty for any other read model): for
+    /// the messages of `catalog!`.
+    #[doc(hidden)]
+    pub const fn scope_type_name(&self) -> &'static str {
+        match self.scope {
+            ReadScope::Aggregate(meta) => meta.scope_type,
+            _ => "",
+        }
+    }
+}
+
+/// The aggregate of read model `index`, if it is one.
+const fn aggregate_of(models: &[ReadModelMeta], index: usize) -> Option<&'static AggregateMeta> {
+    match models[index].scope {
+        ReadScope::Aggregate(meta) => Some(meta),
+        _ => None,
+    }
+}
+
+/// How the `scope_type` of an aggregate fails the chain of `parent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateScopeBroken {
+    /// It is not an ancestor of the aggregate's type.
+    NotAncestor,
+    /// It appears more than once in the chain (scopes would nest).
+    Repeated,
+}
+
+/// Whether the `scope_type` of aggregate `index` fails to be an ancestor
+/// of its type once in the chain of `parent`. `None` for any other read
+/// model.
+pub const fn aggregate_scope_broken(
+    types: &[TypeMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+) -> Option<AggregateScopeBroken> {
+    let Some(meta) = aggregate_of(models, index) else {
+        return None;
+    };
+    let mut seen = 0;
+    let mut path = models[index].on_path;
+    // The chain is at most as long as the list of types.
+    let mut steps = 0;
+    while steps <= types.len() {
+        let mut parent = None;
+        let mut t = 0;
+        while t < types.len() {
+            if str_eq(types[t].path, path) {
+                parent = types[t].parent;
+            }
+            t += 1;
+        }
+        let Some(next) = parent else {
+            break;
+        };
+        let mut u = 0;
+        while u < types.len() {
+            if str_eq(types[u].path, next) && str_eq(next, meta.scope_type_path) {
+                seen += 1;
+            }
+            u += 1;
+        }
+        path = next;
+        steps += 1;
+    }
+    match seen {
+        0 => Some(AggregateScopeBroken::NotAncestor),
+        1 => None,
+        _ => Some(AggregateScopeBroken::Repeated),
+    }
+}
+
+/// The first `grant` Link that gives the group of aggregate `index` from a
+/// type other than its `scope_type` (its scopes would overlap). `None` for
+/// any other read model.
+pub const fn aggregate_grant_outside<'a>(
+    links: &'a [LinkMeta],
+    models: &[ReadModelMeta],
+    index: usize,
+) -> Option<&'a LinkMeta> {
+    let Some(meta) = aggregate_of(models, index) else {
+        return None;
+    };
+    let mut l = 0;
+    while l < links.len() {
+        let mut g = 0;
+        while g < links[l].grants.len() {
+            if str_eq(links[l].grants[g], models[index].group)
+                && !str_eq(links[l].from, meta.scope_type_path)
+            {
+                return Some(&links[l]);
+            }
+            g += 1;
+        }
+        l += 1;
+    }
+    None
+}
+
+/// When the aggregates on the type of aggregate `index` answer more than
+/// one combo in all and it lacks `differencing: accepted`: the name of an
+/// aggregate on the type with combos other than its own (its own name when
+/// it alone answers them). `None` otherwise, and for any other read model.
+pub const fn aggregate_differencing_missing(
+    models: &[ReadModelMeta],
+    index: usize,
+) -> Option<&'static str> {
+    let Some(meta) = aggregate_of(models, index) else {
+        return None;
+    };
+    if meta.differencing {
+        return None;
+    }
+    let mut combos = 0;
+    let mut other = models[index].name;
+    let mut m = 0;
+    while m < models.len() {
+        if let Some(aggregate) = aggregate_of(models, m)
+            && str_eq(models[m].on_path, models[index].on_path)
+        {
+            combos += aggregate.combos.len();
+            if m != index && !aggregate.combos.is_empty() {
+                other = models[m].name;
+            }
+        }
+        m += 1;
+    }
+    match combos {
+        0 | 1 => None,
+        _ => Some(other),
+    }
+}
+
+/// Another aggregate on the type of aggregate `index` with another
+/// `subject`, `k`, `grace` or `dominance`: (its name, the field that
+/// differs). Every aggregate of a type answers groups of the same rows
+/// (the grand total `[]` at least), so one set of thresholds holds for all.
+/// `None` otherwise, and for any other read model.
+pub const fn aggregate_limits_differ(
+    models: &[ReadModelMeta],
+    index: usize,
+) -> Option<(&'static str, &'static str)> {
+    let Some(meta) = aggregate_of(models, index) else {
+        return None;
+    };
+    let mut m = 0;
+    while m < models.len() {
+        if let Some(other) = aggregate_of(models, m)
+            && str_eq(models[m].on_path, models[index].on_path)
+        {
+            let same_dominance = match (meta.dominance, other.dominance) {
+                (Dominance::Percent(a), Dominance::Percent(b)) => a == b,
+                (Dominance::Accepted, Dominance::Accepted) => true,
+                _ => false,
+            };
+            if !str_eq(meta.subject, other.subject) {
+                return Some((models[m].name, "subject"));
+            }
+            if meta.k != other.k {
+                return Some((models[m].name, "k"));
+            }
+            if meta.grace_secs != other.grace_secs {
+                return Some((models[m].name, "grace"));
+            }
+            if !same_dominance {
+                return Some((models[m].name, "dominance"));
+            }
+        }
+        m += 1;
+    }
+    None
+}
+
+/// Whether attribute `name` of `meta` may be a dimension: `Text`, `Bool`
+/// or `Int`, and in no `unique`.
+pub const fn attr_dimension_ok(meta: &TypeMeta, name: &str) -> bool {
+    let mut u = 0;
+    while u < meta.uniques.len() {
+        let mut a = 0;
+        while a < meta.uniques[u].len() {
+            if str_eq(meta.uniques[u][a], name) {
+                return false;
+            }
+            a += 1;
+        }
+        u += 1;
+    }
+    let mut i = 0;
+    while i < meta.attrs.len() {
+        if str_eq(meta.attrs[i].name, name) {
+            return !meta.attrs[i].lookup
+                && matches!(
+                    meta.attrs[i].ty,
+                    ValueType::Text | ValueType::Bool | ValueType::Int
+                );
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether attribute `name` of `meta` may be summed: a `Money` in a fixed
+/// currency, a `Qty` or an `Int`.
+pub const fn attr_summable(meta: &TypeMeta, name: &str) -> bool {
+    let mut i = 0;
+    while i < meta.attrs.len() {
+        if str_eq(meta.attrs[i].name, name) {
+            return matches!(
+                meta.attrs[i].ty,
+                ValueType::Money(_) | ValueType::Qty | ValueType::Int
+            );
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The order of a list's rows.
@@ -940,6 +1326,9 @@ pub enum ListOrder {
     IdAsc,
     /// `order: id_desc`: newest first.
     IdDesc,
+    /// `order: dims`: an aggregate's groups, by their dimensions (the only
+    /// order of `scope: aggregate(...)`).
+    Dims,
 }
 
 impl ListOrder {
@@ -948,6 +1337,7 @@ impl ListOrder {
         match self {
             Self::IdAsc => "id_asc",
             Self::IdDesc => "id_desc",
+            Self::Dims => "dims",
         }
     }
 }

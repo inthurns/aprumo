@@ -4,7 +4,10 @@
 //!   sales, and opens their detail through a root policy;
 //! - a regional manager is given stores (`assign_manager`): she lists their
 //!   orders, opens them and moves an order to another seller there;
-//! - a director lists every order.
+//! - a director lists every order;
+//! - the report "sales by region and month" (`sales_report`): counts and
+//!   sums of groups of at least five sellers, for a director over the root
+//!   and for a regional manager store by store.
 
 use aprumo::{catalog, define_link, define_operation, define_read_model, define_role, define_type};
 
@@ -28,7 +31,7 @@ define_type! { Order {
 define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [place(from)] }
 
 // A regional manager of a store: lists its orders, opens and moves them.
-define_link! { Manages: Store -> Person, grant(sales_view, sales_admin),
+define_link! { Manages: Store -> Person, grant(sales_view, sales_admin, sales_report),
 requires: [assign_manager(from)] }
 
 define_operation! { open on Store, group: stores, creates: true,
@@ -87,18 +90,43 @@ define_read_model! { my_sales on Order,
     max_scan: 500,
 }
 
+// The report (plan-leitura L4): by region, by region and month, by channel
+// and month. A group shows only with five sellers or more besides whoever
+// asks, none of them past 80% of the count or of the total; a change of
+// region or of seller counts after 30 days. A director sees the root; a
+// regional manager, a block per store she manages.
+define_read_model! { sales_report on Order,
+    scope: aggregate(
+        subject: Seller,
+        scope_type: Store,
+        dims: [region, channel, created(month)],
+        combos: [[region], [region, created(month)], [channel, created(month)]],
+        measures: [count, sum(total)],
+        k: 5,
+        dominance: 80,
+        grace: 30d,
+        differencing: accepted,
+        max_groups: 500,
+        max_rows: 100_000,
+    ),
+    group: sales_report,
+    order: dims,
+    callers: [Person],
+    agents: allow,
+}
+
 define_role! { seller: [sales, selling, store_view] }
 // No group of views: what a regional manager sees and moves comes from
 // `Manages`.
 define_role! { regional_manager: [sales, store_view] }
 // A director who also sells sees every order (by `sales_view`).
-define_role! { director: [sales, selling, sales_view, sales_admin, stores, store_view, staff] }
+define_role! { director: [sales, selling, sales_view, sales_admin, sales_report, stores, store_view, staff] }
 
 catalog! {
     types: [Store, Order],
     links: [Seller, Manages],
     operations: [store.open, store.assign_manager, order.place, order.reassign, order.relocate],
     roles: [seller, regional_manager, director],
-    read_models: [my_sales],
+    read_models: [my_sales, sales_report],
     role_admin: staff,
 }

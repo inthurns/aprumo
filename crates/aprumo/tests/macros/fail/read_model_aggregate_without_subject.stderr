@@ -1,5 +1,5 @@
-error: `scope: aggregate(...)` arrives in the 0.2 (L4); today write `scope: read` or `scope: owner(<Link>)`
- --> tests/macros/fail/read_model_scope_later.rs:8:50
+error: `aggregate(...)` needs `subject: <owner Link>`: nothing is implicit
+ --> tests/macros/fail/read_model_aggregate_without_subject.rs:8:50
   |
 8 | define_read_model! { accounts on Account, scope: aggregate(dims: [number]), order: id_asc, callers: [Person], agents: never, group: l...
   |                                                  ^^^^^^^^^

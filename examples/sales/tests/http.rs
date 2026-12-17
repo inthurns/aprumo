@@ -1,7 +1,9 @@
 //! The sales example over HTTP, end to end (plan-leitura L3, "Pronto
 //! quando"): the seller lists her sales and opens one, the regional manager
 //! lists her store's orders and moves one to another seller, the director
-//! lists every order.
+//! lists every order; and the report "sales by region and month"
+//! (plan-leitura L4): the director over the root, the regional manager a
+//! block per store.
 
 #[path = "../../../crates/aprumo-postgres/tests/common/mod.rs"]
 mod common;
@@ -30,6 +32,13 @@ const DIRECTOR: Principal = person(0x100);
 const SELLER: Principal = person(0x101);
 const MANAGER: Principal = person(0x102);
 const OTHER_SELLER: Principal = person(0x103);
+
+/// Sellers `s0`.. beyond the three above.
+const CREW: u128 = 6;
+
+const fn crew(n: u128) -> Principal {
+    person(0x110 + n)
+}
 
 const fn person(id: u128) -> Principal {
     Principal {
@@ -92,12 +101,17 @@ async fn serve(db: &TestDb) -> Result<String, Box<dyn Error>> {
         },
         step_up_at: Some(SystemTime::now()),
     };
-    let people = [
-        (SELLER, "seller", "seller"),
-        (OTHER_SELLER, "seller", "other"),
-        (MANAGER, "regional_manager", "manager"),
+    let mut people = vec![
+        (SELLER, "seller", "seller".to_owned()),
+        (OTHER_SELLER, "seller", "other".to_owned()),
+        (MANAGER, "regional_manager", "manager".to_owned()),
     ];
+    // More sellers, for the report's groups (`s0`..`s5`).
+    for n in 0..CREW {
+        people.push((crew(n), "seller", format!("s{n}")));
+    }
     for (who, role, sub) in people {
+        let sub = sub.as_str();
         executor
             .give_role(&mut client, ROOT_A, director, role, who)
             .await?;
@@ -320,4 +334,227 @@ fn three_personas_see_their_sales_over_http() -> TestResult {
         );
         db.drop().await
     })
+}
+
+/// A GET as `who`: the status and the body's bytes.
+async fn raw(
+    http: &reqwest::Client,
+    url: String,
+    who: &str,
+) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
+    let response = http.get(url).bearer_auth(token(who)).send().await?;
+    let status = response.status().as_u16();
+    Ok((status, response.bytes().await?.to_vec()))
+}
+
+/// The groups of a report's block as (region, count).
+fn regions(block: &Value) -> Vec<(String, String)> {
+    block["groups"]
+        .as_array()
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|g| {
+                    (
+                        g["dims"]["region"].as_str().unwrap_or("?").to_owned(),
+                        g["measures"]["count"].as_str().unwrap_or("?").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_report_by_region_and_month_over_http() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let db = TestDb::fresh().await?;
+        let base = serve(&db).await?;
+        let http = reqwest::Client::new();
+
+        // Two stores, both managed by the regional manager.
+        let mut stores = Vec::new();
+        for name in ["north", "south"] {
+            let (status, body) = post(
+                &http,
+                format!("{base}/store/open"),
+                "director",
+                &format!("open-{name}"),
+                json!({ "name": name }),
+            )
+            .await?;
+            assert_eq!(status, 200, "{body}");
+            let store = body["id"].as_str().ok_or("no id")?.to_owned();
+            let (status, body) = post(
+                &http,
+                format!("{base}/store/{store}/assign_manager"),
+                "director",
+                &format!("assign-{name}"),
+                json!({ "who": uuid_text(MANAGER.id) }),
+            )
+            .await?;
+            assert_eq!(status, 200, "{body}");
+            stores.push(store);
+        }
+
+        // `sul`: s0..s5 in the north, s0..s4 in the south. `norte`: two
+        // sellers in the north (hidden everywhere: under 5).
+        let mut sales = Vec::new();
+        for n in 0..CREW {
+            sales.push((format!("s{n}"), 0, "sul"));
+        }
+        for n in 0..5 {
+            sales.push((format!("s{n}"), 1, "sul"));
+        }
+        sales.push(("seller".to_owned(), 0, "norte"));
+        sales.push(("other".to_owned(), 0, "norte"));
+        for (n, (who, store, region)) in sales.iter().enumerate() {
+            let (status, body) = post(
+                &http,
+                format!("{base}/order/place"),
+                who,
+                &format!("place-{n}"),
+                json!({
+                    "store": stores[*store],
+                    "total": { "minor": "1000", "currency": "BRL" },
+                    "region": region,
+                    "channel": "web",
+                }),
+            )
+            .await?;
+            assert_eq!(status, 200, "{body}");
+        }
+
+        // The director: one block, the root; `sul` with its 11 sales.
+        let (status, body) = get(
+            &http,
+            format!("{base}/views/sales_report?by=region"),
+            "director",
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let scopes = body["scopes"].as_array().ok_or("no scopes")?;
+        assert_eq!(scopes.len(), 1, "{body}");
+        assert_eq!(scopes[0]["scope"], "root");
+        assert_eq!(scopes[0]["truncated"], false);
+        assert_eq!(
+            regions(&scopes[0]),
+            vec![("sul".to_owned(), "11".to_owned())]
+        );
+        assert_eq!(
+            scopes[0]["groups"][0]["measures"]["sum(total)"],
+            json!({ "minor": "11000", "currency": "BRL" })
+        );
+        // By region and month, `sul` only: the month as `AAAA-MM`.
+        let (status, body) = get(
+            &http,
+            format!("{base}/views/sales_report?by=created(month),region&region=sul"),
+            "director",
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let month = body["scopes"][0]["groups"][0]["dims"]["created(month)"]
+            .as_str()
+            .ok_or("no month")?
+            .to_owned();
+        assert!(month.len() == 7 && month.as_bytes()[4] == b'-', "{month}");
+
+        // The regional manager: a block per store, never their union.
+        let (status, body) = get(
+            &http,
+            format!("{base}/views/sales_report?by=region"),
+            "manager",
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let scopes = body["scopes"].as_array().ok_or("no scopes")?;
+        let mut blocks: Vec<(String, Vec<(String, String)>)> = scopes
+            .iter()
+            .map(|b| (b["scope"].as_str().unwrap_or("?").to_owned(), regions(b)))
+            .collect();
+        blocks.sort();
+        let mut expected = vec![
+            (stores[0].clone(), vec![("sul".to_owned(), "6".to_owned())]),
+            (stores[1].clone(), vec![("sul".to_owned(), "5".to_owned())]),
+        ];
+        expected.sort();
+        assert_eq!(blocks, expected);
+
+        // A seller has no report: 403, whatever is asked.
+        for query in ["by=region", "by=nonsense"] {
+            let (status, _) = get(
+                &http,
+                format!("{base}/views/sales_report?{query}"),
+                "seller",
+            )
+            .await?;
+            assert_eq!(status, 403, "{query}");
+        }
+
+        // Anything malformed: the same 400, byte for byte.
+        let mut bodies = Vec::new();
+        for query in [
+            "",
+            "by=region&by=region",
+            "by=channel",
+            "by=region&channel=web",
+            "by=region&cursor=x",
+            "by=region,region",
+        ] {
+            let (status, body) = raw(
+                &http,
+                format!("{base}/views/sales_report?{query}"),
+                "director",
+            )
+            .await?;
+            assert_eq!(status, 400, "{query}");
+            bodies.push(body);
+        }
+        bodies.dedup();
+        assert_eq!(bodies, vec![br#"{"error":"bad_request"}"#.to_vec()]);
+        db.drop().await
+    })
+}
+
+#[test]
+fn the_openapi_document_describes_the_report() -> TestResult {
+    let document = aprumo_axum::openapi::document("sales", &sales::DECLARATIONS);
+    let report = &document["paths"]["/r/{root}/views/sales_report"]["get"];
+    // Its own shape: `by` among the combos, blocks of groups, 422 and 429.
+    let by = report["parameters"]
+        .as_array()
+        .and_then(|p| p.iter().find(|p| p["name"] == "by"))
+        .ok_or("no by")?;
+    assert_eq!(by["required"], true);
+    assert_eq!(
+        by["schema"]["enum"],
+        json!(["region", "region,created(month)", "channel,created(month)"])
+    );
+    let block = &report["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+        ["scopes"]["items"];
+    assert_eq!(block["required"], json!(["scope", "groups", "truncated"]));
+    let measures = &block["properties"]["groups"]["items"]["properties"]["measures"]["properties"];
+    assert_eq!(
+        measures["sum(total)"]["properties"]["currency"]["const"],
+        "BRL"
+    );
+    for status in ["400", "403", "422", "429"] {
+        assert!(report["responses"][status].is_object(), "{status}");
+    }
+    // Never the list's shape.
+    let names: Vec<&str> = report["parameters"]
+        .as_array()
+        .map(|p| p.iter().filter_map(|p| p["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(!names.contains(&"cursor"), "{names:?}");
+    // The list keeps its own.
+    let list = &document["paths"]["/r/{root}/views/my_sales"]["get"];
+    assert!(
+        list["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["rows"]
+            .is_object()
+    );
+    Ok(())
 }

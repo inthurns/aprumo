@@ -12,12 +12,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use aprumo::decl::Declarations;
-use aprumo::decl::{AttrMeta, ReadModelMeta, TypeMeta};
+use aprumo::decl::{AttrMeta, ReadModelMeta, ReadScope, TypeMeta};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, PrincipalKind};
 use aprumo::run::Runnable;
-use aprumo::wire::{EncodeError, decode_input, encode_object, parse_uuid, uuid_text};
-use aprumo_postgres::executor::{Call, Caller, ExecError, Executor, ListFrom, Once, Outcome};
+use aprumo::wire::{EncodeError, MAX_JSON_INT, decode_input, encode_object, parse_uuid, uuid_text};
+use aprumo_postgres::executor::{
+    AggScope, Call, Caller, DimValue, ExecError, Executor, ListFrom, Measured, Once, Outcome,
+};
 use aprumo_postgres::roles::Identity;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -409,6 +411,20 @@ async fn list(
         api.report(Failure::Connect);
         return answer(Answer::Internal);
     };
+    if let ReadScope::Aggregate(_) = model.scope {
+        let response = aggregate_on(
+            &api,
+            &mut leased.client,
+            root,
+            &token,
+            model,
+            &filters,
+            &cursors,
+        )
+        .await;
+        api.pool.put(leased);
+        return response;
+    }
     let response = list_on(
         &api,
         &mut leased.client,
@@ -497,6 +513,118 @@ async fn list_on(
         HeaderValue::from_static("application/json"),
     );
     response
+}
+
+/// `GET /r/{root}/views/<aggregate>?by=<dims>&<dim>=<value>` (plan-leitura
+/// L4): `by` exactly once (comma-separated canonical names, any order;
+/// empty: the grand total), filters on the combo's dimensions. The answer
+/// is `{"scopes": [{"scope": "root" | "<id>", "groups": [{"dims": {...},
+/// "measures": {...}}], "truncated": bool}]}`; counts and sums are decimal
+/// strings, money `{"minor", "currency"}`. Anything malformed: the same
+/// 400; too large: 422 `aggregate_too_large`; past the hourly ceiling: 429.
+#[allow(clippy::too_many_arguments)]
+async fn aggregate_on(
+    api: &Api,
+    client: &mut tokio_postgres::Client,
+    root: RootId,
+    token: &Verified,
+    model: &'static ReadModelMeta,
+    params: &[(String, String)],
+    cursors: &[String],
+) -> Response {
+    let caller = match caller(api, client, root, token).await {
+        Ok(caller) => caller,
+        Err(refusal) => return answer(refusal),
+    };
+    // No cursor here; `by` once; the rest are filters (the executor
+    // refuses them after the view, the same 400).
+    let by: Vec<&String> = params
+        .iter()
+        .filter(|(n, _)| n == "by")
+        .map(|(_, v)| v)
+        .collect();
+    let filters: Vec<(String, String)> =
+        params.iter().filter(|(n, _)| n != "by").cloned().collect();
+    // A malformed query still goes through the executor, so the view is
+    // checked first (403 before 400): a repeated name is its 400, before
+    // anything is counted or written.
+    let malformed = !cursors.is_empty() || by.len() != 1;
+    let combo: Vec<String> = match by.first() {
+        _ if malformed => vec![String::new(), String::new()],
+        Some(text) if !text.is_empty() => text.split(',').map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    let aggregated = match api
+        .executor
+        .aggregate(client, root, caller, model.name, &combo, &filters)
+        .await
+    {
+        Ok(aggregated) => aggregated,
+        Err(error) => {
+            api.report(Failure::Executor(&error));
+            return answer(refusal(error));
+        }
+    };
+    let mut scopes = Vec::with_capacity(aggregated.scopes.len());
+    for block in &aggregated.scopes {
+        let mut groups = Vec::with_capacity(block.groups.len());
+        for group in &block.groups {
+            let mut dims = serde_json::Map::new();
+            for (name, value) in &group.dims {
+                // An `Int` past what JSON carries exactly: never sent rounded.
+                let Some(json) = dim_json(value) else {
+                    return answer(Answer::Internal);
+                };
+                dims.insert((*name).to_owned(), json);
+            }
+            let measures: serde_json::Map<String, serde_json::Value> = group
+                .measures
+                .iter()
+                .map(|(name, value)| (name.clone(), measure_json(value)))
+                .collect();
+            groups.push(serde_json::json!({ "dims": dims, "measures": measures }));
+        }
+        let scope = match block.scope {
+            AggScope::Root => "root".to_owned(),
+            AggScope::Object(id) => uuid_text(id),
+        };
+        scopes.push(
+            serde_json::json!({ "scope": scope, "groups": groups, "truncated": block.truncated }),
+        );
+    }
+    let body = serde_json::json!({ "scopes": scopes });
+    let mut response = (StatusCode::OK, Body::from(body.to_string())).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// A dimension's value in the strict JSON of attributes (G5): an `Int` a
+/// JSON integer with |n| <= `MAX_JSON_INT` (`None` past it), a period
+/// `AAAA`, `AAAA-MM` or `AAAA-MM-DD`.
+fn dim_json(value: &DimValue) -> Option<serde_json::Value> {
+    Some(match value {
+        DimValue::Null => serde_json::Value::Null,
+        DimValue::Bool(b) => serde_json::Value::Bool(*b),
+        DimValue::Int(n) if n.unsigned_abs() <= MAX_JSON_INT.unsigned_abs() => {
+            serde_json::Value::from(*n)
+        }
+        DimValue::Int(_) => return None,
+        DimValue::Text(t) | DimValue::Period(t) => serde_json::Value::String(t.clone()),
+    })
+}
+
+/// A measure in strict JSON: decimal strings, money with its currency.
+fn measure_json(value: &Measured) -> serde_json::Value {
+    match value {
+        Measured::Count(n) => serde_json::Value::String(n.to_string()),
+        Measured::Sum(n) => serde_json::Value::String(n.to_string()),
+        Measured::Money { minor, currency } => {
+            serde_json::json!({ "minor": minor.to_string(), "currency": currency })
+        }
+    }
 }
 
 /// Every answer of a read, refusals included: never stored by a cache,
@@ -647,6 +775,7 @@ enum Answer {
     Conflict,
     Invariant(&'static str),
     Unprocessable(&'static str),
+    TooMany,
     Internal,
 }
 
@@ -669,10 +798,13 @@ fn refusal(error: ExecError) -> Answer {
         | ExecError::Input(_)
         | ExecError::BadFilter
         | ExecError::BadCursor => Answer::BadRequest,
+        ExecError::AggregateTooLarge => Answer::Unprocessable("aggregate_too_large"),
+        ExecError::RateLimited => Answer::TooMany,
         ExecError::NoSuchRole
         | ExecError::UndeclaredEffect
         | ExecError::CheckWrote
         | ExecError::Apply(_)
+        | ExecError::StoredValue { .. }
         | ExecError::Storage(_) => Answer::Internal,
     }
 }
@@ -699,6 +831,10 @@ fn answer(answer: Answer) -> Response {
         Answer::Unprocessable(what) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             serde_json::json!({ "error": what }).to_string(),
+        ),
+        Answer::TooMany => (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"rate_limited"}"#.to_owned(),
         ),
         Answer::Internal => (
             StatusCode::INTERNAL_SERVER_ERROR,
