@@ -243,6 +243,17 @@ pub enum PolicyError {
         /// The action.
         action: String,
     },
+    /// The policy puts the resource `in` an entity (in its scope or a
+    /// condition). Resources carry no parents in Cedar (a grant reaches a
+    /// subtree through the executor), so it would hold only on that entity
+    /// itself, never under it: use `==`, or an `access` attribute.
+    #[error(
+        "policy {policy} puts the resource `in` an entity: resources have no parents here, so it would never mean \"under it\""
+    )]
+    ResourceIn {
+        /// Position in the text.
+        policy: usize,
+    },
     /// The policy names one action of an owned view but not the other: a
     /// `forbid` must hold on both paths to the rows.
     #[error("policy {policy} names `{named}` but not `{missing}`: name both")]
@@ -575,6 +586,14 @@ impl Authorizer {
                     policy: index,
                     entity_type,
                 });
+            }
+            // 3b. The resource has no parents: `in` would never mean "under".
+            let in_scope = matches!(
+                policy.resource_constraint(),
+                ResourceConstraint::In(_) | ResourceConstraint::IsIn(_, _)
+            );
+            if in_scope || json.get("conditions").is_some_and(puts_resource_in) {
+                return Err(PolicyError::ResourceIn { policy: index });
             }
             let permit = policy.effect() == cedar_policy::Effect::Permit;
             // 4. Owned views (L3): never a permit, and both actions or none.
@@ -1204,6 +1223,23 @@ fn reads_resource(json: &Json) -> bool {
 }
 
 /// Whether a condition reads a context attribute (`context.x`).
+/// Whether a condition holds `resource in ...` (the resource on the left
+/// of `in`; `principal in resource.attr` is fine).
+fn puts_resource_in(json: &Json) -> bool {
+    match json {
+        Json::Object(map) => {
+            let here = map
+                .get("in")
+                .and_then(|op| op.get("left"))
+                .and_then(|left| left.get("Var"))
+                .is_some_and(|var| var == "resource");
+            here || map.values().any(puts_resource_in)
+        }
+        Json::Array(items) => items.iter().any(puts_resource_in),
+        _ => false,
+    }
+}
+
 fn reads_context(json: &Json) -> bool {
     match json {
         Json::Object(map) => {

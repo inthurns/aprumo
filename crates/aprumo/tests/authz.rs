@@ -984,6 +984,43 @@ fn root_policies_cannot_name_roles_or_groups() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Resources carry no parents (a grant reaches a subtree through the
+/// executor, not through Cedar): a root policy putting the resource `in`
+/// an entity would never mean "under it", so it is refused rather than
+/// left to hold only on that entity itself.
+#[test]
+fn root_policies_cannot_put_the_resource_in_an_entity() -> Result<(), Box<dyn std::error::Error>> {
+    let authz = authorizer()?;
+    let id = format!("{:032x}/{:032x}", ROOT_A.raw(), 7);
+    for text in [
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource in Aprumo::Account::"{id}");"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource in Aprumo::Transfer::"{id}");"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource is Aprumo::Transfer in Aprumo::Account::"{id}");"#
+        ),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ resource in Aprumo::Account::"{id}" }};"#
+        ),
+    ] {
+        let refused = authz.root_policies(ROOT_A, &text);
+        assert!(
+            matches!(refused, Err(PolicyError::ResourceIn { policy: 0 })),
+            "{text}: {refused:?}"
+        );
+    }
+    // `==` and a Contact in the resource's attribute stay.
+    let kept = format!(
+        r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource == Aprumo::Transfer::"{id}");"#
+    );
+    assert!(authz.root_policies(ROOT_A, &kept).is_ok());
+    Ok(())
+}
+
 /// An agent is a principal only for the base's forbids (the person is the
 /// principal of root policies): a root policy naming `Agent` would hold on
 /// some paths and not others, so it is refused.
