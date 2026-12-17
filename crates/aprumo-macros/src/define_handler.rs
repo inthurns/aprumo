@@ -66,6 +66,7 @@ impl OpName {
 fn reserved(ident: &Ident) -> bool {
     syn::ext::IdentExt::unraw(ident)
         .to_string()
+        .to_ascii_lowercase()
         .starts_with("__aprumo")
 }
 
@@ -123,8 +124,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     };
 
     // The `do`: `guard!` and `op!` rewritten, every `op!` collected.
-    let mut calls: Vec<OpName> = Vec::new();
-    let body_fn = rewrite(body_fn, &mut calls)?;
+    let mut walk = Walk {
+        handler: &name,
+        calls: Vec::new(),
+    };
+    let body_fn = rewrite(body_fn, true, &mut walk)?;
+    let calls = walk.calls;
     if let As::System { ops, .. } = &authority {
         check_ceiling(&name, ops, &calls)?;
     }
@@ -158,6 +163,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     // Targets: each a `Handle` (or `Handles`, for a Link followed) made
     // by the run's `Scope`, so branded with it.
     let scope = hidden_local("__aprumo_scope");
+    let cx = hidden_local("__aprumo_cx");
+    let calls_param = hidden_local("__aprumo_calls");
+    let brand = syn::Lifetime::new("'__aprumo_b", Span::mixed_site());
     let mut target_specs = Vec::new();
     let mut bindings = Vec::new();
     let mut params = Vec::new();
@@ -223,16 +231,24 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             bindings.push(quote! {
                 let #local = #scope.one::<#object_ty, #mode_ty>(#index, #target_text)?;
             });
-            params.push(quote!(&::aprumo::handler::Handle<'__aprumo_b, #object_ty, #mode_ty>));
+            params.push(quote!(&::aprumo::handler::Handle<#brand, #object_ty, #mode_ty>));
         } else {
             bindings.push(quote! {
                 let #local = #scope.all::<#object_ty, #mode_ty>(#index, #target_text)?;
             });
-            params.push(quote!(&::aprumo::handler::Handles<'__aprumo_b, #object_ty, #mode_ty>));
+            params.push(quote!(&::aprumo::handler::Handles<#brand, #object_ty, #mode_ty>));
         }
         args.push(quote!(&#local));
     }
 
+    let calls_const = format_ident!("__aprumo_calls_{}", name_text);
+    let calls_meta_again: Vec<TokenStream> = calls
+        .iter()
+        .map(|op| {
+            let (ty, short) = (op.ty(), op.short.to_string());
+            quote!((<#ty as ::aprumo::decl::Type>::PATH, #short))
+        })
+        .collect();
     let calls_meta = calls.iter().map(|op| {
         let (ty, short) = (op.ty(), op.short.to_string());
         quote!((<#ty as ::aprumo::decl::Type>::PATH, #short))
@@ -259,22 +275,28 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         impl #name {
             fn __run(
-                __aprumo_cx: &::aprumo::handler::HandlerContext<'_>,
-                __aprumo_calls: &::aprumo::handler::Calls,
+                #cx: &::aprumo::handler::HandlerContext<'_>,
+                #calls_param: &::aprumo::handler::Calls,
             ) -> ::core::result::Result<(), ::aprumo::handler::HandlerStop> {
-                fn __aprumo_call<'__aprumo_b, F>(f: F) -> F
+                fn __aprumo_call<#brand, F>(f: F) -> F
                 where
                     F: FnOnce(&::aprumo::handler::HandlerEvent, #(#params),*)
                         -> ::core::result::Result<(), ::aprumo::handler::HandlerStop>,
                 {
                     f
                 }
-                __aprumo_cx.enter(__aprumo_calls, |#scope| {
+                #cx.enter(#calls_param, <#name as ::aprumo::handler::Handler>::RUN.targets, |#scope| {
                     #(#bindings)*
                     (__aprumo_call(#body_fn))(#scope.event(), #(#args),*)
                 })
             }
         }
+
+        // What each `op!` calls, resolved here, at module level: the type
+        // an `op!` names inside the `do` must resolve to the same one.
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        const #calls_const: &[(&str, &str)] = &[#(#calls_meta_again),*];
 
         impl ::aprumo::handler::Handler for #name {
             const META: ::aprumo::handler::HandlerMeta = ::aprumo::handler::HandlerMeta {
@@ -512,10 +534,19 @@ fn parse_mode(tokens: TokenStream, target: &Ident) -> syn::Result<Mode> {
     }
 }
 
+/// The walk over a `do`: the handler and each `op!` met, in order.
+struct Walk<'a> {
+    handler: &'a Ident,
+    calls: Vec<OpName>,
+}
+
 /// Rewrites `guard!(cond)` and `op!(type.op, target[, input])` in the `do`,
-/// collecting each `op!` in order. Any other macro, or a name starting with
-/// `__aprumo`, is refused: nothing may hide a call.
-fn rewrite(tokens: TokenStream, calls: &mut Vec<OpName>) -> syn::Result<TokenStream> {
+/// collecting each `op!` in order. Any other macro, an attribute (which
+/// could run an attribute macro), or a name starting with `__aprumo`, is
+/// refused: nothing may hide a call. `tail` says whether these tokens are a
+/// block whose value is the `do`'s own (the closure body, or a `{}` not
+/// used as a value): only there may an `op!` end without `?`.
+fn rewrite(tokens: TokenStream, tail: bool, walk: &mut Walk<'_>) -> syn::Result<TokenStream> {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut out = TokenStream::new();
     let mut i = 0;
@@ -529,8 +560,8 @@ fn rewrite(tokens: TokenStream, calls: &mut Vec<OpName>) -> syn::Result<TokenStr
             _ => None,
         };
         if let Some((name, args)) = invocation {
-            followed(name, tokens.get(i + 3))?;
-            out.extend(expand_call(name, args, calls)?);
+            followed(name, tokens.get(i + 3), tail)?;
+            out.extend(expand_call(name, args, walk)?);
             i += 3;
             continue;
         }
@@ -541,8 +572,28 @@ fn rewrite(tokens: TokenStream, calls: &mut Vec<OpName>) -> syn::Result<TokenStr
                     "names starting with `__aprumo` are reserved",
                 ));
             }
+            TokenTree::Punct(hash)
+                if hash.as_char() == '#'
+                    && matches!(
+                        tokens.get(i + 1),
+                        Some(TokenTree::Group(_)) | Some(TokenTree::Punct(_))
+                    ) =>
+            {
+                return Err(syn::Error::new(
+                    hash.span(),
+                    "no attribute in a handler's `do`: an attribute macro could write code `define_handler!` never sees",
+                ));
+            }
             TokenTree::Group(inner) => {
-                let mut rewritten = Group::new(inner.delimiter(), rewrite(inner.stream(), calls)?);
+                // A `{}` is a block of the `do` unless it is a value: after
+                // `=`, or inside `()`/`[]`.
+                let after_eq =
+                    i > 0 && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '=');
+                let inner_tail = tail && inner.delimiter() == Delimiter::Brace && !after_eq;
+                let mut rewritten = Group::new(
+                    inner.delimiter(),
+                    rewrite(inner.stream(), inner_tail, walk)?,
+                );
                 rewritten.set_span(inner.span());
                 out.extend([TokenTree::Group(rewritten)]);
             }
@@ -553,12 +604,12 @@ fn rewrite(tokens: TokenStream, calls: &mut Vec<OpName>) -> syn::Result<TokenStr
     Ok(out)
 }
 
-/// What follows `guard!(...)` or `op!(...)`: `?` (both), or the end of the
-/// block (`op!` as its value). Anything else would drop the `Result`, and
-/// with it a guard that does not hold or a call that failed.
-fn followed(name: &Ident, next: Option<&TokenTree>) -> syn::Result<()> {
+/// What follows `guard!(...)` or `op!(...)`: `?` (both), or the end of a
+/// block of the `do` (`op!` as its value). Anything else would drop the
+/// `Result`, and with it a guard that does not hold or a call that failed.
+fn followed(name: &Ident, next: Option<&TokenTree>, tail: bool) -> syn::Result<()> {
     let question = matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == '?');
-    if question || (name == "op" && next.is_none()) {
+    if question || (name == "op" && next.is_none() && tail) {
         return Ok(());
     }
     if name != "guard" && name != "op" {
@@ -568,16 +619,16 @@ fn followed(name: &Ident, next: Option<&TokenTree>) -> syn::Result<()> {
     let what = if name == "guard" {
         "write `guard!(cond)?`: without `?`, a guard that does not hold does nothing"
     } else {
-        "write `op!(...)?`, or end the block with it: otherwise its `Result` is dropped"
+        "write `op!(...)?`, or end a block of the `do` with it (not inside `()`, `[]` or a block used as a value): otherwise its `Result` can be dropped"
     };
     Err(syn::Error::new(name.span(), what))
 }
 
 /// `guard!(cond)` or `op!(...)`, expanded; any other macro refused.
-fn expand_call(name: &Ident, args: &Group, calls: &mut Vec<OpName>) -> syn::Result<TokenStream> {
+fn expand_call(name: &Ident, args: &Group, walk: &mut Walk<'_>) -> syn::Result<TokenStream> {
     let span = name.span();
     if name == "guard" {
-        let cond = rewrite(args.stream(), calls)?;
+        let cond = rewrite(args.stream(), false, walk)?;
         return Ok(quote_spanned! {span=> (::aprumo::handler::guard({ #cond })) });
     }
     if name != "op" {
@@ -588,7 +639,7 @@ fn expand_call(name: &Ident, args: &Group, calls: &mut Vec<OpName>) -> syn::Resu
             ),
         ));
     }
-    let index = calls.len();
+    let index = walk.calls.len();
     let (op, target, input) = parse_with(args.stream(), |input: ParseStream<'_>| {
         let op = parse_op_name(input)?;
         input.parse::<Token![,]>()?;
@@ -609,7 +660,7 @@ fn expand_call(name: &Ident, args: &Group, calls: &mut Vec<OpName>) -> syn::Resu
         }
         Ok((op, target, arg))
     })?;
-    let target = rewrite(quote!(#target), calls)?;
+    let target = rewrite(quote!(#target), false, walk)?;
     let ty = op.ty();
     let short = op.short.to_string();
     let input_struct = format_ident!("{}{}Input", ty, camel(&short), span = op.short.span());
@@ -618,13 +669,31 @@ fn expand_call(name: &Ident, args: &Group, calls: &mut Vec<OpName>) -> syn::Resu
     // goes through `Scope::field`, which takes an `Id` only from a handle
     // of this run (checked by the compiler, not by the text).
     let input = match input {
-        Some(expr) => input_fields(&expr, &input_struct, &scope, calls)?,
+        Some(expr) => input_fields(&expr, &input_struct, &scope, walk)?,
         None => quote!(#input_struct {}),
     };
-    calls.push(op);
+    // The type named here resolves where the `do` is written; the checks
+    // looked at the one of the handler's module. They must be the same (a
+    // `use` in the `do` could rename another type).
+    let calls_const = format_ident!("__aprumo_calls_{}", walk.handler);
+    let shadowed = format!(
+        "handler `{}`: `op!({}, ..)` names `{}`, which the `do` resolves to another type than the handler's module does (a `use` inside the `do`?); a handler calls the Operations it declares",
+        walk.handler,
+        op.text(),
+        ty
+    );
+    walk.calls.push(op);
     Ok(quote_spanned! {span=>
         #scope.call::<#ty, { ::aprumo::decl::name_key(#short) }, _>(
-            #index, &(#target), #input,
+            {
+                const _: () = assert!(
+                    ::aprumo::decl::same_name(<#ty as ::aprumo::decl::Type>::PATH, #calls_const[#index].0),
+                    #shadowed
+                );
+                #index
+            },
+            &(#target),
+            #input,
         )
     })
 }
@@ -635,7 +704,7 @@ fn input_fields(
     expr: &syn::Expr,
     input_struct: &Ident,
     scope: &Ident,
-    calls: &mut Vec<OpName>,
+    walk: &mut Walk<'_>,
 ) -> syn::Result<TokenStream> {
     let refuse = |span: Span| {
         syn::Error::new(
@@ -656,7 +725,7 @@ fn input_fields(
     for field in &literal.fields {
         let member = &field.member;
         let value = &field.expr;
-        let value = rewrite(quote!(#value), calls)?;
+        let value = rewrite(quote!(#value), false, walk)?;
         fields.push(quote!(#member: #scope.field(#value)));
     }
     Ok(quote!(#input_struct { #(#fields),* }))
@@ -695,6 +764,7 @@ fn check_ceiling(handler: &Ident, ops: &[OpName], calls: &[OpName]) -> syn::Resu
 /// not sensitive, not structural, and callable by `System`.
 fn operation_checks(handler: &Ident, op: &OpName, authority: &As) -> TokenStream {
     let (ty, short, text) = (op.ty(), op.short.to_string(), op.text());
+    let handler_text = handler.to_string();
     let write = quote!(<#ty as ::aprumo::decl::Write<{ ::aprumo::decl::name_key(#short) }>>);
     let action = format!(
         "handler `{handler}` calls `{text}`, an action: a handler calls Operations (`op!`)"
@@ -711,15 +781,14 @@ fn operation_checks(handler: &Ident, op: &OpName, authority: &As) -> TokenStream
             let sensitive = format!(
                 "handler `{handler}` acts as `system`: `{text}` in its `ops` is sensitive, which needs a person's step-up (design §5); remove it"
             );
-            let structural = format!(
-                "handler `{handler}` acts as `system`: `{text}` in its `ops` is structural (it creates or removes a structural Link, or may write an `access` attribute); in 0.3 a `system` handler never changes who may do what; remove it"
-            );
             let caller = format!(
                 "handler `{handler}` acts as `System`: `{text}` in its `ops` needs `System` in its `callers`"
             );
             quote! {
                 assert!(!op.sensitive, #sensitive);
-                assert!(!op.structural, #structural);
+                if let Some(cause) = op.structural {
+                    panic!("{}", ::aprumo::handler::structural_in_ops(#handler_text, #text, cause).as_str());
+                }
                 assert!(op.system, #caller);
             }
         }

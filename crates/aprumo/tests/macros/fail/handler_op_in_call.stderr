@@ -1,0 +1,5 @@
+error: write `op!(...)?`, or end a block of the `do` with it (not inside `()`, `[]` or a block used as a value): otherwise its `Result` can be dropped
+  --> tests/macros/fail/handler_op_in_call.rs:21:23
+   |
+21 |     do: |_ev, o| Some(op!(order.flag, o)).map_or(Ok(()), |_| Ok(())),
+   |                       ^^

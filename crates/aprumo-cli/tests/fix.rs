@@ -168,14 +168,15 @@ fn sources_that_compile_need_no_fix() {
             "{dir}: {fixed:?}"
         );
     }
-    let pass = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../aprumo/tests/macros/pass/handlers.rs"),
-    )
-    .unwrap_or_default();
-    assert!(pass.contains("define_handler!"));
-    let (changed, fixed, _) = fix_sources(&[("handlers.rs".to_owned(), pass)]);
-    assert!(changed.is_empty(), "{fixed:?}");
+    for fixture in ["handlers.rs", "handler_kinds.rs"] {
+        let pass = fixture_text(&format!("pass/{fixture}"));
+        assert!(pass.contains("define_handler!"), "{fixture}");
+        let (changed, fixed, unreadable) = fix_sources(&[(fixture.to_owned(), pass)]);
+        assert!(
+            changed.is_empty() && unreadable.is_empty(),
+            "{fixture}: {fixed:?}"
+        );
+    }
 }
 
 // And sources whose `triggers` were dropped come back as they were, which
@@ -210,4 +211,95 @@ fn base_fix_fails_on_a_file_it_cannot_read() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(code, std::process::ExitCode::FAILURE);
     assert!(err.contains("broken.rs"), "{err}");
+}
+
+/// A trybuild fixture of the `aprumo` crate.
+fn fixture_text(name: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../aprumo/tests/macros")
+            .join(name),
+    )
+    .unwrap_or_default()
+}
+
+/// The text between `start` and the next `end` after it, from `from`.
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = &text[text.find(start)? + start.len()..];
+    Some(&rest[..rest.find(end)?])
+}
+
+// What `catalog!` tells to write is what `base fix` writes.
+#[test]
+fn base_fix_writes_the_list_catalog_asks_for() {
+    for case in [
+        "triggers_missing",
+        "triggers_missing_nested",
+        "triggers_extra",
+    ] {
+        let source = fixture_text(&format!("fail/{case}.rs"));
+        let stderr = fixture_text(&format!("fail/{case}.stderr"));
+        let (_, fixed, unreadable) = fix_sources(&[(format!("{case}.rs"), source)]);
+        assert!(unreadable.is_empty(), "{case}");
+        let mut asked = 0;
+        for line in stderr.lines().filter(|l| l.contains("evaluation panicked")) {
+            let (Some(operation), Some(list)) = (
+                between(line, "of Operation `", "`"),
+                between(line, "write `triggers: [", "]`"),
+            ) else {
+                continue;
+            };
+            let written = fixed.iter().find(|f| f.operation == operation);
+            assert_eq!(
+                written.map(|f| f.triggers.join(", ")),
+                Some(list.to_owned()),
+                "{case}: {operation}"
+            );
+            asked += 1;
+        }
+        assert!(asked > 0, "{case}");
+    }
+}
+
+#[test]
+fn base_fix_writes_nothing_when_a_file_is_unreadable() {
+    let dir = std::env::temp_dir().join(format!("aprumo-fix-none-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let stale = format!(
+        "define_operation! {{ place on Order, group: sales, creates: true,\n    apply: |_, _| vec![],\n}}\n{HANDLERS}"
+    );
+    let _ = std::fs::write(dir.join("ops.rs"), &stale);
+    let _ = std::fs::write(dir.join("zz_broken.rs"), "fn {");
+    let (code, _, err) = aprumo_cli::fix::run(&dir.display().to_string());
+    let after = std::fs::read_to_string(dir.join("ops.rs")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, std::process::ExitCode::FAILURE);
+    assert!(err.contains("zz_broken.rs"), "{err}");
+    assert_eq!(after, stale);
+}
+
+#[test]
+fn a_declaration_it_cannot_read_is_reported() {
+    let sources = vec![
+        (
+            "ops.rs".to_owned(),
+            "define_operation! { place on Order group: sales }\n".to_owned(),
+        ),
+        (
+            "handlers.rs".to_owned(),
+            "define_handler! { flag_it, on: Order, as: causer }\n".to_owned(),
+        ),
+    ];
+    let (changed, _, unreadable) = fix_sources(&sources);
+    assert!(changed.is_empty());
+    let text: Vec<String> = unreadable.iter().map(ToString::to_string).collect();
+    assert_eq!(text.len(), 2, "{text:?}");
+    assert!(
+        text[0].starts_with("ops.rs:") && text[0].contains("define_operation! `place`"),
+        "{text:?}"
+    );
+    assert!(
+        text[1].starts_with("handlers.rs:") && text[1].contains("define_handler! `flag_it`"),
+        "{text:?}"
+    );
 }

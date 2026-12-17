@@ -42,6 +42,8 @@ and the worker come in R1b.
   whether from the Operation, an Object or a Link) and the handlers it
   wakes; `base explain <handler>` explains a handler. `base check` finds a
   `define_handler!` the catalog does not list.
+- `OperationMeta.structural` is an `Option<Structural>` (the Link, the
+  `access` attribute or the Operation written through that makes it so).
 - `HandlerEvent.at` is an `EventAt` (`Seq` now; a `Tick` handler, in
   milestone R2, gets a variant of its own), not a bare `seq`.
 - `OperationMeta` gains `event`, `kinds`, `structural`, `system` and

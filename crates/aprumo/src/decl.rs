@@ -258,56 +258,70 @@ pub struct OperationMeta {
     pub kinds: &'static [EventKind],
     /// Structural: it (or an Operation it writes through) creates or
     /// removes a structural Link, or writes a type with an `access`
-    /// attribute (its `apply` may set it). A `system` handler never calls
-    /// it in 0.3.
-    pub structural: bool,
+    /// attribute (its `apply` may set it): why, or `None`. A `system`
+    /// handler never calls it in 0.3.
+    pub structural: Option<Structural>,
     /// `System` is among its callers (what a `system` handler acts as).
     pub system: bool,
     /// `triggers: [...]`: the handlers it wakes, by name.
     pub triggers: &'static [&'static str],
 }
 
-/// Whether any of `links` is structural.
-pub const fn any_structural(links: &[LinkMeta]) -> bool {
+/// Why an Operation is structural.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Structural {
+    /// It creates or removes this structural Link.
+    Link(&'static str),
+    /// It writes this type, whose attribute `attr` is `access`.
+    Access {
+        /// The type.
+        ty: &'static str,
+        /// The attribute.
+        attr: &'static str,
+    },
+    /// It writes through this structural Operation.
+    Nested(&'static str),
+}
+
+/// Why an Operation that creates or removes `links`, writes `types` and
+/// writes through `operations` (`None` for an action) is structural, if it
+/// is: the first reason found.
+pub const fn structural_cause(
+    links: &[LinkMeta],
+    types: &[TypeMeta],
+    operations: &[Option<OperationMeta>],
+) -> Option<Structural> {
     let mut i = 0;
     while i < links.len() {
         if links[i].structural {
-            return true;
+            return Some(Structural::Link(links[i].name));
         }
         i += 1;
     }
-    false
-}
-
-/// Whether any of `types` has an `access` attribute.
-pub const fn any_access(types: &[TypeMeta]) -> bool {
     let mut t = 0;
     while t < types.len() {
         let mut a = 0;
         while a < types[t].attrs.len() {
             if types[t].attrs[a].access {
-                return true;
+                return Some(Structural::Access {
+                    ty: types[t].name,
+                    attr: types[t].attrs[a].name,
+                });
             }
             a += 1;
         }
         t += 1;
     }
-    false
-}
-
-/// Whether any of `operations` (the ones written through; `None` for an
-/// action) is structural.
-pub const fn any_structural_operation(operations: &[Option<OperationMeta>]) -> bool {
-    let mut i = 0;
-    while i < operations.len() {
-        if let Some(op) = operations[i]
-            && op.structural
+    let mut o = 0;
+    while o < operations.len() {
+        if let Some(op) = operations[o]
+            && op.structural.is_some()
         {
-            return true;
+            return Some(Structural::Nested(op.name));
         }
-        i += 1;
+        o += 1;
     }
-    false
+    None
 }
 
 /// A role declared with `define_role!`.
@@ -917,7 +931,7 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
         change: "",
     },
     kinds: &[],
-    structural: false,
+    structural: None,
     system: false,
     triggers: &[],
 };

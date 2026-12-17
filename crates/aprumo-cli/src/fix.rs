@@ -88,17 +88,32 @@ impl fmt::Display for Fixed {
     }
 }
 
-/// A source `base fix` could not read.
+/// A source, or a declaration in it, `base fix` could not read. With any,
+/// it changes nothing: the lists it would write may be incomplete.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{file}: not valid Rust; nothing in it was changed")]
+#[error("{file}: {what}; nothing was changed")]
 pub struct Unreadable {
     /// The file.
     pub file: String,
+    /// What could not be read.
+    pub what: String,
+}
+
+/// The first identifier of a macro's body: the name of what it declares.
+fn first_name(tokens: &TokenStream) -> String {
+    tokens
+        .clone()
+        .into_iter()
+        .find_map(|t| match t {
+            TokenTree::Ident(i) => Some(i.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Works out every Operation's `triggers` from `sources` (`(file, text)`).
 /// Returns the sources it changed (with their new text), what it wrote, and
-/// the files it could not read.
+/// what it could not read (when anything, it changes no source).
 pub fn fix_sources(
     sources: &[(String, String)],
 ) -> (Vec<(String, String)>, Vec<Fixed>, Vec<Unreadable>) {
@@ -108,7 +123,10 @@ pub fn fix_sources(
     let mut unreadable = Vec::new();
     for (index, (file, text)) in sources.iter().enumerate() {
         let Ok(parsed) = syn::parse_file(text) else {
-            unreadable.push(Unreadable { file: file.clone() });
+            unreadable.push(Unreadable {
+                file: file.clone(),
+                what: "not valid Rust".to_owned(),
+            });
             continue;
         };
         let mut macros = Vec::new();
@@ -118,12 +136,26 @@ pub fn fix_sources(
                 continue;
             };
             match name.as_str() {
-                "define_operation" => {
-                    if let Some(op) = read_operation(index, text, &mac.tokens) {
-                        operations.push(op);
-                    }
-                }
-                "define_handler" => handlers.extend(read_handler(&mac.tokens)),
+                "define_operation" => match read_operation(index, text, &mac.tokens) {
+                    Some(op) => operations.push(op),
+                    None => unreadable.push(Unreadable {
+                        file: file.clone(),
+                        what: format!(
+                            "define_operation! `{}` could not be read",
+                            first_name(&mac.tokens)
+                        ),
+                    }),
+                },
+                "define_handler" => match read_handler(&mac.tokens) {
+                    Some(handler) => handlers.push(handler),
+                    None => unreadable.push(Unreadable {
+                        file: file.clone(),
+                        what: format!(
+                            "define_handler! `{}` could not be read",
+                            first_name(&mac.tokens)
+                        ),
+                    }),
+                },
                 "catalog" => {
                     if let Some(list) = read_catalog_handlers(&mac.tokens) {
                         listed = Some(list);
@@ -183,6 +215,9 @@ pub fn fix_sources(
     }
 
     let mut changed = Vec::new();
+    if !unreadable.is_empty() {
+        return (changed, fixed, unreadable);
+    }
     for (index, mut file_edits) in edits.into_iter().enumerate() {
         if file_edits.is_empty() {
             continue;

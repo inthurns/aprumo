@@ -6,19 +6,26 @@ use aprumo::{catalog, define_handler, define_link, define_operation, define_role
 define_type! { Store {
     attrs: { name: Text },
     permissions: { read: stores, reference: stores, create: stores },
-    ops: [open],
+    ops: [open, touch],
 }}
 define_type! { Order {
     attrs: { total: Int, flagged: Bool init false },
     parent: Store,
     permissions: { read: sales, create: sales },
-    ops: [place, flag, recount],
+    ops: [place, flag, recount, note],
 }}
 define_link! { Seller: Order -> Person, ref, cedar_attr: owner("seller"), requires: [place(from)] }
 define_link! { Desk: Order -> Store, member_of, requires: [] }
 
 define_operation! { open on Store, group: stores, creates: true,
     input: { name: Text max 50 },
+}
+define_operation! { touch on Store, group: stores,
+    apply: |store, _input| store.set_name("touched".to_owned()),
+}
+define_operation! { note on Order, group: sales,
+    input: { by: Id, desks: [Id] max 10 },
+    apply: |order, _input| order.set_flagged(true),
 }
 define_operation! { place on Order, group: sales, creates: true,
     input: { store: Id, total: Int },
@@ -42,7 +49,14 @@ define_handler! { flag_large, on: Order.created, as: causer,
         guard!(ev.kind.change == "created")?;
         guard!(o.view().total().is_some_and(|t| t > 1_000))?;
         guard!(!stores.is_empty())?;
-        op!(order.flag, o)
+        op!(order.flag, o)?;
+        // An `Id` comes from `.id()` of a target; a list of them too.
+        op!(order.note, o, OrderNoteInput { by: o.id(), desks: stores.iter().map(|s| s.id()).collect::<Vec<_>>() })?;
+        // One `op!` per Object of a target that follows a Link.
+        for store in stores.iter() {
+            op!(store.touch, store)?;
+        }
+        Ok(())
     },
 }
 
@@ -57,7 +71,7 @@ define_role! { auditor: [review] }
 catalog! {
     types: [Store, Order],
     links: [Seller, Desk],
-    operations: [store.open, order.place, order.flag, order.recount],
+    operations: [store.open, store.touch, order.place, order.flag, order.recount, order.note],
     roles: [clerk, auditor],
     handlers: [flag_large, recount_flagged],
     role_admin: staff,

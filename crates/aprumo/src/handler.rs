@@ -147,17 +147,34 @@ impl<'a> HandlerContext<'a> {
         Self { event, targets }
     }
 
-    /// Runs `f` with a [`Scope`] that records into `calls`. Each call gets
-    /// a brand `'b` of its own: handles and ids from another scope (one
-    /// built over made-up Objects, say) have another brand, so the compiler
-    /// refuses them as targets or inputs of this one's `op!`.
-    pub fn enter<R>(&self, calls: &Calls, f: impl for<'b> FnOnce(Scope<'b>) -> R) -> R {
-        f(Scope {
+    /// Runs `f` with a [`Scope`] over targets declared as `specs` (the
+    /// handler's `uses`), recording into `calls`. When `f` ends in an error
+    /// (a `guard!` that does not hold, a missing target), nothing it
+    /// recorded is kept: a run asks for all its calls or for none.
+    ///
+    /// Each call gets a brand `'b` of its own: handles and ids from another
+    /// scope (one built over made-up Objects, say) have another brand, and
+    /// the compiler refuses them as targets or inputs of this one's `op!`
+    /// (a lifetime error, E0521: "borrowed data escapes outside of
+    /// closure").
+    pub fn enter(
+        &self,
+        calls: &Calls,
+        specs: &'static [Target],
+        f: impl for<'b> FnOnce(Scope<'b>) -> Result<(), HandlerStop>,
+    ) -> Result<(), HandlerStop> {
+        let recorded = calls.calls.borrow().len();
+        let result = f(Scope {
             event: &self.event,
+            specs,
             targets: self.targets,
             calls,
             _brand: PhantomData,
-        })
+        });
+        if result.is_err() {
+            calls.calls.borrow_mut().truncate(recorded);
+        }
+        result
     }
 }
 
@@ -171,6 +188,7 @@ type Brand<'b> = PhantomData<fn(&'b ()) -> &'b ()>;
 #[derive(Debug)]
 pub struct Scope<'b> {
     event: &'b HandlerEvent,
+    specs: &'static [Target],
     targets: &'b [Vec<Loaded>],
     calls: &'b Calls,
     _brand: Brand<'b>,
@@ -346,12 +364,40 @@ impl<'b> Scope<'b> {
         self.event
     }
 
-    /// Target `index` (`self`): its one Object.
-    pub fn one<T, M>(
+    /// Whether target `index` is named `name` and holds Objects of type
+    /// `T` (or principals, for `NotAnObject`).
+    fn declared<T: TargetType>(&self, index: usize, name: &'static str) -> bool {
+        let Some(spec) = self.specs.get(index) else {
+            return false;
+        };
+        if !same_name(spec.name, name) {
+            return false;
+        }
+        if let Some(type_name) = spec.type_name {
+            return T::NAME.is_some_and(|n| same_name(n, type_name));
+        }
+        let link = spec.steps.iter().rev().find_map(|step| match step {
+            crate::run::PathStep::Links(link) => Some(*link),
+            _ => None,
+        });
+        match link {
+            Some(link) if link.to_type => T::PATH.is_some_and(|p| same_name(p, link.to)),
+            Some(_) => T::PATH.is_none(),
+            None => false,
+        }
+    }
+
+    /// Target `index` (`self`): its one Object. Called by the code
+    /// `define_handler!` generates only.
+    #[doc(hidden)]
+    pub fn one<T: TargetType, M>(
         &self,
         index: usize,
         name: &'static str,
     ) -> Result<Handle<'b, T, M>, HandlerStop> {
+        if !self.declared::<T>(index, name) {
+            return Err(HandlerStop::WrongTarget { target: name });
+        }
         let targets: &'b [Vec<Loaded>] = self.targets;
         let Some(object) = targets.get(index).and_then(|objects| objects.first()) else {
             return Err(HandlerStop::MissingTarget { target: name });
@@ -363,12 +409,17 @@ impl<'b> Scope<'b> {
         })
     }
 
-    /// Target `index` (a Link followed): its Objects.
-    pub fn all<T, M>(
+    /// Target `index` (a Link followed): its Objects. Called by the code
+    /// `define_handler!` generates only.
+    #[doc(hidden)]
+    pub fn all<T: TargetType, M>(
         &self,
         index: usize,
         name: &'static str,
     ) -> Result<Handles<'b, T, M>, HandlerStop> {
+        if !self.declared::<T>(index, name) {
+            return Err(HandlerStop::WrongTarget { target: name });
+        }
         let targets: &'b [Vec<Loaded>] = self.targets;
         let Some(objects) = targets.get(index) else {
             return Err(HandlerStop::MissingTarget { target: name });
@@ -380,13 +431,17 @@ impl<'b> Scope<'b> {
         })
     }
 
-    /// An `op!` input field (what `op!` wraps each field in).
+    /// An `op!` input field (what `op!` wraps each field in). Called by
+    /// `op!` only.
+    #[doc(hidden)]
     pub fn field<T, V: IntoField<'b, T>>(&self, value: V) -> T {
         value.into_field()
     }
 
     /// Records `op!` number `index`: Operation `K` of type `T` on `target`.
-    /// What `op!` expands to; `T` must be the type of the target's Object.
+    /// What `op!` expands to (called by it only); `T` must be the type of
+    /// the target's Object.
+    #[doc(hidden)]
     pub fn call<T, const K: u64, H>(
         &self,
         index: usize,
@@ -420,6 +475,13 @@ pub enum HandlerStop {
     /// an error).
     #[error("a guard did not hold")]
     Guard,
+    /// A target was asked for as another one than `uses` declares (a
+    /// `HandlerRun` built by hand).
+    #[error("target `{target}` is not what `uses` declares")]
+    WrongTarget {
+        /// The target.
+        target: &'static str,
+    },
     /// A target of `uses` was not loaded.
     #[error("target `{target}` is missing")]
     MissingTarget {
@@ -499,6 +561,24 @@ pub trait Subject {
 pub trait LinkTo {
     /// The type at `to`.
     type To;
+}
+
+/// What a target holds: an Object type, or [`NotAnObject`] (principals).
+pub trait TargetType {
+    /// The type's name; `None` for principals.
+    const NAME: Option<&'static str>;
+    /// The type's path; `None` for principals.
+    const PATH: Option<&'static str>;
+}
+
+impl<T: crate::decl::Type> TargetType for T {
+    const NAME: Option<&'static str> = Some(T::META.name);
+    const PATH: Option<&'static str> = Some(T::PATH);
+}
+
+impl TargetType for NotAnObject {
+    const NAME: Option<&'static str> = None;
+    const PATH: Option<&'static str> = None;
 }
 
 /// The `to` of a Link to a principal: no Operation runs on it.
@@ -736,6 +816,38 @@ pub const fn calls_unlisted(
         c += 1;
     }
     None
+}
+
+/// What a `system` handler is told when an Operation in its `ops` is
+/// structural, naming the Link, attribute or Operation that makes it so.
+pub const fn structural_in_ops(
+    handler: &str,
+    operation: &str,
+    cause: crate::decl::Structural,
+) -> Message {
+    let message = Message::new()
+        .push("handler `")
+        .push(handler)
+        .push("` acts as `system`: `")
+        .push(operation)
+        .push("` in its `ops` is structural: ");
+    let message = match cause {
+        crate::decl::Structural::Link(link) => message
+            .push("it creates or removes Link `")
+            .push(link)
+            .push("`, which is structural"),
+        crate::decl::Structural::Access { ty, attr } => message
+            .push("it writes `")
+            .push(ty)
+            .push("`, whose attribute `")
+            .push(attr)
+            .push("` is `access`"),
+        crate::decl::Structural::Nested(inner) => message
+            .push("it writes through `")
+            .push(inner)
+            .push("`, which is structural"),
+    };
+    message.push("; in 0.3 a `system` handler never changes who may do what; remove it")
 }
 
 /// When two listed handlers share a name (declared in two modules): the

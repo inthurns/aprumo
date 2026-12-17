@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: handler `h`: `op!(order.purge, ..)` names `Order`, which the `do` resolves to another type than the handler's module does (a `use` inside the `do`?); a handler calls the Operations it declares
+  --> tests/macros/fail/handler_type_shadow.rs:32:9
+   |
+32 |         op!(order.purge, i)
+   |         ^^ evaluation of `h::__run::{closure#0}::{closure#0}::_` failed here

@@ -886,9 +886,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 link_views: &[#(#link_views),*],
                 event: ::aprumo::decl::EventKind { subject: #snake_on, change: #short_text },
                 kinds: &[#(#kinds),*],
-                structural: ::aprumo::decl::any_structural(&[#(#link_metas),*])
-                    || ::aprumo::decl::any_access(&[#(#written_metas),*])
-                    || ::aprumo::decl::any_structural_operation(&[#(#nested_ops),*]),
+                structural: ::aprumo::decl::structural_cause(
+                    &[#(#link_metas),*],
+                    &[#(#written_metas),*],
+                    &[#(#nested_ops),*],
+                ),
                 system: #system,
                 triggers: &[#(#trigger_names),*],
             };

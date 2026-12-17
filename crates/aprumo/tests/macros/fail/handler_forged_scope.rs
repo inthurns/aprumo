@@ -33,9 +33,10 @@ define_handler! { h, on: Order.created, as: causer,
         let made_up = [Vec::from([aprumo::run::Loaded { id: 7, attrs: Default::default() }])];
         let calls = aprumo::handler::Calls::new();
         let cx = aprumo::handler::HandlerContext::new(*ev, &made_up);
-        cx.enter(&calls, |scope| {
-            let fake = scope.one::<Order, aprumo::handler::Reference>(0, "fake")?;
-            op!(order.flag, fake)
+        cx.enter(&calls, <h as aprumo::handler::Handler>::RUN.targets, |scope| {
+            let fake = scope.one::<Order, aprumo::handler::Reference>(0, "o")?;
+            op!(order.flag, fake)?;
+            Ok(())
         })
     },
 }

@@ -53,10 +53,17 @@ define_handler! { review_reassigned, on: order.reassign,
     this handler (whose type must be the Operation's); without an input,
     the Operation's input is empty. Each field takes a value of its own
     type, and an `Id` only from `.id()` of a target (until `Tainted`
-    values, 0.3 milestone R4).
+    values, 0.3 milestone R4); a list of them as
+    `targets.iter().map(|t| t.id()).collect::<Vec<_>>()`. An `op!` without
+    `?` may only end a block of the `do`, never sit inside `()`, `[]` or a
+    block used as a value. No attribute (`#[...]`) is allowed in the `do`.
+    If the `do` ends in an error, none of its calls is kept.
+  - The type an `op!` names must resolve, in the `do`, to the same type
+    as in the handler's module (a `use` in the `do` cannot rename one).
 
   Handles and ids carry a brand of their run: the compiler refuses one
-  made elsewhere as a target or an input. Names starting with
+  made elsewhere as a target or an input (E0521, "borrowed data escapes
+  outside of closure"). Names starting with
   `__aprumo` (raw or not) are reserved.
 
 Every Operation that can generate the kind lists the handler in its

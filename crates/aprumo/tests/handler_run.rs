@@ -18,12 +18,19 @@ define_type! { Order {
     attrs: { total: Int, flagged: Bool init false },
     parent: Store,
     permissions: { read: sales, create: sales },
-    ops: [place, flag, recount],
+    ops: [place, flag, recount, note, mark],
 }}
 define_link! { Desk: Order -> Store, member_of, requires: [] }
 
 define_operation! { open on Store, group: stores, creates: true,
     input: { name: Text max 50 },
+}
+define_operation! { mark on Order, group: sales,
+    apply: |order, _input| order.set_total(1),
+}
+define_operation! { note on Order, group: sales,
+    input: { by: Id, desks: [Id] max 10 },
+    apply: |order, _input| order.set_flagged(true),
 }
 define_operation! { place on Order, group: sales, creates: true,
     input: { store: Id, total: Int },
@@ -36,6 +43,7 @@ define_operation! { flag on Order, group: review, callers: [Person, System],
     apply: |order, _input| order.set_flagged(true),
 }
 define_operation! { recount on Order, group: review, callers: [Person, System],
+    triggers: [flag_then_stop],
     input: { total: Int },
     apply: |order, input| order.set_total(input.total),
 }
@@ -45,7 +53,8 @@ define_handler! { flag_large, on: Order.created, as: causer,
     do: |_ev, o, stores| {
         guard!(o.view().total().is_some_and(|t| t > 1_000))?;
         guard!(!stores.is_empty())?;
-        op!(order.flag, o)
+        op!(order.flag, o)?;
+        op!(order.note, o, OrderNoteInput { by: o.id(), desks: stores.iter().map(|s| s.id()).collect::<Vec<_>>() })
     },
 }
 define_handler! { recount_flagged, on: order.flag, as: system(owner: auditor, ops: [order.recount]),
@@ -56,14 +65,23 @@ define_handler! { recount_flagged, on: order.flag, as: system(owner: auditor, op
     },
 }
 
+define_handler! { flag_then_stop, on: order.recount, as: causer,
+    uses: { o: self => read },
+    do: |_ev, o| {
+        op!(order.mark, o)?;
+        guard!(o.view().total().is_some_and(|t| t > 1_000))?;
+        Ok(())
+    },
+}
+
 define_role! { clerk: [sales, stores, staff] }
 define_role! { auditor: [review] }
 catalog! {
     types: [Store, Order],
     links: [Desk],
-    operations: [store.open, order.place, order.flag, order.recount],
+    operations: [store.open, order.place, order.flag, order.recount, order.note, order.mark],
     roles: [clerk, auditor],
-    handlers: [flag_large, recount_flagged],
+    handlers: [flag_large, recount_flagged, flag_then_stop],
     role_admin: staff,
 }
 
@@ -111,10 +129,55 @@ fn a_guard_that_holds_lets_the_op_through() {
     let targets = [vec![order(7, 5_000)], vec![store(2)]];
     let (result, calls) = run::<flag_large>(event("Order", "created"), &targets);
     assert_eq!(result, Ok(()));
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].index, 0);
     assert_eq!(calls[0].object, Id(7));
     assert_eq!(calls[0].run.meta.name, "order.flag");
+    // The ids in the input are the targets' own.
+    assert_eq!(calls[1].index, 1);
+    assert_eq!(calls[1].run.meta.name, "order.note");
+    assert_eq!(calls[1].input.get("by"), Some(&InputValue::Id(7)));
+    let desks = [vec![order(7, 5_000)], vec![store(2), store(5)]];
+    let (_, calls) = run::<flag_large>(event("Order", "created"), &desks);
+    assert_eq!(
+        calls[1].input.get("desks"),
+        Some(&InputValue::Ids(vec![2, 5]))
+    );
+}
+
+#[test]
+fn a_run_that_stops_records_no_call_even_after_an_op() {
+    // `op!` first, then a guard that does not hold: nothing is asked for.
+    let targets = [vec![order(7, 10)]];
+    let (result, calls) = run::<flag_then_stop>(event("order", "recount"), &targets);
+    assert_eq!(result, Err(HandlerStop::Guard));
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn a_scope_hands_out_a_target_only_as_its_declared_type() {
+    let targets = [vec![order(7, 5_000)], vec![store(2)]];
+    let calls = Calls::new();
+    let cx = HandlerContext::new(event("Order", "created"), &targets);
+    let specs = <flag_large as Handler>::RUN.targets;
+    let wrong = cx.enter(&calls, specs, |scope| {
+        scope
+            .one::<Store, aprumo::handler::Read>(0, "o")
+            .map(|_| ())
+    });
+    assert_eq!(wrong, Err(HandlerStop::WrongTarget { target: "o" }));
+    let right = cx.enter(&calls, specs, |scope| {
+        scope
+            .one::<Order, aprumo::handler::Read>(0, "o")
+            .map(|_| ())
+    });
+    assert_eq!(right, Ok(()));
+    let wrong = cx.enter(&calls, specs, |scope| {
+        scope
+            .all::<Order, aprumo::handler::Reference>(1, "stores")
+            .map(|_| ())
+    });
+    assert_eq!(wrong, Err(HandlerStop::WrongTarget { target: "stores" }));
 }
 
 #[test]
@@ -149,6 +212,11 @@ fn each_op_records_its_own_index_and_input() {
     assert_eq!(indexes, [0, 1]);
     assert!(calls.iter().all(|c| c.run.meta.name == "order.recount"));
     let totals: Vec<Option<&InputValue>> = calls.iter().map(|c| c.input.get("total")).collect();
-    assert_eq!(totals.len(), 2);
-    assert_ne!(totals[0], totals[1]);
+    assert_eq!(
+        totals,
+        [
+            Some(&InputValue::Value(Value::Int(0))),
+            Some(&InputValue::Value(Value::Int(1)))
+        ]
+    );
 }

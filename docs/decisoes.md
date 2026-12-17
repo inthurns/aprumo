@@ -400,7 +400,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 ## D-0044 — `system`: `ops` exato, sem estrutural nem `sensitive`, com `System` em `callers` (2026-12-17)
 - **Dúvida:** o que é "estrutural" para o teto de um handler `system`, e o que mais o teto exige?
 - **Opções:** estrutural só por Link estrutural criado/removido; ou também quem escreve Object com atributo `access` e quem escreve por Operation aninhada estrutural.
-- **Escolha:** a segunda (por cima). Cada entrada de `ops` é chamada por algum `op!` e cada `op!` está em `ops` (exato nos dois sentidos); nenhuma é `sensitive` nem estrutural; cada uma tem `System` em `callers`; `owner` é cargo listado. `causer` não chama Operation `sensitive`. `op!` sem `input` usa `<Tipo><Op>Input {}`; o tipo do alvo é conferido contra o da Operation (`HandlerTarget<Object = T>`).
+- **Escolha:** a segunda (por cima). Cada entrada de `ops` é chamada por algum `op!` e cada `op!` está em `ops` (exato nos dois sentidos); nenhuma é `sensitive` nem estrutural; cada uma tem `System` em `callers`; `owner` é cargo listado. `causer` não chama Operation `sensitive`. `op!` sem `input` usa `<Tipo><Op>Input {}`; o tipo do alvo é conferido contra o da Operation (`AsHandle<'b, Object = T>` em `Scope::call`, desde a D-0048).
 - **Por quê:** R1 (um `system` nunca muda quem pode o quê na 0.3); RV-25.
 - **Muda:** `define_handler.rs`, `define_operation.rs` (`structural`, `system`), `define_link.rs` (`structural`).
 
@@ -433,4 +433,17 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Prova por mutação:** cada conferência nova desligada derruba um caso; a higiene sozinha não, porque o texto (`__aprumo*`) recusa antes: são duas camadas de propósito.
 - **Muda:** `handler.rs`, `define_handler.rs`, `catalog.rs`, `fix.rs`; desenho v25 §5; plano (pendências do R1b).
 
-<!-- Próxima: D-0049 -->
+## D-0049 — Revisão 2 do R1a: o tipo do `op!`, posições do `op!` e `base fix` que não escreve pela metade (2026-12-17)
+- **Dúvida:** um `use` dentro do `do` (`use crate::{Invoice as Order, ...}`) fazia o `op!` chamar outro tipo que o conferido no módulo. Como amarrar os dois? E onde um `op!` sem `?` pode ficar sem engolir o `Result`?
+- **Escolha:**
+  - O `define_handler!` grava, no nível do módulo, `__aprumo_calls_<handler>` com o caminho do tipo de cada `op!`; cada `op!` tem uma asserção constante de que o tipo que ele resolve no `do` é o mesmo. Nomes `__aprumo*` são recusados no `do` (sem distinguir maiúsculas), então ninguém sombreia essa constante.
+  - Todos os locais gerados (`__aprumo_cx`, `__aprumo_calls`, `__aprumo_scope`, `'__aprumo_b`) têm span `mixed_site`; atributos (`#[...]`) no `do` não compilam (uma macro de atributo escreveria código não visto). `Scope::{one, all, call, field}` ficam `#[doc(hidden)]`, e `one`/`all` conferem nome e tipo do alvo contra o `uses` declarado (`HandlerContext::enter` recebe os `Target`s; erro `HandlerStop::WrongTarget`).
+  - `op!` sem `?` só fecha um bloco `{}` do `do` (o corpo da closure, ou um bloco que não é valor): dentro de `()`/`[]` e em `let _ = { .. }` não compila. Resta `let _ = if c { op!(..) } else { .. };`, que o compilador aceita; o worker do R1b descarta a execução inteira em erro, mas esse caso descarta só o `Result`: pendência no plano.
+  - `enter` descarta as chamadas registradas quando o `do` termina em erro: uma execução pede todas ou nenhuma.
+  - `OperationMeta.structural` passa a `Option<Structural>` (`Link`, `Access { ty, attr }`, `Nested`), e a mensagem do `system` nomeia o Link, o atributo ou a Operation.
+  - `base fix` não escreve nada quando não lê um arquivo ou uma declaração (`define_operation!`/`define_handler!` que não entende, com arquivo e nome), e sai com erro.
+- **Por quê:** R1 (o compilador amarra o que roda ao que foi conferido); localidade (a mensagem diz o porquê).
+- **Prova por mutação:** ver o diário; a higiene sozinha continua coberta pela recusa de `__aprumo*` antes dela.
+- **Muda:** `handler.rs`, `decl.rs`, `define_handler.rs`, `define_operation.rs`, `fix.rs`; plano (pendências do R1b).
+
+<!-- Próxima: D-0050 -->
