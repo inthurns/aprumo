@@ -719,10 +719,14 @@ impl Authorizer {
     }
 
     /// Like [`Authorizer::forbidden`], leaving out the base owner forbids
-    /// (`base:owner:*`): an agent acting for a person, weighed as itself
-    /// (design §12.1, D-0037). The owner of a row is the person, checked in
-    /// the person's evaluation. An error counts as forbidden here too.
+    /// (`base:owner:*`): only for an agent acting for a person, weighed as
+    /// itself (design §12.1, D-0037), whose person was weighed apart (the
+    /// owner of a row is the person). Any other principal is forbidden
+    /// here: use [`Authorizer::forbidden`]. An error counts as forbidden.
     pub fn forbidden_for_agent(&self, request: &Request, policies: &RootPolicies) -> bool {
+        if request.caller.principal.kind != PrincipalKind::Agent {
+            return true;
+        }
         self.forbidden_by(request, policies, policies.agent_forbids.as_ref())
     }
 

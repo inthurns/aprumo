@@ -2696,7 +2696,9 @@ impl Executor {
             },
             ..request
         };
-        Ok(self.authorizer.forbidden(&as_agent, &scope.policies))
+        Ok(self
+            .authorizer
+            .forbidden_for_agent(&as_agent, &scope.policies))
     }
 
     /// The Cedar request for `action` on `object`: its `access` attributes,

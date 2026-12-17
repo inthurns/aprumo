@@ -1502,6 +1502,62 @@ fn a_policy_that_fails_to_evaluate_denies() -> TestResult {
     })
 }
 
+/// With `policy`, what Ana's agent (`report` delegated) and Ana get by
+/// region: the groups, or the refusal.
+async fn agent_and_person_groups(
+    policy: &str,
+) -> Result<(Result<Vec<(String, u64)>, ExecError>, Vec<(String, u64)>), Box<dyn Error>> {
+    let db = TestDb::fresh().await?;
+    let mut shop = shop(&db, policy).await?;
+    let north = shop.north;
+    shop.orders(north, "sul", 0..5).await?;
+    let for_ana = agent(&mut shop, ANA, &["report"]).await?;
+    let agent = shop
+        .ask(for_ana, &["region"], &[])
+        .await
+        .map(|answer| groups_of(&answer));
+    let ana = groups_of(&shop.ask(caller(ANA), &["region"], &[]).await?);
+    db.drop().await?;
+    Ok((agent, ana))
+}
+
+#[test]
+fn a_root_forbid_holds_for_an_agent_in_an_aggregate() -> TestResult {
+    run(async {
+        let sul = vec![("sul".to_owned(), 5)];
+        // The positive control: no forbid, the agent gets what Ana gets.
+        let (agent, ana) = agent_and_person_groups("").await?;
+        assert_eq!(agent?, sul);
+        assert_eq!(ana, sul);
+        // On the report's own action, plainly or failing to evaluate
+        // (D-0021): the agent reaches no scope, Ana does.
+        for policy in [
+            r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"sales.view", resource);"#,
+            r#"forbid(principal, action == Aprumo::Action::"sales.view", resource)
+               when { principal is Aprumo::Agent && 9223372036854775807 + 1 > 0 };"#,
+        ] {
+            let (agent, ana) = agent_and_person_groups(policy).await?;
+            assert!(
+                matches!(agent, Err(ExecError::Denied)),
+                "{policy}: {agent:?}"
+            );
+            assert_eq!(ana, sul, "{policy}");
+        }
+        // On `order.read`: the rows do not count for the agent, they do for
+        // Ana.
+        for policy in [
+            r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"order.read", resource);"#,
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource)
+               when { principal is Aprumo::Agent && 9223372036854775807 + 1 > 0 };"#,
+        ] {
+            let (agent, ana) = agent_and_person_groups(policy).await?;
+            assert_eq!(agent?, Vec::new(), "{policy}");
+            assert_eq!(ana, sul, "{policy}");
+        }
+        Ok(())
+    })
+}
+
 // --- Size, truncation ---------------------------------------------------------
 
 #[test]

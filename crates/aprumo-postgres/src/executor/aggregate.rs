@@ -394,7 +394,7 @@ impl Executor {
                     ..request
                 };
                 // An evaluation error counts as forbidden (D-0021).
-                if self.authorizer.forbidden(&as_agent, policies) {
+                if self.authorizer.forbidden_for_agent(&as_agent, policies) {
                     continue;
                 }
             }
