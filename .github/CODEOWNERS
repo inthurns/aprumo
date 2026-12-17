@@ -16,4 +16,5 @@
 /crates/aprumo-postgres/tests/chain.rs             @inthurns/maintainers
 /crates/aprumo-postgres/tests/isolation.rs         @inthurns/maintainers
 /crates/aprumo-postgres/tests/schema.rs            @inthurns/maintainers
+/crates/aprumo-postgres/tests/worker.rs            @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

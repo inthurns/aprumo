@@ -26,6 +26,7 @@ use tokio_postgres::{Client, Transaction};
 pub mod chain;
 pub mod executor;
 pub mod roles;
+pub mod worker;
 
 /// Role that owns every table of the base. Cannot log in.
 pub const OWNER_ROLE: &str = "aprumo_owner";
@@ -33,6 +34,10 @@ pub const OWNER_ROLE: &str = "aprumo_owner";
 pub const APP_ROLE: &str = "aprumo_app";
 /// The only role allowed to delete redactable Event values.
 pub const SHREDDER_ROLE: &str = "aprumo_shredder";
+/// The group of the worker roles (cannot log in): a member of
+/// [`APP_ROLE`] by inheritance only (membership `SET FALSE`). Each partition `n` has its login
+/// `aprumo_worker_<n>` (see [`worker`]).
+pub const WORKER_GROUP: &str = "aprumo_worker";
 /// Roles a login must not reach (besides superusers and `BYPASSRLS` or
 /// `REPLICATION` roles): each one escapes row-level security. `begin_root`
 /// refuses a session whose login is a member of any.
@@ -77,9 +82,15 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
     (APP_ROLE, "objects", "INSERT"),
     (APP_ROLE, "objects", "SELECT"),
     (APP_ROLE, "objects", "UPDATE"),
+    (APP_ROLE, "outbox", "INSERT"),
+    (APP_ROLE, "outbox", "SELECT"),
+    (APP_ROLE, "outbox", "UPDATE"),
     (APP_ROLE, "roots", "INSERT"),
     (APP_ROLE, "roots", "SELECT"),
     (APP_ROLE, "schema", "USAGE"),
+    (APP_ROLE, "work_index", "INSERT"),
+    (APP_ROLE, "work_index", "SELECT"),
+    (APP_ROLE, "work_index", "UPDATE"),
     (SHREDDER_ROLE, "erasures", "INSERT"),
     (SHREDDER_ROLE, "erasures", "SELECT"),
     (SHREDDER_ROLE, "event_commitments", "SELECT"),
@@ -87,6 +98,8 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
     (SHREDDER_ROLE, "event_values", "SELECT"),
     (SHREDDER_ROLE, "idempotency", "DELETE"),
     (SHREDDER_ROLE, "idempotency", "SELECT"),
+    (SHREDDER_ROLE, "outbox", "DELETE"),
+    (SHREDDER_ROLE, "outbox", "SELECT"),
     (SHREDDER_ROLE, "schema", "USAGE"),
 ];
 /// The most culprits [`UnsafeReason::PrivilegedLogin`] lists (a superuser
@@ -94,7 +107,7 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
 pub const MAX_REPORTED_CULPRITS: i64 = 10;
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 11] = [
+const MIGRATIONS: [(i32, &str); 12] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
@@ -109,6 +122,7 @@ const MIGRATIONS: [(i32, &str); 11] = [
     (9, include_str!("../migrations/0009_object_path.sql")),
     (10, include_str!("../migrations/0010_owner_slot.sql")),
     (11, include_str!("../migrations/0011_aggregate.sql")),
+    (12, include_str!("../migrations/0012_outbox_workers.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.
@@ -116,7 +130,7 @@ const MIGRATION_LOCK: i64 = 0x6170_7275_6d6f_0001;
 
 /// Longest a transaction may stay open, and stay idle, in milliseconds. The
 /// migration sets the same 5 s on the base roles.
-const TRANSACTION_LIMIT_MS: i64 = 5_000;
+pub const TRANSACTION_LIMIT_MS: i64 = 5_000;
 
 /// SQLSTATE raised when `app.root` changed during a transaction.
 const ROOT_CHANGED: &str = "AP001";

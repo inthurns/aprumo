@@ -6,6 +6,7 @@ use aprumo::decl::{
 };
 use aprumo::run::{InputField, InputKind, Runnable};
 use aprumo::wire::MAX_JSON_INT;
+use aprumo_postgres::worker::MAX_PENDING_PER_ROOT;
 use serde_json::{Map, Value, json};
 
 /// The OpenAPI document of `declarations`' exposed Operations.
@@ -390,12 +391,13 @@ fn responses(creates: bool) -> Value {
     let error = |description: &str| json!({ "description": description });
     json!({
         "200": { "description": "Done: the Event's sequence (and the created Object's id).", "content": { "application/json": { "schema": { "type": "object", "properties": ok, "required": ["event"] } } } },
-        "400": error("Malformed body or Idempotency-Key."),
+        "400": error("Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."),
         "401": error("Not authenticated, or a step-up is required (WWW-Authenticate)."),
         "403": error("Not allowed, whatever the Object."),
         "404": error("No such Object, or not allowed on it (the same answer)."),
         "409": error("A target is missing, not readable, or in conflict (the same answer)."),
         "422": error("An invariant or a limit, or an Idempotency-Key reused for another call."),
+        "429": error(&format!("`too_many_pending`: the root holds {MAX_PENDING_PER_ROOT} handler runs waiting; nothing was written.")),
         "500": error("An internal error (nothing was written)."),
     })
 }

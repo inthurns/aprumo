@@ -145,6 +145,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 if let Some(message) = ::aprumo::handler::owner_lacks_group(OPERATIONS, ROLES, HANDLERS, #i) {
                     panic!("{}", message.as_str());
                 }
+                if let Some(message) = ::aprumo::handler::system_wakes_causer(OPERATIONS, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
             };
         });
     }

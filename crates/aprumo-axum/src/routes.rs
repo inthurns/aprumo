@@ -21,6 +21,7 @@ use aprumo::run::Runnable;
 use aprumo::wire::{EncodeError, MAX_JSON_INT, decode_input, encode_object, parse_uuid, uuid_text};
 use aprumo_postgres::executor::{
     AggScope, Call, Caller, DimValue, ExecError, Executor, ListFrom, Measured, Once, Outcome,
+    RESERVED_KEY_PREFIX,
 };
 use aprumo_postgres::roles::Identity;
 use axum::Router;
@@ -253,10 +254,14 @@ async fn run_call(
         Ok(caller) => caller,
         Err(refusal) => return answer(refusal),
     };
-    // 4. The Idempotency-Key: required.
+    // 4. The Idempotency-Key: required, and never one of the base's own
+    //    (`aprumo/...`, a handler's, plan 0.3 RV-28).
     let Some(key) = headers.get("idempotency-key").and_then(|k| k.to_str().ok()) else {
         return answer(Answer::BadRequest);
     };
+    if key.starts_with(RESERVED_KEY_PREFIX) {
+        return answer(Answer::BadRequest);
+    }
     // 5. The body, strictly.
     if body.len() > MAX_BODY_BYTES {
         return answer(Answer::BadRequest);
@@ -787,6 +792,7 @@ enum Answer {
     Invariant(&'static str),
     Unprocessable(&'static str),
     TooMany,
+    TooManyPending,
     Internal,
 }
 
@@ -811,6 +817,7 @@ fn refusal(error: ExecError) -> Answer {
         | ExecError::BadCursor => Answer::BadRequest,
         ExecError::AggregateTooLarge => Answer::Unprocessable("aggregate_too_large"),
         ExecError::RateLimited => Answer::TooMany,
+        ExecError::TooManyPending => Answer::TooManyPending,
         ExecError::NoSuchRole
         | ExecError::UndeclaredEffect
         | ExecError::CheckWrote
@@ -847,6 +854,12 @@ fn answer(answer: Answer) -> Response {
         Answer::TooMany => (
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":"rate_limited"}"#.to_owned(),
+        ),
+        // The root reached its ceiling of pending handler runs (plan 0.3,
+        // RV-22): the same bytes always.
+        Answer::TooManyPending => (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"too_many_pending"}"#.to_owned(),
         ),
         Answer::Internal => (
             StatusCode::INTERNAL_SERVER_ERROR,

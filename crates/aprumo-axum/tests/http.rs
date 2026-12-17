@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 mod app {
-    use aprumo::{catalog, define_link, define_operation, define_role, define_type};
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_role, define_type,
+    };
 
     define_type! { Folder {
         attrs: { name: Text, body: Text init "" },
@@ -44,6 +46,7 @@ mod app {
     }
     define_operation! { write on Folder, group: editing,
         input: { body: Text max 200 },
+        triggers: [noted],
         apply: |folder, input| folder.set_body(input.body.clone()),
     }
     define_operation! { share on Folder, group: editing,
@@ -58,12 +61,18 @@ mod app {
     }
     define_operation! { purge on Folder, group: admin, sensitive: true }
     define_role! { owner: [editing, admin] }
+    // Each write leaves one outbox row (the pending ceiling's test).
+    define_handler! { noted, on: folder.write, as: causer,
+        uses: { f: self => reference },
+        do: |_ev, f| { guard!(f.id() == f.id())?; Ok(()) },
+    }
 
     catalog! {
         types: [Folder],
         links: [Share],
         operations: [folder.nest, folder.write, folder.share, folder.copy, folder.purge],
         roles: [owner],
+        handlers: [noted],
         role_admin: admin,
     }
 }
@@ -506,6 +515,68 @@ fn bodies_and_keys_are_read_strictly() -> TestResult {
         );
         let too_big = post(&s.router, &path, Some(&ana), Some(&fresh_key()), &huge).await?;
         assert_eq!(too_big.status, StatusCode::PAYLOAD_TOO_LARGE);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn the_bases_keys_and_the_pending_ceiling_are_answered_fixed() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let ana = token("ana", ROOT_A.raw(), json!({}));
+        let path = root_path(&format!("/folder/{}/write", uuid_text(s.top)));
+        // A key of the base's own (a handler's) is never a caller's: the
+        // same 400 as a malformed key.
+        let reserved = post(
+            &s.router,
+            &path,
+            Some(&ana),
+            Some("aprumo/handler/v1:00"),
+            r#"{"body": "x"}"#,
+        )
+        .await?;
+        let malformed = post(
+            &s.router,
+            &path,
+            Some(&ana),
+            Some("tab\tkey"),
+            r#"{"body": "x"}"#,
+        )
+        .await?;
+        assert_eq!(reserved.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reserved.body, malformed.body);
+        // The root at its ceiling of pending handler runs: a fixed 429.
+        let mut app = s.db.connect_as(Role::App).await?;
+        let tx = begin_root(&mut app, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.work_index (root, pending) VALUES ($1::text::uuid, $2)
+             ON CONFLICT (root) DO UPDATE SET pending = EXCLUDED.pending",
+            &[
+                &uuid_text(ROOT_A.raw()),
+                &aprumo_postgres::worker::MAX_PENDING_PER_ROOT,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let full = post(
+            &s.router,
+            &path,
+            Some(&ana),
+            Some(&fresh_key()),
+            r#"{"body": "y"}"#,
+        )
+        .await?;
+        assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(full.body, br#"{"error":"too_many_pending"}"#);
+        let again = post(
+            &s.router,
+            &path,
+            Some(&ana),
+            Some(&fresh_key()),
+            r#"{"body": "z"}"#,
+        )
+        .await?;
+        assert_eq!((again.status, again.body), (full.status, full.body));
         s.db.drop().await
     })
 }

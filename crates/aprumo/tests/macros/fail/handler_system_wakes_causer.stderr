@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handler `flag_new` acts as `system` and calls `order.flag`, which wakes handler `see_flagged` (on `order.flag`), which acts as `causer`: its causer would be the base itself, which has no authority of its own; make `see_flagged` act as `system`, or call another Operation
+  --> tests/macros/fail/handler_system_wakes_causer.rs:35:1
+   |
+35 | / catalog! {
+36 | |     types: [Order],
+37 | |     links: [],
+38 | |     operations: [order.place, order.flag, order.see],
+...  |
+41 | |     role_admin: staff,
+42 | | }
+   | |_^ evaluation of `_::_` failed here

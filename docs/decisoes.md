@@ -457,4 +457,54 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Prova por mutação:** ver o diário.
 - **Muda:** `handler.rs`, `define_handler.rs`, `fix.rs`; plano (pendência do `if` como valor removida).
 
-<!-- Próxima: D-0051 -->
+## D-0052 — R1b: outbox, `work_index` e papéis de worker por partição (2026-12-17)
+- **Nota:** a numeração pula a D-0051 (o pedido do marco começou na D-0052); a D-0051 fica sem uso.
+- **Dúvida:** como ligar a RV-20/RV-21 ao esquema e quanto do worker o banco garante sozinho.
+- **Escolha:**
+  - Migração 0012: `aprumo.outbox` com as colunas da RV-20 e mais `kind`, `subject` (o Object que vira `self`), `reason` (código, nunca valor) e `finished_at` (para a retenção); `CHECK` de `event_seq` xor `tick_at` e de `finished_at` só fora de `pending`. `aprumo.work_index(root, partition, next_due, pending)`, com `partition` gerada por `aprumo.partition_of(root)` (IMMUTABLE, 8 primeiros bytes de SHA-256 de `uuid_send(root)` sem sinal, big-endian, mod 4), vetor fixo conferido no fim da migração e em teste unitário do Rust.
+  - Papéis: `aprumo_worker` (NOLOGIN) membro de `aprumo_app` com `INHERIT TRUE, SET FALSE`; `aprumo_worker_0..3` (LOGIN) membros do grupo do mesmo jeito; nenhum `BYPASSRLS`; os mesmos 5 s por `ALTER ROLE`; `RESET ALL` e limpeza de associações soltas como na 0001. Policy restritiva `worker_partition` em toda tabela de raiz (e em `roots` pelo `id`); `worker_discovery` só `SELECT` na `work_index`, sem `app.root`.
+  - A justiça: `run_round` visita as raízes da partição por `next_due` e roda até `batch` (≤ `MAX_BATCH_PER_ROOT`) linhas de cada; o teste de desempenho (`#[ignore]`, release) mede uma linha da raiz C atrás de 10 000 na A, mesma partição, com teto escrito de 10 s.
+  - O contador `pending` sobe na `INSERT ... ON CONFLICT DO UPDATE ... WHERE pending + n <= MAX` (a trava da linha da `work_index` serializa as Operations que geram linhas numa raiz) e desce na transação que tira a linha de `pending`.
+- **Por quê:** RV-20/21/22; B1 ("fila global só com `(raiz, id)`", agora com `next_due` e contador, escrito no desenho, R30).
+- **Prova por mutação:** policy de partição em `objects` desligada derruba o teste de outra partição; `worker_discovery` desligada (`false`) derruba o de leitura sem `app.root`; a restritiva da `work_index` sozinha sobrevive porque a `worker_discovery` já filtra pela partição (duas camadas de propósito; as duas desligadas, o teste cai).
+- **Muda:** migração 0012, `lib.rs` (`BASE_GRANTS`, `WORKER_GROUP`), lint (`SANCTIONED` da 0012), harness de testes, desenho v26 B1.
+
+## D-0053 — R1b: o que a Operation grava no outbox e quando a linha nasce morta (2026-12-17)
+- **Escolha:**
+  - Passo 10 do executor, na mesma transação: uma linha por (Event, handler) cujo `on` casa com o `kind`; o `self` é o Object da Operation, o Object escrito ou a ponta `from` do Link.
+  - `depth` = do pai + 1 (1 para quem chama de fora). Nasce `dead`, com o Event `aprumo.handler.dead`, acima de `MAX_HANDLER_DEPTH`, para `causer` cujo causer é `System` (`system_causer`) e com retrato acima de `MAX_SNAPSHOT_GRANTS` (`snapshot_too_large`). Linhas mortas não contam no `pending`.
+  - Retrato v1: `{"v":1,"actor":{...},"groups":[...],"grants":[ids],"delegation":null|[...]}`; para `system`, só `v` e `actor`.
+  - Acima de `MAX_PENDING_PER_ROOT`, a Operation inteira é recusada (`ExecError::TooManyPending`, 429 `{"error":"too_many_pending"}` fixo, igual byte a byte); dentro de um handler, é falha definitiva.
+  - Compilação (S7): o `catalog!` recusa `system` que chama Operation que acorda `causer` (`system_wakes_causer`); o worker repete a recusa (a linha nasce `dead`).
+- **Por quê:** RV-22/23/26, S7.
+- **Prova por mutação:** teto de profundidade, teto de pendentes e `system_causer` desligados derrubam cada um o seu teste.
+- **Muda:** `executor.rs` (`run` → `run` + `run_in`, passo 10), `executor/handler.rs`, `handler.rs`, `catalog.rs`, desenho v26 §5.
+
+## D-0054 — R1b: arrendamento, uma transação por linha e falhas (2026-12-17)
+- **Escolha:**
+  - `lease` num commit próprio: CTE `FOR UPDATE SKIP LOCKED` da linha mais antiga vencida e sem arrendamento vivo; tentativa +1, `leased_until`, `lease_id` novo e `due_at` já com a espera `RETRY_BASE·2^(n−1)`. Passou de `max_attempts`, morre ali (`max_attempts`) com o Event.
+  - `work`: `begin_root`, a trava de associação como primeiro comando (exclusiva só quando alguma Operation de `calls` dá ou tira associação), a linha de novo só com o nosso `lease_id` e arrendamento vivo (`FOR UPDATE`); senão a rodada é `lost`.
+  - Falha transitória (40001, 40P01, 57014, 25P04): a linha volta (`leased_until` nulo) e espera o `due_at`. Conexão perdida: o worker para; o arrendamento acaba sozinho. Qualquer outra: rollback de tudo e `dead` numa transação própria, com o Event.
+  - `do` numa thread própria com `DO_TIME_LIMIT` (1 s): estouro ⇒ `dead` (`do_timeout`), pânico ⇒ `dead` (`do_panicked`), não transitórios (repetir não ajuda). A thread que não acaba fica contada; com `MAX_STUCK_RUNS` presas o worker para (`TooManyStuck`) para o processo ser reiniciado.
+  - `WorkerSettings::new(batch, interval, lease, max_attempts, partition) -> Result`, sem `Default`; `run_pending(client, executor, settings, root)` recebe as configurações (desvio da assinatura da RV-19, que não as tinha; R13) e `run_round` é pública.
+- **Prova por mutação:** `max_attempts` desligado e a reconferência do arrendamento (`lease_id`, `FOR UPDATE`) desligada derrubam seus testes.
+- **Muda:** `worker.rs`.
+
+## D-0055 — R1b: autoridade na hora do disparo (2026-12-17)
+- **Escolha:**
+  - `causer`: o principal do retrato; cargos de hoje cujos grupos estão todos no retrato; grants de hoje filtrados pelos ids do retrato (`Authority.grants`); delegação diferente da do retrato ⇒ `dead` (`delegation_changed`). As policies da raiz valem as de agora (o retrato cobre cargos, grants e delegação).
+  - `system`: o principal `System` próprio da raiz (`roles::system_principal`, criado no `create_root` e, nas raízes antigas, na primeira execução: `ensure_system`), agindo como agente do cargo `owner` (`on_behalf_of` = o cargo), com os grupos dele e nenhum grant.
+  - O `uses` é relido e travado (compartilhado, ordem canônica, ancestrais inclusos) e resolvido de novo; alvo inexistente ou ilegível ⇒ `skipped` (RV-3, um caso só); efeito recusado ⇒ `dead` (`denied`, `invariant`, ...). Alvos só `self` e Links estruturais (RV-36); outro formato num `HandlerRun` escrito à mão ⇒ `dead` (`target_shape`).
+- **Prova por mutação:** o teste de quem perdeu o cargo cai quando o efeito não é reautorizado (coberto pelo executor comum).
+- **Muda:** `executor/handler.rs`, `roles.rs`, `executor.rs` (`Authority.grants`).
+
+## D-0056 — R1b: reconferência de cada `Call` e chaves da base (2026-12-17)
+- **Escolha:**
+  - Antes de qualquer efeito, cada `Call` é conferida: índice dentro de `calls` (`call_outside_calls`), mesma Operation de `calls[index]` (`call_swapped`), listada (`call_unlisted`), dentro de `ops` (`call_outside_ops`), não estrutural para `system` (`call_structural`), não `sensitive` (`call_sensitive`), não `creates` (`call_creates`), alvo lido pelo handler (`call_target`) e entrada com exatamente os campos declarados e só ids de alvos lidos (`call_input`). Roda o `Runnable` do catálogo, nunca o da `Call`. Até `MAX_EFFECTS_PER_RUN`; tudo ou nada.
+  - Chave: `aprumo/handler/v1:` + hex(SHA-256 de raiz, `seq`, handler, índice, iteração, alvo, cada um com prefixo de tamanho), 82 caracteres; corpo: SHA-256 com domínio `aprumo/handler-input/v1`. O executor recusa chave `aprumo/...` de quem chama (`BadIdempotencyKey`); o HTTP também (400, mesmo corpo da chave malformada).
+  - As chaves `aprumo/` duram `OUTBOX_RETENTION` (30 dias): `claim` reusa só depois disso e `sweep_idempotency` só apaga depois disso; `sweep_outbox` (papel de shredding) apaga linhas `done`/`skipped` mais velhas que isso.
+  - Testes envelhecem e envenenam linhas pelo papel do app, com `app.root` (`begin_root`), sem nova exceção na lint.
+- **Prova por mutação:** cada conferência de `Call` desligada derruba o teste dos `HandlerRun` escritos à mão; a chave desligada (`None`) derruba o da repetição; a recusa de `aprumo/` no executor derruba o seu; a do HTTP sozinha sobrevive porque o executor também recusa (duas camadas; as duas desligadas, cai); a retenção das chaves desligada derruba o teste de retenção.
+- **Muda:** `worker.rs`, `executor.rs`, `routes.rs`, `openapi.rs`, desenho v26 §11.
+
+<!-- Próxima: D-0057 -->
