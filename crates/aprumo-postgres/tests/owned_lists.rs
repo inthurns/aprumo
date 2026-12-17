@@ -624,3 +624,81 @@ fn a_caller_signed_in_to_another_root_acts_nowhere_here() -> TestResult {
         db.drop().await
     })
 }
+
+// --- More of who calls and who sees (plan-leitura L3) ------------------------
+
+#[test]
+fn a_root_forbid_on_the_views_beats_the_owner_and_the_manager() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(
+            &db,
+            r#"forbid(principal, action in [Aprumo::Action::"sales.view_own", Aprumo::Action::"sales.view"], resource) when { resource.note == "a" };"#,
+        )
+        .await?;
+        shop.give("seller", BRUNO).await?;
+        assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[3]));
+        assert_eq!(shop.listed(caller(ANA)).await?, shop.orders(&[1, 2, 3]));
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_contact_never_calls_a_person_list() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let (_, contact) = shop
+            .executor
+            .add_identity(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "contact",
+                },
+                IdentityOf::New(PrincipalKind::Contact),
+            )
+            .await?;
+        // Even holding both groups, and owning a row.
+        shop.give("owner", contact).await?;
+        let listed = shop.listed(caller(contact)).await;
+        assert!(matches!(listed, Err(ExecError::Denied)), "{listed:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_for_a_role_never_calls_an_owner_list() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let (_, agent) = shop
+            .executor
+            .add_identity(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "robot",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        // The role with both groups: no person behind it, no list.
+        shop.give("owner", agent).await?;
+        let for_role = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("owner"))),
+            },
+            step_up_at: None,
+        };
+        let listed = shop.listed(for_role).await;
+        assert!(matches!(listed, Err(ExecError::Denied)), "{listed:?}");
+        db.drop().await
+    })
+}

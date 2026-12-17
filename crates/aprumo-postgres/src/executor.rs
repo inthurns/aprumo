@@ -507,6 +507,13 @@ impl Executor {
             ReadScope::Owner { view_own, .. } => Some(view_own),
             ReadScope::Read => None,
         };
+        // An agent acting for a role has no person behind it: it owns
+        // nothing and manages nothing in an owner read model (R1, R4).
+        let role_agent =
+            caller.actor.principal.kind == PrincipalKind::Agent && authority.agent.is_none();
+        if view_own.is_some() && role_agent {
+            return Err(ExecError::Denied);
+        }
         let by_view = self
             .callable(&tx, root, &authority, &policies, caller, model.view)
             .await?;
