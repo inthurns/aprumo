@@ -61,6 +61,20 @@ impl OpName {
     }
 }
 
+/// Whether `ident` (raw or not: `r#__aprumo_x` too) is a name of the
+/// generated code.
+fn reserved(ident: &Ident) -> bool {
+    syn::ext::IdentExt::unraw(ident)
+        .to_string()
+        .starts_with("__aprumo")
+}
+
+/// A local of the generated code. Its span is `mixed_site`: names the app
+/// writes in the `do` never resolve to it, even if spelled the same.
+fn hidden_local(name: &str) -> Ident {
+    Ident::new(name, Span::mixed_site())
+}
+
 enum As {
     Causer,
     System { owner: Ident, ops: Vec<OpName> },
@@ -73,7 +87,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         Ok((name, handler_entries(input)?))
     })?;
     let name_text = name.to_string();
-    if name_text.starts_with("__aprumo") {
+    if reserved(&name) {
         return Err(syn::Error::new(
             name.span(),
             "names starting with `__aprumo` are reserved",
@@ -141,12 +155,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         checks.push(operation_checks(&name, op, &authority));
     }
 
-    // Targets and their handles.
-    let hidden = format_ident!("__aprumo_handler_{}", name_text);
-    let marker_camel = camel(&name_text);
+    // Targets: each a `Handle` (or `Handles`, for a Link followed) made
+    // by the run's `Scope`, so branded with it.
+    let scope = hidden_local("__aprumo_scope");
     let mut target_specs = Vec::new();
-    let mut handle_items = Vec::new();
-    let mut handle_names = Vec::new();
     let mut bindings = Vec::new();
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -158,7 +170,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             Mode::Read => quote!(::aprumo::run::Mode::Read),
             Mode::Reference => quote!(::aprumo::run::Mode::Reference),
         });
-        let handle = format_ident!("{}{}", marker_camel, camel(&target_text));
+        let mode_ty = if has_read {
+            quote!(::aprumo::handler::Read)
+        } else {
+            quote!(::aprumo::handler::Reference)
+        };
         let (object_ty, steps, type_name) = match &target.link {
             None => (
                 self_ty.clone(),
@@ -202,92 +218,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 modes: &[#(#modes),*],
             }
         });
-        let view = if has_read {
-            quote! {
-                /// The target's attributes (needs `read`).
-                pub fn view(&self) -> <#object_ty as ::aprumo::run::Viewable>::View<'a> {
-                    <#object_ty as ::aprumo::run::Viewable>::view(self.object)
-                }
-            }
-        } else {
-            TokenStream::new()
-        };
-        let item_doc = format!("Target `{target_text}` of handler `{name_text}`.");
-        handle_names.push(handle.clone());
-        handle_items.push(quote! {
-            #[doc = #item_doc]
-            pub struct #handle<'a> {
-                object: &'a ::aprumo::run::Loaded,
-            }
-
-            impl<'a> #handle<'a> {
-                #[doc(hidden)]
-                pub(super) fn __new(object: &'a ::aprumo::run::Loaded) -> Self {
-                    Self { object }
-                }
-                /// Id of the Object.
-                pub fn id(&self) -> ::aprumo::run::Id {
-                    ::aprumo::run::Id(self.object.id)
-                }
-                #view
-            }
-
-            impl ::aprumo::handler::HandlerTarget for #handle<'_> {
-                type Object = #object_ty;
-                fn object_id(&self) -> u128 {
-                    self.object.id
-                }
-            }
-        });
-        let missing =
-            quote!(::aprumo::handler::HandlerStop::MissingTarget { target: #target_text });
+        let local = hidden_local(&format!("__aprumo_target_{index}"));
         if target.link.is_none() {
             bindings.push(quote! {
-                let Some(__aprumo_object) = __aprumo_cx.targets.get(#index).and_then(|objects| objects.first()) else {
-                    return Err(#missing);
-                };
-                let #target_name = #hidden::#handle::__new(__aprumo_object);
+                let #local = #scope.one::<#object_ty, #mode_ty>(#index, #target_text)?;
             });
-            params.push(quote!(&#hidden::#handle<'_>));
+            params.push(quote!(&::aprumo::handler::Handle<'__aprumo_b, #object_ty, #mode_ty>));
         } else {
-            let all = format_ident!("{}All", handle);
-            let all_doc =
-                format!("The Objects of target `{target_text}` of handler `{name_text}`.");
-            handle_names.push(all.clone());
-            handle_items.push(quote! {
-                #[doc = #all_doc]
-                pub struct #all<'a> {
-                    objects: &'a [::aprumo::run::Loaded],
-                }
-
-                impl<'a> #all<'a> {
-                    #[doc(hidden)]
-                    pub(super) fn __new(objects: &'a [::aprumo::run::Loaded]) -> Self {
-                        Self { objects }
-                    }
-                    /// Number of Objects.
-                    pub fn len(&self) -> usize {
-                        self.objects.len()
-                    }
-                    /// Whether there are none.
-                    pub fn is_empty(&self) -> bool {
-                        self.objects.is_empty()
-                    }
-                    /// Each Object, as a handle.
-                    pub fn iter(&self) -> impl Iterator<Item = #handle<'a>> + 'a {
-                        self.objects.iter().map(|object| #handle { object })
-                    }
-                }
-            });
             bindings.push(quote! {
-                let Some(__aprumo_objects) = __aprumo_cx.targets.get(#index) else {
-                    return Err(#missing);
-                };
-                let #target_name = #hidden::#all::__new(__aprumo_objects);
+                let #local = #scope.all::<#object_ty, #mode_ty>(#index, #target_text)?;
             });
-            params.push(quote!(&#hidden::#all<'_>));
+            params.push(quote!(&::aprumo::handler::Handles<'__aprumo_b, #object_ty, #mode_ty>));
         }
-        args.push(quote!(&#target_name));
+        args.push(quote!(&#local));
     }
 
     let calls_meta = calls.iter().map(|op| {
@@ -314,29 +257,22 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         #[allow(non_camel_case_types)]
         pub struct #name;
 
-        // The handles live in a module of their own: the `do`, written in
-        // the app's module, cannot reach their fields.
-        #[doc(hidden)]
-        #[allow(non_snake_case, unused_imports)]
-        mod #hidden {
-            use super::*;
-            #(#handle_items)*
-        }
-
         impl #name {
             fn __run(
                 __aprumo_cx: &::aprumo::handler::HandlerContext<'_>,
                 __aprumo_calls: &::aprumo::handler::Calls,
             ) -> ::core::result::Result<(), ::aprumo::handler::HandlerStop> {
-                #(#bindings)*
-                fn __aprumo_call<F>(f: F) -> F
+                fn __aprumo_call<'__aprumo_b, F>(f: F) -> F
                 where
                     F: FnOnce(&::aprumo::handler::HandlerEvent, #(#params),*)
                         -> ::core::result::Result<(), ::aprumo::handler::HandlerStop>,
                 {
                     f
                 }
-                (__aprumo_call(#body_fn))(&__aprumo_cx.event, #(#args),*)
+                __aprumo_cx.enter(__aprumo_calls, |#scope| {
+                    #(#bindings)*
+                    (__aprumo_call(#body_fn))(#scope.event(), #(#args),*)
+                })
             }
         }
 
@@ -501,7 +437,7 @@ fn parse_uses(value: &TokenStream, handler: &Ident) -> syn::Result<Vec<Use>> {
     )?;
     let mut out: Vec<Use> = Vec::new();
     for (name, spec) in parse_with(inner, entries)? {
-        if name.to_string().starts_with("__aprumo") {
+        if reserved(&name) {
             return Err(syn::Error::new(
                 name.span(),
                 "names starting with `__aprumo` are reserved",
@@ -593,12 +529,13 @@ fn rewrite(tokens: TokenStream, calls: &mut Vec<OpName>) -> syn::Result<TokenStr
             _ => None,
         };
         if let Some((name, args)) = invocation {
+            followed(name, tokens.get(i + 3))?;
             out.extend(expand_call(name, args, calls)?);
             i += 3;
             continue;
         }
         match &tokens[i] {
-            TokenTree::Ident(ident) if ident.to_string().starts_with("__aprumo") => {
+            TokenTree::Ident(ident) if reserved(ident) => {
                 return Err(syn::Error::new(
                     ident.span(),
                     "names starting with `__aprumo` are reserved",
@@ -614,6 +551,26 @@ fn rewrite(tokens: TokenStream, calls: &mut Vec<OpName>) -> syn::Result<TokenStr
         i += 1;
     }
     Ok(out)
+}
+
+/// What follows `guard!(...)` or `op!(...)`: `?` (both), or the end of the
+/// block (`op!` as its value). Anything else would drop the `Result`, and
+/// with it a guard that does not hold or a call that failed.
+fn followed(name: &Ident, next: Option<&TokenTree>) -> syn::Result<()> {
+    let question = matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == '?');
+    if question || (name == "op" && next.is_none()) {
+        return Ok(());
+    }
+    if name != "guard" && name != "op" {
+        // Refused, with its own message, by `expand_call`.
+        return Ok(());
+    }
+    let what = if name == "guard" {
+        "write `guard!(cond)?`: without `?`, a guard that does not hold does nothing"
+    } else {
+        "write `op!(...)?`, or end the block with it: otherwise its `Result` is dropped"
+    };
+    Err(syn::Error::new(name.span(), what))
 }
 
 /// `guard!(cond)` or `op!(...)`, expanded; any other macro refused.
@@ -655,22 +612,54 @@ fn expand_call(name: &Ident, args: &Group, calls: &mut Vec<OpName>) -> syn::Resu
     let target = rewrite(quote!(#target), calls)?;
     let ty = op.ty();
     let short = op.short.to_string();
-    // Without an input: the Operation's empty input struct.
+    let input_struct = format_ident!("{}{}Input", ty, camel(&short), span = op.short.span());
+    let scope = hidden_local("__aprumo_scope");
+    // The input is the Operation's input struct, written out: each field
+    // goes through `Scope::field`, which takes an `Id` only from a handle
+    // of this run (checked by the compiler, not by the text).
     let input = match input {
-        Some(expr) => rewrite(quote!(#expr), calls)?,
-        None => {
-            let input_struct =
-                format_ident!("{}{}Input", ty, camel(&short), span = op.short.span());
-            quote!(#input_struct {})
-        }
+        Some(expr) => input_fields(&expr, &input_struct, &scope, calls)?,
+        None => quote!(#input_struct {}),
     };
     calls.push(op);
-    let calls_ident = Ident::new("__aprumo_calls", Span::call_site());
     Ok(quote_spanned! {span=>
-        (::aprumo::handler::Calls::call::<#ty, { ::aprumo::decl::name_key(#short) }, _>(
-            #calls_ident, #index, &(#target), #input,
-        ))
+        #scope.call::<#ty, { ::aprumo::decl::name_key(#short) }, _>(
+            #index, &(#target), #input,
+        )
     })
+}
+
+/// `<Type><Op>Input { field: value, ... }`, each value wrapped in
+/// `Scope::field`; any other expression is refused.
+fn input_fields(
+    expr: &syn::Expr,
+    input_struct: &Ident,
+    scope: &Ident,
+    calls: &mut Vec<OpName>,
+) -> syn::Result<TokenStream> {
+    let refuse = |span: Span| {
+        syn::Error::new(
+            span,
+            format!(
+                "write the input as `{input_struct} {{ field: value, ... }}`: each field is checked (an `Id` comes only from `.id()` of a target of this handler)"
+            ),
+        )
+    };
+    let syn::Expr::Struct(literal) = expr else {
+        return Err(refuse(syn::spanned::Spanned::span(expr)));
+    };
+    let named = literal.path.get_ident().is_some_and(|i| i == input_struct);
+    if !named || literal.rest.is_some() || literal.qself.is_some() {
+        return Err(refuse(syn::spanned::Spanned::span(&literal.path)));
+    }
+    let mut fields = Vec::new();
+    for field in &literal.fields {
+        let member = &field.member;
+        let value = &field.expr;
+        let value = rewrite(quote!(#value), calls)?;
+        fields.push(quote!(#member: #scope.field(#value)));
+    }
+    Ok(quote!(#input_struct { #(#fields),* }))
 }
 
 /// `as: system(..., ops: [...])` is the exact ceiling: every `op!` names an

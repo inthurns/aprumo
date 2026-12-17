@@ -142,6 +142,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 if let Some(message) = ::aprumo::handler::owner_unlisted(ROLES, HANDLERS, #i) {
                     panic!("{}", message.as_str());
                 }
+                if let Some(message) = ::aprumo::handler::owner_lacks_group(OPERATIONS, ROLES, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
             };
         });
     }
@@ -329,10 +332,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const HANDLERS: &[::aprumo::handler::HandlerMeta] =
                 &[#(<#handlers as ::aprumo::handler::Handler>::META),*];
             const ROLES: &[::aprumo::decl::RoleMeta] = &[#(<#roles as ::aprumo::decl::Role>::META),*];
-            assert!(
-                ::aprumo::decl::names_unique(&[#(<#handlers as ::aprumo::handler::Handler>::META.name),*]),
-                "catalog!: two listed handlers share a name"
-            );
+            if let Some(message) = ::aprumo::handler::duplicate_handler(HANDLERS) {
+                panic!("{}", message.as_str());
+            }
             if let Some(name) = ::aprumo::decl::base_name_taken(&DECLARATIONS, ROLES, HANDLERS) {
                 panic!("{}", ::aprumo::decl::Message::new()
                     .push("catalog!: `")

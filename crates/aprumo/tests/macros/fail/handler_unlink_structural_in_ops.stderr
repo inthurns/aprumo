@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as `system`: `order.drop_seller` in its `ops` is structural (it creates or removes a structural Link, or may write an `access` attribute); in 0.3 a `system` handler never changes who may do what; remove it
+  --> tests/macros/fail/handler_unlink_structural_in_ops.rs:23:1
+   |
+23 | / define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.drop_seller]),
+24 | |     uses: { o: self => reference },
+25 | |     do: |_ev, o| op!(order.drop_seller, o, OrderDropSellerInput { who: o.id() }),
+26 | | }
+   | |_^ evaluation of `_` failed here

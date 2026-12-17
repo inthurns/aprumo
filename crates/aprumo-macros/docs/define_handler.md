@@ -33,23 +33,31 @@ define_handler! { review_reassigned, on: order.reassign,
   - `system(owner: <role>, ops: [<type.op>, ...])`: the base, with the
     groups of the role `owner` (a listed role). `ops` is exact: every
     `op!` names one of them, and each of them is called. None is
-    `sensitive` or structural (writes a structural Link, or an Object with
-    an `access` attribute), and each has `System` among its `callers`.
+    `sensitive` or structural (creates or removes a structural Link, or
+    writes an Object with an `access` attribute), each has `System` among
+    its `callers`, and `owner` holds the group of each.
 - **`uses { name: path => modes }`**: what the `do` reads. Paths are
   `self` and `<target>.links(L).to`, where `<target>` is `self` (or the
-  name given to it) and `L` is a structural Link (`grant`, `member_of`,
-  `cedar_attr`) from `self`'s type; modes are `read` and `reference`. A
+  name given to it) and `L` is a structural Link (`parent`, `grant`,
+  `member_of`, `cedar_attr`) from `self`'s type; modes are `read` and `reference`. A
   handler never writes: only the Operations it calls do.
 - **`do: |ev, targets...| ...`**: gets the Event (a `HandlerEvent`: root,
-  position, kind, causer) and one handle per target (`view()` when
-  `read`); returns `Result<(), HandlerStop>`. Only two macros are allowed
-  in it:
+  position, kind, causer) and one handle per target (a `Handle`, or
+  `Handles` for a Link followed; `view()` when `read`, `id()` always);
+  returns `Result<(), HandlerStop>`. Only two macros are allowed in it:
   - `guard!(cond)?`: when `cond` does not hold, the run ends with no
     effect. That is *skipped*, not an error (an Operation's `check` that
-    refuses is the error, 422).
-  - `op!(<type>.<op>, target[, input])`: calls an Operation on a target
-    (whose type must be the Operation's); without `input`, the
-    Operation's input is empty (`<Type><Op>Input {}`).
+    refuses is the error, 422). The `?` is required.
+  - `op!(<type>.<op>, target[, <Type><Op>Input { field: value, ... }])`,
+    followed by `?` or ending its block: calls an Operation on a target of
+    this handler (whose type must be the Operation's); without an input,
+    the Operation's input is empty. Each field takes a value of its own
+    type, and an `Id` only from `.id()` of a target (until `Tainted`
+    values, 0.3 milestone R4).
+
+  Handles and ids carry a brand of their run: the compiler refuses one
+  made elsewhere as a target or an input. Names starting with
+  `__aprumo` (raw or not) are reserved.
 
 Every Operation that can generate the kind lists the handler in its
 `triggers: [...]`, exactly; `catalog!` names what is missing or extra, and

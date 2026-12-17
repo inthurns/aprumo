@@ -145,3 +145,69 @@ fn without_check_nor_apply_triggers_goes_after_the_header() {
         "define_operation! { open on Order, triggers: [mark_large], creates: true }\n"
     );
 }
+
+/// Every `.rs` under `dir`, as `base fix` reads them.
+fn read(dir: &str) -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir);
+    aprumo_cli::check::read_sources(&root).unwrap_or_default()
+}
+
+// The rule of what an Operation generates lives twice: in the macros
+// (`catalog!`) and here. Sources that compile (so `catalog!` accepted every
+// `triggers`) need no change by `base fix`.
+#[test]
+fn sources_that_compile_need_no_fix() {
+    for dir in ["examples/sales/src", "examples/bank/src"] {
+        let sources = read(dir);
+        assert!(!sources.is_empty(), "{dir}");
+        let (changed, fixed, unreadable) = fix_sources(&sources);
+        assert!(
+            changed.is_empty() && unreadable.is_empty(),
+            "{dir}: {fixed:?}"
+        );
+    }
+    let pass = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../aprumo/tests/macros/pass/handlers.rs"),
+    )
+    .unwrap_or_default();
+    assert!(pass.contains("define_handler!"));
+    let (changed, fixed, _) = fix_sources(&[("handlers.rs".to_owned(), pass)]);
+    assert!(changed.is_empty(), "{fixed:?}");
+}
+
+// And sources whose `triggers` were dropped come back as they were, which
+// compiles.
+#[test]
+fn stale_sales_triggers_come_back_as_they_were() {
+    let sources = read("examples/sales/src");
+    let stale: Vec<(String, String)> = sources
+        .iter()
+        .map(|(file, text)| {
+            let text = text
+                .replace("    triggers: [mark_large_orders],\n", "")
+                .replace("triggers: [review_reassigned]", "triggers: []");
+            (file.clone(), text)
+        })
+        .collect();
+    assert_ne!(stale, sources);
+    let (changed, fixed, _) = fix_sources(&stale);
+    assert_eq!(fixed.len(), 2);
+    for (file, text) in changed {
+        let original = sources.iter().find(|(f, _)| *f == file).map(|(_, t)| t);
+        assert_eq!(Some(&text), original, "{file}");
+    }
+}
+
+#[test]
+fn base_fix_fails_on_a_file_it_cannot_read() {
+    let dir = std::env::temp_dir().join(format!("aprumo-fix-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("broken.rs"), "fn {");
+    let (code, _, err) = aprumo_cli::fix::run(&dir.display().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, std::process::ExitCode::FAILURE);
+    assert!(err.contains("broken.rs"), "{err}");
+}

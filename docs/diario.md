@@ -24,6 +24,7 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 - **Testes de ataque:** 24 casos `compile_fail` novos (`handler_*`, `triggers_*`, `catalog_name_*`, `catalog_group_aprumo`), `pass/handlers.rs`, receitas do §5/§14 (as de releases futuras `#[ignore]` com a release) e 8 testes do `base fix`.
 - **Prova por mutação:** cada conferência desligada derruba ao menos um caso (24 mutações). A exceção é a recursão nas aninhadas, mutante equivalente (D-0043).
 - **Desenho:** v25 (§4 `handlers` no `catalog!`; §5 tipos, `triggers`, `uses`, `do`, teto do `system`; §14 receitas na sintaxe real).
+- **Revisão 1 (dois revisores, "não aprovado"):** o `do` alcançava o registro de chamadas com identificador cru, e alvos e `Id` podiam ser inventados. Agora handles e ids são da `aprumo`, com marca por execução, traits selados e locais higiênicos (D-0048); `guard!`/`op!` sem `?` não compilam; `owner` precisa dos grupos de `ops`; `base fix` falha em arquivo ilegível; testes que rodam o `do` gerado, snapshot do `explain` dos handlers do sales, e o `base fix` conferido contra o código que compila. Pendências do R1b no plano (reconferir `Call` no worker, chave por iteração e alvo, `do` com limite de tempo, causer `System`).
 - **Dono precisa:** nada.
 
 ## 2026-12-17 — 0.3: revisão do plano, rodada 3 (PR `plan03-r3`)

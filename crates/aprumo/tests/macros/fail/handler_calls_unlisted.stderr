@@ -10,7 +10,7 @@ error[E0080]: evaluation panicked: catalog!: type `Order` lists `flag` in `ops`,
 29 | | }
    | |_^ evaluation of `_` failed here
 
-error[E0080]: evaluation panicked: catalog!: handler `h` calls Operation `flag` of type `Order`, which `operations` does not list
+error[E0080]: evaluation panicked: catalog!: handler `h` calls `flag` of type `Order` with `op!`, which `operations` does not list as an Operation
   --> tests/macros/fail/handler_calls_unlisted.rs:22:1
    |
 22 | / catalog! {

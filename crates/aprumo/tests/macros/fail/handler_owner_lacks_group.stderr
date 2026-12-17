@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handler `h` acts with the groups of role `auditor`, which lacks group `review` of `order.flag` in its `ops`; add the group to the role, or remove the Operation
+  --> tests/macros/fail/handler_owner_lacks_group.rs:24:1
+   |
+24 | / catalog! {
+25 | |     types: [Order],
+26 | |     links: [],
+27 | |     operations: [order.place, order.flag],
+...  |
+30 | |     role_admin: staff,
+31 | | }
+   | |_^ evaluation of `_::_` failed here

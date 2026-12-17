@@ -24,6 +24,7 @@
 //! executor records one of them per Object and Link it writes.
 
 use core::cell::RefCell;
+use core::marker::PhantomData;
 
 use crate::decl::{EventKind, Message, OperationMeta, RoleMeta, Write, same_name};
 use crate::id::RootId;
@@ -108,28 +109,308 @@ pub trait Handler {
     const RUN: HandlerRun;
 }
 
+/// Where the Event a handler runs for sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventAt {
+    /// Its position in the root's chain. (A `Tick(cron)` handler, in 0.3
+    /// milestone R2, runs at a time instead: a variant of its own.)
+    Seq(u64),
+}
+
 /// The Event a handler runs for: a reference, never the Object's values
 /// (what it reads comes from `uses`, read when it runs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandlerEvent {
     /// The root.
     pub root: RootId,
-    /// The Event's position in the root's chain.
-    pub seq: u64,
+    /// Where the Event sits.
+    pub at: EventAt,
     /// Its kind.
     pub kind: EventKind,
     /// Who caused it.
     pub causer: Principal,
 }
 
-/// What a handler's `do` receives, before the generated code wraps it in
-/// typed handles.
+/// What a handler runs with: the Event and the Objects of each target, in
+/// `uses` order. The worker builds it; the `do` never sees it, only typed
+/// handles made from it by [`HandlerContext::enter`].
 #[derive(Debug)]
 pub struct HandlerContext<'a> {
+    event: HandlerEvent,
+    targets: &'a [Vec<Loaded>],
+}
+
+impl<'a> HandlerContext<'a> {
+    /// The context of one run.
+    pub fn new(event: HandlerEvent, targets: &'a [Vec<Loaded>]) -> Self {
+        Self { event, targets }
+    }
+
+    /// Runs `f` with a [`Scope`] that records into `calls`. Each call gets
+    /// a brand `'b` of its own: handles and ids from another scope (one
+    /// built over made-up Objects, say) have another brand, so the compiler
+    /// refuses them as targets or inputs of this one's `op!`.
+    pub fn enter<R>(&self, calls: &Calls, f: impl for<'b> FnOnce(Scope<'b>) -> R) -> R {
+        f(Scope {
+            event: &self.event,
+            targets: self.targets,
+            calls,
+            _brand: PhantomData,
+        })
+    }
+}
+
+/// An invariant lifetime: `'b` can be neither shortened nor lengthened, so
+/// two brands never unify.
+type Brand<'b> = PhantomData<fn(&'b ()) -> &'b ()>;
+
+/// One run of a handler's `do`: the only way to make handles and record
+/// calls (what `op!` expands to). Not constructible outside
+/// [`HandlerContext::enter`].
+#[derive(Debug)]
+pub struct Scope<'b> {
+    event: &'b HandlerEvent,
+    targets: &'b [Vec<Loaded>],
+    calls: &'b Calls,
+    _brand: Brand<'b>,
+}
+
+/// The type and mode a handle carries, without holding either.
+type Marks<T, M> = PhantomData<(fn() -> T, fn() -> M)>;
+
+/// Mode marker of a handle with `read`: it has `view()`.
+#[derive(Debug)]
+pub struct Read;
+
+/// Mode marker of a handle with `reference` only.
+#[derive(Debug)]
+pub struct Reference;
+
+/// A target of a handler: one Object of type `T`, with mode `M`
+/// ([`Read`] or [`Reference`]). Made only by a [`Scope`], branded with it.
+#[derive(Debug)]
+pub struct Handle<'b, T, M> {
+    object: &'b Loaded,
+    _types: Marks<T, M>,
+    _brand: Brand<'b>,
+}
+
+impl<'b, T, M> Handle<'b, T, M> {
+    /// Id of the Object, usable only as an input of this run's `op!`.
+    pub fn id(&self) -> HandleId<'b> {
+        HandleId {
+            id: self.object.id,
+            _brand: PhantomData,
+        }
+    }
+}
+
+impl<'b, T: crate::run::Viewable> Handle<'b, T, Read> {
+    /// The Object's attributes (the target has `read`).
+    pub fn view(&self) -> T::View<'b> {
+        T::view(self.object)
+    }
+}
+
+/// The Objects of a target that follows a Link (`self.links(L).to`).
+#[derive(Debug)]
+pub struct Handles<'b, T, M> {
+    objects: &'b [Loaded],
+    _types: Marks<T, M>,
+    _brand: Brand<'b>,
+}
+
+impl<'b, T, M> Handles<'b, T, M> {
+    /// Number of Objects.
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
+    /// Each Object, as a handle.
+    pub fn iter(&self) -> impl Iterator<Item = Handle<'b, T, M>> + use<'b, T, M> {
+        self.objects.iter().map(|object| Handle {
+            object,
+            _types: PhantomData,
+            _brand: PhantomData,
+        })
+    }
+}
+
+/// The id of an Object a handler read: the only `Id` an `op!` input takes
+/// (until `Tainted` values, 0.3 milestone R4). Comparable, never built from
+/// a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandleId<'b> {
+    id: u128,
+    _brand: Brand<'b>,
+}
+
+mod sealed {
+    /// Implemented only in this module's crate: nothing outside can make
+    /// its own type pass for a handle or an input value.
+    pub trait MadeByAprumo {}
+}
+
+/// What an `op!` takes as its target: a [`Handle`] of this run (or a
+/// reference to one). Sealed.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a target of this handler",
+    note = "an `op!` acts on a target the handler's `uses` declares"
+)]
+pub trait AsHandle<'b>: sealed::MadeByAprumo {
+    /// Type of the Object.
+    type Object;
+    /// Mode of the handle.
+    type Mode;
+    /// The handle.
+    fn as_handle(&self) -> &Handle<'b, Self::Object, Self::Mode>;
+}
+
+impl<T, M> sealed::MadeByAprumo for Handle<'_, T, M> {}
+impl<'b, T, M> AsHandle<'b> for Handle<'b, T, M> {
+    type Object = T;
+    type Mode = M;
+    fn as_handle(&self) -> &Handle<'b, T, M> {
+        self
+    }
+}
+impl<H: sealed::MadeByAprumo + ?Sized> sealed::MadeByAprumo for &H {}
+impl<'b, H: AsHandle<'b> + ?Sized> AsHandle<'b> for &H {
+    type Object = H::Object;
+    type Mode = H::Mode;
+    fn as_handle(&self) -> &Handle<'b, H::Object, H::Mode> {
+        (**self).as_handle()
+    }
+}
+
+/// A value an `op!` input field of type `T` takes in run `'b`: the field's
+/// own type, except that `Id` comes only from [`HandleId`] of this run.
+/// Sealed.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be an `op!` input field of type `{T}`",
+    note = "a handler passes values of the field's own type; an `Id` comes only from `.id()` of one of its targets (until `Tainted` values, 0.3 milestone R4)"
+)]
+pub trait IntoField<'b, T>: sealed::MadeByAprumo {
+    /// The value.
+    fn into_field(self) -> T;
+}
+
+macro_rules! plain_fields {
+    ($($ty:ty),*) => {$(
+        impl sealed::MadeByAprumo for $ty {}
+        impl IntoField<'_, $ty> for $ty {
+            fn into_field(self) -> $ty {
+                self
+            }
+        }
+    )*};
+}
+plain_fields!(
+    String,
+    bool,
+    i64,
+    crate::money::Money,
+    crate::money::MoneyDelta,
+    crate::money::Qty,
+    crate::money::QtyDelta
+);
+
+impl sealed::MadeByAprumo for HandleId<'_> {}
+impl<'b> IntoField<'b, Id> for HandleId<'b> {
+    fn into_field(self) -> Id {
+        Id(self.id)
+    }
+}
+impl<V: sealed::MadeByAprumo> sealed::MadeByAprumo for Vec<V> {}
+impl<'b> IntoField<'b, Vec<Id>> for Vec<HandleId<'b>> {
+    fn into_field(self) -> Vec<Id> {
+        self.into_iter().map(|id| Id(id.id)).collect()
+    }
+}
+impl<V: sealed::MadeByAprumo> sealed::MadeByAprumo for Option<V> {}
+impl<'b, T, V: IntoField<'b, T>> IntoField<'b, Option<T>> for Option<V> {
+    fn into_field(self) -> Option<T> {
+        self.map(V::into_field)
+    }
+}
+
+impl<'b> Scope<'b> {
     /// The Event.
-    pub event: HandlerEvent,
-    /// The Objects of each target, in `uses` order.
-    pub targets: &'a [Vec<Loaded>],
+    pub fn event(&self) -> &'b HandlerEvent {
+        self.event
+    }
+
+    /// Target `index` (`self`): its one Object.
+    pub fn one<T, M>(
+        &self,
+        index: usize,
+        name: &'static str,
+    ) -> Result<Handle<'b, T, M>, HandlerStop> {
+        let targets: &'b [Vec<Loaded>] = self.targets;
+        let Some(object) = targets.get(index).and_then(|objects| objects.first()) else {
+            return Err(HandlerStop::MissingTarget { target: name });
+        };
+        Ok(Handle {
+            object,
+            _types: PhantomData,
+            _brand: PhantomData,
+        })
+    }
+
+    /// Target `index` (a Link followed): its Objects.
+    pub fn all<T, M>(
+        &self,
+        index: usize,
+        name: &'static str,
+    ) -> Result<Handles<'b, T, M>, HandlerStop> {
+        let targets: &'b [Vec<Loaded>] = self.targets;
+        let Some(objects) = targets.get(index) else {
+            return Err(HandlerStop::MissingTarget { target: name });
+        };
+        Ok(Handles {
+            objects,
+            _types: PhantomData,
+            _brand: PhantomData,
+        })
+    }
+
+    /// An `op!` input field (what `op!` wraps each field in).
+    pub fn field<T, V: IntoField<'b, T>>(&self, value: V) -> T {
+        value.into_field()
+    }
+
+    /// Records `op!` number `index`: Operation `K` of type `T` on `target`.
+    /// What `op!` expands to; `T` must be the type of the target's Object.
+    pub fn call<T, const K: u64, H>(
+        &self,
+        index: usize,
+        target: &H,
+        input: <T as Write<K>>::Arg,
+    ) -> Result<(), HandlerStop>
+    where
+        T: Write<K>,
+        H: AsHandle<'b, Object = T> + ?Sized,
+    {
+        let object = target.as_handle().object.id;
+        let effect =
+            T::effect(object, input).map_err(|error| HandlerStop::Input { index, error })?;
+        let Effect::Nested { object, run, input } = effect else {
+            return Err(HandlerStop::NotAnOperation { index });
+        };
+        self.calls.calls.borrow_mut().push(Call {
+            index,
+            run,
+            object: Id(object),
+            input,
+        });
+        Ok(())
+    }
 }
 
 /// Why a handler's `do` stopped without asking for anything more.
@@ -145,8 +426,8 @@ pub enum HandlerStop {
         /// The target.
         target: &'static str,
     },
-    /// The `op!` at this index named an action (`catalog!` refuses it; kept
-    /// for completeness).
+    /// The `op!` at this index named an action. `define_handler!` refuses
+    /// that when the app compiles; kept for a `HandlerRun` built by hand.
     #[error("op! #{index} names an action, not an Operation")]
     NotAnOperation {
         /// Its index in the `do`.
@@ -165,8 +446,8 @@ pub enum HandlerStop {
 /// An Operation a handler asks for (`op!`).
 #[derive(Clone, Debug)]
 pub struct Call {
-    /// The index of its `op!` in the `do` (static, part of its
-    /// idempotency key).
+    /// The index of its `op!` in the `do` (static; the idempotency key also
+    /// needs the iteration and the target, plan 0.3 R1b).
     pub index: usize,
     /// The Operation.
     pub run: &'static Runnable,
@@ -176,7 +457,7 @@ pub struct Call {
     pub input: InputValues,
 }
 
-/// Where a handler's `do` records its `op!` calls.
+/// Where a handler's `do` records its `op!` calls (through its [`Scope`]).
 #[derive(Debug, Default)]
 pub struct Calls {
     calls: RefCell<Vec<Call>>,
@@ -186,32 +467,6 @@ impl Calls {
     /// No call yet.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Records `op!` number `index`: Operation `K` of type `T` on `target`.
-    /// What `op!` expands to; `T` must be the type of the target's Objects.
-    pub fn call<T, const K: u64, H>(
-        &self,
-        index: usize,
-        target: &H,
-        input: <T as Write<K>>::Arg,
-    ) -> Result<(), HandlerStop>
-    where
-        T: Write<K>,
-        H: HandlerTarget<Object = T> + ?Sized,
-    {
-        let effect = T::effect(target.object_id(), input)
-            .map_err(|error| HandlerStop::Input { index, error })?;
-        let Effect::Nested { object, run, input } = effect else {
-            return Err(HandlerStop::NotAnOperation { index });
-        };
-        self.calls.borrow_mut().push(Call {
-            index,
-            run,
-            object: Id(object),
-            input,
-        });
-        Ok(())
     }
 
     /// The calls, in the order the `do` made them.
@@ -250,25 +505,13 @@ pub trait LinkTo {
 #[derive(Clone, Copy, Debug)]
 pub struct NotAnObject;
 
-/// A handle a handler's `do` can name as the target of an `op!`.
-pub trait HandlerTarget {
-    /// The type of its Object.
-    type Object;
-    /// The Object's id.
-    fn object_id(&self) -> u128;
-}
-
-impl<H: HandlerTarget + ?Sized> HandlerTarget for &H {
-    type Object = H::Object;
-    fn object_id(&self) -> u128 {
-        (**self).object_id()
-    }
-}
-
 // --- Kinds an Operation can generate ---------------------------------------
 
 /// How deep `generates` follows Operations written through (each level is
-/// an Operation nested in the one above; the design caps nesting at 2).
+/// an Operation nested in the one above). The design caps nesting at 2;
+/// following deeper only adds kinds, so the over-approximation stays on the
+/// safe side (a handler may sit in `triggers` without waking, never wake
+/// without being there) even if that cap grows. `base fix` uses the same.
 pub const MAX_NESTING_DEPTH: usize = 4;
 
 /// Whether two kinds are the same (case-sensitive).
@@ -483,11 +726,83 @@ pub const fn calls_unlisted(
                 Message::new()
                     .push("catalog!: handler `")
                     .push(handler.name)
-                    .push("` calls Operation `")
+                    .push("` calls `")
                     .push(handler.calls[c].1)
                     .push("` of type `")
                     .push(crate::decl::type_name_of(handler.calls[c].0))
-                    .push("`, which `operations` does not list"),
+                    .push("` with `op!`, which `operations` does not list as an Operation"),
+            );
+        }
+        c += 1;
+    }
+    None
+}
+
+/// When two listed handlers share a name (declared in two modules): the
+/// message, naming it.
+pub const fn duplicate_handler(handlers: &[HandlerMeta]) -> Option<Message> {
+    let mut i = 0;
+    while i < handlers.len() {
+        let mut j = i + 1;
+        while j < handlers.len() {
+            if same_name(handlers[i].name, handlers[j].name) {
+                return Some(
+                    Message::new()
+                        .push("catalog!: two listed handlers are named `")
+                        .push(handlers[i].name)
+                        .push("` (`")
+                        .push(handlers[i].path)
+                        .push("` and `")
+                        .push(handlers[j].path)
+                        .push("`); `triggers` cites handlers by name: rename one"),
+                );
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// When handler `index` acts as `system` with the groups of a role that
+/// lacks the group of an Operation in its `ops`: the message.
+pub const fn owner_lacks_group(
+    ops: &[OperationMeta],
+    roles: &[RoleMeta],
+    handlers: &[HandlerMeta],
+    index: usize,
+) -> Option<Message> {
+    let Authority::System {
+        owner,
+        ops: ceiling,
+    } = handlers[index].authority
+    else {
+        return None;
+    };
+    let mut r = 0;
+    while r < roles.len() && !same_name(roles[r].name, owner) {
+        r += 1;
+    }
+    if r == roles.len() {
+        // `owner_unlisted` says it.
+        return None;
+    }
+    let mut c = 0;
+    while c < ceiling.len() {
+        if let Some(op) = operation_index(ops, ceiling[c])
+            && !crate::decl::contains(roles[r].groups, ops[op].group)
+        {
+            return Some(
+                Message::new()
+                    .push("catalog!: handler `")
+                    .push(handlers[index].name)
+                    .push("` acts with the groups of role `")
+                    .push(owner)
+                    .push("`, which lacks group `")
+                    .push(ops[op].group)
+                    .push("` of `")
+                    .push(ops[op].name)
+                    .push("` in its `ops`; add the group to the role, or remove the Operation"),
             );
         }
         c += 1;

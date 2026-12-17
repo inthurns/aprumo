@@ -35,7 +35,7 @@ fn recipe_send_sefaz() {
 }
 
 #[test]
-#[ignore = "needs numbering (`n.void`, no release plans it yet) and `call` (0.8)"]
+#[ignore = "needs `call` (0.8) and numbering (`n.void`): pendência in docs/plan-0.3-reacoes.md, no release plans it yet"]
 fn recipe_abandon_invoice() {
     trybuild::TestCases::new().pass("tests/macros/recipes/abandon_invoice.rs");
 }

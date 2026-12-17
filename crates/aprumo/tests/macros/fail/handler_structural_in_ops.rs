@@ -29,7 +29,7 @@ define_role! { clerk: [sales, review, staff] }
 // structural Link (here `Seller`, a `cedar_attr`) in 0.3 (D7, RV-8).
 define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.reassign]),
     uses: { o: self => reference },
-    do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: aprumo::run::Id(7) }),
+    do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: o.id() }),
 }
 catalog! {
     types: [Order],

@@ -70,3 +70,19 @@ fn explain_shows_the_reports_scopes_suppression_and_residues()
     }
     Ok(())
 }
+
+// A handler, as `base explain <handler>` shows it.
+#[test]
+fn each_handler_is_explained() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = sales::catalog();
+    let mut text = String::new();
+    for name in ["mark_large_orders", "review_reassigned", "order.place"] {
+        text.push_str(
+            &aprumo_cli::explain::explain(name, &sales::DECLARATIONS, &catalog, None)
+                .ok_or("not explained")?,
+        );
+        text.push('\n');
+    }
+    insta::assert_snapshot!(text);
+    Ok(())
+}

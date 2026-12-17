@@ -19,12 +19,12 @@
 
 use std::fmt;
 
+// How deep Operations written through are followed: the same as `catalog!`.
+use aprumo::handler::MAX_NESTING_DEPTH;
+
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use syn::parse::{ParseStream, Parser};
 use syn::{Ident, Token};
-
-/// How deep Operations written through are followed (as in `catalog!`).
-const MAX_NESTING_DEPTH: usize = 4;
 
 /// A kind of Event: `subject.change`.
 type Kind = (String, String);
@@ -225,6 +225,11 @@ pub fn run(dir: &str) -> (std::process::ExitCode, String, String) {
         }
     }
     let mut out: String = fixed.iter().map(|f| format!("{f}\n")).collect();
+    // A file it could not read may hold an Operation or a handler: the
+    // lists written may be incomplete, so it fails.
+    if !unreadable.is_empty() {
+        return (std::process::ExitCode::FAILURE, out, err);
+    }
     if fixed.is_empty() {
         out.push_str("base fix: every `triggers` is up to date\n");
     }

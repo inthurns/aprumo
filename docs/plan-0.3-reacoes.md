@@ -198,6 +198,11 @@ Mesmo formato do L5 da leitura:
 - `call` e `deliver` por e-mail: 0.8.
 - Handler `system` com Operation estrutural, que passa a ser via confirmação de um membro do cargo: 0.4 (confirmação, D2).
 - Quem lê os Events `aprumo.handler.*` pela API: feed da 0.7.
+- **R1b, reconferir cada `Call` no worker** (revisão do R1a, S1): antes de executar, o worker confere cada `Call` contra `HandlerMeta.calls` (a Operation está lá, no índice certo), `Authority::System.ops`, `sensitive` e estrutural (os metadados do `Runnable`). As macros já recusam o contrário, mas protegem contra erro, não contra quem burla de propósito (desenho §4); o worker é o que roda. Teste: um `HandlerRun` escrito à mão que registra uma Operation fora de `calls`, `sensitive` ou estrutural fica `dead`, sem efeito.
+- **R1b, chave de idempotência por iteração e alvo** (S4): `Call.index` é estático; um `do` que chama `op!` num laço repetiria a chave. A chave da RV-4 inclui também a posição da chamada na execução e o alvo. Teste: um handler com `op!` dentro de `for` sobre um alvo de Link registra N chamadas e o worker executa N efeitos, e a repetição da execução não duplica nenhum.
+- **R1b, `do` com chamadas arbitrárias** (S4): o `do` é Rust comum (só `guard!`/`op!` são macros aceitas), então pode chamar funções do app. O que ele faz fora dos `op!` não escreve na base (não tem conexão), mas pode demorar ou entrar em pânico: o worker roda o `do` com limite de tempo escrito e trata pânico como falha da linha (D4). Teste: `do` que entra em laço infinito vira falha por tempo, sem prender o worker.
+- **R1b, `causer` cujo causer é `System`** (S7): um Event causado por um handler `system` acorda um handler `causer`. A autoridade do causer `System` não existe (não é um principal com cargos): recusar na compilação quando o grafo mostra a ligação (Operation só chamada por `system` com `triggers` de um `causer`) e, no worker, a linha vira `dead` com o motivo, nunca roda com autoridade vazia. Teste dos dois lados.
+- **Receita `abandon_invoice`** (S6): precisa de numeração no `apply` (`n.void`), que nenhuma release planeja, e de `call` (0.8). Fica `#[ignore]` citando esta pendência até um plano trazer a numeração.
 
 ---
 

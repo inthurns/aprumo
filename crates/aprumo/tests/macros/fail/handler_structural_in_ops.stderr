@@ -3,6 +3,6 @@ error[E0080]: evaluation panicked: handler `h` acts as `system`: `order.reassign
    |
 30 | / define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.reassign]),
 31 | |     uses: { o: self => reference },
-32 | |     do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: aprumo::run::Id(7) }),
+32 | |     do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: o.id() }),
 33 | | }
    | |_^ evaluation of `_` failed here

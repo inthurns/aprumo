@@ -367,6 +367,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Opções:** (a) obrigatório sempre; (b) omitido vale `[]`, e o `catalog!` acusa o que falta; conferir (c) na Operation, que não conhece os handlers listados, ou (d) no `catalog!`, que conhece todos.
 - **Escolha:** (b) e (d). Omitido é `[]`; o `catalog!` acusa handler faltando, sobrando ou não listado, com a lista a colar e "run `base fix`", e o erro aponta a Operation na lista `operations:`. A ordem não importa. A Operation só confere, localmente, que cada nome é um handler (`<h as Handler>::META`).
 - **Por quê:** R1 (a omissão não esconde nada: o `catalog!` a recusa quando há handler); exigir `[]` em todo app sem handlers só faria barulho (bank inteiro). Localidade (o erro diz o que escrever na Operation).
+- **D8 ("`base check` com `triggers` desatualizado: falha"):** vale porque o app não compila (o `base check` roda do binário do app, que linka a lib); conferido no `examples/sales`.
 - **Muda:** `define_operation.rs`, `catalog.rs`, `handler.rs` (`triggers_mismatch`), desenho v25 §5.
 
 ## D-0043 — Tipos de Event que uma Operation gera: aproximação por cima, com aninhadas (2026-12-17)
@@ -404,4 +405,13 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** RV-34; localidade (o erro diz `run base fix`).
 - **Muda:** `aprumo-cli` (`fix.rs`, `src/bin/base-fix.rs`, `lib.rs`, `Cargo.toml`).
 
-<!-- Próxima: D-0048 -->
+## D-0048 — Revisão 1 do R1a: o `do` só chama pelo `op!` (2026-12-17)
+- **Dúvida:** os revisores mostraram que o `do` alcançava o registro de chamadas com `r#__aprumo_calls`, e que um alvo ou um `Id` podiam ser inventados (`impl HandlerTarget` próprio; `Id(7)` no input). Conferir pelo texto ou pelo compilador?
+- **Opções:** (a) mais conferências de texto na macro; (b) tipos que o compilador confere.
+- **Escolha:** os dois, com (b) como garantia. Texto: `__aprumo*` recusado também cru (`unraw`). Compilador: os locais gerados têm span `mixed_site` (higiene: um nome do app nunca os alcança); handles são tipos da `aprumo` (`Handle<'b, T, Read|Reference>`, `Handles`), feitos só por `Scope<'b>`, que só existe dentro de `HandlerContext::enter` com uma marca `'b` invariante e nova a cada execução; `AsHandle` e `IntoField` são selados; o input do `op!` é escrito como `<Tipo><Op>Input { campo: valor }` e cada valor passa por `Scope::field`, que só aceita `Id` de `HandleId<'b>` (de `.id()` de um alvo). Um handle feito sobre Objects inventados, num `Scope` próprio, tem outra marca e não compila no `op!` da execução.
+- **Também:** `guard!` sem `?` e `op!` que não termina o bloco nem tem `?` não compilam; `owner` de `system` precisa ter o grupo de cada Operation de `ops` (conferido no `catalog!`); `HandlerEvent.at: EventAt` (`Seq`, `#[non_exhaustive]`, para o `Tick` do R2); `base fix` sai com erro quando não lê um arquivo; handlers com o mesmo nome dizem qual (defesa: o `catalog!` já recusa alias e repetição, então não há teste que chegue lá).
+- **Por quê:** R1 (o compilador confere, não o texto); desenho §4 (macros protegem contra erro; o worker reconfere cada `Call` no R1b, pendência no plano).
+- **Prova por mutação:** cada conferência nova desligada derruba um caso; a higiene sozinha não, porque o texto (`__aprumo*`) recusa antes: são duas camadas de propósito.
+- **Muda:** `handler.rs`, `define_handler.rs`, `catalog.rs`, `fix.rs`; desenho v25 §5; plano (pendências do R1b).
+
+<!-- Próxima: D-0049 -->
