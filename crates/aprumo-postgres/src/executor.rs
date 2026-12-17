@@ -594,7 +594,7 @@ impl Executor {
                 },
             },
         };
-        let candidates = list_candidates(&tx, root, meta, model, &filters, after, &reach).await?;
+        let candidates = list_candidates(&tx, root, meta, model, after, &reach).await?;
         let more = candidates.len() > model.max_scan as usize;
         let examined = &candidates[..candidates.len().min(model.max_scan as usize)];
 
@@ -700,7 +700,10 @@ impl Executor {
                     seen && !read_forbids
                 }
             };
-            if !shown {
+            // The filters after the decision (never in the SQL): what was
+            // examined does not depend on them, so a page with `next` says
+            // nothing about the values of hidden rows.
+            if !shown || !matches_filters(&candidate.attrs, &filters) {
                 continue;
             }
             if rows.len() == model.max_page as usize {
@@ -3665,6 +3668,18 @@ fn list_filters(
     Ok(out)
 }
 
+/// Whether a row's stored attributes equal each filter, as their canonical
+/// text (`attrs ->> name` in SQL: a string as is, a boolean as `true` or
+/// `false`; a missing attribute matches nothing).
+fn matches_filters(attrs: &Json, filters: &[(&'static str, String)]) -> bool {
+    filters.iter().all(|(name, value)| match attrs.get(*name) {
+        Some(Json::String(text)) => text == value,
+        Some(Json::Bool(flag)) => flag.to_string() == *value,
+        Some(Json::Number(number)) => number.to_string() == *value,
+        _ => false,
+    })
+}
+
 /// Where the rows of a page may be, for the SQL pre-filter (it may include
 /// more than allowed, never less). Paths: `None` is everywhere, `Some` the
 /// subtrees under them.
@@ -3695,14 +3710,14 @@ fn same_root(root: RootId, caller: Caller) -> Result<(), ExecError> {
 }
 
 /// The candidate rows of a page: of the read model's type, past `after` in
-/// the declared order, matching the filters, where `reach` says they may
-/// be, at most `max_scan + 1` (the last one only tells that more remain).
+/// the declared order, where `reach` says they may (the filters apply
+/// later, after the decision), at most `max_scan + 1` (the last one only
+/// tells that more remain).
 async fn list_candidates(
     tx: &Transaction<'_>,
     root: RootId,
     meta: &TypeMeta,
     model: &ReadModelMeta,
-    filters: &[(&'static str, String)],
     after: Option<u128>,
     reach: &ListReach,
 ) -> Result<Vec<Candidate>, ExecError> {
@@ -3724,16 +3739,6 @@ async fn list_candidates(
     );
     let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
         vec![&type_name, &after, &root_text];
-    let names: Vec<String> = filters.iter().map(|(n, _)| (*n).to_owned()).collect();
-    for ((_, value), name) in filters.iter().zip(&names) {
-        sql.push_str(&format!(
-            " AND attrs ->> ${} = ${}",
-            params.len() + 1,
-            params.len() + 2
-        ));
-        params.push(name);
-        params.push(value);
-    }
     // `<@ ANY(...)`: the form the path's GiST index serves.
     let under = |n: usize| format!("path OPERATOR(aprumo.<@) ANY(${n}::text[]::aprumo.ltree[])");
     let (owner_link, owner) = match reach {

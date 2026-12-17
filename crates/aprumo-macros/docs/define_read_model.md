@@ -37,15 +37,18 @@ define_read_model! { accounts on Account,
   That is the documented residue, and it has limits worth knowing:
   - it is per page and adds up across pages: someone who may list can
     count hidden matches roughly, in units of `max_scan`;
-  - it follows the filters (they apply before the row-by-row decision), so
-    a filter narrows what is counted;
+  - it never depends on the filters: they apply after the row-by-row
+    decision, so a filter matching only hidden rows answers exactly like
+    one matching nothing, page after page;
   - a page that examines more rows takes longer.
 
-  Below `max_scan` hidden matches, nothing shows: a filter matching only
-  hidden rows answers exactly like one matching nothing. Keep `max_scan`
-  low where hidden rows are sensitive.
+  The price: a filter does not narrow the scan. A filter matching few rows
+  of a large list may give short or empty pages with `next`; follow it.
+  Keep `max_scan` low where hidden rows are sensitive.
 - Filters: at most `MAX_FILTERS` (8) declared, each value at most
   `MAX_FILTER_VALUE_BYTES` (256); `cursor` is never a filter.
+  In `scope: owner` every filter is one of the `fields` (a row shows there
+  without `read`: a filter on another attribute would tell its value).
 - Rows and answers may gain keys in later versions (`provenance` is
   reserved): clients ignore keys they do not know.
 - Until `Tainted` exists, a list does not mark values an agent wrote:

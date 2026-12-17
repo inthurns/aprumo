@@ -1,0 +1,5 @@
+error: filter `margin` is not in `fields`: in `scope: owner` a row shows only its fields (no `read`), and a filter on another attribute would tell its value
+  --> tests/macros/fail/read_model_owner_filter_not_shown.rs:15:174
+   |
+15 | ... callers: [Person], agents: never, fields: [note], filters: [margin], max_page: 10, max_scan: 100 }
+   |                                                                 ^^^^^^

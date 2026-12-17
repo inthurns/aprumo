@@ -128,6 +128,18 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 "a read model shows at least one field",
             ));
         }
+        // In `scope: owner` a row shows without `<type>.read`, only its
+        // `fields`: a filter on anything else would tell that attribute.
+        if let Scope::Owner(_) = scope
+            && let Some(hidden) = filters.iter().find(|f| !fields.contains(f))
+        {
+            return Err(syn::Error::new(
+                hidden.span(),
+                format!(
+                    "filter `{hidden}` is not in `fields`: in `scope: owner` a row shows only its fields (no `read`), and a filter on another attribute would tell its value"
+                ),
+            ));
+        }
 
         let name_text = name.to_string();
         let group_text = group.to_string();
