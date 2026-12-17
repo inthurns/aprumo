@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as its causer, who never steps up in a handler: it cannot call sensitive Operation `order.purge` (design §5)
+  --> tests/macros/fail/handler_causer_calls_sensitive.rs:29:1
+   |
+29 | / define_handler! { h, on: Order.created, as: causer,
+30 | |     uses: { o: self => reference },
+31 | |     do: |_ev, o| op!(order.purge, o),
+32 | | }
+   | |_^ evaluation of `_` failed here

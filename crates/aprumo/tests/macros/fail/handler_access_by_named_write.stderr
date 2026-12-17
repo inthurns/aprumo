@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as `system`: `order.settle` in its `ops` is structural: it writes `Shop`, whose attribute `closed` is `access`; in 0.3 a `system` handler never changes who may do what; remove it
+  --> tests/macros/fail/handler_access_by_named_write.rs:31:1
+   |
+31 | / define_handler! { h, on: Order.created, as: system(owner: clerk, ops: [order.settle]),
+32 | |     uses: { o: self => reference },
+33 | |     do: |_ev, o| op!(order.settle, o),
+34 | | }
+   | |_^ evaluation of `_` failed here

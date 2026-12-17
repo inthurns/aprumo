@@ -1,0 +1,5 @@
+error: handler `h` calls `order.purge`, which its `ops` does not list; `ops` is the exact ceiling of what a `system` handler calls: add it there, or call another Operation
+  --> tests/macros/fail/handler_op_outside_ops.rs:30:45
+   |
+30 |     do: |_ev, o| { op!(order.flag, o)?; op!(order.purge, o) },
+   |                                             ^^^^^

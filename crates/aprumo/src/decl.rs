@@ -185,6 +185,27 @@ pub struct LinkMeta {
     pub requires: &'static [(&'static str, &'static str)],
     /// The attribute of `cedar_attr: owner("...")`, if it is an owner Link.
     pub owner_attr: Option<&'static str>,
+    /// Structural: `parent`, `member_of`, `grant(...)`, or with a
+    /// `cedar_attr`. Creating or removing it changes who may do what.
+    pub structural: bool,
+}
+
+/// A kind of Event: `subject.change` (`Order.created`, `order.place`,
+/// `Seller.removed`). Compared case-sensitively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventKind {
+    /// The type (`Order`), the Link (`Seller`) or, for an Operation's own
+    /// Event, the type in snake case (`order`).
+    pub subject: &'static str,
+    /// `created`, `updated`, `removed`, a write's name or an Operation's
+    /// short name.
+    pub change: &'static str,
+}
+
+impl core::fmt::Display for EventKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.subject, self.change)
+    }
 }
 
 /// A write target of an Operation: an action, or an Operation of that type.
@@ -230,6 +251,77 @@ pub struct OperationMeta {
     /// The Links it cites, as it resolved them. [`Declarations::check_links`]
     /// compares them with the ones `catalog!` lists.
     pub link_views: &'static [LinkMeta],
+    /// Its own Event: `<type>.<op>` (`order.place`).
+    pub event: EventKind,
+    /// The kinds of the Events of the Objects and Links it may write (an
+    /// over-approximation; see [`crate::handler`]), its own Event apart.
+    pub kinds: &'static [EventKind],
+    /// Structural: it (or an Operation it writes through) creates or
+    /// removes a structural Link, or writes a type with an `access`
+    /// attribute (its `apply` may set it): why, or `None`. A `system`
+    /// handler never calls it in 0.3.
+    pub structural: Option<Structural>,
+    /// `System` is among its callers (what a `system` handler acts as).
+    pub system: bool,
+    /// `triggers: [...]`: the handlers it wakes, by name.
+    pub triggers: &'static [&'static str],
+}
+
+/// Why an Operation is structural.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Structural {
+    /// It creates or removes this structural Link.
+    Link(&'static str),
+    /// It writes this type, whose attribute `attr` is `access`.
+    Access {
+        /// The type.
+        ty: &'static str,
+        /// The attribute.
+        attr: &'static str,
+    },
+    /// It writes through this structural Operation.
+    Nested(&'static str),
+}
+
+/// Why an Operation that creates or removes `links`, writes `types` and
+/// writes through `operations` (`None` for an action) is structural, if it
+/// is: the first reason found.
+pub const fn structural_cause(
+    links: &[LinkMeta],
+    types: &[TypeMeta],
+    operations: &[Option<OperationMeta>],
+) -> Option<Structural> {
+    let mut i = 0;
+    while i < links.len() {
+        if links[i].structural {
+            return Some(Structural::Link(links[i].name));
+        }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < types.len() {
+        let mut a = 0;
+        while a < types[t].attrs.len() {
+            if types[t].attrs[a].access {
+                return Some(Structural::Access {
+                    ty: types[t].name,
+                    attr: types[t].attrs[a].name,
+                });
+            }
+            a += 1;
+        }
+        t += 1;
+    }
+    let mut o = 0;
+    while o < operations.len() {
+        if let Some(op) = operations[o]
+            && op.structural.is_some()
+        {
+            return Some(Structural::Nested(op.name));
+        }
+        o += 1;
+    }
+    None
 }
 
 /// A role declared with `define_role!`.
@@ -834,6 +926,14 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     types: &[],
     nested: &[],
     link_views: &[],
+    event: EventKind {
+        subject: "",
+        change: "",
+    },
+    kinds: &[],
+    structural: None,
+    system: false,
+    triggers: &[],
 };
 
 /// The Operation metadata of a write target listed as Operation.
@@ -859,6 +959,8 @@ pub struct Declarations {
     pub runnables: &'static [Option<&'static crate::run::Runnable>],
     /// Listed read models (`define_read_model!`).
     pub read_models: &'static [ReadModelMeta],
+    /// Listed handlers (`define_handler!`).
+    pub handlers: &'static [crate::handler::HandlerRun],
 }
 
 /// A read model declared with `define_read_model!`, at
@@ -1497,6 +1599,128 @@ pub const fn read_model_ceilings_ok(max_page: u32, max_scan: u32) -> bool {
         && max_page <= MAX_PAGE_CEILING
         && max_scan >= max_page
         && max_scan <= MAX_SCAN_CEILING
+}
+
+/// Operations of the base whose names (and Event kinds) the app may not
+/// take (plan 0.3, RV-24); every new name of the base starts with `aprumo`.
+pub const BASE_OPERATIONS: [&str; 7] = [
+    "role.give",
+    "role.take",
+    "grant.renounce",
+    "identity.add",
+    "identity.remove",
+    "delegation.give",
+    "delegation.take",
+];
+
+/// Whether `name` is the base's: it starts with `aprumo` (in any case), or
+/// is one of [`BASE_OPERATIONS`].
+pub const fn base_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let prefix = b"aprumo";
+    let mut starts = bytes.len() >= prefix.len();
+    let mut i = 0;
+    while starts && i < prefix.len() {
+        starts = bytes[i].to_ascii_lowercase() == prefix[i];
+        i += 1;
+    }
+    starts || contains(&BASE_OPERATIONS, name)
+}
+
+/// The first name an app declares that is the base's ([`base_name`]):
+/// types, Links, Operations, roles and their groups, read models and their
+/// groups, handlers, and the groups of Operations, permissions and grants.
+pub const fn base_name_taken(
+    declarations: &Declarations,
+    roles: &[RoleMeta],
+    handlers: &[crate::handler::HandlerMeta],
+) -> Option<&'static str> {
+    let mut i = 0;
+    while i < declarations.types.len() {
+        let ty = &declarations.types[i];
+        if base_name(ty.name) {
+            return Some(ty.name);
+        }
+        let mut p = 0;
+        while p < ty.permissions.len() {
+            if base_name(ty.permissions[p].group) {
+                return Some(ty.permissions[p].group);
+            }
+            p += 1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < declarations.links.len() {
+        let link = &declarations.links[i];
+        if base_name(link.name) {
+            return Some(link.name);
+        }
+        if let Some(group) = first_base_name(link.grants) {
+            return Some(group);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < declarations.operations.len() {
+        let op = &declarations.operations[i];
+        if base_name(op.name) {
+            return Some(op.name);
+        }
+        if base_name(op.group) {
+            return Some(op.group);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < roles.len() {
+        if base_name(roles[i].name) {
+            return Some(roles[i].name);
+        }
+        if let Some(group) = first_base_name(roles[i].groups) {
+            return Some(group);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < declarations.read_models.len() {
+        let model = &declarations.read_models[i];
+        if base_name(model.name) {
+            return Some(model.name);
+        }
+        if base_name(model.group) {
+            return Some(model.group);
+        }
+        if let ReadScope::Owner { own_group, .. } = model.scope
+            && base_name(own_group)
+        {
+            return Some(own_group);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < handlers.len() {
+        if base_name(handlers[i].name) {
+            return Some(handlers[i].name);
+        }
+        i += 1;
+    }
+    if base_name(declarations.role_admin) {
+        return Some(declarations.role_admin);
+    }
+    None
+}
+
+/// The first of `names` that is the base's.
+const fn first_base_name(names: &[&'static str]) -> Option<&'static str> {
+    let mut i = 0;
+    while i < names.len() {
+        if base_name(names[i]) {
+            return Some(names[i]);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Whether no two exposed Operations share a route, and none starts with a

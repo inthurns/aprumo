@@ -7,6 +7,7 @@
 //! - `define_role!`: a default role, made of permission groups.
 //! - `define_read_model!`: a read model of one type: a list (`scope: read`
 //!   or `owner(<Link>)`) or an aggregate report (`scope: aggregate(...)`).
+//! - `define_handler!`: a reaction to an Event, which asks for Operations.
 //! - `catalog!`: the explicit list of all of the above.
 //!
 //! Rules that cross declarations are checked when the app compiles; see each
@@ -25,6 +26,7 @@
 
 mod catalog;
 mod common;
+mod define_handler;
 mod define_link;
 mod define_operation;
 mod define_read_model;
@@ -44,6 +46,12 @@ fn output(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
 #[proc_macro]
 pub fn define_type(input: TokenStream) -> TokenStream {
     output(define_type::expand(input.into()))
+}
+
+#[doc = include_str!("../docs/define_handler.md")]
+#[proc_macro]
+pub fn define_handler(input: TokenStream) -> TokenStream {
+    output(define_handler::expand(input.into()))
 }
 
 #[doc = include_str!("../docs/define_link.md")]

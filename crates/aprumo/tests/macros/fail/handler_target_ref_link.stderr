@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: handler `h`, target `others`: Link `Related` is not structural (parent, member_of, grant or cedar_attr); in 0.3 a handler follows only structural Links from `self` (other targets need `Tainted` values, which arrive later)
+  --> tests/macros/fail/handler_target_ref_link.rs:19:1
+   |
+19 | / define_handler! { h, on: Order.created, as: causer,
+20 | |     uses: { others: self.links(Related).to => reference },
+21 | |     do: |_ev, others| {
+22 | |         for other in others.iter() {
+...  |
+26 | |     },
+27 | | }
+   | |_^ evaluation of `_` failed here

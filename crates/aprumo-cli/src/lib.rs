@@ -31,12 +31,18 @@
 //!   and prints the lines to add.
 //! - `base check [--src <dir>] [--policies <file>]`: see [`check`]; exits
 //!   with an error if anything is found.
-//! - `base explain <type.op> [--policies <file>]`: see [`explain`].
+//! - `base explain <type.op | handler> [--policies <file>]`: see
+//!   [`explain`].
+//! - `base fix [--src <dir>]`: rewrites the `triggers` of each Operation
+//!   from the sources alone; see [`fix`]. When the app does not compile
+//!   (a stale `triggers` stops it), the `base-fix` binary of this crate
+//!   does the same without the app.
 //!
 //! It never connects to a database nor serves HTTP.
 
 pub mod check;
 pub mod explain;
+pub mod fix;
 pub mod new;
 
 use std::path::Path;
@@ -63,7 +69,8 @@ pub fn main(declarations: Declarations, catalog: Catalog) -> ExitCode {
 /// What a usage error says.
 const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Name> <From> <To> | base new operation <type>.<op> --group <g> | base new read_model <name> <Type> --group <g> [--dir <src>]
        base check [--src <dir>] [--policies <file>]
-       base explain <type.op | type.read | read_model> [--policies <file>]
+       base explain <type.op | type.read | read_model | handler> [--policies <file>]
+       base fix [--src <dir>]
 ";
 
 /// A command line, split: the command, its positional arguments and its
@@ -82,6 +89,7 @@ impl<'a> Line<'a> {
         let allowed: &[&str] = match command.as_str() {
             "check" => &["--src", "--policies"],
             "explain" => &["--policies"],
+            "fix" => &["--src"],
             "new" => &["--group", "--dir"],
             _ => return None,
         };
@@ -153,6 +161,7 @@ pub fn run(
             }
             (ExitCode::SUCCESS, "base check: ok\n".to_owned(), text)
         }
+        ("fix", []) => fix::run(line.flag("--src").unwrap_or("src")),
         ("explain", [operation]) => {
             match explain::explain(operation, &declarations, &catalog, policies.as_ref()) {
                 Some(text) => (ExitCode::SUCCESS, text, String::new()),

@@ -1,0 +1,5 @@
+error: no `async` in a handler's `do`: it runs once, to the end, and an `op!` in a future that never runs would be counted all the same
+  --> tests/macros/fail/handler_async_in_do.rs:39:17
+   |
+39 |         let _ = async { op!(invoice.touch, i) };
+   |                 ^^^^^

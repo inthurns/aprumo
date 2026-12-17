@@ -6,10 +6,11 @@ use std::fmt::Write as _;
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
 use aprumo::decl::{
-    AggMeasure, AggregateMeta, Declarations, Dominance, MAX_AGG_FORBID_EVALUATIONS,
+    AggMeasure, AggregateMeta, Declarations, Dominance, EventKind, MAX_AGG_FORBID_EVALUATIONS,
     MAX_AGG_LINK_CHANGES, MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY,
-    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, ReadModelMeta, ReadScope,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, OperationMeta, ReadModelMeta, ReadScope,
 };
+use aprumo::handler::{self, Authority};
 use aprumo::principal::PrincipalKind;
 use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
 use aprumo_postgres::executor::{
@@ -31,7 +32,8 @@ pub fn explain(
         .find(|r| r.meta.name == operation);
     let Some(run) = found else {
         return explain_read(operation, declarations, catalog, policies)
-            .or_else(|| explain_list(operation, declarations, catalog, policies));
+            .or_else(|| explain_list(operation, declarations, catalog, policies))
+            .or_else(|| explain_handler(operation, declarations));
     };
     let decl = catalog.operations.iter().find(|o| o.name == operation)?;
     let group = run.meta.group;
@@ -256,7 +258,143 @@ pub fn explain(
             run.meta.name
         ),
     );
+    reactions(&mut out, run.meta.name, declarations);
     let _ = writeln!(out);
+    Some(out)
+}
+
+/// The kinds Operation `name` can generate, each with where it comes from,
+/// and the handlers it wakes (its `triggers`).
+fn reactions(out: &mut String, name: &str, declarations: &Declarations) {
+    let ops = declarations.operations;
+    let Some(index) = ops.iter().position(|o| o.name == name) else {
+        return;
+    };
+    let kinds: Vec<String> = generated_kinds(ops, index)
+        .iter()
+        .map(|kind| format!("{kind} ({})", kind_source(kind, ops, index, declarations)))
+        .collect();
+    out.push_str(&format!(
+        "  kinds handlers may listen to (an over-approximation): {}\n",
+        list(&kinds)
+    ));
+    let woken: Vec<String> = declarations
+        .handlers
+        .iter()
+        .filter(|h| handler::generates(ops, index, &h.meta.on))
+        .map(|h| {
+            format!(
+                "{} (on {}, {})",
+                h.meta.name,
+                h.meta.on,
+                authority(&h.meta.authority)
+            )
+        })
+        .collect();
+    out.push_str(&format!(
+        "  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): {}\n",
+        list(&woken)
+    ));
+}
+
+/// Every kind Operation `index` can generate: its own Event, then what it
+/// writes, then what the Operations it writes through write.
+fn generated_kinds(ops: &[OperationMeta], index: usize) -> Vec<EventKind> {
+    let mut kinds = vec![ops[index].event];
+    let mut pending = vec![(index, handler::MAX_NESTING_DEPTH)];
+    while let Some((at, depth)) = pending.pop() {
+        for kind in ops[at].kinds {
+            if !kinds.contains(kind) {
+                kinds.push(*kind);
+            }
+        }
+        if depth == 0 {
+            continue;
+        }
+        pending.extend(
+            ops[at]
+                .nested
+                .iter()
+                .filter_map(|n| handler::operation_index(ops, *n))
+                .map(|inner| (inner, depth - 1)),
+        );
+    }
+    kinds
+}
+
+/// Whether `kind` is an Operation's own Event, a Link's or an Object's
+/// (plan 0.3, RV-2).
+fn kind_source(
+    kind: &EventKind,
+    ops: &[OperationMeta],
+    index: usize,
+    declarations: &Declarations,
+) -> &'static str {
+    if *kind == ops[index].event {
+        return "Operation";
+    }
+    if declarations.links.iter().any(|l| l.name == kind.subject) {
+        return "Link";
+    }
+    "Object"
+}
+
+fn authority(authority: &Authority) -> String {
+    match authority {
+        Authority::Causer => "as causer".to_owned(),
+        Authority::System { owner, .. } => format!("as system for {owner}"),
+    }
+}
+
+/// `base explain <handler>`: what it listens to, who it acts as, what it
+/// reads and calls, and which Operations wake it.
+fn explain_handler(name: &str, declarations: &Declarations) -> Option<String> {
+    let found = declarations.handlers.iter().find(|h| h.meta.name == name)?;
+    let meta = &found.meta;
+    let ops = declarations.operations;
+    let op_name = |(path, short): (&str, &str)| {
+        ops.iter()
+            .find(|o| o.on == path && o.short == short)
+            .map_or_else(|| format!("?.{short}"), |o| o.name.to_owned())
+    };
+    let mut out = format!("handler {}\n", meta.name);
+    out.push_str(&format!(
+        "  on: {} ({}; kinds are case-sensitive)\n",
+        meta.on,
+        meta.source.name()
+    ));
+    match meta.authority {
+        Authority::Causer => out.push_str(
+            "  as: causer (who caused the Event, with the authority it holds when the handler runs; never a step-up, so no sensitive Operation)\n",
+        ),
+        Authority::System { owner, ops: ceiling } => {
+            let ceiling: Vec<String> = ceiling.iter().map(|op| op_name(*op)).collect();
+            out.push_str(&format!(
+                "  as: system, with the groups of role {owner}; ops (the exact ceiling): {}\n",
+                list(&ceiling)
+            ));
+        }
+    }
+    out.push_str("  reads (again, when it runs):\n");
+    if found.targets.is_empty() {
+        out.push_str("    (none)\n");
+    }
+    for target in found.targets {
+        out.push_str(&format!(
+            "    {}: {} => {}\n",
+            target.name,
+            path(target),
+            modes(target.modes)
+        ));
+    }
+    let calls: Vec<String> = meta.calls.iter().map(|op| op_name(*op)).collect();
+    out.push_str(&format!("  calls (op!, in order): {}\n", list(&calls)));
+    let woken_by: Vec<&str> = (0..ops.len())
+        .filter(|i| handler::generates(ops, *i, &meta.on))
+        .map(|i| ops[i].name)
+        .collect();
+    out.push_str(&format!("  woken by: {}\n", list(&woken_by)));
+    out.push_str("  a guard! that does not hold ends it with no effect (skipped, not an error)\n");
     Some(out)
 }
 

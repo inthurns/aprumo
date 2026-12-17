@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: catalog!: Operation `order.place` lists `h` in `triggers`, which `handlers` does not list; write `triggers: []`, or run `base fix`
+  --> tests/macros/fail/triggers_unlisted_handler.rs:23:18
+   |
+23 |     operations: [order.place],
+   |                  ^^^^^ evaluation of `_::_` failed here

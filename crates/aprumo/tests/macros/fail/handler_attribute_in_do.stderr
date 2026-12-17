@@ -1,0 +1,5 @@
+error: no attribute in a handler's `do`: an attribute macro could write code `define_handler!` never sees
+  --> tests/macros/fail/handler_attribute_in_do.rs:23:9
+   |
+23 |         #[allow(unused_variables)]
+   |         ^

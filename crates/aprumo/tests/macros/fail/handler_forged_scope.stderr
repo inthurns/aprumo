@@ -1,0 +1,43 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/macros/fail/handler_forged_scope.rs:30:1
+   |
+30 | / define_handler! { h, on: Order.created, as: causer,
+31 | |     uses: { o: self => reference },
+32 | |     do: |ev, _o| {
+33 | |         let made_up = [Vec::from([aprumo::run::Loaded { id: 7, attrs: Default::default() }])];
+...  |
+36 | |         cx.enter(&calls, <h as aprumo::handler::Handler>::RUN.targets, |scope| {
+   | |                                                                         ----- `scope` is only valid in the closure body
+...  |
+41 | |     },
+42 | | }
+   | | ^
+   | | |
+   | |_`__aprumo_scope` declared here, outside of the closure body
+   |   `scope` escapes the closure body here
+   |
+   = note: requirement occurs because of the type `aprumo::handler::Scope<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `aprumo::handler::Scope<'b>` is invariant over the parameter `'b`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+   = note: this error originates in the macro `define_handler` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/macros/fail/handler_forged_scope.rs:37:24
+   |
+30 | / define_handler! { h, on: Order.created, as: causer,
+31 | |     uses: { o: self => reference },
+32 | |     do: |ev, _o| {
+33 | |         let made_up = [Vec::from([aprumo::run::Loaded { id: 7, attrs: Default::default() }])];
+...  |
+37 | |             let fake = scope.one::<Order, aprumo::handler::Reference>(0, "o")?;
+   | |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   | |                        |
+   | |                        `__aprumo_scope` escapes the closure body here
+   | |                        argument requires that `'1` must outlive `'static`
+...  |
+41 | |     },
+42 | | }
+   | | -
+   | | |
+   | |_`__aprumo_scope` is only valid in the closure body
+   |   has type `aprumo::handler::Scope<'1>`

@@ -1,0 +1,5 @@
+error: `aprumo.*` are the base's Events; a handler listens to the app's own kinds (`<Type>.created`, `<Type>.<write>`, `<Type>.updated`, `<Link>.created`, `<Link>.removed`, `<type>.<op>`)
+  --> tests/macros/fail/handler_on_aprumo.rs:28:26
+   |
+28 | define_handler! { h, on: aprumo.handler, as: causer,
+   |                          ^^^^^^

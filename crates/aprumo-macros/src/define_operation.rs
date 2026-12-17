@@ -117,6 +117,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut uses = Vec::new();
     let mut check = None;
     let mut apply = None;
+    let mut triggers: Vec<Ident> = Vec::new();
     for (key, value) in body {
         match key.to_string().as_str() {
             "group" => group_name = Some(syn::parse2(value)?),
@@ -136,11 +137,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "uses" => uses = parse_uses(&value)?,
             "check" => check = Some(value),
             "apply" => apply = Some(value),
+            "triggers" => triggers = ident_list(&value, "`triggers: [handler, ...]`")?,
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, creates, context, input, uses, check, apply, expose)"
+                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, creates, context, input, uses, triggers, check, apply, expose)"
                     ),
                 ));
             }
@@ -221,6 +223,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut cites: Vec<Ident> = Vec::new();
     let mut cited_types: Vec<Ident> = Vec::new();
     let mut nested = Vec::new();
+    // What it writes, for the kinds of its Events: (type, write) pairs and
+    // the Operations written through (`None` for an action).
+    let mut write_kinds: Vec<(Ident, String)> = Vec::new();
+    let mut nested_ops = Vec::new();
     let mut target_specs = Vec::new();
     let mut handle_items = Vec::new();
     let mut handle_names: Vec<Ident> = Vec::new();
@@ -361,6 +367,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     nested.push(quote! {
                         if #write_trait::WRITE.is_action { ("", "") } else { (#ty_path, #write_short) }
                     });
+                    nested_ops.push(quote!(#write_trait::OPERATION));
+                    if !write_kinds
+                        .iter()
+                        .any(|(t, w)| *t == ty && *w == write_short)
+                    {
+                        write_kinds.push((ty.clone(), write_short.clone()));
+                    }
                     mode_specs.push(quote!(::aprumo::run::write_mode(#write_trait::RUNNABLE, #ty_text, #write_short)));
                     let collision =
                         format!("`{write_text}` resolved to another declaration (name collision)");
@@ -645,6 +658,56 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let link_paths = created_links
         .iter()
         .map(|l| quote!(<#l as ::aprumo::decl::Link>::PATH));
+    let link_metas: Vec<TokenStream> = created_links
+        .iter()
+        .map(|l| quote!(<#l as ::aprumo::decl::Link>::META))
+        .collect();
+
+    // The kinds of the Events it may cause (an over-approximation, plan
+    // 0.3 RV-22): `self` created or updated, each named write and
+    // `<Type>.updated` of its type, each Link created or removed.
+    let mut kinds = vec![if creates {
+        quote!(::aprumo::decl::EventKind { subject: #on_meta.name, change: "created" })
+    } else {
+        quote!(::aprumo::decl::EventKind { subject: #on_meta.name, change: "updated" })
+    }];
+    let mut written_types: Vec<Ident> = vec![on.clone()];
+    for (ty, write) in &write_kinds {
+        kinds.push(quote!(::aprumo::decl::EventKind { subject: <#ty as ::aprumo::decl::Type>::META.name, change: #write }));
+        if !written_types.contains(ty) {
+            written_types.push(ty.clone());
+            kinds.push(quote!(::aprumo::decl::EventKind { subject: <#ty as ::aprumo::decl::Type>::META.name, change: "updated" }));
+        }
+    }
+    let mut link_kinds: Vec<(Ident, &str)> = Vec::new();
+    for mode in uses.iter().flat_map(|u| &u.modes) {
+        let (link, change) = match mode {
+            Mode::Link(link) => (link, "created"),
+            Mode::Unlink(link) => (link, "removed"),
+            _ => continue,
+        };
+        if !link_kinds.iter().any(|(l, c)| l == link && *c == change) {
+            link_kinds.push((link.clone(), change));
+        }
+    }
+    for (link, change) in &link_kinds {
+        kinds.push(quote!(::aprumo::decl::EventKind { subject: <#link as ::aprumo::decl::Link>::META.name, change: #change }));
+    }
+    let written_metas = written_types
+        .iter()
+        .map(|t| quote!(<#t as ::aprumo::decl::Type>::META));
+    let snake_on = snake(&on_text);
+    let system = callers.iter().any(|c| c == "System");
+    let trigger_names: Vec<String> = triggers.iter().map(ToString::to_string).collect();
+    // Each handler named in `triggers` exists (`catalog!` checks the list).
+    let trigger_checks = triggers.iter().map(|h| {
+        quote! {
+            const _: () = assert!(
+                ::aprumo::decl::same_name(<#h as ::aprumo::handler::Handler>::META.name, stringify!(#h)),
+                concat!("`triggers`: write handler `", stringify!(#h), "` by its declared name, not an alias")
+            );
+        }
+    });
 
     let group_text = group_name.to_string();
     let short_text = short.to_string();
@@ -821,6 +884,15 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 types: &[#(#type_paths),*],
                 nested: &[#(#nested),*],
                 link_views: &[#(#link_views),*],
+                event: ::aprumo::decl::EventKind { subject: #snake_on, change: #short_text },
+                kinds: &[#(#kinds),*],
+                structural: ::aprumo::decl::structural_cause(
+                    &[#(#link_metas),*],
+                    &[#(#written_metas),*],
+                    &[#(#nested_ops),*],
+                ),
+                system: #system,
+                triggers: &[#(#trigger_names),*],
             };
 
             /// Self, input and target handles for `apply` and `check`.
@@ -898,6 +970,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
 
         #(#checks)*
+        #(#trigger_checks)*
     })
 }
 

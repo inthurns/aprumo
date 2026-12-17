@@ -1,0 +1,5 @@
+error: no `op!` inside `guard!(...)`: write it before, as its own statement, and pass what it needs as a value
+  --> tests/macros/fail/handler_op_in_guard.rs:38:16
+   |
+38 |         guard!(op!(invoice.touch, i).is_ok())?;
+   |                ^^

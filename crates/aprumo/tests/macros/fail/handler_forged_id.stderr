@@ -1,0 +1,28 @@
+error[E0277]: `aprumo::run::Id` cannot be an `op!` input field of type `_`
+  --> tests/macros/fail/handler_forged_id.rs:33:66
+   |
+31 | / define_handler! { h, on: Order.created, as: causer,
+32 | |     uses: { o: self => reference },
+33 | |     do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: aprumo::run::Id(7) }),
+   | |                                                                  ^^^^^^^^^^^^^^^^^^ the trait `IntoField<'_, _>` is not implemented for `aprumo::run::Id`
+34 | | }
+   | |_- required by a bound introduced by this call
+   |
+   = note: a handler passes values of the field's own type; an `Id` comes only from `.id()` of one of its targets (until `Tainted` values, 0.3 milestone R4)
+   = help: the following other types implement trait `IntoField<'b, T>`:
+             `HandleId<'b>` implements `IntoField<'b, aprumo::run::Id>`
+             `Option<V>` implements `IntoField<'b, Option<T>>`
+             `String` implements `IntoField<'_, String>`
+             `Vec<HandleId<'b>>` implements `IntoField<'b, Vec<aprumo::run::Id>>`
+             `aprumo::money::Money` implements `IntoField<'_, aprumo::money::Money>`
+             `aprumo::money::MoneyDelta` implements `IntoField<'_, aprumo::money::MoneyDelta>`
+             `aprumo::money::Qty` implements `IntoField<'_, aprumo::money::Qty>`
+             `aprumo::money::QtyDelta` implements `IntoField<'_, aprumo::money::QtyDelta>`
+           and $N others
+note: required by a bound in `aprumo::handler::Scope::<'b>::field`
+  --> src/handler.rs
+   |
+   | impl<'b> Scope<'b> {
+...
+   |     pub fn field<T, V: IntoField<'b, T>>(&self, value: V) -> T {
+   |                        ^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'b>::field`

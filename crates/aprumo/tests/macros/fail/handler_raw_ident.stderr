@@ -1,0 +1,5 @@
+error: names starting with `__aprumo` are reserved
+  --> tests/macros/fail/handler_raw_ident.rs:34:18
+   |
+34 |     do: |_ev, o| r#__aprumo_scope.call::<Order, { aprumo::decl::name_key("purge") }, _>(0, o, OrderPurgeInput {}),
+   |                  ^^^^^^^^^^^^^^^^

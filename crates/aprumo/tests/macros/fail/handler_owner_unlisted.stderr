@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handler `h` acts for role `auditor`, which `roles` does not list
+  --> tests/macros/fail/handler_owner_unlisted.rs:24:1
+   |
+24 | / catalog! {
+25 | |     types: [Order],
+26 | |     links: [],
+27 | |     operations: [order.place, order.flag],
+...  |
+30 | |     role_admin: staff,
+31 | | }
+   | |_^ evaluation of `_::_` failed here

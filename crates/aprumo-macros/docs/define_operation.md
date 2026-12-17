@@ -12,6 +12,7 @@ define_operation! { make on Transfer, group: payments, creates: true,
         src: input.src => read + account.debit + link(Debit),
         dst: root.Account[number == input.dst] => reference + account.credit + link(Credit),
     },
+    triggers: [],                         // the handlers it wakes; may be left out when none
     check: |_transfer, input, _src, _dst| input.dst != "000", // false refuses (422)
     apply: |transfer, input, src, dst| {
         src.debit(input.amount);
@@ -36,6 +37,11 @@ define_operation! { make on Transfer, group: payments, creates: true,
   only the methods its modes allow (`debit`, `link_debit`, ...); `self` has
   typed setters (`set_<attr>`). **`check`** returns `false` to refuse
   (`CheckFailed`) and never writes.
+- **`triggers: [handler, ...]`** (since 0.3): every listed handler whose
+  `on` this Operation can generate, and no other; `catalog!` names what is
+  missing or extra, and `base fix` rewrites the list. It counts the kinds
+  of the Operations it writes through (`<type>.<op>` modes). Left out, it
+  is `[]`.
 - Generates `<Type><Op>Input` (the input) and `<Type><Op>` (the Operation,
   run by `Executor::execute`).
 

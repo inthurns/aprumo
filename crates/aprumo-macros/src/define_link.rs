@@ -65,6 +65,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let mut requirement_checks = Vec::new();
         let mut required = Vec::new();
         let mut cedar_attr = quote!(None);
+        let mut has_cedar_attr = false;
         let mut owner_attr = quote!(None);
         let mut reshare = true;
         while input.peek(Token![,]) {
@@ -162,6 +163,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         }
                     };
                     cedar_attr = quote!(Some(::aprumo::catalog::CedarAttr::#variant(#attr)));
+                    has_cedar_attr = true;
                     if form == "owner" {
                         owner_attr = quote!(Some(#attr));
                     }
@@ -208,6 +210,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             quote!(::aprumo::catalog::LinkEnd::Principal(#kind))
         };
         let grant_names: Vec<String> = grants.iter().map(ToString::to_string).collect();
+        // Structural: creating or removing it changes who may do what.
+        let structural = has_cedar_attr || kind.to_string() != "Ref";
+        let to_object = if to_type {
+            quote!(#to)
+        } else {
+            quote!(::aprumo::handler::NotAnObject)
+        };
         let to_check = to_type.then(|| {
             quote! {
                 const _: () = assert!(
@@ -234,6 +243,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     reshare: #reshare,
                     requires: &[#(#required),*],
                     owner_attr: #owner_attr,
+                    structural: #structural,
                 };
                 fn decl() -> ::aprumo::catalog::LinkDecl {
                     ::aprumo::catalog::LinkDecl {
@@ -246,6 +256,15 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         cedar_attr: #cedar_attr,
                     }
                 }
+            }
+
+            impl ::aprumo::handler::Subject for #name {
+                type Object = #from;
+                const SOURCE: ::aprumo::handler::KindSource = ::aprumo::handler::KindSource::Link;
+            }
+
+            impl ::aprumo::handler::LinkTo for #name {
+                type To = #to_object;
             }
 
             const _: () = assert!(

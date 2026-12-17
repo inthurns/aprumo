@@ -1,0 +1,5 @@
+error: write `guard!(cond)?`: without `?`, a guard that does not hold does nothing
+  --> tests/macros/fail/handler_guard_without_question.rs:32:9
+   |
+32 |         guard!(o.view().total().is_some_and(|t| t > 10));
+   |         ^^^^^
