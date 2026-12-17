@@ -33,6 +33,15 @@ pub const OWNER_ROLE: &str = "aprumo_owner";
 pub const APP_ROLE: &str = "aprumo_app";
 /// The only role allowed to delete redactable Event values.
 pub const SHREDDER_ROLE: &str = "aprumo_shredder";
+/// Roles a login must not reach (besides superusers and `BYPASSRLS` or
+/// `REPLICATION` roles): each one escapes row-level security. `begin_root`
+/// refuses a session whose login is a member of any.
+pub const ESCAPING_ROLES: [&str; 4] = [
+    OWNER_ROLE,
+    "pg_read_server_files",
+    "pg_write_server_files",
+    "pg_execute_server_program",
+];
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
 const MIGRATIONS: [(i32, &str); 11] = [
@@ -81,11 +90,12 @@ pub enum Error {
     /// The transaction did not see the root it was opened for.
     #[error("the transaction is not bound to the expected root")]
     RootNotApplied,
-    /// The session cannot be isolated: it runs as a superuser, a role with
-    /// `BYPASSRLS` or a member of `aprumo_owner`, has triggers turned off (`session_replication_role`), or
-    /// lacks the time limits.
-    #[error("the session settings weaken isolation; refusing to open a root transaction")]
-    UnsafeSession,
+    /// The session cannot be isolated; `reason` says why.
+    #[error("the session weakens isolation ({reason}); refusing to open a root transaction")]
+    UnsafeSession {
+        /// What makes the session unsafe.
+        reason: UnsafeReason,
+    },
     /// An append-only table refused an update, delete or truncate.
     #[error("append-only table refused the change (table {table:?})")]
     AppendOnly {
@@ -216,12 +226,39 @@ pub async fn begin_root_read_only(
     bind_root(tx, root).await
 }
 
+/// Why [`Error::UnsafeSession`] refused a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UnsafeReason {
+    /// The current role is a superuser or has `BYPASSRLS`: row-level
+    /// security does not apply to it, even with `FORCE`.
+    #[error("the current role is a superuser or has BYPASSRLS")]
+    BypassesRls,
+    /// The login (the authenticated user, whatever role or session user it
+    /// switched to) can
+    /// become, directly or inherited, a role that escapes row-level
+    /// security: a superuser, a `BYPASSRLS` or `REPLICATION` role, or one of
+    /// [`ESCAPING_ROLES`] (the tables' owner, and the roles that read or
+    /// write the server's files or run programs). Migrate with one login
+    /// and run the app with another, a member of `aprumo_app` only.
+    #[error("the login can become a role that escapes row-level security")]
+    PrivilegedLogin,
+    /// Triggers and foreign keys are off (`session_replication_role` is not
+    /// `origin`).
+    #[error("session_replication_role turns triggers off")]
+    TriggersOff,
+    /// `transaction_timeout` or `idle_in_transaction_session_timeout` is
+    /// off or above 5 s.
+    #[error("transaction_timeout or idle_in_transaction_session_timeout is off or above 5 s")]
+    NoTimeLimits,
+}
+
 /// Opens a transaction bound to one root.
 ///
 /// Sets `app.root` for this transaction only and checks, before returning,
 /// that the server sees it and that the session does not weaken isolation
-/// (superuser or `BYPASSRLS` role, a login that is a member of
-/// `aprumo_owner` or a superuser, triggers off, or no 5 s limits). Row-level security
+/// (see [`UnsafeReason`]: the current role bypasses RLS; the login can
+/// become a role that escapes it; triggers are off; or the 5 s limits are
+/// missing). Row-level security
 /// then limits every query to the root. Writes are checked too: a transaction writes to one root only, and a
 /// deferred constraint trigger refuses the commit if a written row no longer
 /// matches `app.root`.
@@ -240,11 +277,14 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
     // options, an earlier SET), so the effective values are checked here.
     // Superusers and BYPASSRLS roles ignore row-level security even with
     // FORCE, so a session running as one is refused outright. So is a
-    // member of `aprumo_owner`, the tables' owner, which could turn RLS off:
-    // directly or inherited. The login (`session_user`) is what is checked:
-    // every role a session can switch to is reached through the login's
-    // memberships, and `pg_has_role` counts a superuser as a member, so a
-    // superuser login that switched to `aprumo_app` is refused too.
+    // login that can become a role escaping RLS (superuser, BYPASSRLS,
+    // REPLICATION, or one of ESCAPING_ROLES), directly or inherited. The
+    // login is the authenticated user (`usesysid` of this backend, which no
+    // later statement changes): every role a session can switch to, and
+    // every session user it can take, is reached through it (only a
+    // superuser changes the session user, and `pg_has_role` counts a
+    // superuser as a member of everything). No row for this backend counts
+    // as privileged (refused, never assumed safe).
     let row = tx
         .query_one(
             "SELECT current_setting('app.root', true),
@@ -252,20 +292,39 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
                     (SELECT bool_and(setting::bigint BETWEEN 1 AND $1)
                      FROM pg_settings
                      WHERE name IN ('transaction_timeout', 'idle_in_transaction_session_timeout')),
-                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)
-                        OR pg_has_role(session_user, 'aprumo_owner', 'MEMBER')",
-            &[&TRANSACTION_LIMIT_MS],
+                    (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user),
+                    NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = pg_backend_pid())
+                    OR EXISTS (
+                        SELECT 1
+                        FROM pg_roles r,
+                             (SELECT usesysid FROM pg_stat_activity WHERE pid = pg_backend_pid()) login
+                        WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication
+                               OR r.rolname = ANY($2::text[]))
+                          AND pg_has_role(login.usesysid, r.oid, 'MEMBER'))",
+            &[&TRANSACTION_LIMIT_MS, &ESCAPING_ROLES.as_slice()],
         )
         .await?;
     let found: Option<String> = row.try_get(0)?;
     let triggers_on: bool = row.try_get(1)?;
     let limited: bool = row.try_get(2)?;
     let bypasses_rls: bool = row.try_get(3)?;
+    let privileged_login: bool = row.try_get(4)?;
     if found.as_deref() != Some(expected.as_str()) {
         return Err(Error::RootNotApplied);
     }
-    if bypasses_rls || !triggers_on || !limited {
-        return Err(Error::UnsafeSession);
+    let unsafe_reason = if bypasses_rls {
+        Some(UnsafeReason::BypassesRls)
+    } else if privileged_login {
+        Some(UnsafeReason::PrivilegedLogin)
+    } else if !triggers_on {
+        Some(UnsafeReason::TriggersOff)
+    } else if !limited {
+        Some(UnsafeReason::NoTimeLimits)
+    } else {
+        None
+    };
+    if let Some(reason) = unsafe_reason {
+        return Err(Error::UnsafeSession { reason });
     }
     Ok(tx)
 }

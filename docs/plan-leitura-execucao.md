@@ -494,6 +494,10 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - a passagem do agente em `allows` não distingue erro de avaliação de negação padrão (D-0021);
   - mudar o pré-filtro do dono para "sem condição" não quebra teste nenhum (a regra por linha refaz tudo; só o `max_scan` sentiria): um teste de que o pré-filtro corta.
 
+- **Menores da revisão do L5 (endurecimento):**
+  - o passo de `cargo package` do CI usa o toolchain `stable`, e o release fixa `RUST_TOOLCHAIN`; o CI também não reempacota com `--no-verify` contra o `SHA256SUMS`;
+  - "mude os dois" (`ci.yml` e `release.yml`) é só um comentário: uma checagem que compare as exclusões, ou que as tire de `publish = false` via `cargo metadata`.
+
 - **Do L4** (decisão do dono):
   - o limite da janela de carência (`changed_at > agora - grace`) não tem prova por mutação: datar uma mudança no passado exige SQL que a lint guarda para os testes de ataque das checagens de raiz (D-0024). O dono decide se isenta `tests/aggregates.rs` ou sanciona um comando de envelhecer na lint.
 

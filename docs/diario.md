@@ -18,6 +18,12 @@
   - o job `cli` empacota como o release;
   - versão 0.2.0 no workspace (D-0035);
   - duas pendências triviais do L4: o SQLSTATE do registro de mudanças e o `outcome=too_large`.
+- **Revisão, rodada 1:** dois importantes de cada lado, corrigidos com teste antes e prova por mutação:
+  - um superusuário escapava trocando o usuário da sessão;
+  - logins membros de outros papéis que fogem do RLS passavam;
+  - o caso do superusuário no teste passava por acaso (sem os prazos);
+  - o erro não dizia o motivo.
+- **Diferença do plano:** a checagem olha o login autenticado e todo papel que escapa do RLS, não só `aprumo_owner` no `session_user`/`current_user`. É mais estrita (D-0035).
 - **Decisões:** D-0035.
 - **Dono precisa:** conferir o yank da 0.1.0 (item em "Para o dono").
 

@@ -1,5 +1,5 @@
 # Tests that change cluster-wide state (the base roles) must not overlap with
 # any other test.
 [[profile.default.overrides]]
-filter = "test(migration_cleans_dirty_preexisting_roles) | test(begin_root_refuses_members_of_the_table_owner)"
+filter = "test(migration_cleans_dirty_preexisting_roles) | test(begin_root_refuses_logins_that_can_escape_rls)"
 threads-required = "num-test-threads"

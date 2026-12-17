@@ -104,6 +104,11 @@ different checksum. It never publishes a crate twice.
 3. PR → green CI → merge.
 4. Tag the merge commit `vX.Y.Z` (admins only, by the ruleset) and approve
    the `release` deployment.
+5. Right after the release, bump `main` to the next version (step 1, in
+   its own PR). CI's `cargo package` (job `cli`) verifies each crate
+   against the versions it names: at a version already on crates.io it
+   builds against the published copies, and the first PR that changes two
+   crates together fails there.
 
 The workflow refuses the tag if its commit is not on `main` or the crates'
 version differs from the tag. It packages offline after `cargo fetch`, and
