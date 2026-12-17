@@ -1438,6 +1438,47 @@ fn a_move_then_a_seal_never_isolates_a_row() -> TestResult {
     })
 }
 
+/// D-0030: sealing through a `cedar_attr` Link (the row handed to a seller
+/// a forbid names) hides its groups too: the Links of then come from the
+/// record.
+#[test]
+fn handing_a_row_to_a_forbidden_seller_hides_its_groups() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let policy = format!(
+            r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when {{ resource has seller && resource.seller == Aprumo::Person::"{:032x}/{:032x}" }};"#,
+            ROOT_A.raw(),
+            seller(15).id
+        );
+        let mut shop = shop(&db, &policy).await?;
+        let north = shop.north;
+        shop.give("clerk", ANA).await?;
+        let ids = shop.orders(north, "sul", 0..7).await?;
+        let input = app::OrderReassignInput {
+            from: Id(seller(0).id),
+            to: Id(seller(15).id),
+        };
+        shop.executor
+            .execute::<app::OrderReassign>(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Some(ids[0]),
+                &input,
+            )
+            .await?;
+        assert_eq!(shop.regions(caller(ANA)).await?, vec![]);
+        let mut admin = db.connect_as(Role::Admin).await?;
+        age_changes(&mut admin, ROOT_A, GRACE_HOURS + 1).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("sul".to_owned(), 6)]
+        );
+        drop(admin);
+        db.drop().await
+    })
+}
+
 /// D-0030: unsealing waits the grace too (a row forbidden then or now is
 /// out).
 #[test]
@@ -2155,6 +2196,12 @@ struct EqCase {
     /// (order, new region) by `relocate`; (order, new seller) by `reassign`.
     relocations: Vec<(usize, usize)>,
     reassignments: Vec<(usize, u128)>,
+    /// Orders sealed or unsealed (`sealed` flipped), by `seal`/`unseal`;
+    /// (order, new total) by `retotal`; orders whose seller is taken away
+    /// by `release` (D-0030). Each order at most once in each.
+    flips: Vec<usize>,
+    retotals: Vec<(usize, i64)>,
+    releases: Vec<usize>,
     /// Every change has left its grace (the record emptied).
     past_grace: bool,
     /// `by`: region, channel or the grand total.
@@ -2179,10 +2226,29 @@ impl EqCase {
     /// The block of `store` (`None`: the root).
     fn block(&self, store: Option<usize>, me: u128) -> (Vec<Group>, bool) {
         let mut groups: BTreeMap<Vec<String>, Tally> = BTreeMap::new();
+        // Per row sealed within the grace: every region it had.
+        let mut hidden: Vec<BTreeSet<usize>> = Vec::new();
         for (i, (at, region, sold, total, sealed)) in self.orders.iter().enumerate() {
-            if store.is_some_and(|s| s != *at) || (*sealed && self.forbid_sealed) {
+            if store.is_some_and(|s| s != *at) {
                 continue;
             }
+            // A forbid looks at the row now and as it was then (D-0030).
+            let sealed_now = *sealed ^ self.flips.contains(&i);
+            let sealed_then = match self.past_grace {
+                true => sealed_now,
+                false => *sealed,
+            };
+            if self.forbid_sealed && sealed_then {
+                continue;
+            }
+            let total = match self.past_grace {
+                true => self
+                    .retotals
+                    .iter()
+                    .find(|(o, _)| *o == i)
+                    .map_or(*total, |(_, t)| *t),
+                false => *total,
+            };
             // Within the grace, the values before the first change.
             let region = match self.past_grace {
                 true => self
@@ -2194,6 +2260,7 @@ impl EqCase {
                 false => *region,
             };
             let subject = match self.past_grace {
+                true if self.releases.contains(&i) => None,
                 true => self
                     .reassignments
                     .iter()
@@ -2206,6 +2273,17 @@ impl EqCase {
             let Some(subject) = subject else {
                 continue;
             };
+            if self.forbid_sealed && sealed_now {
+                let mut regions = BTreeSet::from([region]);
+                regions.extend(
+                    self.relocations
+                        .iter()
+                        .filter(|(o, _)| *o == i)
+                        .map(|(_, r)| *r),
+                );
+                hidden.push(regions);
+                continue;
+            }
             let key = match self.combo {
                 0 => vec![REGIONS[region].to_owned()],
                 1 => vec!["web".to_owned()],
@@ -2213,13 +2291,22 @@ impl EqCase {
             };
             let group = groups.entry(key).or_default();
             group.0 += 1;
-            group.1 += i128::from(*total);
+            group.1 += i128::from(total);
             let weight = group.2.entry(subject).or_default();
             weight.0 += 1;
             weight.1 += i128::from(total.abs());
         }
         let shown: Vec<Group> = groups
             .into_iter()
+            .filter(|(key, _)| {
+                // A group a row sealed within the grace could count in.
+                !hidden
+                    .iter()
+                    .any(|regions| match (self.combo, key.first()) {
+                        (0, Some(r)) => regions.iter().any(|at| REGIONS[*at] == r),
+                        _ => true,
+                    })
+            })
             .filter(|(_, (_, _, subjects))| {
                 // Whoever asks is left out of `k` and of dominance alike.
                 let others: Vec<&(u64, i128)> = subjects
@@ -2273,6 +2360,11 @@ fn eq_case() -> impl proptest::strategy::Strategy<Value = EqCase> {
         any::<bool>(),
         prop::collection::vec((any::<Index>(), 0..REGIONS.len()), 0..3),
         prop::collection::vec((any::<Index>(), 0..8u128), 0..3),
+        (
+            prop::collection::vec(any::<Index>(), 0..3),
+            prop::collection::vec((any::<Index>(), -300..300i64), 0..3),
+            prop::collection::vec(any::<Index>(), 0..3),
+        ),
         any::<bool>(),
         0..3usize,
     )
@@ -2284,6 +2376,7 @@ fn eq_case() -> impl proptest::strategy::Strategy<Value = EqCase> {
                 forbid_sealed,
                 relocations,
                 reassignments,
+                (flips, retotals, releases),
                 past_grace,
                 combo,
             )| {
@@ -2309,6 +2402,42 @@ fn eq_case() -> impl proptest::strategy::Strategy<Value = EqCase> {
                         .filter(|(i, _)| moved.insert(*i))
                         .collect(),
                 };
+                // Each order once; a release takes an order with one
+                // seller, never one reassigned.
+                let mut seen = BTreeSet::new();
+                let flips: Vec<usize> = match n {
+                    0 => Vec::new(),
+                    _ => flips
+                        .into_iter()
+                        .map(|i| i.index(n))
+                        .filter(|i| seen.insert(*i))
+                        .collect(),
+                };
+                let mut seen = BTreeSet::new();
+                let retotals: Vec<(usize, i64)> = match n {
+                    0 => Vec::new(),
+                    _ => retotals
+                        .into_iter()
+                        .map(|(i, t)| (i.index(n), t))
+                        .filter(|(i, _)| !matches!(orders[*i].2, Sold::Two(_)))
+                        .filter(|(i, _)| seen.insert(*i))
+                        .collect(),
+                };
+                let flips: Vec<usize> = flips
+                    .into_iter()
+                    .filter(|i| !matches!(orders[*i].2, Sold::Two(_)))
+                    .collect();
+                let mut seen = BTreeSet::new();
+                let releases: Vec<usize> = match n {
+                    0 => Vec::new(),
+                    _ => releases
+                        .into_iter()
+                        .map(|i| i.index(n))
+                        .filter(|i| matches!(orders[*i].2, Sold::By(_) | Sold::Asker))
+                        .filter(|i| !moved.contains(i))
+                        .filter(|i| seen.insert(*i))
+                        .collect(),
+                };
                 EqCase {
                     orders,
                     by_role,
@@ -2316,6 +2445,9 @@ fn eq_case() -> impl proptest::strategy::Strategy<Value = EqCase> {
                     forbid_sealed,
                     relocations,
                     reassignments,
+                    flips,
+                    retotals,
+                    releases,
                     past_grace,
                     combo,
                 }
@@ -2471,6 +2603,37 @@ async fn build_case(
             Err(ExecError::Conflict) if from == seller(*to).id => {}
             Err(other) => return Err(other.into()),
         }
+    }
+    for order in &case.flips {
+        let id = Some(ids[*order]);
+        match case.orders[*order].4 {
+            false => executor
+                .execute::<app::OrderSeal>(client, root, ana, id, &app::OrderSealInput {})
+                .await
+                .map(|_| ())?,
+            true => executor
+                .execute::<app::OrderUnseal>(client, root, ana, id, &app::OrderUnsealInput {})
+                .await
+                .map(|_| ())?,
+        }
+    }
+    for (order, total) in &case.retotals {
+        let input = app::OrderRetotalInput {
+            total: aprumo::money::Money {
+                minor: i128::from(*total),
+                currency: aprumo::money::Currency::from_code("BRL").ok_or("BRL")?,
+            },
+        };
+        executor
+            .execute::<app::OrderRetotal>(client, root, ana, Some(ids[*order]), &input)
+            .await?;
+    }
+    for order in &case.releases {
+        let from = case.seller_of(case.orders[*order].2).ok_or("no seller")?;
+        let input = app::OrderReleaseInput { from: Id(from) };
+        executor
+            .execute::<app::OrderRelease>(client, root, ana, Some(ids[*order]), &input)
+            .await?;
     }
     Ok(stores)
 }
