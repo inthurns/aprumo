@@ -1,0 +1,5 @@
+error: 2 combos answer overlapping groups: subtracting one from another can reveal a group that `k` hides. Write `differencing: accepted` to accept that residue, or keep one combo
+  --> tests/macros/fail/read_model_aggregate_two_combos_without_differencing.rs:14:49
+   |
+14 | define_read_model! { report_rm on Order, scope: aggregate(subject: Seller, scope_type: Store, dims: [region, created(month)], combos...
+   |                                                 ^^^^^^^^^

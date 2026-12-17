@@ -1,0 +1,5 @@
+error: `aggregate(...)` needs `dominance: <50..=100> | accepted`: nothing is implicit
+  --> tests/macros/fail/read_model_aggregate_without_dominance.rs:14:49
+   |
+14 | define_read_model! { report_rm on Order, scope: aggregate(subject: Seller, scope_type: Store, dims: [region], combos: [[region]], me...
+   |                                                 ^^^^^^^^^

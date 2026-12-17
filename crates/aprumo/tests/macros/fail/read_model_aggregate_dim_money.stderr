@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `report_rm`: dimension `total` must be an attribute of `Order` of type Text, Bool or Int, in no `unique` and not `lookup` (never money or quantity)
+  --> tests/macros/fail/read_model_aggregate_dim_money.rs:14:1
+   |
+14 | define_read_model! { report_rm on Order, scop...der: dims, callers: [Person], agents: never }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

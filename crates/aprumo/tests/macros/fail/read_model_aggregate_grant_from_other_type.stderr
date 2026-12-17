@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: aggregate `report_rm`: a `grant` Link gives its group from a type other than its `scope_type` (scopes would overlap)
+  --> tests/macros/fail/read_model_aggregate_grant_from_other_type.rs:18:1
+   |
+18 | / catalog! {
+19 | |     types: [Store, Order],
+20 | |     links: [Seller, Helper, Watches],
+21 | |     operations: [],
+...  |
+24 | |     role_admin: staff,
+25 | | }
+   | |_^ evaluation of `_` failed here

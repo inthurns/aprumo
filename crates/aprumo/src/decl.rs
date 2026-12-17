@@ -1037,20 +1037,43 @@ pub const MAX_AGG_ROWS_CEILING: u32 = 100_000;
 /// Aggregate queries per person per hour, in a root (with its agents).
 pub const MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR: u32 = 60;
 
-/// Whether an aggregate's numbers are within their written bounds.
-pub const fn aggregate_bounds_ok(meta: &AggregateMeta) -> bool {
+/// A bound an aggregate breaks (one message each in `define_read_model!`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateBound {
+    /// `k` under [`MIN_K`].
+    K,
+    /// `dominance` outside [`MIN_DOMINANCE`]..=[`MAX_DOMINANCE`].
+    Dominance,
+    /// `grace` outside [`MIN_GRACE_SECS`]..=[`MAX_GRACE_SECS`].
+    Grace,
+    /// `max_groups` outside 1..=[`MAX_GROUPS_CEILING`].
+    MaxGroups,
+    /// `max_rows` outside 1..=[`MAX_AGG_ROWS_CEILING`].
+    MaxRows,
+}
+
+/// The first bound `meta` breaks, if any.
+pub const fn aggregate_bound_broken(meta: &AggregateMeta) -> Option<AggregateBound> {
     let dominance = match meta.dominance {
         Dominance::Percent(p) => p >= MIN_DOMINANCE && p <= MAX_DOMINANCE,
         Dominance::Accepted => true,
     };
-    meta.k >= MIN_K
-        && dominance
-        && meta.grace_secs >= MIN_GRACE_SECS
-        && meta.grace_secs <= MAX_GRACE_SECS
-        && meta.max_groups >= 1
-        && meta.max_groups <= MAX_GROUPS_CEILING
-        && meta.max_rows >= 1
-        && meta.max_rows <= MAX_AGG_ROWS_CEILING
+    if meta.k < MIN_K {
+        return Some(AggregateBound::K);
+    }
+    if !dominance {
+        return Some(AggregateBound::Dominance);
+    }
+    if meta.grace_secs < MIN_GRACE_SECS || meta.grace_secs > MAX_GRACE_SECS {
+        return Some(AggregateBound::Grace);
+    }
+    if meta.max_groups < 1 || meta.max_groups > MAX_GROUPS_CEILING {
+        return Some(AggregateBound::MaxGroups);
+    }
+    if meta.max_rows < 1 || meta.max_rows > MAX_AGG_ROWS_CEILING {
+        return Some(AggregateBound::MaxRows);
+    }
+    None
 }
 
 /// The aggregate of read model `index`, if it is one.

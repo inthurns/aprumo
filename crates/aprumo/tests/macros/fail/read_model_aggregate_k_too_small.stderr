@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `report_rm`: `k` is at least MIN_K (5): fewer distinct subjects single people out
+  --> tests/macros/fail/read_model_aggregate_k_too_small.rs:14:1
+   |
+14 | define_read_model! { report_rm on Order, scop...der: dims, callers: [Person], agents: never }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

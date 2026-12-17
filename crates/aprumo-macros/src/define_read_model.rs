@@ -572,10 +572,23 @@ fn expand_aggregate(
         }
         Measure::Count => None,
     });
-    let bounds = format!(
-        "read model `{name_text}`: k >= MIN_K (5); dominance between MIN_DOMINANCE (50) and MAX_DOMINANCE (100), or `accepted`; grace between MIN_GRACE_SECS (1d) and MAX_GRACE_SECS (365d); 1 <= max_groups <= MAX_GROUPS_CEILING; 1 <= max_rows <= MAX_AGG_ROWS_CEILING"
-    );
     let meta_name = quote::format_ident!("__APRUMO_AGGREGATE_{}", name_text.to_uppercase());
+    let bound_checks = [
+        ("K", "`k` is at least MIN_K (5): fewer distinct subjects single people out"),
+        ("Dominance", "`dominance` is a percent from MIN_DOMINANCE (50) to MAX_DOMINANCE (100), or `accepted`"),
+        ("Grace", "`grace` is from MIN_GRACE_SECS (1d) to MAX_GRACE_SECS (365d)"),
+        ("MaxGroups", "`max_groups` is from 1 to MAX_GROUPS_CEILING (1000)"),
+        ("MaxRows", "`max_rows` is from 1 to MAX_AGG_ROWS_CEILING (100000)"),
+    ]
+    .into_iter()
+    .map(|(bound, why)| {
+        let bound = quote::format_ident!("{bound}");
+        let message = format!("read model `{name_text}`: {why}");
+        quote!(assert!(
+            !matches!(::aprumo::decl::aggregate_bound_broken(&#meta_name), Some(::aprumo::decl::AggregateBound::#bound)),
+            #message
+        );)
+    });
     quote! {
         #[doc = concat!("Read model `", #name_text, "` (an aggregate), declared with `define_read_model!`.")]
         #[allow(non_camel_case_types)]
@@ -624,7 +637,7 @@ fn expand_aggregate(
             );
             #(#dim_checks)*
             #(#sum_checks)*
-            assert!(::aprumo::decl::aggregate_bounds_ok(&#meta_name), #bounds);
+            #(#bound_checks)*
         };
     }
 }

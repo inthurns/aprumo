@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `report_rm`: subject `Helper` is not a `cedar_attr: owner(...)` Link from `Order` to Person
+  --> tests/macros/fail/read_model_aggregate_subject_not_owner.rs:14:1
+   |
+14 | define_read_model! { report_rm on Order, scop...der: dims, callers: [Person], agents: never }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

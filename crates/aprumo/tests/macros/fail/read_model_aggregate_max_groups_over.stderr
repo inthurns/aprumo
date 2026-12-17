@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `report_rm`: `max_groups` is from 1 to MAX_GROUPS_CEILING (1000)
+  --> tests/macros/fail/read_model_aggregate_max_groups_over.rs:14:1
+   |
+14 | define_read_model! { report_rm on Order, scop...der: dims, callers: [Person], agents: never }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

@@ -417,13 +417,19 @@ fn two_sellers_from_old_data_count_as_none() -> TestResult {
 
 // --- What may be asked --------------------------------------------------------
 
+/// A query: its combo and its filters.
+type Asked = (
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
 #[test]
 fn anything_malformed_is_the_same_bad_request() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut shop = shop(&db, "").await?;
         let before = shop.events().await?;
-        let asked: [(&[&str], &[(&str, &str)]); 6] = [
+        let asked: [Asked; 6] = [
             (&["channel", "region"], &[]),
             (&["region", "region"], &[]),
             (&["seller"], &[]),
@@ -493,6 +499,101 @@ fn a_manager_of_two_stores_gets_two_blocks_never_their_union() -> TestResult {
         }
         db.drop().await
     })
+}
+
+#[test]
+fn renouncing_a_store_never_changes_the_other_block() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let (north, south) = (shop.north, shop.south);
+        shop.orders(north, "norte", 0..5).await?;
+        shop.orders(north, "sul", 0..3).await?;
+        shop.orders(south, "sul", 3..8).await?;
+        let carla = seller(11);
+        shop.entrust(north, carla).await?;
+        shop.entrust(south, carla).await?;
+        let before = shop.ask(caller(carla), &["region"], &[]).await?;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        let link: String = tx
+            .query_one(
+                "SELECT id::text FROM aprumo.links WHERE type = 'Manages' AND from_id = $1::text::uuid",
+                &[&common::uuid(south)],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        let link = u128::from_str_radix(&link.replace('-', ""), 16)?;
+        shop.executor
+            .renounce_grant(&mut shop.client, ROOT_A, caller(carla), link)
+            .await?;
+        let after = shop.ask(caller(carla), &["region"], &[]).await?;
+        let north_block = |a: &Aggregated| {
+            a.scopes
+                .iter()
+                .find(|b| b.scope == AggScope::Object(north))
+                .cloned()
+        };
+        assert_eq!(after.scopes.len(), 1);
+        assert_eq!(north_block(&after), north_block(&before));
+        db.drop().await
+    })
+}
+
+// --- Residues (documented in the macro's doc) ---------------------------------
+
+#[test]
+fn residue_subtraction_between_combos_is_measured() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        // `norte` (5 sellers) shows; `sul` (2) is hidden by `region`, but
+        // the grand total minus the regions shown gives its count: the
+        // residue `differencing: accepted` takes on.
+        shop.orders(north, "norte", 0..5).await?;
+        shop.orders(north, "sul", 5..7).await?;
+        let shown: u64 = shop
+            .regions(caller(ANA))
+            .await?
+            .iter()
+            .map(|(_, n)| n)
+            .sum();
+        let total = shop.ask(caller(ANA), &[], &[]).await?;
+        let [block] = total.scopes.as_slice() else {
+            return Err("not one block".into());
+        };
+        let all = shown_count(block);
+        assert_eq!(all - shown, 2, "the residue: the hidden group's count");
+        db.drop().await
+    })
+}
+
+#[test]
+fn residue_a_new_row_counts_at_once() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        let north = shop.north;
+        shop.orders(north, "norte", 0..5).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("norte".to_owned(), 5)]
+        );
+        // A new order has no grace (its values are its first): it counts
+        // at once, so two queries tell it apart.
+        shop.order(north, "norte", 100, seller(5)).await?;
+        assert_eq!(
+            shop.regions(caller(ANA)).await?,
+            vec![("norte".to_owned(), 6)]
+        );
+        db.drop().await
+    })
+}
+
+/// The count of a block's one group (the grand total).
+fn shown_count(block: &aprumo_postgres::executor::ScopeBlock) -> u64 {
+    shown(block).first().map_or(0, |(_, n)| *n)
 }
 
 // --- Grace ------------------------------------------------------------------
@@ -664,6 +765,23 @@ fn root_policies_never_permit_an_aggregate_nor_forbid_it_by_row() -> TestResult 
         let mut shop = shop(
             &db,
             r#"forbid(principal, action == Aprumo::Action::"sales.view", resource);"#,
+        )
+        .await?;
+        let answer = shop.ask(caller(ANA), &["region"], &[]).await;
+        assert!(matches!(answer, Err(ExecError::Denied)), "{answer:?}");
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_policy_that_fails_to_evaluate_denies() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // Overflows when evaluated. Were it skipped (Cedar's own default)
+        // or computed, it would not fire: only "an error is Deny" refuses.
+        let mut shop = shop(
+            &db,
+            r#"forbid(principal, action == Aprumo::Action::"sales.view", resource) when { 9223372036854775807 + 1 == 0 };"#,
         )
         .await?;
         let answer = shop.ask(caller(ANA), &["region"], &[]).await;

@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: aggregate `by_region`: the aggregates on its type answer more than one combo; subtracting one from another can reveal a group `k` hides: write `differencing: accepted` in each
+  --> tests/macros/fail/read_model_aggregate_combos_across_models.rs:18:1
+   |
+18 | / catalog! {
+19 | |     types: [Store, Order],
+20 | |     links: [Seller, Helper],
+21 | |     operations: [],
+...  |
+24 | |     role_admin: staff,
+25 | | }
+   | |_^ evaluation of `_` failed here

@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: read model `report_rm`: `grace` is from MIN_GRACE_SECS (1d) to MAX_GRACE_SECS (365d)
+  --> tests/macros/fail/read_model_aggregate_grace_too_short.rs:14:1
+   |
+14 | define_read_model! { report_rm on Order, scop...der: dims, callers: [Person], agents: never }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

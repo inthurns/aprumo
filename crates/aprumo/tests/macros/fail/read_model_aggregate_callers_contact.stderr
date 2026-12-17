@@ -1,0 +1,5 @@
+error: an aggregate is called by a Person only (`callers: [Person]`; agents by `agents:`): a Contact, an Integration or the System has no person to leave out of the count
+  --> tests/macros/fail/read_model_aggregate_callers_contact.rs:14:22
+   |
+14 | define_read_model! { report_rm on Order, scope: aggregate(subject: Seller, scope_type: Store, dims: [region], combos: [[region]], me...
+   |                      ^^^^^^^^^

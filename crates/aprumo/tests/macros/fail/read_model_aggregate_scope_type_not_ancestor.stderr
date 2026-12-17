@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: aggregate `report_rm`: `scope_type` is an ancestor of its type (by `parent`), once in the chain (scopes never nest)
+  --> tests/macros/fail/read_model_aggregate_scope_type_not_ancestor.rs:17:1
+   |
+17 | / catalog! {
+18 | |     types: [Store, Order],
+19 | |     links: [Seller, Helper],
+20 | |     operations: [],
+...  |
+23 | |     role_admin: staff,
+24 | | }
+   | |_^ evaluation of `_` failed here

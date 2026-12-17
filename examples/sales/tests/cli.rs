@@ -1,4 +1,5 @@
-//! The `base` command on the sales example: `explain` of the owner list.
+//! The `base` command on the sales example: `explain` of the owner list
+//! and of the report.
 
 use aprumo::authz::Authorizer;
 use aprumo::id::RootId;
@@ -46,5 +47,26 @@ fn explain_shows_who_sees_and_who_moves_an_owned_row() -> Result<(), Box<dyn std
         ),
         "{without}"
     );
+    Ok(())
+}
+
+#[test]
+fn explain_shows_the_reports_scopes_suppression_and_residues()
+-> Result<(), Box<dyn std::error::Error>> {
+    let catalog = sales::catalog();
+    for name in ["sales_report", "sales_report.view"] {
+        let text = aprumo_cli::explain::explain(name, &sales::DECLARATIONS, &catalog, None)
+            .ok_or("no read model")?;
+        for expected in [
+            "scopes: by a role, the whole root: director",
+            "without one, a block per grant on a Store (disjoint subtrees, never their union): Manages",
+            "a group hides with: fewer than 5 distinct subjects besides whoever asks; one subject past 80% of the count or of a sum (of absolute values)",
+            "grace: 30d;",
+            "ceilings: 500 groups (then truncated: true), 100000 rows a scope (then 422 aggregate_too_large), 60 queries a person an hour (then 429)",
+            "residues: subtracting combos may reveal a hidden group (differencing: accepted); a new row counts at once; a 422 tells a scope is large; each query writes an Event (never poll)",
+        ] {
+            assert!(text.contains(expected), "{expected}\n---\n{text}");
+        }
+    }
     Ok(())
 }
