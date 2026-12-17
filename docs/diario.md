@@ -18,6 +18,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a no branch `r1a-handlers`.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
+## 2026-12-17 — `perf` em release (PR `perf-forbid-evals`)
+- **Entrou:** o job `perf` compila em release. O teste das 5 000 avaliações Cedar passava do teto às vezes no `dev` (falhou na `main` depois do #26 e no #27 antes de repetir).
+- **Decisões:** D-0051.
+- **Pendências novas:** teto de desempenho próprio para release (R5, D-0051), em `plan-0.3-reacoes.md`.
+- **Dono precisa:** nada.
+
 ## 2026-12-17 — 0.3 R1a: handlers declarados (branch `r1a-handlers`)
 - **Entrou:** `define_handler!` (tipos de Event, `as: causer | system(owner, ops)`, `uses` só `self` e Links estruturais, `do` só com `guard!`/`op!`), `catalog! { handlers }` com as conferências de compilação (tipo gerado por alguma Operation, com sugestão; `op!` listado; dono listado; ciclo com caminho; nomes da base), `triggers` exato e transitivo, `base fix` e o binário `base-fix` (só fonte), `base explain` com tipos gerados e handlers, e um handler `causer` e um `system` no `examples/sales`. Nada roda handlers ainda (R1b).
 - **Decisões:** D-0042 a D-0050.
