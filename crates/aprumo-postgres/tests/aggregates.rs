@@ -842,8 +842,18 @@ fn anything_malformed_is_the_same_bad_request() -> TestResult {
                 "{by:?} {filters:?}: {answer:?}"
             );
         }
+        // A filter value past `MAX_FILTER_VALUE_BYTES` too (it would go to
+        // the Event, kept for good); one at the ceiling is asked.
+        let past = "a".repeat(aprumo::decl::MAX_FILTER_VALUE_BYTES + 1);
+        let refused = shop
+            .ask(caller(ANA), &["region"], &[("region", &past)])
+            .await;
+        assert!(matches!(refused, Err(ExecError::BadFilter)), "{refused:?}");
         // A 400 writes nothing.
         assert_eq!(shop.events().await?, before);
+        let at = "a".repeat(aprumo::decl::MAX_FILTER_VALUE_BYTES);
+        let asked = shop.ask(caller(ANA), &["region"], &[("region", &at)]).await;
+        assert!(asked.is_ok(), "{asked:?}");
         db.drop().await
     })
 }
@@ -1594,7 +1604,7 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
         let north = shop.north;
         shop.orders(north, "sul", 0..5).await?;
         let before = state(&mut shop.client).await?;
-        shop.ask(caller(ANA), &["region"], &[("region", "sul")])
+        shop.ask(caller(ANA), &["region"], &[("region", "sul,x=y")])
             .await?;
         let after = state(&mut shop.client).await?;
         assert_eq!(
@@ -1622,7 +1632,8 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
             fields,
             vec![
                 ("combo".to_owned(), "region".to_owned()),
-                ("filters".to_owned(), "region=sul".to_owned()),
+                // JSON: a value with `,` or `=` reads back as itself.
+                ("filters".to_owned(), r#"{"region":"sul,x=y"}"#.to_owned()),
                 ("outcome".to_owned(), "ok".to_owned()),
                 ("read_model".to_owned(), "sales".to_owned()),
                 ("scopes".to_owned(), "root".to_owned()),

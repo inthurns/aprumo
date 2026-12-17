@@ -905,6 +905,10 @@ fn filters_of(
 ) -> Result<BTreeMap<&'static str, DimValue>, ExecError> {
     let mut parsed = BTreeMap::new();
     for (name, value) in filters {
+        // The value goes to the Event, kept for good: the lists' ceiling.
+        if value.len() > aprumo::decl::MAX_FILTER_VALUE_BYTES {
+            return Err(ExecError::BadFilter);
+        }
         let Some(dim) = combo.iter().find(|d| **d == name.as_str()) else {
             return Err(ExecError::BadFilter);
         };
@@ -1218,15 +1222,17 @@ fn event(
         })
         .collect();
     scopes.sort();
-    let filters: Vec<String> = filters
+    // A JSON object, so a value holding `,` or `=` reads back as itself.
+    let filters: BTreeMap<&str, String> = filters
         .iter()
-        .map(|(name, value)| format!("{name}={}", canonical(value)))
+        .map(|(name, value)| (*name, canonical(value)))
         .collect();
+    let filters = serde_json::to_vec(&filters).unwrap_or_default();
     BTreeMap::from([
         ("read_model".to_owned(), model.name.as_bytes().to_vec()),
         ("combo".to_owned(), combo.join(",").into_bytes()),
         ("scopes".to_owned(), scopes.join(",").into_bytes()),
-        ("filters".to_owned(), filters.join(",").into_bytes()),
+        ("filters".to_owned(), filters),
         ("outcome".to_owned(), outcome.name().as_bytes().to_vec()),
     ])
 }

@@ -234,8 +234,9 @@ error:
   clock hour, counting a person with its agents: 429
   `{"error": "rate_limited"}`.
 - Every accepted query writes one Event `aprumo.aggregate.queried`
-  (`read_model`, `combo`, `scopes` as 32 hex digits, `filters`,
-  `outcome`; never the answer). A 422 also writes one, and so does the first 429 of an hour; a
+  (`read_model`, `combo`, `scopes` as 32 hex digits, `filters` as a JSON
+  object of the filters asked, `outcome`; never the answer). A filter value
+  is at most `MAX_FILTER_VALUE_BYTES` (256): past it, the same 400. A 422 also writes one, and so does the first 429 of an hour; a
   403 or a 400 writes nothing. The answer leaves after the commit.
 
 **Residues** (what an aggregate still tells; accept them knowingly):
