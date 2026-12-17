@@ -15,6 +15,7 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 2. PR `d0024-grace-window`: isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. PR `d0030-grace`: carência também para selar linha, editar valor somado e remover titular.
 4. 0.3 (`docs/plan-0.3-reacoes.md`): primeiro a revisão do plano (passo 2 do `docs/roadmap.md`), num PR só de docs; depois os marcos.
+5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
 ## 2026-12-17 — Release 0.2.0 e decisões do dono (PR `post-0.2.0`)
 - **Release verificada:** a tag `v0.2.0` aponta para `1e3ade7` (merge do #23); o run `release` 50098135318 terminou verde (`package` e `publish`). O `cksum` da 0.2.0 no índice dos cinco crates é igual ao `SHA256SUMS` impresso pelo run, e igual ao SHA-256 dos `.crate` baixados de `static.crates.io`. Cada `.crate` tem atestação de proveniência no GitHub (`/attestations/sha256:<digest>`) feita pelo workflow em `refs/tags/v0.2.0`. A verificação criptográfica (`gh attestation verify`) e o docs.rs ficaram fora: a rede da sessão não alcança esses hosts (item em "Para o dono").

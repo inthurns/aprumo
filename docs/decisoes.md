@@ -8,6 +8,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:** exceção limitada à 0009, como o dono decidiu na sessão de 2026-12-16 (a 0.1 não tem bases grandes; o CHANGELOG avisa da janela). O B1 **não** muda; a migração em lotes segue como pendência e vale para toda migração nova com backfill.
 - **Por quê:** instrução direta do dono na sessão (`docs/autonomia.md`, "Instruções do dono"); mudar o B1 seria afrouxar o desenho (parada 5), então a confirmação de registrar a exceção no desenho fica em "Para o dono".
 - **Muda:** nada no desenho; `docs/plan-leitura.md` (decisão 9) já descreve a exceção.
+- **Revista pela D-0038:** o dono mandou registrar a exceção no B1 (desenho v24).
 
 ## D-0002 — Auditoria e teto de uso do `aggregate` × decisões do dono 7 e 8 (L4, 2026-12-16)
 - **Dúvida:** a decisão 7 diz "um Event por consulta" e a 8 deixa o rate limit por pessoa para o marco de rate limits; o L4 de `plan-leitura-execucao.md` não grava Event em 403/400, grava só a primeira 429 por janela e cria um teto de 60 consultas `aggregate` por pessoa por hora.
