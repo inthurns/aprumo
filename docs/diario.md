@@ -27,6 +27,15 @@
   - as docs de crate e das macros ainda descreviam a 0.1;
   - dois 500 não eram relatados.
 - **Rodada 2 (PR #22):** dois importantes. O `resource in` escapava em `is ... in` na condição: corrigido com teste e mutação. A recusa de `Agent` partia de uma premissa falsa para o agente de cargo: desfeita (D-0037), e a diferença que sobra vai para o dono.
+- **Rodada 3 (última):** sem bloqueador. Corrigidos:
+  - as guardas de raiz ganharam prova por mutação, com o RLS aberto só no banco do teste;
+  - o recurso à direita de um `in` também é recusado;
+  - o OpenAPI diz que uma página curta ou vazia pode ter `next`;
+  - o desenho v22 tem as duas regras novas;
+  - o CHANGELOG diz como achar as raízes afetadas antes do upgrade;
+  - o teste do Event voltou a ter resposta com grupo.
+
+  O `forbid` da raiz que nomeia `Agent` contra o agente de pessoa segue com o dono, agora com a opção do revisor escrita na D-0037.
 - **Decisões:** D-0037.
 - **Pendências novas:** as menores da revisão final, no plano.
 - **Dono precisa:** os bloqueadores da cadeia de suprimentos são os itens de ruleset e CODEOWNERS já em "Para o dono": `tests-guard` e `perf` como checks obrigatórios, e revisão de code owner. Sem isso, um PR pode editar o próprio guard.

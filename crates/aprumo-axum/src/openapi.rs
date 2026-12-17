@@ -162,7 +162,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
         schema["maxLength"] = json!(aprumo::decl::MAX_FILTER_VALUE_BYTES);
         parameters.push(json!({
             "name": filter, "in": "query", "required": false,
-            "description": "Equality on the attribute (its canonical text).",
+            "description": "Equality on the attribute (its canonical text). It does not narrow what a page examines: follow `next`.",
             "schema": schema,
         }));
     }
@@ -197,7 +197,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
         ),
         "parameters": parameters,
         "responses": {
-            "200": { "description": "A page (never cached). `next` is null when no more remain; no total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.", "content": { "application/json": { "schema": {
+            "200": { "description": "A page (never cached). It may hold fewer rows than the ceiling, or none, and still have `next` (filters apply after each row's decision and do not narrow what a page examines): follow `next` until it is null. No total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.", "content": { "application/json": { "schema": {
                 "type": "object",
                 "properties": {
                     "rows": { "type": "array", "maxItems": model.max_page, "items": {

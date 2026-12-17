@@ -1097,6 +1097,20 @@ fn a_list_never_shows_another_roots_rows() -> TestResult {
             filter: None,
         };
         let there = build(&executor, &mut client, other, &case).await?;
+        // The list's query names the root itself: with row-level security
+        // opened on the tables it reads (this database only), the other
+        // root's folders still never come.
+        let admin = db.connect_as(Role::Admin).await?;
+        for table in ["objects", "links"] {
+            admin
+                .execute(
+                    &format!(
+                        "ALTER POLICY root_isolation ON aprumo.{table} USING (true) WITH CHECK (true)"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
         let (ids, _) = all(&executor, &mut client, ANA, &[]).await?;
         assert!(!ids.iter().any(|id| there.contains(id)), "{ids:?}");
         assert_eq!(ids.len(), 2);

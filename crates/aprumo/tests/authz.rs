@@ -1014,6 +1014,10 @@ fn root_policies_cannot_put_the_resource_in_an_entity() -> Result<(), Box<dyn st
             r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
            when {{ (if context.amount > 0 then resource else resource) in Aprumo::Account::"{id}" }};"#
         ),
+        // The resource on the right: no Object has children either.
+        r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when { principal in resource };"#
+            .to_owned(),
     ] {
         let refused = authz.root_policies(ROOT_A, &text);
         assert!(
@@ -1022,10 +1026,22 @@ fn root_policies_cannot_put_the_resource_in_an_entity() -> Result<(), Box<dyn st
         );
     }
     // `==` and a Contact in the resource's attribute stay.
-    let kept = format!(
-        r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource == Aprumo::Transfer::"{id}");"#
-    );
-    assert!(authz.root_policies(ROOT_A, &kept).is_ok());
+    // `==`, and an attribute of the resource on either side of `in`, stay.
+    for kept in [
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource == Aprumo::Transfer::"{id}");"#
+        ),
+        r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           unless { resource has approvers && principal in resource.approvers };"#
+            .to_owned(),
+        format!(
+            r#"forbid(principal, action == Aprumo::Action::"transfer.view", resource)
+           when {{ resource has approvers && resource.approvers.contains(Aprumo::Person::"{id}") }};"#
+        ),
+    ] {
+        let accepted = authz.root_policies(ROOT_A, &kept);
+        assert!(accepted.is_ok(), "{kept}: {accepted:?}");
+    }
     Ok(())
 }
 

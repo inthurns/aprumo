@@ -49,7 +49,8 @@ pub enum Failure<'a> {
     /// No connection to the database.
     Connect,
     /// The executor refused or failed (a 500 is one of `Storage`, `Apply`,
-    /// `UndeclaredEffect`, `CheckWrote`, `NoSuchRole`, `StoredValue`).
+    /// `UndeclaredEffect`, `CheckWrote`, `NoSuchRole`, `StoredValue`,
+    /// `StoredPolicies`).
     Executor(&'a ExecError),
     /// A read Object could not be written as JSON (a 500).
     Encode(&'a EncodeError),

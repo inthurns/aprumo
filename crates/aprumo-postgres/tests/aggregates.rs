@@ -1390,6 +1390,20 @@ fn a_mirrored_root_never_counts_and_never_asks() -> TestResult {
             .await?;
         assert_eq!(groups_of(&b_answer), vec![("sul".to_owned(), 8)]);
 
+        // The queries name the root themselves: with row-level security
+        // opened on the tables they read (this database only), A still
+        // counts only A. Without the root in the queries, B's rows count.
+        let admin = db.connect_as(Role::Admin).await?;
+        for table in ["objects", "links", "dimension_changes"] {
+            admin
+                .execute(
+                    &format!(
+                        "ALTER POLICY root_isolation ON aprumo.{table} USING (true) WITH CHECK (true)"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
         let after = shop.ask(caller(ANA), &["region"], &[]).await?;
         assert_eq!(groups_of(&after), groups_of(&before));
         assert_eq!(shop.total_of("sul").await?, 600);
@@ -1604,8 +1618,11 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
         let north = shop.north;
         shop.orders(north, "sul", 0..5).await?;
         let before = state(&mut shop.client).await?;
-        shop.ask(caller(ANA), &["region"], &[("region", "sul,x=y")])
+        let answer = shop
+            .ask(caller(ANA), &["region"], &[("region", "sul")])
             .await?;
+        // An answer with a group, so "never the answer" is about one.
+        assert_eq!(groups_of(&answer), vec![("sul".to_owned(), 5)]);
         let after = state(&mut shop.client).await?;
         assert_eq!(
             (after.0, after.1, after.2, after.3),
@@ -1613,14 +1630,7 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
         );
         // The Event says what was asked, by whom, and never the answer.
         let tx = begin_root(&mut shop.client, ROOT_A).await?;
-        let rows = tx
-            .query(
-                "SELECT e.kind, e.actor_id::text, v.field, convert_from(v.value, 'UTF8')
-                 FROM aprumo.events e JOIN aprumo.event_values v ON v.root = e.root AND v.seq = e.seq
-                 WHERE e.seq = (SELECT max(seq) FROM aprumo.events) ORDER BY v.field",
-                &[],
-            )
-            .await?;
+        let rows = tx.query(LAST_EVENT, &[]).await?;
         tx.commit().await?;
         let fields: Vec<(String, String)> = rows
             .iter()
@@ -1632,18 +1642,37 @@ fn every_accepted_query_writes_one_event_and_nothing_else() -> TestResult {
             fields,
             vec![
                 ("combo".to_owned(), "region".to_owned()),
-                // JSON: a value with `,` or `=` reads back as itself.
-                ("filters".to_owned(), r#"{"region":"sul,x=y"}"#.to_owned()),
+                ("filters".to_owned(), r#"{"region":"sul"}"#.to_owned()),
                 ("outcome".to_owned(), "ok".to_owned()),
                 ("read_model".to_owned(), "sales".to_owned()),
                 ("scopes".to_owned(), "root".to_owned()),
             ]
         );
+        // JSON: a value with `,` or `=` reads back as itself.
+        shop.ask(caller(ANA), &["region"], &[("region", "sul,x=y")])
+            .await?;
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        let filters: String = tx
+            .query(LAST_EVENT, &[])
+            .await?
+            .iter()
+            .find_map(|r| {
+                let field: String = r.try_get(2).ok()?;
+                (field == "filters").then(|| r.try_get(3).ok()).flatten()
+            })
+            .ok_or("no filters field")?;
+        tx.commit().await?;
+        assert_eq!(filters, r#"{"region":"sul,x=y"}"#);
         // The chain still verifies with the new kind.
         aprumo_postgres::chain::verify(&mut shop.client, ROOT_A, &[]).await?;
         db.drop().await
     })
 }
+
+/// The fields of the root's last Event: kind, actor, field, value.
+const LAST_EVENT: &str = "SELECT e.kind, e.actor_id::text, v.field, convert_from(v.value, 'UTF8')
+     FROM aprumo.events e JOIN aprumo.event_values v ON v.root = e.root AND v.seq = e.seq
+     WHERE e.seq = (SELECT max(seq) FROM aprumo.events) ORDER BY v.field";
 
 /// The SQLSTATE a statement failed with (`None` when it did not fail).
 fn sqlstate<T>(result: &Result<T, tokio_postgres::Error>) -> Option<String> {

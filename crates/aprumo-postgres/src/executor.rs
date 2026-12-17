@@ -3696,8 +3696,10 @@ fn list_filters(
 }
 
 /// Whether a row's stored attributes equal each filter, as their canonical
-/// text (`attrs ->> name` in SQL: a string as is, a boolean as `true` or
-/// `false`; a missing attribute matches nothing).
+/// text: a string as is (Int and Qty are stored as canonical text), a
+/// boolean as `true` or `false`; a missing attribute matches nothing.
+/// Called only after the row's decision, on purpose: filtering first would
+/// spare evaluations, and the time saved would tell hidden values.
 fn matches_filters(attrs: &Json, filters: &[(&'static str, String)]) -> bool {
     filters.iter().all(|(name, value)| match attrs.get(*name) {
         Some(Json::String(text)) => text == value,

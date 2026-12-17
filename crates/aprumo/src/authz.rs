@@ -244,7 +244,8 @@ pub enum PolicyError {
     /// The policy puts the resource `in` an entity (in its scope or a
     /// condition). Resources carry no parents in Cedar (a grant reaches a
     /// subtree through the executor), so it would hold only on that entity
-    /// itself, never under it: use `==`, or an `access` attribute.
+    /// itself, never under it: use `==`, or an `access` attribute. A subtree
+    /// is reached by grants; a root policy cannot say "under X".
     #[error(
         "policy {policy} puts the resource `in` an entity: resources have no parents here, so it would never mean \"under it\"; use `==`, or an `access` attribute"
     )]
@@ -1219,18 +1220,22 @@ fn reads_resource(json: &Json) -> bool {
     }
 }
 
-/// Whether a condition puts the resource itself on the left of `in`, or
-/// of `is ... in` (`principal in resource.attr` is fine: an attribute).
+/// Whether a condition puts the resource itself on either side of `in`,
+/// or on the left of `is ... in` (`principal in resource.attr` is fine: an
+/// attribute). Objects have neither parents nor children in Cedar.
 fn puts_resource_in(json: &Json) -> bool {
     match json {
         Json::Object(map) => {
-            let left_of = |op: &str| {
+            let side_of = |op: &str, side: &str| {
                 map.get(op)
-                    .and_then(|node| node.get("left"))
+                    .and_then(|node| node.get(side))
                     .is_some_and(bare_resource)
             };
             let is_in = map.get("is").is_some_and(|node| node.get("in").is_some());
-            left_of("in") || (is_in && left_of("is")) || map.values().any(puts_resource_in)
+            side_of("in", "left")
+                || side_of("in", "right")
+                || (is_in && side_of("is", "left"))
+                || map.values().any(puts_resource_in)
         }
         Json::Array(items) => items.iter().any(puts_resource_in),
         _ => false,

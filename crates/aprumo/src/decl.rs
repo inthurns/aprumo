@@ -863,9 +863,9 @@ pub struct Declarations {
 
 /// A read model declared with `define_read_model!`, at
 /// `GET /r/{root}/views/<name>`: a list of one type's Objects or an
-/// aggregate report. Calling it needs `<name>.view` (its own group; in
-/// `scope: owner`, `<name>.view_own` also); what each row needs depends on
-/// [`ReadScope`].
+/// aggregate report. Calling it needs `<name>.view` (its own group), or in
+/// `scope: owner` either `<name>.view_own` or `<name>.view`; what each row
+/// needs depends on [`ReadScope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadModelMeta {
     /// Name (`accounts`): its route and its action `<name>.view`.
