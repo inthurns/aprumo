@@ -1,6 +1,8 @@
 //! The routes: one `POST` per Operation exposed over HTTP, under
 //! `/r/{root}`, one `GET /r/{root}/<type>/{id}` per type with
-//! `expose: http(read)`, and the base's `POST /r/{root}/grants/{id}/renounce`.
+//! `expose: http(read)`, one `GET /r/{root}/views/<name>` per read model
+//! (a list or an aggregate), and the base's
+//! `POST /r/{root}/grants/{id}/renounce`.
 //!
 //! Read `call` top to bottom: root, token, identity, `Idempotency-Key`,
 //! body, `self`, then the executor. Every refusal is one of a few fixed
@@ -40,16 +42,22 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// What went wrong in a request, for the app's own logs. The client gets
 /// the fixed answer only, never this.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Failure<'a> {
     /// The token was refused, and why.
     Token(&'a Invalid),
     /// No connection to the database.
     Connect,
     /// The executor refused or failed (a 500 is one of `Storage`, `Apply`,
-    /// `UndeclaredEffect`, `CheckWrote`, `NoSuchRole`).
+    /// `UndeclaredEffect`, `CheckWrote`, `NoSuchRole`, `StoredValue`).
     Executor(&'a ExecError),
     /// A read Object could not be written as JSON (a 500).
     Encode(&'a EncodeError),
+    /// A list's `next` could not be sealed into a cursor (a 500).
+    Cursor,
+    /// A grouped value of an aggregate does not fit JSON (an `Int` past
+    /// `MAX_JSON_INT`; a 500).
+    Grouped,
 }
 
 /// Where failures are reported.
@@ -503,6 +511,7 @@ async fn list_on(
     let mut body = serde_json::json!({ "rows": rows, "next": null });
     if let Some(next) = page.next {
         let Ok(sealed) = cursor::seal(&api.config.cursor_key, &context, next, now) else {
+            api.report(Failure::Cursor);
             return answer(Answer::Internal);
         };
         body["next"] = serde_json::Value::String(sealed);
@@ -573,6 +582,7 @@ async fn aggregate_on(
             for (name, value) in &group.dims {
                 // An `Int` past what JSON carries exactly: never sent rounded.
                 let Some(json) = dim_json(value) else {
+                    api.report(Failure::Grouped);
                     return answer(Answer::Internal);
                 };
                 dims.insert((*name).to_owned(), json);

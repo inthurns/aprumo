@@ -24,5 +24,15 @@ aprumo::catalog! {
   Operation that gives a grant of a group with a sensitive Operation is
   itself `sensitive: true`; a grant to a Contact covers only Operations
   Contacts may call.
+- Read models, also at compile time:
+  - a read model's `group` (and an `own_group`) is a group of views: no
+    Operation, type permission or `role_admin` is in it;
+  - an `own_group` comes by a role only (no grant gives it) and is the
+    `group` of no read model;
+  - an aggregate's `scope_type` appears once on the chain of its type, and
+    no grant of its group starts outside it; when the aggregates of a
+    type answer more than one combo in all, each says
+    `differencing: accepted`;
+  - aggregates of one type share one subject, `k`, `grace` and dominance.
 
 `Executor::new(DECLARATIONS, catalog())` runs them.

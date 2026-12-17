@@ -13,9 +13,21 @@ define_link! { Member: Team -> Person, member_of }
 
 - **Kind** (one): `ref`; `grant(<group>)` (gives the group on the subtree
   of `from`, to a Person or a Contact); `member_of`.
-- **`cedar_attr`**: `owner("name")` (one principal; may point at oneself)
-  or `role("name")` (a set; never oneself). Root policies read it as
-  `resource.name`.
+- **`cedar_attr`**: `owner("name")` (one principal) or `role("name")` (a
+  set; never oneself). Root policies read it as `resource.name`.
+- **An `owner` Link** (since 0.2):
+  - one per Object and Link kind: a second is the generic conflict (409);
+  - for oneself only on an Object the same Operation creates;
+  - anything else (taking an existing Object, giving it away, renouncing
+    it) needs, on that Object (by a role, or a grant on it or an
+    ancestor), the `group` of every `scope: owner(<Link>)` read model over
+    it, the `group` of every aggregate whose `subject` it is, and the
+    groups that root policies unlock through the attribute;
+  - an owner Link no read model, aggregate or root policy reads needs only
+    its `requires` and the Operation's group.
+
+  See [`define_read_model!`](macro@crate::define_read_model) for the
+  scopes that read it.
 - **`requires: [op(from), op(to), ...]`**: Operations the caller must hold
   on an end to create or remove the Link; `[]` says it requires nothing.
   `base check` warns on a structural Link (`grant`, `member_of`,

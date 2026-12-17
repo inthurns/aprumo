@@ -1,5 +1,7 @@
-Declares a read model: a list of one type's Objects, served at
-`GET /r/{root}/views/<name>`. Every key is required: nothing is implicit.
+Declares a read model of one type, served at `GET /r/{root}/views/<name>`:
+a list of its Objects (`scope: read` or `scope: owner(<Link>)`) or an
+aggregate report of groups (`scope: aggregate(...)`). Every key is
+required: nothing is implicit.
 
 ```rust,ignore
 define_read_model! { accounts on Account,

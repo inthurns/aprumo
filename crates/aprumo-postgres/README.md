@@ -8,7 +8,8 @@ schema, its migrations and the per-root transaction.
 Postgres enforces it, not application code:
 
 - Every root table (`roots`, `objects`, `links`, `events`,
-  `event_commitments`, `event_values`, `erasures`) is
+  `event_commitments`, `event_values`, `erasures`, `identities`,
+  `idempotency`, `dimension_changes`, `aggregate_queries`) is
   owned by `aprumo_owner` and has `FORCE ROW LEVEL SECURITY`. Its policy
   compares the row's root with `nullif(current_setting('app.root', true), '')`
   in both `USING` and `WITH CHECK`. Without `app.root`, nothing is visible or
@@ -16,6 +17,11 @@ Postgres enforces it, not application code:
 - Foreign keys are composite `(root, id)`, and every unique key includes the
   root. A Link cannot point to an Object of another root, even through
   hand-written SQL.
+- Each Object keeps its `path` (an `ltree` of its ancestors' ids, set by a
+  trigger from its parent and never changed): lists and aggregates find a
+  subtree by its index.
+- A GET and a list run in `begin_root_read_only` (`READ ONLY`); an
+  aggregate query writes its Event, so it runs in `begin_root`.
 - `begin_root` sets `app.root` for one transaction only
   (`set_config(..., true)`) and checks that the server sees it. It also
   refuses a session that weakens isolation, with `UnsafeSession` and a
