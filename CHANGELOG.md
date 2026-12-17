@@ -12,6 +12,8 @@ aggregate reports (`scope: aggregate`), plus a harder session check.
 
 1. **Before upgrading**, find root policies 0.2 refuses (`resource in`, and
    the resource on the right of `in`): see the `resource in` entry below.
+   The check is a small program of its own, built against 0.2.0 and run
+   before the deploy.
    Rewrite them first, or those roots answer 500 (`StoredPolicies`).
 2. **Run migrations 9 to 11** with the migration login
    (`aprumo_postgres::migrate`). Migration 9 fills an `ltree` path on every
@@ -25,6 +27,8 @@ aggregate reports (`scope: aggregate`), plus a harder session check.
    another), even with no read model:
 
    ```rust
+   use aprumo_axum::cursor::CursorKey;
+
    HttpSettings {
        // ..
        cursor_key: CursorKey::new(key_bytes),
@@ -32,8 +36,10 @@ aggregate reports (`scope: aggregate`), plus a harder session check.
    }
    ```
 
-   To rotate: deploy the new key as `cursor_key` with the old one as
-   `previous_cursor_key`; after `CURSOR_TTL` (15 minutes) remove the old.
+   To rotate, in three deploys (so no instance meets a cursor it cannot
+   open): (1) the new key as `previous_cursor_key`, the old one still in
+   `cursor_key`; (2) swap them; (3) after `CURSOR_TTL` (15 minutes),
+   remove the old one.
 6. **Code**: a `Caller` built by hand adds `root`; matches on `ExecError`,
    `PolicyError`, `CatalogError`, `ReadScope` and `ListOrder` add the new
    variants; `Failure` and `UnsafeReason` take a `_` arm; a `TypeMeta` or
@@ -46,7 +52,9 @@ aggregate reports (`scope: aggregate`), plus a harder session check.
 8. **Agents**: a root `forbid` now holds for a person's agent too (next
    entry). A `forbid` that compares `principal` with a person, as
    `unless { principal in resource.approvers }`, also denies that person's
-   agent.
+   agent, and no root policy can tell an agent's person in 0.2 (in Cedar
+   the agent has no tie to the person): such an Operation is for people.
+   The agent, as itself, holds no group either (no role, no grant).
 
 ### Changes
 
@@ -54,8 +62,13 @@ aggregate reports (`scope: aggregate`), plus a harder session check.
   `forbid`, not only the base ones, on every path: Operations, `GET`, both
   kinds of lists and aggregates (design §12.1, v23). Before, a root
   `forbid(principal is Aprumo::Agent, ...)` held on owner lists and
-  aggregates but not on Operations, `GET` or `read` lists. The base owner
+  aggregates for `<type>.read`, but not on Operations, `GET`, `read` lists
+  or the `view`/`view_own` actions. A forbid that fails to evaluate for
+  the agent counts as forbidden (before, as "none fired"). The base owner
   forbid is still checked as the person (the agent owns nothing).
+- `base explain` says the agent is weighed against every forbid.
+- Internal aprumo crates depend on each other with `^0.2.0`: pin every
+  aprumo crate you use with `=`, as the README says.
 - **Breaking:** `begin_root` (and `begin_root_read_only`) refuse a session
   whose login (the authenticated user, whatever role or session user it
   switched to) can get around row-level security:

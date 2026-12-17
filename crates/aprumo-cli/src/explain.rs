@@ -216,7 +216,7 @@ pub fn explain(
     if decl.agents {
         line(
             &mut out,
-            "    an agent acting for a person: the person as the principal (within the delegation), the agent only against the base forbids".to_owned(),
+            "    an agent acting for a person: the person as the principal (within the delegation), the agent, as itself, against every forbid of the base and of the root but the owner one".to_owned(),
         );
     }
     match policies {

@@ -551,6 +551,10 @@ São quatro revisores independentes (segurança, isolamento entre raízes, DX e 
   - rodada 2: o passo novo do `release.yml` só roda na release; extrair para um script testável no CI.
   - rodada 3: a conferência de filtro `owner` em `list_filters` sem teste (um `ReadModelMeta` escrito à mão); `StoredPolicies` sem teste HTTP de que vira 500 relatado; o 403 da lista `owner` no OpenAPI não cita o agente de cargo; o ramo "main lists no test" do guard sem caso no `tests-guard-test.py`; `bare_resource` recusa também `resource.getTag(...) in ...` e `(if ... then resource else resource).attr in ...` (falso positivo inofensivo);
   - rodada 3: um teste que fixe o `forbid` que nomeia `Agent` valendo para o agente de cargo (o de pessoa já tem, D-0037 decidida).
+  - PR #23: testes do `forbid` da raiz contra o agente de pessoa na lista `read`, na lista `owner` (`view`/`view_own`) e numa Operation aninhada (todos passam pela mesma `allows()`; o GET e a Operation já têm); o gerador do proptest de `lists.rs` ganhar um `forbid` com `principal is Aprumo::Agent`;
+  - PR #23: no agregado, a avaliação do agente herda os grants da pessoa (em `allows()` deixou de herdar): alinhar;
+  - PR #23: o `by` do OpenAPI do agregado é um `enum` numa ordem só, mas a rota aceita qualquer ordem; 422 e 429 sem esquema de corpo;
+  - PR #23: data no cabeçalho `## 0.2.0` do CHANGELOG quando a tag sair.
 
 - **Do L4, revisão 2** (decisão do dono, D-0030): dar carência também aos valores somados e aos atributos que um `forbid` da raiz em `<tipo>.read` lê, e manter a linha com o titular antigo durante a carência de uma remoção; hoje são resíduos documentados.
 

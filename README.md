@@ -220,7 +220,7 @@ curl -H "Authorization: Bearer $TOKEN" https://app/r/$ROOT/order/$ID
 curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/my_sales?channel=web"
 curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/my_sales?cursor=$NEXT"
 # A report: groups per scope, small or dominated groups left out.
-curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/sales_report?by=created(month),region"
+curl -H "Authorization: Bearer $TOKEN" "https://app/r/$ROOT/views/sales_report?by=region,created(month)"
 ```
 
 `Executor::read`, `Executor::list` and `Executor::aggregate` answer the
@@ -269,8 +269,8 @@ The workflow relies on this GitHub setup (Settings of the repository):
    pinned to a full-length commit SHA*.
 5. **crates.io**: each crate has a Trusted Publisher for this repository,
    workflow `release.yml`, environment `release`, and has "Trusted
-   Publishing only" on. The one-time bootstrap is in
-   [`docs/release.md`](https://github.com/inthurns/aprumo/blob/v0.2.0/docs/release.md).
+   Publishing only" on (done for 0.1.0: "Setup" in
+   [`docs/release.md`](https://github.com/inthurns/aprumo/blob/v0.2.0/docs/release.md)).
 
 To release: bump `version` in the workspace `Cargo.toml` (and the internal
 dependency versions), add the version to `CHANGELOG.md`, merge to `main`,

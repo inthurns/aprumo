@@ -313,6 +313,9 @@ pub struct RootPolicies {
     /// [`Authorizer::forbidden`]: built once, not per request. `None` when
     /// it cannot be built (then everything is forbidden).
     forbids: Option<PolicySet>,
+    /// The same without the base owner forbids, for
+    /// [`Authorizer::forbidden_for_agent`].
+    agent_forbids: Option<PolicySet>,
 }
 
 /// One caller's forbid checks of one Operation, target after target (see
@@ -663,7 +666,8 @@ impl Authorizer {
                     .collect(),
             });
         }
-        let forbids = forbids_over_everything(&set);
+        let forbids = forbids_over_everything(&set, |_| true);
+        let agent_forbids = forbids_over_everything(&set, |id| !id.starts_with(BASE_OWNER_PREFIX));
         Ok(RootPolicies {
             root,
             set,
@@ -671,6 +675,7 @@ impl Authorizer {
             permits,
             effects,
             forbids,
+            agent_forbids,
         })
     }
 
@@ -710,10 +715,29 @@ impl Authorizer {
     /// owner's decision 10). Anything malformed, or a policy that fails to
     /// evaluate, counts as forbidden.
     pub fn forbidden(&self, request: &Request, policies: &RootPolicies) -> bool {
+        self.forbidden_by(request, policies, policies.forbids.as_ref())
+    }
+
+    /// Like [`Authorizer::forbidden`], leaving out the base owner forbids
+    /// (`base:owner:*`): an agent acting for a person, weighed as itself
+    /// (design §12.1, D-0037). The owner of a row is the person, checked in
+    /// the person's evaluation. An error counts as forbidden here too.
+    pub fn forbidden_for_agent(&self, request: &Request, policies: &RootPolicies) -> bool {
+        self.forbidden_by(request, policies, policies.agent_forbids.as_ref())
+    }
+
+    /// The forbids of `set` over a permit of everything: denied, or anything
+    /// malformed or failing to evaluate, is forbidden.
+    fn forbidden_by(
+        &self,
+        request: &Request,
+        policies: &RootPolicies,
+        set: Option<&PolicySet>,
+    ) -> bool {
         if policies.root != request.target.root {
             return true;
         }
-        let Some(set) = &policies.forbids else {
+        let Some(set) = set else {
             return true;
         };
         let Some((cedar_request, entities)) = self.cedar_inputs(request) else {
@@ -1403,10 +1427,10 @@ fn value_json(value: &Value, root: RootId) -> Option<Json> {
 }
 
 /// `set`'s forbids over a permit of everything (`None`: it cannot be built).
-fn forbids_over_everything(set: &PolicySet) -> Option<PolicySet> {
+fn forbids_over_everything(set: &PolicySet, keep: impl Fn(&str) -> bool) -> Option<PolicySet> {
     let mut forbids = PolicySet::new();
     for policy in set.policies() {
-        if policy.effect() == cedar_policy::Effect::Forbid {
+        if policy.effect() == cedar_policy::Effect::Forbid && keep(policy.id().as_ref()) {
             forbids.add(policy.clone()).ok()?;
         }
     }

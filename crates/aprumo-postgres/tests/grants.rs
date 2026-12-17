@@ -21,7 +21,7 @@ mod app {
         attrs: { name: Text, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
-        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace],
+        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace, stamp],
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
     define_link! { Peek: Folder -> Person, grant(editing), reshare: false }
@@ -84,6 +84,11 @@ mod app {
         input: { other: Id },
         uses: { kids: input.other.children(Folder) => reference },
     }
+    // An integer root policies may read (and an agent may pick).
+    define_operation! { stamp on Folder, group: editing, agents: allow,
+        context: { n: Int },
+        input: { n: Int },
+    }
     define_role! { owner: [editing, admin, sharing, viewing, teams, tidying, watching] }
     // Calls `trace` anywhere; reads no Folder.
     define_role! { watcher: [watching] }
@@ -106,6 +111,7 @@ mod app {
             folder.tidy,
             folder.ping,
             folder.trace,
+            folder.stamp,
         ],
         roles: [owner, helper, tidier, watcher],
         role_admin: admin,
@@ -1111,6 +1117,75 @@ fn a_root_forbid_on_agents_holds_for_a_persons_agent() -> TestResult {
         assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
         executor
             .execute::<app::FolderNest>(&mut client, ROOT_A, caller(ANA), None, &input)
+            .await?;
+        db.drop().await
+    })
+}
+
+#[test]
+fn a_root_forbid_that_fails_to_evaluate_holds_for_an_agent() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // For Ana the condition stops at `principal is Agent`; for her agent
+        // it multiplies what the agent sent. An overflow is an evaluation
+        // error, and an error counts as forbidden (D-0021), never as "no
+        // forbid fired".
+        let policy = r#"forbid(principal, action == Aprumo::Action::"folder.stamp", resource)
+            when { principal is Aprumo::Agent && context.n * 1000000 > 5 };
+            forbid(principal is Aprumo::Agent, action == Aprumo::Action::"folder.read", resource);"#;
+        let (executor, mut client, top) = folders_with(&db, policy).await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let stamp = |n: i64| app::FolderStampInput { n };
+        // The positive control: the forbid does not hold, the agent may.
+        executor
+            .execute::<app::FolderStamp>(&mut client, ROOT_A, for_person(ANA), Some(top), &stamp(0))
+            .await?;
+        // The forbid holds: refused.
+        let held = executor
+            .execute::<app::FolderStamp>(&mut client, ROOT_A, for_person(ANA), Some(top), &stamp(1))
+            .await;
+        assert!(matches!(held, Err(ExecError::NotFound)), "{held:?}");
+        // The forbid fails to evaluate: refused too.
+        let overflow = executor
+            .execute::<app::FolderStamp>(
+                &mut client,
+                ROOT_A,
+                for_person(ANA),
+                Some(top),
+                &stamp(i64::MAX / 10),
+            )
+            .await;
+        assert!(matches!(overflow, Err(ExecError::NotFound)), "{overflow:?}");
+        // Ana herself, whatever she sends.
+        executor
+            .execute::<app::FolderStamp>(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                Some(top),
+                &stamp(i64::MAX / 10),
+            )
+            .await?;
+        // A GET: the agent gets the same 404 as for nothing; Ana reads.
+        let hidden = executor
+            .read(&mut client, ROOT_A, for_person(ANA), "Folder", top)
+            .await;
+        assert!(matches!(hidden, Err(ExecError::NotFound)), "{hidden:?}");
+        let missing = executor
+            .read(&mut client, ROOT_A, for_person(ANA), "Folder", top + 1)
+            .await;
+        assert!(matches!(missing, Err(ExecError::NotFound)), "{missing:?}");
+        executor
+            .read(&mut client, ROOT_A, caller(ANA), "Folder", top)
             .await?;
         db.drop().await
     })

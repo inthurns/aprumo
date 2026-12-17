@@ -8,7 +8,7 @@
 - [ ] D-0030: o agregado deixa selar uma linha, editar um valor somado e remover o titular valerem na hora (resíduos documentados e medidos). Decidir se estende a carência a eles (muda o plano L4).
 - [ ] No crates.io, a 0.1.0 dos cinco crates (`aprumo-macros`, `aprumo`, `aprumo-postgres`, `aprumo-axum`, `aprumo-cli`) está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa (yank da 0.0.1 depois da 0.1.0). Conferir se foi de propósito (yank é seu, parada 1).
 - [ ] **Release 0.2.0 (parada 1, a tag é sua):** quando o PR `l5-release-0.2` estiver mergeado com CI verde, a `main` está em 0.2.0. Então:
-  - [ ] `git fetch origin && git tag -a v0.2.0 <commit do merge do PR l5-release-0.2> -m "aprumo 0.2.0" && git push origin v0.2.0`
+  - [ ] `git fetch origin && git tag -s v0.2.0 <commit do merge do PR l5-release-0.2> -m "aprumo 0.2.0" && git push origin v0.2.0`
   - [ ] Aprovar o deploy em Actions → release
   - [ ] Avisar o Claude Code que a tag saiu (ou ele confere sozinho por `git ls-remote --tags origin`)
 - [ ] D-0001: confirmar se o B1 do desenho deve registrar a exceção da migração 0009 (backfill direto, sua decisão 9). Hoje o desenho não muda; a exceção está só no plano e em `docs/decisoes.md`.
@@ -34,7 +34,8 @@ Estado em 2026-12-17: o PR #22 (revisão final) está mergeado. O PR `l5-release
 - **Pacotes:** `LICENSE` em cada crate (link para o da raiz), `tests/` e `testdata/` fora (a chave TLS de teste não vai ao crates.io), `aprumo-macros = "=0.2.0"`. `cargo package` dos cinco verifica limpo.
 - **OpenAPI:** snapshot do documento inteiro do `examples/sales` (GET, listas, relatório).
 - **`docs/release.md`:** sem o bootstrap das 0.0.1; com a armadilha do cache local do `cargo package` numa versão já empacotada (aconteceu hoje: verificava contra cópias velhas).
-- **Decisões:** D-0037 (decisão do dono).
+- **Revisão (dois focos, rodada 1):** um importante de segurança: com os `forbid` da raiz, um overflow provocado pelo `context` fazia o `forbid` falhar ao avaliar, e o agente passava. Corrigido com `Authorizer::forbidden_for_agent` (falha fechado; D-0021 revista), com teste de ataque antes (inclui GET e controle positivo) e prova por mutação. Também: o agente, como ele mesmo, não herda os grants da pessoa; `base explain` e comentários atualizados; rotação da `cursor_key` em três deploys; tag assinada (`git tag -s`). O resto virou pendência no plano.
+- **Decisões:** D-0037 (decisão do dono e revisão), D-0021 revista.
 - **Dono precisa:** a tag `v0.2.0` (em "Para o dono").
 
 ## 2026-12-17 — L5: revisão final da leitura (PR `review-leitura`)

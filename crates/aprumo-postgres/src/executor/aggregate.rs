@@ -377,7 +377,7 @@ impl Executor {
             ) {
                 continue;
             }
-            // An agent: also as itself, against the base forbids.
+            // An agent: also as itself, against every forbid (base and root).
             if let Some(agent) = authority.agent {
                 let as_agent = Request {
                     caller: authz::Caller {

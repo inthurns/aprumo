@@ -337,8 +337,9 @@ struct Authority {
     roles: Vec<String>,
     /// For an agent acting for a person: its delegation's groups.
     delegated: Option<BTreeSet<String>>,
-    /// For an agent acting for a person: the agent, checked against the
-    /// base forbids (the person is the principal of the policies).
+    /// For an agent acting for a person: the agent, checked as itself
+    /// against every forbid but the base owner one (the person is the
+    /// principal of the policies).
     agent: Option<Principal>,
 }
 
@@ -459,7 +460,8 @@ impl Executor {
             tx: &tx,
             root,
             // As in an Operation: an agent acting for a person is checked
-            // as the person, and again, as itself, against the base forbids.
+            // as the person, and again, as itself, against every forbid but
+            // the owner one.
             caller: authz::Caller {
                 principal: if authority.agent.is_some() {
                     holder
@@ -1339,7 +1341,7 @@ impl Executor {
             root,
             // The principal of the policies is whom the caller acts for: an
             // agent acting for a person is checked as the person, and again,
-            // as itself, against the base forbids.
+            // as itself, against every forbid but the owner one.
             caller: authz::Caller {
                 principal: if authority.agent.is_some() {
                     holder
@@ -2635,6 +2637,10 @@ impl Executor {
         let Some(agent) = scope.agent else {
             return Ok(true);
         };
+        // The agent holds no group as itself: no role, and no grant (the
+        // person's grants count in the person's evaluation).
+        let mut target = request.target;
+        target.grants = Vec::new();
         let as_agent = Request {
             caller: authz::Caller {
                 principal: agent,
@@ -2642,17 +2648,14 @@ impl Executor {
                 roles: Vec::new(),
                 delegated: None,
             },
+            target,
             ..request
         };
-        let forbidden = match self.authorizer.authorize(&as_agent, &scope.policies) {
-            Decision::Deny(grounds) => grounds.iter().any(|g| match g {
-                authz::Grounds::Base(id) => !id.starts_with(authz::BASE_OWNER_PREFIX),
-                authz::Grounds::RootPolicy(_) => true,
-                authz::Grounds::Group { .. } => false,
-            }),
-            Decision::Allow(_) => false,
-        };
-        Ok(!forbidden)
+        // Every forbid but the owner one; one that fails to evaluate counts
+        // as forbidden (D-0021).
+        Ok(!self
+            .authorizer
+            .forbidden_for_agent(&as_agent, &scope.policies))
     }
 
     /// Whether some `forbid` (of the base or of the root) denies `action` on
