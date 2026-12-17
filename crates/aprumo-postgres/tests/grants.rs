@@ -21,7 +21,7 @@ mod app {
         attrs: { name: Text, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
-        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace, stamp],
+        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace, stamp, mark, sweep, tag],
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
     define_link! { Peek: Folder -> Person, grant(editing), reshare: false }
@@ -89,6 +89,23 @@ mod app {
         context: { n: Int },
         input: { n: Int },
     }
+    // `sweep` writes through `mark` on each child: a nested Operation.
+    define_operation! { mark on Folder, group: editing, agents: allow,
+        apply: |folder, _input| folder.set_body("marked".to_owned()),
+    }
+    define_operation! { sweep on Folder, group: editing, agents: allow,
+        uses: { kids: self.links(Tag).to => read + folder.mark },
+        apply: |_folder, _input, kids| {
+            for kid in kids.iter() {
+                kid.mark(FolderMarkInput {});
+            }
+        },
+    }
+    define_operation! { tag on Folder, group: editing,
+        input: { other: Id },
+        uses: { other: input.other => reference + link(Tag) },
+        apply: |_folder, _input, other| other.link_tag(),
+    }
     define_role! { owner: [editing, admin, sharing, viewing, teams, tidying, watching] }
     // Calls `trace` anywhere; reads no Folder.
     define_role! { watcher: [watching] }
@@ -112,6 +129,9 @@ mod app {
             folder.ping,
             folder.trace,
             folder.stamp,
+            folder.mark,
+            folder.sweep,
+            folder.tag,
         ],
         roles: [owner, helper, tidier, watcher],
         role_admin: admin,
@@ -1118,6 +1138,27 @@ fn a_root_forbid_on_agents_holds_for_a_persons_agent() -> TestResult {
         executor
             .execute::<app::FolderNest>(&mut client, ROOT_A, caller(ANA), None, &input)
             .await?;
+        db.drop().await?;
+        // The positive control: without the policy, the same agent nests.
+        let db = TestDb::fresh().await?;
+        let (executor, mut client, top) = folders(&db).await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing"],
+                soon(),
+            )
+            .await?;
+        let input = app::FolderNestInput {
+            name: "x".into(),
+            parent: Id(top),
+        };
+        executor
+            .execute::<app::FolderNest>(&mut client, ROOT_A, for_person(ANA), None, &input)
+            .await?;
         db.drop().await
     })
 }
@@ -1187,6 +1228,95 @@ fn a_root_forbid_that_fails_to_evaluate_holds_for_an_agent() -> TestResult {
         executor
             .read(&mut client, ROOT_A, caller(ANA), "Folder", top)
             .await?;
+        db.drop().await
+    })
+}
+
+/// A root forbid closing `folder.mark` to agents, plainly.
+const AGENTS_NEVER_MARK: &str =
+    r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"folder.mark", resource);"#;
+/// The same forbid failing to evaluate for an agent (an overflow): it counts
+/// as forbidden (D-0021).
+const AGENTS_MARK_FAILS: &str = r#"forbid(principal, action == Aprumo::Action::"folder.mark", resource)
+    when { principal is Aprumo::Agent && 9223372036854775807 + 1 > 0 };"#;
+
+/// With `policy`, Ana's agent and then Ana sweep a folder tagging another.
+async fn sweeps(
+    policy: &str,
+) -> Result<(Result<(), ExecError>, Result<(), ExecError>), Box<dyn Error>> {
+    let db = TestDb::fresh().await?;
+    let (executor, mut client, top) = folders_with(&db, policy).await?;
+    let kid = nest(&executor, &mut client, ANA, top).await?;
+    executor
+        .execute::<app::FolderTag>(
+            &mut client,
+            ROOT_A,
+            caller(ANA),
+            Some(top),
+            &app::FolderTagInput { other: Id(kid) },
+        )
+        .await?;
+    executor
+        .delegate(
+            &mut client,
+            ROOT_A,
+            caller(ANA),
+            AGENT,
+            &["editing"],
+            soon(),
+        )
+        .await?;
+    let mut sweep = async |who: Caller| {
+        executor
+            .execute::<app::FolderSweep>(
+                &mut client,
+                ROOT_A,
+                who,
+                Some(top),
+                &app::FolderSweepInput {},
+            )
+            .await
+            .map(|_| ())
+    };
+    let agent = sweep(for_person(ANA)).await;
+    let ana = sweep(caller(ANA)).await;
+    db.drop().await?;
+    Ok((agent, ana))
+}
+
+#[test]
+fn a_root_forbid_holds_for_an_agent_in_a_nested_operation() -> TestResult {
+    run(async {
+        // The positive control: no forbid, the agent sweeps.
+        let (agent, ana) = sweeps("").await?;
+        assert!(agent.is_ok(), "{agent:?}");
+        assert!(ana.is_ok(), "{ana:?}");
+        // The nested `mark` is forbidden to agents, plainly or by an error:
+        // the agent's `sweep` is refused, Ana's is not.
+        for policy in [AGENTS_NEVER_MARK, AGENTS_MARK_FAILS] {
+            let (agent, ana) = sweeps(policy).await?;
+            assert!(
+                matches!(agent, Err(ExecError::Conflict)),
+                "{policy}: {agent:?}"
+            );
+            assert!(ana.is_ok(), "{policy}: {ana:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_root_policy_never_names_a_group() -> TestResult {
+    run(async {
+        // What would let an agent's (or a person's) grants matter to a root
+        // forbid: refused, so the agent holding no group as itself (D-0037)
+        // changes no decision a root policy can make.
+        let db = TestDb::fresh().await?;
+        let policy = r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"folder.read", resource)
+            unless { principal in Aprumo::Group::"editing" };"#;
+        let refused = folders_with(&db, policy).await;
+        let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(message.contains("Aprumo::Group"), "{message}");
         db.drop().await
     })
 }

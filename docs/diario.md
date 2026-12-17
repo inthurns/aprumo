@@ -15,17 +15,16 @@
 
 ---
 
-## Próximo passo (para a próxima sessão, que roda na nuvem)
-Estado em 2026-12-17: o PR #22 (revisão final) está mergeado. O PR `l5-release-0.2` (preparo da 0.2.0) está aberto ou mergeado; veja `gh pr list --state all --head l5-release-0.2`.
-1. Se o PR ainda estiver aberto: esperar o CI (todos os checks, `perf` e `tests-guard` inclusive) e fazer `gh pr merge <n> --squash`. Se algum check falhar, corrigir no mesmo branch.
-2. Com o merge feito, a sessão está na **parada 1**: a tag `v0.2.0` é do dono (item em "Para o dono"). Não criar tag nem rodar o `release`.
-3. Enquanto espera: rascunhar o plano da 0.3 em `docs/roadmap.md` (só docs, num branch `l6-plano-0.3` com PR), seguindo `docs/autonomia.md`.
-4. Quando `git ls-remote --tags origin` mostrar `v0.2.0` e o workflow `release` tiver terminado, conferir:
-   - os checksums do índice do crates.io (`https://index.crates.io/ap/ru/aprumo-postgres` etc.) iguais aos atestados;
-   - `gh attestation verify <crate>.crate --repo inthurns/aprumo` em cada `.crate` (baixado de `https://static.crates.io/crates/<nome>/<nome>-0.2.0.crate`);
-   - docs.rs dos cinco crates compilados.
-
-   Registrar o resultado aqui e seguir o `docs/roadmap.md` para a 0.3.
+## Próximo passo (para uma sessão nova, que só vê o GitHub)
+Estado em 2026-12-17: o PR #22 (revisão final da leitura) e o PR #23 (`l5-release-0.2`, preparo da 0.2.0) foram mergeados com CI verde (confira com `gh pr view 23 --json state,mergeCommit`). A `main` está em 0.2.0. Nenhum branch de trabalho ficou só local.
+1. **Parada 1:** a tag `v0.2.0` é do dono (item em "Para o dono"). Não criar tag, não rodar nem aprovar o `release`.
+2. **Depois da tag** (`git ls-remote --tags origin` mostra `v0.2.0` e o workflow `release` terminou), verificar a release e registrar aqui:
+   - os checksums do índice (`https://index.crates.io/ap/ru/aprumo`, `.../aprumo-macros`, `.../aprumo-postgres`, `.../aprumo-axum`, `.../aprumo-cli`; campo `cksum` da 0.2.0) iguais aos `SHA256SUMS` atestados do run;
+   - `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` em cada `.crate` baixado de `https://static.crates.io/crates/<nome>/<nome>-0.2.0.crate`;
+   - docs.rs dos cinco crates compilados (`https://docs.rs/crate/<nome>/0.2.0`);
+   - a data no cabeçalho `## 0.2.0` do CHANGELOG (num PR pequeno).
+3. **Começar a 0.3** pelo `docs/plan-0.3-reacoes.md`, seguindo `docs/autonomia.md` (um branch e um PR por marco). A 0.3 não depende da tag: pode começar enquanto ela não sai.
+4. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
 ## 2026-12-17 — L5: preparo da 0.2.0 (PR `l5-release-0.2`)
 - **D-0037 decidida pelo dono:** o agente de uma pessoa passa por todo `forbid` da raiz em todo caminho (`allows()`), como já era em `forbids()`. O desenho v23 atualiza o §12.1. Teste de ataque antes (falhava: o agente criava a pasta), com prova por mutação.
@@ -35,6 +34,7 @@ Estado em 2026-12-17: o PR #22 (revisão final) está mergeado. O PR `l5-release
 - **OpenAPI:** snapshot do documento inteiro do `examples/sales` (GET, listas, relatório).
 - **`docs/release.md`:** sem o bootstrap das 0.0.1; com a armadilha do cache local do `cargo package` numa versão já empacotada (aconteceu hoje: verificava contra cópias velhas).
 - **Revisão (dois focos, rodada 1):** um importante de segurança: com os `forbid` da raiz, um overflow provocado pelo `context` fazia o `forbid` falhar ao avaliar, e o agente passava. Corrigido com `Authorizer::forbidden_for_agent` (falha fechado; D-0021 revista), com teste de ataque antes (inclui GET e controle positivo) e prova por mutação. Também: o agente, como ele mesmo, não herda os grants da pessoa; `base explain` e comentários atualizados; rotação da `cursor_key` em três deploys; tag assinada (`git tag -s`). O resto virou pendência no plano.
+- **Pedido do dono antes da tag:** os grants da pessoa saíram da avaliação do agente também na lista `owner` e no agregado. O teste de ataque não tinha como falhar antes: a policy que o exploraria (`principal in Aprumo::Group::"x"`) é recusada por `root_policies`, e isso ficou fixado num teste (`a_root_policy_never_names_a_group`). Os três testes pendentes entraram (lista `read`, lista `owner`, Operation aninhada), cada um com o caso sem policy, o `forbid` simples e o `forbid` que dá erro de avaliação. Prova por mutação: tirar o `forbid` da raiz de `allows()` derruba a lista `read`, a aninhada e as duas Operations; tirá-lo de `forbids()` derruba a lista `owner`; fazer o erro valer "não proibido" derruba os quatro casos de erro.
 - **Decisões:** D-0037 (decisão do dono e revisão), D-0021 revista.
 - **Dono precisa:** a tag `v0.2.0` (em "Para o dono").
 

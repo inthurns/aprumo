@@ -2689,6 +2689,11 @@ impl Executor {
                 roles: Vec::new(),
                 delegated: None,
             },
+            // As in `allows`: the agent, as itself, holds no grant.
+            target: authz::Target {
+                grants: Vec::new(),
+                ..request.target
+            },
             ..request
         };
         Ok(self.authorizer.forbidden(&as_agent, &scope.policies))

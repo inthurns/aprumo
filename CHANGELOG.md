@@ -67,8 +67,9 @@ aggregate reports (`scope: aggregate`), plus a harder session check.
   the agent counts as forbidden (before, as "none fired"). The base owner
   forbid is still checked as the person (the agent owns nothing).
 - `base explain` says the agent is weighed against every forbid.
-- Internal aprumo crates depend on each other with `^0.2.0`: pin every
-  aprumo crate you use with `=`, as the README says.
+- Internal aprumo crates depend on each other with `^0.2.0`, except
+  `aprumo` on `aprumo-macros` (`=0.2.0`): pin every aprumo crate you use
+  with `=`, as the README says.
 - **Breaking:** `begin_root` (and `begin_root_read_only`) refuse a session
   whose login (the authenticated user, whatever role or session user it
   switched to) can get around row-level security:

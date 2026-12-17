@@ -460,6 +460,40 @@ fn an_agent_without_the_own_group_lists_nothing() -> TestResult {
     })
 }
 
+#[test]
+fn a_root_forbid_hides_rows_from_an_agent_in_an_owner_list() -> TestResult {
+    run(async {
+        // The positive control, then a forbid on `order.read` for agents,
+        // plainly or failing to evaluate (D-0021): the owner list keeps
+        // `<type>.read`'s forbids, so the rows hide from the agent alone.
+        for (policy, shown) in [
+            ("", vec![0, 3]),
+            (
+                r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"order.read", resource);"#,
+                vec![],
+            ),
+            (
+                r#"forbid(principal, action == Aprumo::Action::"order.read", resource)
+                   when { principal is Aprumo::Agent && 9223372036854775807 + 1 > 0 };"#,
+                vec![],
+            ),
+        ] {
+            let db = TestDb::fresh().await?;
+            let mut shop = shop(&db, policy).await?;
+            shop.give("seller", BRUNO).await?;
+            let agent = shop.agent(BRUNO, &["own_sales"]).await?;
+            assert_eq!(shop.listed(agent).await?, shop.orders(&shown), "{policy}");
+            assert_eq!(
+                shop.listed(caller(BRUNO)).await?,
+                shop.orders(&[0, 3]),
+                "{policy}"
+            );
+            db.drop().await?;
+        }
+        Ok(())
+    })
+}
+
 // --- Who may change the owner (plan-leitura L3) -----------------------------
 
 impl Shop {
