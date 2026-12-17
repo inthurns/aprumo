@@ -390,12 +390,16 @@ fn filters_are_equalities_on_declared_attributes() -> TestResult {
         )
         .await;
         assert!(matches!(twice, Err(ExecError::BadFilter)), "{twice:?}");
-        // The rows carry their attributes.
+        // The rows carry the read model's `fields`, nothing else (`open`
+        // is an attribute of Folder, not a field of `folders`): the
+        // executor's answer is the same rules without HTTP.
         let first = page(&executor, &mut client, ANA, &[("name", "b")], None).await?;
         assert_eq!(
             first.rows[0].attrs.get("name"),
             Some(&Value::Text("b".into()))
         );
+        let keys: Vec<&str> = first.rows[0].attrs.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["name"]);
         db.drop().await
     })
 }

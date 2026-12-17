@@ -710,6 +710,12 @@ impl Executor {
                 overflow = true;
                 break;
             }
+            // Only the read model's `fields` leave the executor: in
+            // `scope: owner` the row shows without `read`.
+            let mut object = object;
+            object
+                .attrs
+                .retain(|name, _| model.fields.contains(&name.as_str()));
             rows.push(object);
             if rows.len() == model.max_page as usize {
                 boundary = Some(candidate.id);
@@ -3614,8 +3620,8 @@ pub enum ListFrom {
 /// A page of a read model's list (plan-leitura L2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
-    /// The rows the caller may see, in id order (every attribute; the HTTP
-    /// layer shows the read model's `fields`).
+    /// The rows the caller may see, in the declared order, each with the
+    /// read model's `fields` only.
     pub rows: Vec<Loaded>,
     /// Where the next page starts (the last row examined), when more rows
     /// remain to examine.
