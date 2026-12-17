@@ -343,4 +343,11 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Ordem:** este PR (verificação da 0.2.0, data do CHANGELOG, D-0001), depois D-0024, depois D-0030, depois a revisão do plano da 0.3.
 - **Muda:** desenho v24 (B1); CHANGELOG (data da 0.2.0).
 
-<!-- Próxima: D-0039 -->
+## D-0041 — Plano 0.3, revisão rodada 3 (2026-12-17)
+- **Dúvida:** os três revisores do plano (usuário, atacante, executor; 12 achados cada) acharam bloqueios: worker genérico impossível (o `do` é do app), laço de handlers, atomicidade de vários `op!`, descoberta de raízes sem furar o RLS, `Authored<T>` lavando autoria, `Tainted` meio estático meio dinâmico, `deliver` como oráculo.
+- **Escolha:** RV-19 a RV-36 no `docs/plan-0.3-reacoes.md` ("Decisões da revisão (rodada 3)"). Revêem a RV-11 (worker vira função de biblioteca), a RV-13 (`Authored<T>` sem `From<T>` público) e a RV-17 (retrato da autoridade do causer já na 0.3).
+- **Por quê:** R1 (alvo e entrega só com valor limpo; fora disso `skipped`), R2/R7 (`deliver` não diferencia ilegível), R9 (papel do worker sem `BYPASSRLS`, índice sem payload), R10 (formatos versionados, migração nova), R13/R18 (`WorkerSettings` sem `Default`), R14 (`MAX_HANDLER_DEPTH`, `MAX_EFFECTS_PER_RUN`, `MAX_PENDING_PER_ROOT`), R15 (uma transação por linha, comportamento num arquivo), R16 (ciclo recusado com o caminho), R27 (domínio `aprumo/handler-input/v1`).
+- **Rodadas:** esta é a terceira e última (`docs/roadmap.md`). O que sobrar vira achado de marco, não nova rodada.
+- **Muda:** só o plano. O desenho muda no PR de cada marco (R30), com dois revisores onde tocar papel, `GRANT` ou policy.
+
+<!-- Próxima: D-0042 -->

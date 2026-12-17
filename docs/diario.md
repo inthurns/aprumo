@@ -14,8 +14,14 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. PR `post-0.2.0`: verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. PR `d0024-grace-window`: isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. PR `d0030-grace`: carência também para selar linha, editar valor somado e remover titular.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): primeiro a revisão do plano (passo 2 do `docs/roadmap.md`), num PR só de docs; depois os marcos.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36).
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-17 — 0.3: revisão do plano, rodada 3 (PR `plan03-r3`)
+- **Entrou:** RV-19 a RV-36 no plano da 0.3 (worker como função de biblioteca, uma transação por linha do outbox, `aprumo.work_index` sem payload para o worker achar raízes, grafo de handlers sem ciclo, `Tainted` estático, `Authored<T>` sem `From<T>`, `deliver` que não vira oráculo, R1 dividido em R1a/R1b e a ordem R1a → R1b → R2 → R4 → R3).
+- **Decisões:** D-0041. Última rodada (o roadmap limita a três).
+- **Pendências novas:** `on: <Tipo>.updated(attr)`.
+- **Dono precisa:** nada.
 
 ## 2026-12-17 — Release 0.2.0 e decisões do dono (PR `post-0.2.0`)
 - **Release verificada:** a tag `v0.2.0` aponta para `1e3ade7` (merge do #23); o run `release` 50098135318 terminou verde (`package` e `publish`). O `cksum` da 0.2.0 no índice dos cinco crates é igual ao `SHA256SUMS` impresso pelo run, e igual ao SHA-256 dos `.crate` baixados de `static.crates.io`. Cada `.crate` tem atestação de proveniência no GitHub (`/attestations/sha256:<digest>`) feita pelo workflow em `refs/tags/v0.2.0`. A verificação criptográfica (`gh attestation verify`) e o docs.rs ficaram fora: a rede da sessão não alcança esses hosts (item em "Para o dono").
