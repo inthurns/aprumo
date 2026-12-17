@@ -401,7 +401,7 @@ pub const fn own_group_mix(
 ) -> Option<ViewGroupMix> {
     match models[index].scope {
         ReadScope::Owner { own_group, .. } => group_mix(types, operations, own_group, role_admin),
-        ReadScope::Read => None,
+        ReadScope::Read | ReadScope::Aggregate(_) => None,
     }
 }
 
@@ -890,6 +890,168 @@ pub enum ReadScope {
         /// `<name>.view_own`.
         view_own: &'static str,
     },
+    /// `scope: aggregate(...)` (plan-leitura L4): counts and sums by
+    /// declared combinations of dimensions, per scope, with suppression.
+    Aggregate(&'static AggregateMeta),
+}
+
+/// What a read model `scope: aggregate(...)` declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggregateMeta {
+    /// The owner Link whose `to` is each row's subject (its Rust name).
+    pub subject: &'static str,
+    /// That Link's `cedar_attr: owner(...)` attribute.
+    pub subject_attr: &'static str,
+    /// The type whose grants make the scopes (by name).
+    pub scope_type: &'static str,
+    /// The dimensions, as declared.
+    pub dims: &'static [AggDim],
+    /// The combinations a query may ask for, each a set of `dims` (by
+    /// canonical name, in declaration order).
+    pub combos: &'static [&'static [&'static str]],
+    /// What each group measures.
+    pub measures: &'static [AggMeasure],
+    /// Least distinct subjects per group (at least [`MIN_K`]).
+    pub k: u32,
+    /// The most a single subject may weigh in a group.
+    pub dominance: Dominance,
+    /// How long a change of a dimension or of the subject waits before it
+    /// counts (seconds, between [`MIN_GRACE_SECS`] and [`MAX_GRACE_SECS`]).
+    pub grace_secs: u64,
+    /// `differencing: accepted`: the residue between combos is accepted.
+    pub differencing: bool,
+    /// Most groups a scope answers (at most [`MAX_GROUPS_CEILING`]).
+    pub max_groups: u32,
+    /// Most rows a scope aggregates (at most [`MAX_AGG_ROWS_CEILING`]).
+    pub max_rows: u32,
+}
+
+/// A dimension of an aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggDim {
+    /// An attribute of the type (`Text`, `Bool` or `Int`, never unique).
+    Attr(&'static str),
+    /// When the Object was created (from its UUIDv7, immutable).
+    Created(Granularity),
+}
+
+impl AggDim {
+    /// Its canonical name: the attribute, or `created(month)`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Attr(name) => name,
+            Self::Created(Granularity::Day) => "created(day)",
+            Self::Created(Granularity::Month) => "created(month)",
+            Self::Created(Granularity::Year) => "created(year)",
+        }
+    }
+}
+
+/// How finely `created(...)` groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Granularity {
+    /// `AAAA-MM-DD`.
+    Day,
+    /// `AAAA-MM`.
+    Month,
+    /// `AAAA`.
+    Year,
+}
+
+/// What an aggregate measures per group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggMeasure {
+    /// `count`: rows.
+    Count,
+    /// `sum(attr)`: of a `Money` in a fixed currency, a `Qty` or an `Int`.
+    Sum(&'static str),
+}
+
+/// `dominance:` of an aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dominance {
+    /// A group where one subject passes this share (percent) of the count
+    /// or of a sum (of absolute values) is suppressed.
+    Percent(u8),
+    /// `dominance: accepted`: no such suppression.
+    Accepted,
+}
+
+/// Least distinct subjects an aggregate's `k` may ask for.
+pub const MIN_K: u32 = 5;
+/// The least `dominance:` percent.
+pub const MIN_DOMINANCE: u8 = 50;
+/// The most `dominance:` percent.
+pub const MAX_DOMINANCE: u8 = 100;
+/// The shortest `grace:` (one day).
+pub const MIN_GRACE_SECS: u64 = 86_400;
+/// The longest `grace:` (365 days).
+pub const MAX_GRACE_SECS: u64 = 365 * 86_400;
+/// The most groups an aggregate's `max_groups` may answer per scope.
+pub const MAX_GROUPS_CEILING: u32 = 1_000;
+/// The most rows an aggregate's `max_rows` may aggregate per scope.
+pub const MAX_AGG_ROWS_CEILING: u32 = 100_000;
+/// Aggregate queries per person per hour, in a root (with its agents).
+pub const MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR: u32 = 60;
+
+/// Whether an aggregate's numbers are within their written bounds.
+pub const fn aggregate_bounds_ok(meta: &AggregateMeta) -> bool {
+    let dominance = match meta.dominance {
+        Dominance::Percent(p) => p >= MIN_DOMINANCE && p <= MAX_DOMINANCE,
+        Dominance::Accepted => true,
+    };
+    meta.k >= MIN_K
+        && dominance
+        && meta.grace_secs >= MIN_GRACE_SECS
+        && meta.grace_secs <= MAX_GRACE_SECS
+        && meta.max_groups >= 1
+        && meta.max_groups <= MAX_GROUPS_CEILING
+        && meta.max_rows >= 1
+        && meta.max_rows <= MAX_AGG_ROWS_CEILING
+}
+
+/// Whether attribute `name` of `meta` may be a dimension: `Text`, `Bool`
+/// or `Int`, and in no `unique`.
+pub const fn attr_dimension_ok(meta: &TypeMeta, name: &str) -> bool {
+    let mut u = 0;
+    while u < meta.uniques.len() {
+        let mut a = 0;
+        while a < meta.uniques[u].len() {
+            if str_eq(meta.uniques[u][a], name) {
+                return false;
+            }
+            a += 1;
+        }
+        u += 1;
+    }
+    let mut i = 0;
+    while i < meta.attrs.len() {
+        if str_eq(meta.attrs[i].name, name) {
+            return !meta.attrs[i].lookup
+                && matches!(
+                    meta.attrs[i].ty,
+                    ValueType::Text | ValueType::Bool | ValueType::Int
+                );
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether attribute `name` of `meta` may be summed: a `Money` in a fixed
+/// currency, a `Qty` or an `Int`.
+pub const fn attr_summable(meta: &TypeMeta, name: &str) -> bool {
+    let mut i = 0;
+    while i < meta.attrs.len() {
+        if str_eq(meta.attrs[i].name, name) {
+            return matches!(
+                meta.attrs[i].ty,
+                ValueType::Money(_) | ValueType::Qty | ValueType::Int
+            );
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The order of a list's rows.
@@ -899,6 +1061,9 @@ pub enum ListOrder {
     IdAsc,
     /// `order: id_desc`: newest first.
     IdDesc,
+    /// `order: dims`: an aggregate's groups, by their dimensions (the only
+    /// order of `scope: aggregate(...)`).
+    Dims,
 }
 
 impl ListOrder {
@@ -907,6 +1072,7 @@ impl ListOrder {
         match self {
             Self::IdAsc => "id_asc",
             Self::IdDesc => "id_desc",
+            Self::Dims => "dims",
         }
     }
 }

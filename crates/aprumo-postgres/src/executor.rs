@@ -485,11 +485,13 @@ impl Executor {
         from: ListFrom,
     ) -> Result<Page, ExecError> {
         same_root(root, caller)?;
+        // An aggregate is not a list (`Executor::aggregate`): the same
+        // answer as a name that is not declared.
         let Some(model) = self
             .declarations
             .read_models
             .iter()
-            .find(|m| m.name == read_model)
+            .find(|m| m.name == read_model && !matches!(m.scope, ReadScope::Aggregate(_)))
         else {
             return Err(ExecError::NotFound);
         };
@@ -506,6 +508,7 @@ impl Executor {
         let view_own = match model.scope {
             ReadScope::Owner { view_own, .. } => Some(view_own),
             ReadScope::Read => None,
+            ReadScope::Aggregate(_) => return Err(ExecError::NotFound),
         };
         // An agent acting for a role has no person behind it: it owns
         // nothing and manages nothing in an owner read model (R1, R4).
@@ -544,6 +547,7 @@ impl Executor {
             .reach(&tx, root, &authority, &policies, model.view)
             .await?;
         let reach = match model.scope {
+            ReadScope::Aggregate(_) => return Err(ExecError::NotFound),
             ReadScope::Read => ListReach::Read {
                 view: view_paths,
                 read: self.reach(&tx, root, &authority, &policies, &read).await?,
@@ -3630,6 +3634,7 @@ async fn list_candidates(
     let (past, direction) = match model.order {
         ListOrder::IdAsc => (">", "ASC"),
         ListOrder::IdDesc => ("<", "DESC"),
+        ListOrder::Dims => return Err(ExecError::NotFound),
     };
     let mut sql = format!(
         "SELECT id::text, attrs, path::text FROM aprumo.objects

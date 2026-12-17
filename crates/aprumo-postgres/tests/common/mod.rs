@@ -259,7 +259,7 @@ pub fn seed_signer() -> SigningKey {
 }
 
 /// Every table that holds root data.
-pub const ROOT_TABLES: [&str; 9] = [
+pub const ROOT_TABLES: [&str; 11] = [
     "roots",
     "objects",
     "links",
@@ -269,6 +269,8 @@ pub const ROOT_TABLES: [&str; 9] = [
     "erasures",
     "identities",
     "idempotency",
+    "dimension_changes",
+    "aggregate_queries",
 ];
 
 /// The SQLSTATE of a database error, if it is one.
