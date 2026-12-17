@@ -1226,6 +1226,8 @@ fn equivalence(cases: u32) -> TestResult {
 /// Orders in the root of the perf test, of which the seller owns `OWNED`.
 const PERF_ORDERS: i32 = 100_000;
 const OWNED: i32 = 10;
+/// Rows written per transaction while seeding.
+const PERF_BATCH: i32 = 10_000;
 /// The seller's list, among every order, stays under this.
 const OWNER_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
 
@@ -1237,28 +1239,41 @@ fn a_sellers_list_among_100_000_orders_stays_fast() -> TestResult {
         let mut shop = shop(&db, "").await?;
         shop.give("seller", BRUNO).await?;
         let root_text = common::uuid(ROOT_A.raw());
-        let tx = begin_root(&mut shop.client, ROOT_A).await?;
-        tx.execute(
-            "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
-             SELECT $1::text::uuid, gen_random_uuid(), 'Order', $2::text::uuid,
-                    jsonb_build_object('note', 'n' || n)
-             FROM generate_series(1, $3::int) AS n",
-            &[&root_text, &common::uuid(shop.north), &PERF_ORDERS],
-        )
-        .await?;
-        // Every new order has a seller: Bruno for a few, Carla for the rest.
-        tx.execute(
-            "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
-             SELECT root, gen_random_uuid(), 'Seller', id,
-                    CASE WHEN row_number() OVER (ORDER BY id) <= $1::int
-                         THEN $2::text::uuid ELSE $3::text::uuid END,
-                    true
-             FROM aprumo.objects
-             WHERE type = 'Order' AND attrs ->> 'note' LIKE 'n%'",
-            &[&OWNED, &common::uuid(BRUNO.id), &common::uuid(CARLA.id)],
-        )
-        .await?;
-        tx.commit().await?;
+        // In batches: each transaction of the app's role stays well under
+        // its `transaction_timeout` (5 s), even on a slow runner. Each order
+        // comes with its seller: Bruno for the first few, Carla for the rest.
+        let mut inserted = 0;
+        while inserted < PERF_ORDERS {
+            let count = PERF_BATCH.min(PERF_ORDERS - inserted);
+            let tx = begin_root(&mut shop.client, ROOT_A).await?;
+            tx.execute(
+                "WITH made AS (
+                     SELECT n, gen_random_uuid() AS id FROM generate_series($3::int, $4::int) AS n
+                 ), orders AS (
+                     INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                     SELECT $1::text::uuid, id, 'Order', $2::text::uuid,
+                            jsonb_build_object('note', 'n' || n)
+                     FROM made
+                 )
+                 INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 SELECT $1::text::uuid, gen_random_uuid(), 'Seller', id,
+                        CASE WHEN n <= $5::int THEN $6::text::uuid ELSE $7::text::uuid END,
+                        true
+                 FROM made",
+                &[
+                    &root_text,
+                    &common::uuid(shop.north),
+                    &(inserted + 1),
+                    &(inserted + count),
+                    &OWNED,
+                    &common::uuid(BRUNO.id),
+                    &common::uuid(CARLA.id),
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            inserted += count;
+        }
         let started = std::time::Instant::now();
         let listed = shop.listed(caller(BRUNO)).await?;
         let took = started.elapsed();
