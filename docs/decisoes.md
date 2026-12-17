@@ -270,6 +270,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
   - Achado ao conferir: o empacotamento excluía só o `bank`, então o `sales` (`publish = false`) entrava em `dist/` e na atestação. Corrigido com `--exclude sales` nos dois `cargo package`.
 - **`cargo package` no CI (item 3):** é o mesmo comando do release (`cargo fetch` e `cargo package --workspace --exclude bank --exclude sales --locked --offline`) no job `cli`. Um comentário pede que os dois mudem juntos.
   - Com o workspace numa versão já publicada (0.1.0), a verificação compila contra a cópia do crates.io, e a 0.1.0 do `aprumo-macros` não tem as macros novas. Por isso a versão sobe para 0.2.0 neste PR, e não no de release. Nada sai sem a tag do dono.
+- **`actionlint`:** passa nos três workflows. O único aviso que deu era antigo (shellcheck SC2035, `sha256sum *.crate`) e foi corrigido com `--`, sem mudar os nomes no `SHA256SUMS`.
 - **Por quê:** R9, R14, e o plano L5.
 - **Muda:** `aprumo-postgres/src/lib.rs`, `isolation.rs`, `.config/nextest.toml`, `ci.yml`, `release.yml`, versões.
 
