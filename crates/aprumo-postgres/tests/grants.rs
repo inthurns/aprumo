@@ -127,6 +127,7 @@ const fn person(id: u128) -> Principal {
 
 fn caller(principal: Principal) -> Caller {
     Caller {
+        root: ROOT_A,
         actor: Actor {
             principal,
             on_behalf_of: None,
@@ -547,6 +548,7 @@ const AGENT: Principal = Principal {
 
 fn for_person(person: Principal) -> Caller {
     Caller {
+        root: ROOT_A,
         actor: Actor {
             principal: AGENT,
             on_behalf_of: Some(Delegator::Person(person.id)),
@@ -779,6 +781,7 @@ fn an_agent_never_creates_structural_links() -> TestResult {
             .give_role(&mut client, ROOT_A, caller(ANA), "owner", AGENT)
             .await?;
         let for_role = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: AGENT,
                 on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("owner"))),

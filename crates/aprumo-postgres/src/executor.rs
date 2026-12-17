@@ -90,6 +90,9 @@ const UNIQUE_LOCK_LOW_BITS: i64 = 0xffff_ffff;
 /// hand with `step_up_at: Some(now)` skips the step-up: tests only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
+    /// The root the actor signed in to. Every call checks it is the root
+    /// it acts on: a `Caller` from one root never acts in another.
+    pub root: RootId,
     /// The actor (and on whose behalf).
     pub actor: Actor,
     /// When the human behind the actor last stepped up, if ever (from a
@@ -400,6 +403,7 @@ impl Executor {
         type_name: &str,
         id: u128,
     ) -> Result<Loaded, ExecError> {
+        same_root(root, caller)?;
         let Some(meta) = self.type_meta(type_name) else {
             return Err(ExecError::NotFound);
         };
@@ -480,6 +484,7 @@ impl Executor {
         filters: &[(String, String)],
         from: ListFrom,
     ) -> Result<Page, ExecError> {
+        same_root(root, caller)?;
         let Some(model) = self
             .declarations
             .read_models
@@ -753,6 +758,7 @@ impl Executor {
         identity: Identity<'_>,
         of: IdentityOf,
     ) -> Result<(u64, Principal), ExecError> {
+        same_root(root, caller)?;
         let kind = match of {
             IdentityOf::New(kind) => kind,
             IdentityOf::Existing(principal) => principal.kind,
@@ -825,6 +831,7 @@ impl Executor {
         caller: Caller,
         identity: Identity<'_>,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let tx = self.structural(client, root, caller).await?;
         // Removing someone else's identity does not escalate (design §12.1).
         let Some(owner) = roles::identity(&tx, root, identity).await? else {
@@ -876,6 +883,7 @@ impl Executor {
         groups: &[&str],
         until: SystemTime,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let person = caller.actor.principal;
         if person.kind != PrincipalKind::Person
             || caller.actor.on_behalf_of.is_some()
@@ -925,6 +933,7 @@ impl Executor {
         caller: Caller,
         agent: Principal,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let person = caller.actor.principal;
         if person.kind != PrincipalKind::Person || caller.actor.on_behalf_of.is_some() {
             return Err(ExecError::Denied);
@@ -957,6 +966,7 @@ impl Executor {
         caller: Caller,
         link: u128,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         let me = caller.actor.principal;
         let human = matches!(me.kind, PrincipalKind::Person | PrincipalKind::Contact);
         if !human || caller.actor.on_behalf_of.is_some() {
@@ -1174,6 +1184,7 @@ impl Executor {
         this: Option<u128>,
         input: &O::Input,
     ) -> Result<Outcome, ExecError> {
+        same_root(root, caller)?;
         let values = input.values()?;
         self.run(client, root, caller, this, &O::RUN, values, None)
             .await
@@ -1191,6 +1202,7 @@ impl Executor {
         input: &O::Input,
         once: Once<'_>,
     ) -> Result<Outcome, ExecError> {
+        same_root(root, caller)?;
         let values = input.values()?;
         self.run(client, root, caller, this, &O::RUN, values, Some(once))
             .await
@@ -1867,6 +1879,7 @@ impl Executor {
         role: &str,
         principal: Principal,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         self.change_role(client, root, caller, role, principal, true)
             .await
     }
@@ -1882,6 +1895,7 @@ impl Executor {
         role: &str,
         principal: Principal,
     ) -> Result<u64, ExecError> {
+        same_root(root, caller)?;
         self.change_role(client, root, caller, role, principal, false)
             .await
     }
@@ -2124,6 +2138,7 @@ impl Executor {
         root: RootId,
         caller: Caller,
     ) -> Result<Authority, ExecError> {
+        same_root(root, caller)?;
         let actor = caller.actor;
         let agent = actor.principal.kind == PrincipalKind::Agent;
         match (agent, actor.on_behalf_of) {
@@ -2890,6 +2905,8 @@ async fn resolve(
         },
     };
     let mut through = BTreeSet::new();
+    // One row past the ceiling tells it is passed, without reading the rest.
+    let ceiling = i64::try_from(MAX_READS + 1).map_err(|_| ExecError::TooManyReads)?;
     for step in target.steps {
         if !matches!(step, PathStep::To) {
             through.extend(ids.iter().copied());
@@ -2909,20 +2926,25 @@ async fn resolve(
             PathStep::Children(type_name) => {
                 tx.query(
                     "SELECT id::text FROM aprumo.objects
-                     WHERE root = $1::text::uuid AND parent = ANY($2::text[]::uuid[]) AND type = $3",
-                    &[&root_text, &current, type_name],
+                     WHERE root = $1::text::uuid AND parent = ANY($2::text[]::uuid[]) AND type = $3
+                     LIMIT $4",
+                    &[&root_text, &current, type_name, &ceiling],
                 )
                 .await?
             }
             PathStep::Links(link) => {
                 tx.query(
                     "SELECT to_id::text FROM aprumo.links
-                     WHERE root = $1::text::uuid AND from_id = ANY($2::text[]::uuid[]) AND type = $3",
-                    &[&root_text, &current, &link.name],
+                     WHERE root = $1::text::uuid AND from_id = ANY($2::text[]::uuid[]) AND type = $3
+                     LIMIT $4",
+                    &[&root_text, &current, &link.name, &ceiling],
                 )
                 .await?
             }
         };
+        if rows.len() > MAX_READS {
+            return Err(ExecError::TooManyReads);
+        }
         ids = uuids(&rows)
             .into_iter()
             .collect::<BTreeSet<u128>>()
@@ -3572,6 +3594,15 @@ enum ListReach {
         own: Option<Option<Vec<String>>>,
         view: Option<Option<Vec<String>>>,
     },
+}
+
+/// A caller acts only in the root it signed in to: anything else is
+/// `Denied`, before any read.
+fn same_root(root: RootId, caller: Caller) -> Result<(), ExecError> {
+    if caller.root != root {
+        return Err(ExecError::Denied);
+    }
+    Ok(())
 }
 
 /// The candidate rows of a page: of the read model's type, past `after` in

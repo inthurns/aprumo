@@ -118,6 +118,7 @@ const fn person(id: u128) -> Principal {
 
 fn caller(principal: Principal) -> Caller {
     Caller {
+        root: ROOT_A,
         actor: Actor {
             principal,
             on_behalf_of: None,
@@ -271,6 +272,7 @@ impl Shop {
             .delegate(&mut self.client, ROOT_A, caller(who), agent, groups, soon)
             .await?;
         Ok(Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(Delegator::Person(who.id)),
@@ -569,6 +571,56 @@ fn a_store_manager_moves_owners_inside_its_store_only() -> TestResult {
         let unowned = shop.assign(CARLA, 2, CARLA).await;
         assert!(matches!(unowned, Err(ExecError::Denied)), "{unowned:?}");
         assert_eq!(shop.listed(caller(BRUNO)).await?, shop.orders(&[3]));
+        db.drop().await
+    })
+}
+
+// --- The root a caller signed in to (plan-leitura L3) -----------------------
+
+#[test]
+fn a_caller_signed_in_to_another_root_acts_nowhere_here() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        // Ana's id exists here, with every group; signed in to another root,
+        // she is a stranger.
+        let elsewhere = Caller {
+            root: common::ROOT_B,
+            ..caller(ANA)
+        };
+        let listed = shop.listed(elsewhere).await;
+        assert!(matches!(listed, Err(ExecError::Denied)), "{listed:?}");
+        let order = shop.orders[0];
+        let read = shop
+            .executor
+            .read(&mut shop.client, ROOT_A, elsewhere, "Order", order)
+            .await;
+        assert!(matches!(read, Err(ExecError::Denied)), "{read:?}");
+        let input = app::OrderAssignInput { who: Id(CARLA.id) };
+        let assigned = shop
+            .executor
+            .execute::<app::OrderAssign>(&mut shop.client, ROOT_A, elsewhere, Some(order), &input)
+            .await;
+        assert!(matches!(assigned, Err(ExecError::Denied)), "{assigned:?}");
+        let given = shop
+            .executor
+            .give_role(&mut shop.client, ROOT_A, elsewhere, "seller", CARLA)
+            .await;
+        assert!(matches!(given, Err(ExecError::Denied)), "{given:?}");
+        let added = shop
+            .executor
+            .add_identity(
+                &mut shop.client,
+                ROOT_A,
+                elsewhere,
+                Identity {
+                    iss: ISSUER,
+                    sub: "intruder",
+                },
+                IdentityOf::New(PrincipalKind::Person),
+            )
+            .await;
+        assert!(matches!(added, Err(ExecError::Denied)), "{added:?}");
         db.drop().await
     })
 }

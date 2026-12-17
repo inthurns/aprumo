@@ -96,6 +96,7 @@ const KEEPER: Principal = Principal {
 
 fn keeper() -> Caller {
     Caller {
+        root: ROOT_A,
         actor: Actor {
             principal: KEEPER,
             on_behalf_of: None,
@@ -771,6 +772,7 @@ fn keys_of_another_actor_do_not_collide() -> TestResult {
                 &mut client,
                 ROOT_A,
                 Caller {
+                    root: ROOT_A,
                     actor: Actor {
                         principal: other,
                         on_behalf_of: None,
@@ -914,6 +916,7 @@ fn an_agent_cannot_reach_through_an_operation_closed_to_agents() -> TestResult {
         // `seal` allows agents; the `item.close` it writes through does not:
         // checked as the agent, the nested Operation hits the base forbid.
         let for_keeper = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: agent,
                 on_behalf_of: Some(aprumo::principal::Delegator::Person(KEEPER.id)),
@@ -976,6 +979,7 @@ fn an_access_attribute_given_at_creation_needs_the_groups_it_unlocks() -> TestRe
             .give_role(&mut client, ROOT_A, stepped, "keeper", clerk)
             .await?;
         let as_clerk = Caller {
+            root: ROOT_A,
             actor: Actor {
                 principal: clerk,
                 on_behalf_of: None,

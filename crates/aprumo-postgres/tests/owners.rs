@@ -71,6 +71,7 @@ const fn person(id: u128) -> Principal {
 
 fn caller(principal: Principal) -> Caller {
     Caller {
+        root: ROOT_A,
         actor: Actor {
             principal,
             on_behalf_of: None,

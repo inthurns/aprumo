@@ -139,6 +139,7 @@ async fn server() -> Result<Server, Box<dyn Error>> {
         )
         .await?;
     let ana = Caller {
+        root: ROOT_A,
         actor: Actor {
             principal: ANA,
             on_behalf_of: None,
