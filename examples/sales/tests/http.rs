@@ -302,7 +302,8 @@ fn three_personas_see_their_sales_over_http() -> TestResult {
             json!({ "from": uuid_text(SELLER.id), "to": uuid_text(OTHER_SELLER.id) }),
         )
         .await?;
-        assert_ne!(status, 200);
+        // A refusal on `self` is the 404 of an Object that is not there.
+        assert_eq!(status, 404);
         assert_eq!(
             my_sales(&http, &base, "seller").await?,
             sorted(&[&orders[0], &orders[2]])

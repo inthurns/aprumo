@@ -66,10 +66,25 @@ changed and how to move.
   generic conflict (409). An Operation that changes the owner unlinks and
   links in one go. **Migration 10** adds `links.owner_slot` (with a unique
   index) and an index on `(root, type, to_id)`.
-  - Old data with two owner Links of one type on one Object keeps working
-    but counts as having no owner (no owner `permit` holds) until cleaned:
-    keep one with an Operation that unlinks the others, or by hand
-    (`DELETE FROM aprumo.links WHERE ...`, as `aprumo_owner`).
+  - Old data with two owner Links of one type on one Object does not break
+    the migration, but **nothing on that Object is allowed** (no read, no
+    Operation, no row in a list) until it is cleaned: a `forbid` that reads
+    the owner must not stop firing. Clean by hand, as `aprumo_owner`, per
+    owner Link type (here `Seller`), keeping the oldest Link, then fill the
+    slot of the ones kept:
+
+    ```sql
+    DELETE FROM aprumo.links l USING aprumo.links k
+     WHERE l.type = 'Seller' AND k.type = 'Seller'
+       AND l.root = k.root AND l.from_id = k.from_id AND l.id > k.id;
+    UPDATE aprumo.links SET owner_slot = true
+     WHERE type = 'Seller' AND NOT owner_slot;
+    ```
+
+    Links written before the migration keep `owner_slot = false` until that
+    `UPDATE`; the executor counts them anyway before writing a new one. The
+    `DELETE` writes no Event: the root's chain still shows the removed Link
+    as created; note the cleanup outside it.
   - **Who writes an owner Link changed:** for oneself, only on an Object
     the same Operation creates; anything else (oneself on an existing
     Object, someone else, removing, even one's own) needs the manager group
@@ -88,14 +103,27 @@ changed and how to move.
   agent for a role gets 403. `base explain <name>` shows both paths, the
   roles with both groups and who may move the owner. New example:
   `examples/sales` (a seller, a regional manager, a director).
-  - `Catalog` has a new field, `owned_views`; `LinkMeta` has `owner_attr`;
-    `ReadScope` has a new variant, `Owner`; `PolicyError` has
-    `PermitOnOwnedView` and `HalfOwnedView`; `Authorizer::forbidden` tells
-    whether a `forbid` denies a request whatever the permits.
+  - `own_group` comes by a role only (no `grant` Link gives it) and is
+    never the `group` of a read model: `catalog!` refuses both.
+  - With no owner read model over an owner Link and no root policy that
+    unlocks a group through its attribute, writing that Link needs only its
+    `requires` and the Operation's group (nothing else is at stake).
+  - `Authorizer::forbidden` tells whether a `forbid` denies a request
+    whatever the permits; `authz::BASE_OWNER_PREFIX` is the id prefix of
+    the base owner forbid.
+  - **Breaking** (code that builds these by hand or matches them
+    exhaustively adds the new parts):
+    - `Catalog` has a new field, `owned_views` (`catalog::OwnedViewDecl`);
+      `LinkMeta` has `owner_attr` (`None` but for `cedar_attr: owner`).
+    - `ReadScope` has a new variant, `Owner`.
+    - `PolicyError` has `PermitOnOwnedView` and `HalfOwnedView`;
+      `CatalogError` has `OwnedViewWithoutOwner` and `OwnGroupReach` (the
+      checks of `catalog!` repeated for a catalog built by hand).
 - **Breaking: `Caller` carries its root.** `aprumo_postgres::executor::Caller`
   has a new field, `root`: the root the actor signed in to. Every entry of
-  the executor answers 403 (`Denied`) when it is not the root it acts on,
-  before reading anything. `aprumo-axum` fills it; a `Caller` built by hand
+  the executor (`execute_call` included) answers 403 (`Denied`) when it is
+  not the root it acts on, before reading or locking anything (`read`
+  too: nothing about the Object is known yet). `aprumo-axum` fills it; a `Caller` built by hand
   (tests) adds `root: <the root>`.
 - A path through `children(T)` or `links(L)` reads at most `MAX_READS + 1`
   rows per step (past `MAX_READS`, `TooManyReads`, as before, without

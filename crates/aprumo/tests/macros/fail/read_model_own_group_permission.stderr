@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: read model `mine`: its `own_group` holds an Operation or a permission, or is `role_admin`; give it a group of views
+  --> tests/macros/fail/read_model_own_group_permission.rs:13:1
+   |
+13 | / catalog! {
+14 | |     types: [Order],
+15 | |     links: [Seller],
+16 | |     operations: [],
+...  |
+19 | |     role_admin: staff,
+20 | | }
+   | |_^ evaluation of `_` failed here

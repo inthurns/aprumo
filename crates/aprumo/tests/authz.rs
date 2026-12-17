@@ -834,6 +834,47 @@ fn inconsistent_catalogs_are_refused() {
         check(|c| c.roles[0].groups.push("ledger")),
         Err(CatalogError::UnknownGroup { .. })
     ));
+    // An owned view names Operations of its type and an owner Link from it.
+    assert!(matches!(
+        check(|c| c.owned_views[0].view_own = "mine.peek"),
+        Err(CatalogError::UnknownOperation { .. })
+    ));
+    assert!(matches!(
+        check(|c| c.owned_views[0].owner_attr = "teller"),
+        Err(CatalogError::OwnedViewWithoutOwner { .. })
+    ));
+    // The owner's group: never by a grant, never with a manager's view.
+    assert!(matches!(
+        check(|c| {
+            let own = c
+                .groups
+                .iter()
+                .find(|g| g.operations.contains(&"mine.view_own"))
+                .map_or("", |g| g.name);
+            c.links.push(LinkDecl {
+                name: "Keeps",
+                from: "Account",
+                to: LinkEnd::Principal(PrincipalKind::Person),
+                kind: LinkKind::Grant,
+                grants: vec![own],
+                requires: vec![],
+                cedar_attr: None,
+            });
+        }),
+        Err(CatalogError::OwnGroupReach { .. })
+    ));
+    assert!(matches!(
+        check(|c| {
+            // The manager's action moved into the owner's group.
+            for g in &mut c.groups {
+                g.operations.retain(|a| *a != "mine.view");
+                if g.operations.contains(&"mine.view_own") {
+                    g.operations.push("mine.view");
+                }
+            }
+        }),
+        Err(CatalogError::OwnGroupReach { .. })
+    ));
     assert!(matches!(
         check(|c| c.operations[0].callers.push(PrincipalKind::Agent)),
         Err(CatalogError::InvalidCaller { .. })

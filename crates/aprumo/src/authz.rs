@@ -928,11 +928,11 @@ fn schema_text(catalog: &Catalog) -> String {
     out
 }
 
-/// The base policies for a catalog, each with an `@id`.
 /// Prefix of the base forbid that keeps an owned view's `view_own` to the
 /// rows the caller owns (`base:owner:<rm>.view_own`).
 pub const BASE_OWNER_PREFIX: &str = "base:owner:";
 
+/// The base policies for a catalog, each with an `@id`.
 fn base_text(catalog: &Catalog) -> String {
     let action = |name: &str| format!("{NAMESPACE}::Action::\"{name}\"");
     let actions = |names: Vec<&str>| names.into_iter().map(action).collect::<Vec<_>>().join(", ");
