@@ -86,6 +86,8 @@ mod app {
     define_role! { vendor: [placing, opening, reading, own_sales] }
     // Calls the owner Operations, with no manager group of its own.
     define_role! { clerk: [managing] }
+    // The manager group alone (the equivalence cases).
+    define_role! { head: [sales_view] }
 
     catalog! {
         types: [Store, Order],
@@ -98,7 +100,7 @@ mod app {
             order.sell,
             order.reassign,
         ],
-        roles: [owner, seller, reader, vendor, clerk],
+        roles: [owner, seller, reader, vendor, clerk, head],
         read_models: [sales],
         role_admin: admin,
     }
@@ -699,6 +701,429 @@ fn an_agent_for_a_role_never_calls_an_owner_list() -> TestResult {
         };
         let listed = shop.listed(for_role).await;
         assert!(matches!(listed, Err(ExecError::Denied)), "{listed:?}");
+        db.drop().await
+    })
+}
+
+// --- Equivalence (plan-leitura L3, R21) --------------------------------------
+
+/// Cases of the equivalence in the `test` job; the `perf` job runs more.
+const CASES: u32 = 200;
+const FULL_CASES: u32 = 2_000;
+
+/// A random root: stores, orders (store, seller, hidden), what Bruno and
+/// Carla hold, what each delegates to an agent, and the root policies.
+#[derive(Clone, Debug)]
+struct Case {
+    stores: usize,
+    /// (store, seller among Bruno and Carla, note "hidden").
+    orders: Vec<(usize, Option<usize>, bool)>,
+    /// Per person: roles `seller` (own_sales) and `head` (sales_view).
+    roles: [(bool, bool); 2],
+    /// `Manages` grants: (store, person).
+    manages: Vec<(usize, usize)>,
+    /// Per person: what its agent gets (own_sales, sales_view), of what it
+    /// holds by a role; none, no agent.
+    delegations: [(bool, bool); 2],
+    /// Root policies: a forbid of `order.read` on hidden rows, a forbid of
+    /// both views on hidden rows, a permit of `order.read` to everyone.
+    policies: (bool, bool, bool),
+}
+
+impl Case {
+    fn policies_text(&self) -> String {
+        let (forbid_read, forbid_views, permit_read) = self.policies;
+        let mut text = String::new();
+        if forbid_read {
+            text.push_str(r#"forbid(principal, action == Aprumo::Action::"order.read", resource) when { resource.note == "hidden" };"#);
+        }
+        if forbid_views {
+            text.push_str(r#"forbid(principal, action in [Aprumo::Action::"sales.view_own", Aprumo::Action::"sales.view"], resource) when { resource.note == "hidden" };"#);
+        }
+        if permit_read {
+            text.push_str(
+                r#"permit(principal, action == Aprumo::Action::"order.read", resource);"#,
+            );
+        }
+        text
+    }
+
+    fn forbidden(&self, order: usize) -> bool {
+        let (forbid_read, forbid_views, _) = self.policies;
+        self.orders[order].2 && (forbid_read || forbid_views)
+    }
+
+    fn manages(&self, person: usize, store: usize) -> bool {
+        self.manages.contains(&(store, person))
+    }
+
+    /// With every group usable (a person) or only `(own, view)` (an agent).
+    fn sees(&self, person: usize, order: usize, own: bool, view: bool) -> bool {
+        let (store, seller, _) = self.orders[order];
+        let (role_own, role_view) = self.roles[person];
+        let as_owner = own && role_own && seller == Some(person);
+        let as_manager = view && (role_view || self.manages(person, store));
+        (as_owner || as_manager) && !self.forbidden(order)
+    }
+
+    fn may_call(&self, person: usize, own: bool, view: bool) -> bool {
+        let (role_own, role_view) = self.roles[person];
+        let granted = self.manages.iter().any(|(_, p)| *p == person);
+        (own && role_own) || (view && (role_view || granted))
+    }
+
+    fn has_agent(&self, person: usize) -> bool {
+        let (own, view) = self.delegations[person];
+        own || view
+    }
+}
+
+fn case() -> impl proptest::strategy::Strategy<Value = Case> {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    (
+        1..=3usize,
+        prop::collection::vec((any::<Index>(), 0..3usize, any::<bool>()), 0..=8),
+        any::<[(bool, bool); 2]>(),
+        prop::collection::vec((any::<Index>(), 0..2usize), 0..3),
+        any::<[(bool, bool); 2]>(),
+        any::<(bool, bool, bool)>(),
+    )
+        .prop_map(|(stores, raw, roles, manages, wanted, policies)| {
+            let orders = raw
+                .into_iter()
+                .map(|(store, seller, hidden)| {
+                    (store.index(stores), (seller < 2).then_some(seller), hidden)
+                })
+                .collect();
+            // Only groups the person holds by a role can be delegated.
+            let delegations =
+                [0, 1].map(|p| (wanted[p].0 && roles[p].0, wanted[p].1 && roles[p].1));
+            let mut manages: Vec<(usize, usize)> = manages
+                .into_iter()
+                .map(|(s, p)| (s.index(stores), p))
+                .collect();
+            manages.sort_unstable();
+            manages.dedup();
+            Case {
+                stores,
+                orders,
+                roles,
+                manages,
+                delegations,
+                policies,
+            }
+        })
+}
+
+/// The root of a case: built straight in storage, roles, grants and agents
+/// through the executor. Returns the orders' ids and each person's agent.
+async fn build(
+    executor: &Executor,
+    client: &mut Client,
+    root: aprumo::id::RootId,
+    case: &Case,
+) -> Result<(Vec<u128>, [Option<Caller>; 2]), Box<dyn Error>> {
+    executor
+        .create_root(
+            client,
+            root,
+            &case.policies_text(),
+            ANA,
+            "owner",
+            Identity {
+                iss: ISSUER,
+                sub: "ana",
+            },
+        )
+        .await?;
+    let ana = Caller {
+        root,
+        ..caller(ANA)
+    };
+    let people = [BRUNO, CARLA];
+    let tx = begin_root(client, root).await?;
+    let root_text = common::uuid(root.raw());
+    for who in people {
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+            &[&root_text, &common::uuid(who.id)],
+        )
+        .await?;
+    }
+    let mut stores = Vec::new();
+    for i in 0..case.stores {
+        let id = aprumo_postgres::new_id()?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Store', $3)",
+            &[
+                &root_text,
+                &common::uuid(id),
+                &serde_json::json!({ "name": format!("s{i}") }),
+            ],
+        )
+        .await?;
+        stores.push(id);
+    }
+    let mut orders = Vec::new();
+    for (store, seller, hidden) in &case.orders {
+        let id = aprumo_postgres::new_id()?;
+        let note = if *hidden { "hidden" } else { "shown" };
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Order', $3::text::uuid, $4)",
+            &[
+                &root_text,
+                &common::uuid(id),
+                &common::uuid(stores[*store]),
+                &serde_json::json!({ "note": note }),
+            ],
+        )
+        .await?;
+        if let Some(seller) = seller {
+            tx.execute(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'Seller', $3::text::uuid, $4::text::uuid, true)",
+                &[
+                    &root_text,
+                    &common::uuid(aprumo_postgres::new_id()?),
+                    &common::uuid(id),
+                    &common::uuid(people[*seller].id),
+                ],
+            )
+            .await?;
+        }
+        orders.push(id);
+    }
+    for (store, person) in &case.manages {
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Manages', $3::text::uuid, $4::text::uuid)",
+            &[
+                &root_text,
+                &common::uuid(aprumo_postgres::new_id()?),
+                &common::uuid(stores[*store]),
+                &common::uuid(people[*person].id),
+            ],
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    for (person, (own, view)) in case.roles.iter().enumerate() {
+        for (holds, role) in [(*own, "seller"), (*view, "head")] {
+            if holds {
+                executor
+                    .give_role(client, root, ana, role, people[person])
+                    .await?;
+            }
+        }
+    }
+    let mut agents = [None, None];
+    for (person, who) in people.into_iter().enumerate() {
+        if !case.has_agent(person) {
+            continue;
+        }
+        let sub = format!("{:x}-{person}", root.raw());
+        executor
+            .add_identity(
+                client,
+                root,
+                ana,
+                Identity {
+                    iss: ISSUER,
+                    sub: &sub,
+                },
+                IdentityOf::Existing(who),
+            )
+            .await?;
+        let agent_sub = format!("{sub}-agent");
+        let (_, agent) = executor
+            .add_identity(
+                client,
+                root,
+                ana,
+                Identity {
+                    iss: ISSUER,
+                    sub: &agent_sub,
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        let (own, view) = case.delegations[person];
+        let groups: Vec<&str> = [(own, "own_sales"), (view, "sales_view")]
+            .into_iter()
+            .filter_map(|(on, g)| on.then_some(g))
+            .collect();
+        let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let person_caller = Caller {
+            root,
+            ..caller(who)
+        };
+        executor
+            .delegate(client, root, person_caller, agent, &groups, soon)
+            .await?;
+        agents[person] = Some(Caller {
+            root,
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Person(who.id)),
+            },
+            step_up_at: None,
+        });
+    }
+    Ok((orders, agents))
+}
+
+/// Every row `who` lists in `root` (all pages), sorted, or the refusal.
+async fn listed_in(
+    executor: &Executor,
+    client: &mut Client,
+    root: aprumo::id::RootId,
+    who: Caller,
+) -> Result<Vec<u128>, ExecError> {
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let from = after.map_or(ListFrom::Start, ListFrom::After);
+        let page = executor.list(client, root, who, "sales", &[], from).await?;
+        ids.extend(page.rows.iter().map(|r| r.id));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn an_owner_list_is_exactly_what_the_rules_allow() -> TestResult {
+    equivalence(CASES)
+}
+
+#[test]
+#[ignore = "perf job: the full equivalence run"]
+fn an_owner_list_is_exactly_what_the_rules_allow_in_2000_cases() -> TestResult {
+    equivalence(FULL_CASES)
+}
+
+fn equivalence(cases: u32) -> TestResult {
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let db = runtime.block_on(TestDb::fresh())?;
+    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    let next_root = std::cell::Cell::new(0x20_000u128);
+    let mut runner = TestRunner::new(Config::with_cases(cases));
+    let outcome = runner.run(&case(), |case| {
+        next_root.set(next_root.get() + 1);
+        let root = aprumo::id::RootId::from_raw(next_root.get());
+        let checked: TestResult = runtime.block_on(async {
+            let mut client = db.connect_as(Role::App).await?;
+            let client = &mut client;
+            let (ids, agents) = build(&executor, client, root, &case).await?;
+            for (person, who) in [BRUNO, CARLA].into_iter().enumerate() {
+                // The person (every group it holds), then its agent (only
+                // the delegated ones).
+                let mut askers = vec![(
+                    "person",
+                    Caller {
+                        root,
+                        ..caller(who)
+                    },
+                    (true, true),
+                )];
+                if let Some(agent) = agents[person] {
+                    askers.push(("agent", agent, case.delegations[person]));
+                }
+                for (kind, asker, (own, view)) in askers {
+                    let got = listed_in(&executor, client, root, asker).await;
+                    if !case.may_call(person, own, view) {
+                        if !matches!(got, Err(ExecError::Denied)) {
+                            return Err(
+                                format!("{kind} of {person}: expected 403, got {got:?}").into()
+                            );
+                        }
+                        continue;
+                    }
+                    let mut expected: Vec<u128> = (0..ids.len())
+                        .filter(|i| case.sees(person, *i, own, view))
+                        .map(|i| ids[i])
+                        .collect();
+                    expected.sort_unstable();
+                    let got = got?;
+                    if got != expected {
+                        return Err(format!(
+                            "{kind} of {person}: listed {got:?}, expected {expected:?}"
+                        )
+                        .into());
+                    }
+                }
+            }
+            Ok(())
+        });
+        checked.map_err(|e| TestCaseError::fail(e.to_string()))
+    });
+    runtime.block_on(db.drop())?;
+    outcome.map_err(|e| e.to_string().into())
+}
+
+// --- Performance (plan-leitura L3, the `perf` job) --------------------------
+
+/// Orders in the root of the perf test, of which the seller owns `OWNED`.
+const PERF_ORDERS: i32 = 100_000;
+const OWNED: i32 = 10;
+/// The seller's list, among every order, stays under this.
+const OWNER_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+#[test]
+#[ignore = "perf job: an owner list among 100 000 orders"]
+fn a_sellers_list_among_100_000_orders_stays_fast() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut shop = shop(&db, "").await?;
+        shop.give("seller", BRUNO).await?;
+        let root_text = common::uuid(ROOT_A.raw());
+        let tx = begin_root(&mut shop.client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+             SELECT $1::text::uuid, gen_random_uuid(), 'Order', $2::text::uuid,
+                    jsonb_build_object('note', 'n' || n)
+             FROM generate_series(1, $3::int) AS n",
+            &[&root_text, &common::uuid(shop.north), &PERF_ORDERS],
+        )
+        .await?;
+        // Every new order has a seller: Bruno for a few, Carla for the rest.
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
+             SELECT root, gen_random_uuid(), 'Seller', id,
+                    CASE WHEN row_number() OVER (ORDER BY id) <= $1::int
+                         THEN $2::text::uuid ELSE $3::text::uuid END,
+                    true
+             FROM aprumo.objects
+             WHERE type = 'Order' AND attrs ->> 'note' LIKE 'n%'",
+            &[
+                &OWNED,
+                &common::uuid(BRUNO.id),
+                &common::uuid(CARLA.id),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let started = std::time::Instant::now();
+        let listed = shop.listed(caller(BRUNO)).await?;
+        let took = started.elapsed();
+        println!(
+            "perf: a seller's list among {PERF_ORDERS} orders, {} shown, in {} ms",
+            listed.len(),
+            took.as_millis()
+        );
+        // The ten new ones, and the two of the shop she sold.
+        assert_eq!(listed.len(), usize::try_from(OWNED)? + 2);
+        assert!(took < OWNER_BUDGET, "the list took {took:?}");
         db.drop().await
     })
 }
