@@ -1,37 +1,81 @@
-//! The worker (plan 0.3, R1b): runs the handlers the outbox holds.
+//! The worker: runs the handlers the outbox holds.
 //!
-//! A library, not a binary (RV-19): the `do` of a handler is the app's
-//! code, so the app runs the worker with its own [`Executor`]. Read
-//! [`run_pending`] top to bottom; for each outbox row, in order:
+//! A library, not a binary: the `do` of a handler is the app's code, so
+//! the app runs the worker with its own [`Executor`], one process per
+//! partition, on a Tokio runtime with timers enabled (`rt` and `time`:
+//! [`run`] sleeps between idle rounds and keeps each row to its deadline).
+//! Read [`run_pending`] top to bottom; for each outbox row, in order:
 //!
-//! 1. **Lease** the row, in a commit of its own (RV-20): the oldest due
-//!    `pending` row nobody holds (`FOR UPDATE SKIP LOCKED`) gets one more
-//!    attempt, a lease (`leased_until`, a new `lease_id`) and its next due
-//!    time already backed off (`RETRY_BASE · 2^(attempts − 1)`). A row past
-//!    its attempts dies here instead, with its Event. Two workers never
-//!    count the same attempt; a process that dies holding a lease only
-//!    delays the row until the lease ends.
-//! 2. **Work**, in one transaction (≤ 5 s, B1): the row again, only with
-//!    our `lease_id` and an unexpired lease; whose authority the handler
-//!    has (`causer`: snapshot ∩ now; `system`: the `owner`'s groups); its
-//!    `uses` read again (missing or unreadable: `skipped`); its `do`, on a
-//!    thread of its own, under [`DO_TIME_LIMIT`] (too slow or panicking:
-//!    `dead`); every call checked against the handler's declaration
-//!    ([`check_call`]); then every Operation, all or none, and the row
-//!    `done`.
-//! 3. A failure: transient (a closed list of SQLSTATEs) puts the row back
-//!    to wait for its due time; anything else rolls everything back and
-//!    marks the row `dead`, with its Event, in a transaction of its own.
+//! 1. **Lease** the row, in a commit of its own: the oldest due `pending`
+//!    row nobody holds (`FOR UPDATE SKIP LOCKED`) gets one more attempt, a
+//!    lease (`leased_until`, a new `lease_id`) and its next due time
+//!    already backed off (`RETRY_BASE · 2^(attempts − 1)`). A row past its
+//!    attempts dies here instead, with its Event. Two workers never count
+//!    the same attempt; a process that dies holding a lease only delays the
+//!    row until the lease ends.
+//! 2. **Work**, in one transaction of at most [`ROW_DEADLINE`]: the row
+//!    again, only with our `lease_id` and an unexpired lease; whose
+//!    authority the handler has (`causer`: snapshot ∩ now; `system`: the
+//!    `owner`'s groups); its `uses` read again (missing or unreadable:
+//!    `skipped`); its `do`, on a thread of its own, under [`DO_TIME_LIMIT`]
+//!    (too slow or panicking: `dead`); every call checked against the
+//!    handler's declaration; then every Operation, all or none, the
+//!    deliveries, and the row `done`. An Operation a handler calls runs in
+//!    this transaction: it has the row's [`ROW_DEADLINE`] (3 s), not the
+//!    5 s of a direct call.
+//! 3. A failure: transient (one of [`TRANSIENT_SQLSTATES`]) puts the row
+//!    back to wait for its due time, keeping the SQLSTATE; anything else
+//!    rolls everything back and marks the row `dead`, with its Event, in a
+//!    transaction of its own.
 //!
-//! Before its rows, [`run_pending`] fires the root's due `Tick`s
-//! ([`fire_ticks`], plan 0.3 D5): one outbox row per firing, in the
-//! transaction that moves the schedule to its next firing after now, so
-//! firings missed while no worker ran are one firing. A row of a handler
-//! with `after` is due when its `after` says; the lease waits for it.
+//! Before its rows, [`run_pending`] fires the root's due `Tick`s: one
+//! outbox row per firing, in the transaction that moves the schedule to its
+//! next firing after now, so firings missed while no worker ran are one
+//! firing. A row of a handler with `after` is due when its `after` says;
+//! the lease waits for it.
 //!
-//! Workers are partitioned by root (B1, RV-21): `aprumo_worker_<n>` logs
-//! in for partition `n`, reads only its roots and, even with `app.root` of
-//! another root, sees and writes nothing there.
+//! Workers are partitioned by root: `aprumo_worker_<n>` logs in for
+//! partition `n`, reads only its roots and, even with `app.root` of another
+//! root, sees and writes nothing there.
+//!
+//! # Why a row ended so
+//!
+//! Each row that does not end `done` keeps a code (never a value) in the
+//! outbox and in its Event (`aprumo.handler.skipped` or
+//! `aprumo.handler.dead`, fields `handler`, `code`, and `event` or
+//! `tick`). In 0.3 only a person of `role_admin`, stepped up, reads them
+//! (`Executor::dead_handler_rows`, `Executor::dead_handler_rows_after`);
+//! no route reads the Events, and the feed of 0.7 will show others only
+//! that a run failed, never its code.
+//!
+//! | State | Code | Why | Comes back |
+//! |---|---|---|---|
+//! | `skipped` | `guard` | a `guard!` did not hold | no (not an error) |
+//! | `skipped` | `target_missing` | `self` or a target no longer exists | no |
+//! | `skipped` | `target_unreadable` | the handler's authority cannot read or reference a target now | no |
+//! | `skipped` | `target_changed` | a target resolved again to another Object | no |
+//! | `skipped` | `untrusted` | a target is not trusted (`if_trusted()?`, `if_authored_by_causer()?`, a structural Link written by an agent, imported or by an unknown writer); the Event names the target | no |
+//! | `dead` | `causer_unauthenticated` | the causer (`as: causer`) has no identity left | `retry_handler` |
+//! | `dead` | `delegation_changed` | the causer's delegation (an agent's) changed since the Event | `retry_handler` |
+//! | `dead` | `system_causer` | an `as: causer` row whose causer is the base | `retry_handler` (also born so: see below) |
+//! | `dead` | `unknown_owner`, `snapshot_illegible` | the `owner` role is not in the catalog; the stored snapshot does not read | `retry_handler` |
+//! | `dead` | `provenance_unknown` | a Link the handler judged has no provenance stored yet | by itself, once, when `Executor::backfill_provenance` ends the root; else `retry_handler` |
+//! | `dead` | `target_shape`, `target_type`, `too_many_reads` | a target not of the shape or type declared, or too many to read | `retry_handler` |
+//! | `dead` | `do_timeout`, `do_panicked` | the `do` ran past [`DO_TIME_LIMIT`], or panicked | `retry_handler` |
+//! | `dead` | `do_input`, `do_wrong_target`, `do_not_an_operation`, `too_many_effects` | the `do` built a bad input, used a target of another type, named no Operation, or asked past `MAX_CALLS_PER_RUN` | `retry_handler` |
+//! | `dead` | `call_outside_calls`, `call_swapped`, `call_unlisted`, `call_outside_ops`, `call_sensitive`, `call_structural`, `call_creates`, `call_target`, `call_input` | a call that breaks the handler's declaration (a hand-written `HandlerRun`) | `retry_handler` |
+//! | `dead` | `call_untrusted`, `trust_undeclared` | a call with a target or key field not clean nor trusted at that `op!`; a `.trust` the handler does not declare | `retry_handler` |
+//! | `dead` | `deliver_by_agent` | a run an agent set off asked for a `deliver` (refused until the confirmations of 0.4) | `retry_handler` (dies again) |
+//! | `dead` | `deliver_undeclared`, `deliver_untrusted`, `deliver_not_a_person`, `deliver_without_self` | a `deliver` the handler does not declare, to a person not clean, to someone not a person, or without `self` | `retry_handler` |
+//! | `dead` | `tick_causer`, `tick_targets` | a `Tick` row with a causer or targets (a hand-written `HandlerRun`) | `retry_handler` |
+//! | `dead` | `max_attempts`, `max_attempts:<SQLSTATE>` | the lease found it past its attempts; with the SQLSTATE of the last transient failure (`57014`: a statement cancelled at [`ROW_DEADLINE`]; `55P03`: a lock not had in time) | `retry_handler` |
+//! | `dead` | `denied`, `not_found`, `unauthenticated`, `conflict`, `invariant`, `check_failed`, `step_up`, `input`, `apply`, `too_many_writes`, `too_deep_object`, `undeclared_effect`, `check_wrote`, `no_such_role`, `too_many_pending`, `too_many_waiting`, ... | an Operation the `do` called refused (the `ExecError`'s name in snake case) | `retry_handler` |
+//! | `dead` | `storage_<SQLSTATE>`, `unknown_zone`, `storage` | a database error that is not transient (`storage_23505`), a calendar's zone unknown, another storage error | `retry_handler` |
+//! | `dead`, born so | one of [`BORN_DEAD`]: `too_deep`, `system_causer`, `snapshot_too_large`, `snapshot_missing`, `after_too_far`, `malformed_row` | written dead by the Operation that woke it, or by the lease (`malformed_row`) | never (`retry_handler` answers `Conflict`) |
+//!
+//! A row of a handler this binary does not know (a deploy under way) is
+//! given back, not marked: it spends an attempt each time, and dies
+//! `max_attempts` if the deploy never ends.
 
 use core::convert::Infallible;
 use core::fmt;
@@ -66,6 +110,7 @@ use crate::executor::handler::{
 };
 use crate::executor::inbox::{Delivered, MessageDraft, Recipient};
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
+pub use crate::executor::BORN_DEAD;
 use crate::schedule::{self, ZoneError};
 use crate::{Error, TRANSACTION_LIMIT_MS, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
 

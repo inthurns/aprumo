@@ -55,7 +55,7 @@ mod backfill;
 pub(crate) mod handler;
 pub(crate) mod inbox;
 pub use backfill::{BACKFILL_BATCH, Backfill};
-pub use handler::{DeadCursor, DeadRow, MAX_DEAD_ROWS};
+pub use handler::{BORN_DEAD, DeadCursor, DeadRow, MAX_DEAD_ROWS};
 pub use inbox::{
     ARCHIVE_EVENT, DELIVERED_EVENT, INBOX, INBOX_MAX_PAGE, InboxPage, MESSAGE_ABOUT, MESSAGE_TO,
     MESSAGE_TYPE, Message, MessageSubject, READ_EVENT,

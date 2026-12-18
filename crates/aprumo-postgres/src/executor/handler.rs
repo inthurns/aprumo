@@ -54,12 +54,15 @@ pub struct DeadRow {
     /// When the `Tick` that woke it was due, in µs since 1970 (`None`: an
     /// Event's row).
     pub tick: Option<i64>,
-    /// Why it died (`denied`, `do_timeout`, `max_attempts`, ...).
+    /// Why it died: a code, never a value (`denied`, `do_timeout`,
+    /// `deliver_by_agent`, `max_attempts:57014`, `storage_23505`, ...). The
+    /// table of every code, by who sees it, is in the doc of
+    /// [`crate::worker`].
     pub reason: String,
     /// Its attempts.
     pub attempts: i32,
-    /// Born dead (too deep, caused by the base, snapshot too large,
-    /// malformed): a retry is refused.
+    /// Born dead (its reason is one of [`BORN_DEAD`]): a retry is
+    /// refused.
     pub born_dead: bool,
     /// When it died, in µs since 1970 (with `id`, where the next page
     /// starts: [`DeadRow::cursor`]).
@@ -89,9 +92,18 @@ pub struct DeadCursor {
 
 /// The Event of [`Executor::retry_handler`].
 pub(crate) const RETRY_EVENT: &str = "aprumo.handler.retry";
-/// Why a row was born `dead`: retrying it changes nothing, so it is
-/// refused.
-const BORN_DEAD: [&str; 6] = [
+/// The reasons of a row born `dead` (written so by the Operation that
+/// woke it, or by the lease for a row it cannot read): retrying it changes
+/// nothing, so [`Executor::retry_handler`] refuses it
+/// ([`DeadRow::born_dead`]). `too_deep`: past
+/// `worker::MAX_HANDLER_DEPTH`; `system_causer`: an `as: causer` handler
+/// woken by the base; `snapshot_too_large`: a causer's grants past
+/// `worker::MAX_SNAPSHOT_GRANTS`; `snapshot_missing`: a causer's snapshot
+/// that could not be taken (a guard that should never fire); `after_too_far`: an `after` past
+/// `aprumo::schedule::MAX_AFTER_DAYS`; `malformed_row`: neither an Event
+/// nor a `Tick`, or one of a handler of the other kind. The table of every
+/// code is in the doc of [`crate::worker`].
+pub const BORN_DEAD: [&str; 6] = [
     "too_deep",
     "system_causer",
     "snapshot_too_large",
