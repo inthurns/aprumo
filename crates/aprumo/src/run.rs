@@ -15,6 +15,7 @@ use serde_json::{Value as Json, json};
 
 use crate::decl::{LinkMeta, OperationMeta, TypeMeta, ValueType};
 use crate::money::{Currency, Money, MoneyDelta, Qty, QtyDelta};
+use crate::provenance::{Authors, Provenance, Source};
 
 /// Id of an Object inside its root (an `Id` field of an input).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -385,6 +386,35 @@ pub struct Loaded {
     pub id: u128,
     /// Attributes.
     pub attrs: BTreeMap<String, Value>,
+    /// The provenance of each attribute's last write (design §4). An
+    /// attribute missing here is untrusted ([`Loaded::provenance_of`]).
+    pub provenance: BTreeMap<String, Provenance>,
+}
+
+impl Loaded {
+    /// An Object with no provenance kept: every attribute untrusted.
+    pub fn new(id: u128, attrs: BTreeMap<String, Value>) -> Self {
+        Self {
+            id,
+            attrs,
+            provenance: BTreeMap::new(),
+        }
+    }
+
+    /// The provenance of `attr`: [`Provenance::unknown`] when not kept.
+    pub fn provenance_of(&self, attr: &str) -> Provenance {
+        self.provenance
+            .get(attr)
+            .cloned()
+            .unwrap_or_else(Provenance::unknown)
+    }
+
+    /// The authors of `attr` ([`Authors::Many`] when not kept).
+    pub fn authors_of(&self, attr: &str) -> Authors {
+        self.provenance
+            .get(attr)
+            .map_or(Authors::Many, |p| p.authors.clone())
+    }
 }
 
 /// A positive delta an action applies.
@@ -407,6 +437,8 @@ pub enum Effect {
         action: &'static str,
         /// Delta.
         delta: Delta,
+        /// Where the delta came from.
+        source: Source,
     },
     /// Run Operation `run` on Object `object` with `input`.
     Nested {
@@ -423,6 +455,8 @@ pub enum Effect {
         attr: &'static str,
         /// New value.
         value: Value,
+        /// Where the value came from.
+        source: Source,
     },
     /// Create Link `link` from `self` to `to`.
     Link {
@@ -517,8 +551,9 @@ pub fn fits(value: &Value, ty: ValueType) -> bool {
 }
 
 /// Records a typed setter's write (`set_frozen(true)`) after checking the
-/// value against the attribute (a currency, for `Money(XXX)`).
-pub fn set(ty: &TypeMeta, recorder: &Recorder, attr: &'static str, value: Value) {
+/// value against the attribute (a currency, for `Money(XXX)`), with where
+/// the value came from (see [`crate::provenance`]).
+pub fn set(ty: &TypeMeta, recorder: &Recorder, attr: &'static str, value: Value, source: Source) {
     let Some(meta) = ty.attrs.iter().find(|a| a.name == attr) else {
         recorder.fail(ApplyError::BadSet { attr });
         return;
@@ -530,6 +565,7 @@ pub fn set(ty: &TypeMeta, recorder: &Recorder, attr: &'static str, value: Value)
     recorder.push(Effect::Set {
         attr: meta.name,
         value,
+        source,
     });
 }
 

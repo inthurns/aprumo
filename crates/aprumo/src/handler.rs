@@ -25,6 +25,7 @@
 
 use core::cell::RefCell;
 use core::marker::PhantomData;
+use std::collections::BTreeSet;
 
 use crate::decl::{EventKind, Message, OperationMeta, RoleMeta, Write, same_name};
 use crate::id::RootId;
@@ -125,6 +126,34 @@ pub struct HandlerMeta {
     pub authority: Authority,
     /// Each `op!` of its `do`, in order: (type path, short name).
     pub calls: &'static [(&'static str, &'static str)],
+    /// Each `.trust("reason")` of its `do`, in order (plan 0.3, RV-32):
+    /// what `base check` compares with `trust.lock`, and the only places
+    /// the worker lets a run trust a value.
+    pub trusts: &'static [TrustSite],
+}
+
+/// One `.trust("reason")` in a handler's `do`, as `define_handler!` saw it
+/// (after any `macro_rules!` that wrote it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustSite {
+    /// Where it is.
+    pub at: TrustAt,
+    /// The trusted expression, its tokens one space apart.
+    pub expr: &'static str,
+    /// The reason, as written.
+    pub reason: &'static str,
+}
+
+/// Where a `.trust` sits: the `op!` (its index in the `do`), the argument
+/// (`target` or an input field) and its order among the handler's `.trust`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrustAt {
+    /// The `op!`'s index.
+    pub op: usize,
+    /// `target`, or the input field.
+    pub argument: &'static str,
+    /// The `.trust`'s index in the handler.
+    pub occurrence: usize,
 }
 
 /// What runs a handler: its metadata, what it reads and its `do`.
@@ -181,12 +210,51 @@ pub struct HandlerEvent {
 pub struct HandlerContext<'a> {
     event: HandlerEvent,
     targets: &'a [Vec<Loaded>],
+    trust: &'a [Vec<TargetTrust>],
+}
+
+/// Whether one Object of a target that follows a Link may be acted on,
+/// from the provenance of the Link that leads to it (plan 0.3, RV-7,
+/// RV-29). The worker computes it; an Object without one is untrusted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetTrust {
+    /// The Link was written by the causer alone (never by an agent nor
+    /// imported): what `if_authored_by_causer()` asks.
+    pub by_causer: bool,
+    /// The Link is trusted by the handler's authority: for `as: system`,
+    /// written (not by an agent, not imported) only by human members of
+    /// the `owner` role or by the base; for `as: causer`, by the causer
+    /// alone. What `if_trusted()` asks.
+    pub trusted: bool,
+    /// The Link's provenance is stored. A Link written before 0.3 R4 and
+    /// not backfilled has none: nothing about it is judged, and the run
+    /// stops ([`HandlerStop::ProvenanceUnknown`]).
+    pub known: bool,
 }
 
 impl<'a> HandlerContext<'a> {
-    /// The context of one run.
+    /// The context of one run, with no target trusted beyond `self` and
+    /// structural Links.
     pub fn new(event: HandlerEvent, targets: &'a [Vec<Loaded>]) -> Self {
-        Self { event, targets }
+        Self {
+            event,
+            targets,
+            trust: &[],
+        }
+    }
+
+    /// The context of one run, with the trust of each Object of each
+    /// target (in `uses` order; see [`TargetTrust`]).
+    pub fn with_trust(
+        event: HandlerEvent,
+        targets: &'a [Vec<Loaded>],
+        trust: &'a [Vec<TargetTrust>],
+    ) -> Self {
+        Self {
+            event,
+            targets,
+            trust,
+        }
     }
 
     /// Runs `f` with a [`Scope`] over targets declared as `specs` (the
@@ -207,10 +275,13 @@ impl<'a> HandlerContext<'a> {
     ) -> Result<(), HandlerStop> {
         let recorded = calls.calls.borrow().len();
         let failed = RefCell::new(None);
+        let cleared = calls.cleared.borrow().len();
+        let trusted = calls.trusted.borrow().len();
         let result = f(Scope {
             event: &self.event,
             specs,
             targets: self.targets,
+            trust: self.trust,
             calls,
             failed: &failed,
             _brand: PhantomData,
@@ -223,6 +294,12 @@ impl<'a> HandlerContext<'a> {
         };
         if result.is_err() {
             calls.calls.borrow_mut().truncate(recorded);
+            let mut kept = calls.cleared.borrow_mut();
+            let keep = kept.len().min(cleared);
+            kept.truncate(keep);
+            let mut kept = calls.trusted.borrow_mut();
+            let keep = kept.len().min(trusted);
+            kept.truncate(keep);
         }
         result
     }
@@ -240,6 +317,7 @@ pub struct Scope<'b> {
     event: &'b HandlerEvent,
     specs: &'static [Target],
     targets: &'b [Vec<Loaded>],
+    trust: &'b [Vec<TargetTrust>],
     calls: &'b Calls,
     /// The first `guard!` that did not hold or `op!` that failed: the run
     /// fails with it whatever the `do` returns.
@@ -307,6 +385,7 @@ impl<'b, T: crate::run::Viewable> Handle<'b, T, Read> {
 #[derive(Debug)]
 pub struct Handles<'b, T, M> {
     objects: &'b [Loaded],
+    trust: &'b [TargetTrust],
     _types: Marks<T, M>,
     _brand: Brand<'b>,
 }
@@ -330,11 +409,210 @@ impl<'b, T, M> Handles<'b, T, M> {
             _brand: PhantomData,
         })
     }
+
+    /// Each Object with its trust (none: untrusted).
+    fn iter_trust(&self) -> impl Iterator<Item = (Handle<'b, T, M>, TargetTrust)> + use<'b, T, M> {
+        let trust = self.trust;
+        self.iter()
+            .enumerate()
+            .map(move |(i, handle)| (handle, trust.get(i).copied().unwrap_or_default()))
+    }
 }
 
-/// The id of an Object a handler read: the only `Id` an `op!` input takes
-/// (until `Tainted` values, 0.3 milestone R4). Comparable, never built from
-/// a number.
+/// What the Objects of a target that follows a non-structural Link (`ref`)
+/// arrive as in a handler's `do` (plan 0.3, D12, RV-29): readable (`view()`
+/// with `read`, to compare in `guard!` or pass as an `op!` input, which
+/// keeps its authors), never an `op!` target nor an `Id` as is. To act on
+/// one: `x.if_authored_by_causer()?` or `x.if_trusted()?` (the run is
+/// skipped, `untrusted`, when it is not), or `x.trust("reason")` as a whole
+/// `op!` argument, listed by `base check` and locked in `trust.lock`.
+#[derive(Debug)]
+pub struct Tainted<'b, H> {
+    inner: H,
+    trust: TargetTrust,
+    refs: Refs<'b>,
+}
+
+/// What a [`Tainted`] reports to: the run's calls and failure.
+#[derive(Clone, Copy, Debug)]
+pub struct Refs<'b> {
+    calls: &'b Calls,
+    failed: &'b RefCell<Option<HandlerStop>>,
+    target: &'static str,
+}
+
+impl<'b, T, M> Tainted<'b, Handles<'b, T, M>> {
+    /// Number of Objects.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Each Object, still tainted.
+    pub fn iter(&self) -> impl Iterator<Item = Tainted<'b, Handle<'b, T, M>>> + use<'b, T, M> {
+        let refs = self.refs;
+        self.inner
+            .iter_trust()
+            .map(move |(inner, trust)| Tainted { inner, trust, refs })
+    }
+}
+
+impl<'b, T: crate::run::Viewable> Tainted<'b, Handle<'b, T, Read>> {
+    /// The Object's attributes (the target has `read`): to compare, or to
+    /// pass as an `op!` input, whose authors go with it.
+    pub fn view(&self) -> T::View<'b> {
+        self.inner.view()
+    }
+}
+
+impl<'b, T, M> Tainted<'b, Handle<'b, T, M>> {
+    /// The handle, when the Link to the Object was written by the causer
+    /// alone; otherwise the run stops, skipped (`untrusted`), even if the
+    /// `Result` is dropped. Only in `as: causer` handlers: for `as: system`
+    /// `define_handler!` refuses it (the owner's authority is no reason to
+    /// act on what the causer chose, RV-7).
+    pub fn if_authored_by_causer(self) -> Result<Handle<'b, T, M>, HandlerStop> {
+        let holds = self.trust.by_causer;
+        self.clear(holds)
+    }
+
+    /// The handle, when the Link to the Object is trusted by the handler's
+    /// authority (see [`TargetTrust::trusted`]); otherwise the run stops,
+    /// skipped (`untrusted`), even if the `Result` is dropped.
+    pub fn if_trusted(self) -> Result<Handle<'b, T, M>, HandlerStop> {
+        let holds = self.trust.trusted;
+        self.clear(holds)
+    }
+
+    /// As [`Self::if_authored_by_causer`], without stopping the run: the
+    /// handle, or `None` (the Object is passed over, never acted on). A
+    /// Link whose provenance is not stored still stops the run
+    /// ([`HandlerStop::ProvenanceUnknown`]): it is not judged.
+    pub fn authored_by_causer(self) -> Option<Handle<'b, T, M>> {
+        let holds = self.trust.by_causer;
+        self.judge(holds, false).ok()
+    }
+
+    /// As [`Self::if_trusted`], without stopping the run: the handle, or
+    /// `None` (see [`Self::authored_by_causer`]).
+    pub fn trusted(self) -> Option<Handle<'b, T, M>> {
+        let holds = self.trust.trusted;
+        self.judge(holds, false).ok()
+    }
+
+    fn clear(self, holds: bool) -> Result<Handle<'b, T, M>, HandlerStop> {
+        self.judge(holds, true)
+    }
+
+    /// The handle when `holds` (and the provenance is known), recorded as
+    /// cleared. Otherwise the stop, recorded as the run's failure when
+    /// `stops` or when the provenance is not known.
+    fn judge(self, holds: bool, stops: bool) -> Result<Handle<'b, T, M>, HandlerStop> {
+        if holds && self.trust.known {
+            self.refs.calls.clear(self.inner.object.id);
+            return Ok(self.inner);
+        }
+        let stop = if self.trust.known {
+            HandlerStop::Untrusted {
+                target: self.refs.target,
+            }
+        } else {
+            HandlerStop::ProvenanceUnknown {
+                target: self.refs.target,
+            }
+        };
+        if stops || !self.trust.known {
+            let mut failed = self.refs.failed.borrow_mut();
+            if failed.is_none() {
+                *failed = Some(stop.clone());
+            }
+        }
+        Err(stop)
+    }
+}
+
+/// Selects what a target along Link `L` arrives as: `ByStructural<true>`
+/// (a structural Link) as is, `ByStructural<false>` as [`Tainted`].
+#[derive(Debug)]
+pub struct ByStructural<const S: bool>;
+
+/// See [`ByStructural`]. Sealed.
+pub trait Taint<'b, H>: sealed::ModeOfAprumo {
+    /// What the target arrives as.
+    type Out;
+    /// Wraps it.
+    fn wrap(handles: H, refs: Refs<'b>) -> Self::Out;
+}
+impl<const S: bool> sealed::ModeOfAprumo for ByStructural<S> {}
+impl<'b, H> Taint<'b, H> for ByStructural<true> {
+    type Out = H;
+    fn wrap(handles: H, _: Refs<'b>) -> H {
+        handles
+    }
+}
+impl<'b, H> Taint<'b, H> for ByStructural<false> {
+    type Out = Tainted<'b, H>;
+    fn wrap(handles: H, refs: Refs<'b>) -> Tainted<'b, H> {
+        Tainted {
+            inner: handles,
+            trust: TargetTrust::default(),
+            refs,
+        }
+    }
+}
+
+/// A value passed through `.trust("reason")`: accepted where an `op!`
+/// needs a clean value (a target, a field the called Operation finds
+/// Objects by). Made only by `.trust`.
+#[derive(Clone, Debug)]
+pub struct Trusted<'b, V> {
+    value: V,
+    _brand: Brand<'b>,
+}
+
+/// What only [`Scope::trust`] holds, so that only `.trust("reason")`
+/// written as a whole `op!` argument clears a value: not constructible
+/// outside this crate, and branded with the run.
+#[derive(Debug)]
+pub struct TrustKey<'b> {
+    calls: &'b Calls,
+    _brand: Brand<'b>,
+}
+
+/// What `.trust("reason")` takes, and what it gives back. Sealed, and
+/// callable only with a [`TrustKey`] (review R4-2).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be trusted with `.trust`",
+    note = "`.trust(\"reason\")` takes a tainted target of this handler or a plain value"
+)]
+pub trait Trust<'b>: sealed::MadeByAprumo {
+    /// The clean value.
+    type Clean;
+    /// Clears it.
+    fn clean(self, key: TrustKey<'b>) -> Self::Clean;
+}
+impl<T, M> sealed::MadeByAprumo for Tainted<'_, Handle<'_, T, M>> {}
+impl<'b, T, M> Trust<'b> for Tainted<'b, Handle<'b, T, M>> {
+    type Clean = Handle<'b, T, M>;
+    fn clean(self, key: TrustKey<'b>) -> Handle<'b, T, M> {
+        key.calls.clear(self.inner.object.id);
+        self.inner
+    }
+}
+impl<'b, T, M> Trust<'b> for Handle<'b, T, M> {
+    type Clean = Handle<'b, T, M>;
+    fn clean(self, _: TrustKey<'b>) -> Handle<'b, T, M> {
+        self
+    }
+}
+
+/// The id of an Object a handler holds clean (`self`, a structural Link,
+/// or a [`Tainted`] target cleared): the only `Id` an `op!` input takes.
+/// Comparable, never built from a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandleId<'b> {
     id: u128,
@@ -353,7 +631,8 @@ mod sealed {
 /// reference to one). Sealed.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a target of this handler",
-    note = "an `op!` acts on a target the handler's `uses` declares"
+    note = "an `op!` acts on a target the handler's `uses` declares",
+    note = "a target along a `ref` Link arrives `Tainted`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`), or write `x.trust(\"reason\")` as the whole `op!` argument, with its entry in `trust.lock`"
 )]
 pub trait AsHandle<'b>: sealed::MadeByAprumo {
     /// Type of the Object.
@@ -384,11 +663,18 @@ impl<'b, H: AsHandle<'b> + ?Sized> AsHandle<'b> for &H {
 /// A value an `op!` input field of type `T` takes in run `'b`: the field's
 /// own type, except that `Id` comes only from [`HandleId`] of this run.
 /// Sealed.
+///
+/// `KEY` is set for a field the called Operation finds Objects by (`uses
+/// input.x`, `[attr == input.x]`, `input.xs[] in ...`): such a field takes
+/// only a clean `Id` or a value passed through `.trust("reason")` (plan
+/// 0.3, RV-29).
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be an `op!` input field of type `{T}`",
-    note = "a handler passes values of the field's own type; an `Id` comes only from `.id()` of one of its targets (until `Tainted` values, 0.3 milestone R4)"
+    message = "`{Self}` cannot be an `op!` input field of type `{T}` here",
+    label = "this value goes to an `op!` input field of type `{T}`",
+    note = "a handler passes values of the field's own type; an `Id` comes only from `.id()` of a clean target; a field the Operation finds Objects by takes only a clean `Id` or `value.trust(\"reason\")`",
+    note = "a target along a `ref` Link arrives `Tainted` and has no `.id()`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()`, or write `value.trust(\"reason\")` as the whole field value, with its entry in `trust.lock`"
 )]
-pub trait IntoField<'b, T>: sealed::MadeByAprumo {
+pub trait IntoField<'b, T, const KEY: bool>: sealed::MadeByAprumo {
     /// The value.
     fn into_field(self) -> T;
 }
@@ -396,9 +682,20 @@ pub trait IntoField<'b, T>: sealed::MadeByAprumo {
 macro_rules! plain_fields {
     ($($ty:ty),*) => {$(
         impl sealed::MadeByAprumo for $ty {}
-        impl IntoField<'_, $ty> for $ty {
+        impl IntoField<'_, $ty, false> for $ty {
             fn into_field(self) -> $ty {
                 self
+            }
+        }
+        impl<'b> Trust<'b> for $ty {
+            type Clean = Trusted<'b, $ty>;
+            fn clean(self, key: TrustKey<'b>) -> Trusted<'b, $ty> {
+                Trusted { value: self, _brand: key._brand }
+            }
+        }
+        impl<'b, const KEY: bool> IntoField<'b, $ty, KEY> for Trusted<'b, $ty> {
+            fn into_field(self) -> $ty {
+                self.value
             }
         }
     )*};
@@ -413,20 +710,21 @@ plain_fields!(
     crate::money::QtyDelta
 );
 
+impl<V> sealed::MadeByAprumo for Trusted<'_, V> {}
 impl sealed::MadeByAprumo for HandleId<'_> {}
-impl<'b> IntoField<'b, Id> for HandleId<'b> {
+impl<'b, const KEY: bool> IntoField<'b, Id, KEY> for HandleId<'b> {
     fn into_field(self) -> Id {
         Id(self.id)
     }
 }
 impl<V: sealed::MadeByAprumo> sealed::MadeByAprumo for Vec<V> {}
-impl<'b> IntoField<'b, Vec<Id>> for Vec<HandleId<'b>> {
+impl<'b, const KEY: bool> IntoField<'b, Vec<Id>, KEY> for Vec<HandleId<'b>> {
     fn into_field(self) -> Vec<Id> {
         self.into_iter().map(|id| Id(id.id)).collect()
     }
 }
 impl<V: sealed::MadeByAprumo> sealed::MadeByAprumo for Option<V> {}
-impl<'b, T, V: IntoField<'b, T>> IntoField<'b, Option<T>> for Option<V> {
+impl<'b, T, V: IntoField<'b, T, KEY>, const KEY: bool> IntoField<'b, Option<T>, KEY> for Option<V> {
     fn into_field(self) -> Option<T> {
         self.map(V::into_field)
     }
@@ -528,9 +826,59 @@ impl<'b> Scope<'b> {
         let Some(objects) = targets.get(index) else {
             return Err(self.fail(HandlerStop::MissingTarget { target: name }));
         };
+        let trust: &'b [Vec<TargetTrust>] = self.trust;
+        let trust = trust.get(index).map_or(&[][..], Vec::as_slice);
         Ok(Handles {
             objects,
+            trust,
             _types: PhantomData,
+            _brand: PhantomData,
+        })
+    }
+
+    /// Target `index` (a Link `L` followed): its Objects, clean when `L` is
+    /// structural (`S`), [`Tainted`] otherwise. Called by the code
+    /// `define_handler!` generates only.
+    #[doc(hidden)]
+    pub fn all_along<T: TargetType, M: HandleMode, const S: bool>(
+        &self,
+        index: usize,
+        name: &'static str,
+    ) -> Result<<ByStructural<S> as Taint<'b, Handles<'b, T, M>>>::Out, HandlerStop>
+    where
+        ByStructural<S>: Taint<'b, Handles<'b, T, M>>,
+    {
+        let handles = self.all::<T, M>(index, name)?;
+        Ok(<ByStructural<S> as Taint<'b, Handles<'b, T, M>>>::wrap(
+            handles,
+            Refs {
+                calls: self.calls,
+                failed: self.failed,
+                target: name,
+            },
+        ))
+    }
+
+    /// What `x.trust("reason")` expands to, as a whole `op!` argument: the
+    /// value, clean, and the place recorded (`op!` index, argument, order
+    /// in the handler). The worker runs nothing trusted at a place the
+    /// handler's [`HandlerMeta::trusts`] does not list; `base check` holds
+    /// each listed one to its `trust.lock` entry. Called by `op!` only.
+    #[doc(hidden)]
+    pub fn trust<V: Trust<'b>>(
+        &self,
+        value: V,
+        op: usize,
+        argument: &'static str,
+        occurrence: usize,
+    ) -> V::Clean {
+        self.calls.trusted.borrow_mut().push(TrustAt {
+            op,
+            argument,
+            occurrence,
+        });
+        value.clean(TrustKey {
+            calls: self.calls,
             _brand: PhantomData,
         })
     }
@@ -538,7 +886,7 @@ impl<'b> Scope<'b> {
     /// An `op!` input field (what `op!` wraps each field in). Called by
     /// `op!` only.
     #[doc(hidden)]
-    pub fn field<T, V: IntoField<'b, T>>(&self, value: V) -> T {
+    pub fn field<T, V: IntoField<'b, T, KEY>, const KEY: bool>(&self, value: V) -> T {
         value.into_field()
     }
 
@@ -561,7 +909,7 @@ impl<'b> Scope<'b> {
             return Err(self.fail(HandlerStop::TooManyCalls));
         }
         let object = target.as_handle().object.id;
-        let effect = T::effect(object, input)
+        let effect = T::effect(object, input, crate::provenance::Source::Derived)
             .map_err(|error| self.fail(HandlerStop::Input { index, error }))?;
         let Effect::Nested { object, run, input } = effect else {
             return Err(self.fail(HandlerStop::NotAnOperation { index }));
@@ -621,6 +969,23 @@ pub enum HandlerStop {
     /// The run asked for more than [`MAX_CALLS_PER_RUN`] Operations.
     #[error("more than {MAX_CALLS_PER_RUN} op! calls in one run")]
     TooManyCalls,
+    /// An Object of target `target` was not trusted
+    /// (`if_authored_by_causer()` or `if_trusted()`): the run is skipped,
+    /// `untrusted`.
+    #[error("an Object of target `{target}` is not trusted")]
+    Untrusted {
+        /// The target.
+        target: &'static str,
+    },
+    /// The Link to an Object of target `target` has no stored provenance
+    /// (written before 0.3 R4, not backfilled): nothing is judged, the row
+    /// is `dead` (`provenance_unknown`) and can be retried after
+    /// `Executor::backfill_provenance`.
+    #[error("the provenance of a Link of target `{target}` is not stored yet")]
+    ProvenanceUnknown {
+        /// The target.
+        target: &'static str,
+    },
     /// The input of an `op!` did not fit its Operation.
     #[error("op! #{index}: {error}")]
     Input {
@@ -649,6 +1014,10 @@ pub struct Call {
 #[derive(Debug, Default)]
 pub struct Calls {
     calls: RefCell<Vec<Call>>,
+    /// Objects of tainted targets the run cleared (`if_*`, `.trust`).
+    cleared: RefCell<Vec<u128>>,
+    /// Where the run trusted a value (`.trust`).
+    trusted: RefCell<Vec<TrustAt>>,
 }
 
 impl Calls {
@@ -660,6 +1029,25 @@ impl Calls {
     /// The calls, in the order the `do` made them.
     pub fn finish(self) -> Vec<Call> {
         self.calls.into_inner()
+    }
+
+    /// The Objects of tainted targets the run cleared
+    /// (`if_authored_by_causer()`, `if_trusted()`, `.trust`): with `self`
+    /// and the Objects along structural Links, the only ones an `op!` may
+    /// act on (the worker checks it again).
+    pub fn cleared(&self) -> BTreeSet<u128> {
+        self.cleared.borrow().iter().copied().collect()
+    }
+
+    /// Where the run trusted a value (`.trust`), in order: the worker runs
+    /// nothing trusted at a place the handler does not declare, and no key
+    /// field it was not trusted at.
+    pub fn trusted(&self) -> Vec<TrustAt> {
+        self.trusted.borrow().clone()
+    }
+
+    fn clear(&self, id: u128) {
+        self.cleared.borrow_mut().push(id);
     }
 }
 

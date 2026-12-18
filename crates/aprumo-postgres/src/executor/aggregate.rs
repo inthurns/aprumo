@@ -906,10 +906,7 @@ impl Executor {
                 object.insert((*attr).to_owned(), value.clone());
             }
         }
-        let object = super::Loaded {
-            id,
-            attrs: super::decode_attrs(meta, &attrs),
-        };
+        let object = super::Loaded::new(id, super::decode_attrs(meta, &attrs));
         let request = self
             .target_request(row_scope, read, meta, &object, &[], BTreeMap::new())
             .await?;

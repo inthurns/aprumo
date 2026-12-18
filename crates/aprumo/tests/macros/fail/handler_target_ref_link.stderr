@@ -1,11 +1,25 @@
-error[E0080]: evaluation panicked: handler `h`, target `others`: Link `Related` is not structural (parent, member_of, grant or cedar_attr); in 0.3 a handler follows only structural Links from `self` (other targets need `Tainted` values, which arrive later)
-  --> tests/macros/fail/handler_target_ref_link.rs:19:1
+error[E0277]: `Tainted<'_, Handle<'_, Order, aprumo::handler::Reference>>` is not a target of this handler
+  --> tests/macros/fail/handler_target_ref_link.rs:24:13
    |
-19 | / define_handler! { h, on: Order.created, as: causer,
-20 | |     uses: { others: self.links(Related).to => reference },
-21 | |     do: |_ev, others| {
-22 | |         for other in others.iter() {
-...  |
-26 | |     },
-27 | | }
-   | |_^ evaluation of `_` failed here
+24 |             op!(order.flag, other)?;
+   |             ^^ the trait `AsHandle<'_>` is not implemented for `Tainted<'_, Handle<'_, Order, aprumo::handler::Reference>>`
+   |
+   = note: an `op!` acts on a target the handler's `uses` declares
+   = note: a target along a `ref` Link arrives `Tainted`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`), or write `x.trust("reason")` as the whole `op!` argument, with its entry in `trust.lock`
+help: the following other types implement trait `AsHandle<'b>`
+  --> src/handler.rs
+   |
+   | impl<'b, T, M> AsHandle<'b> for Handle<'b, T, M> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Handle<'b, T, M>`
+...
+   | impl<'b, H: AsHandle<'b> + ?Sized> AsHandle<'b> for &H {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&H`
+note: required by a bound in `aprumo::handler::Scope::<'b>::call`
+  --> src/handler.rs
+   |
+   | impl<'b> Scope<'b> {
+...
+   |     pub fn call<T, const K: u64, H>(
+...
+   |         H: AsHandle<'b, Object = T> + ?Sized,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'b>::call`

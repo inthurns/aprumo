@@ -1,28 +1,26 @@
-error[E0277]: `aprumo::run::Id` cannot be an `op!` input field of type `_`
+error[E0277]: `aprumo::run::Id` cannot be an `op!` input field of type `_` here
   --> tests/macros/fail/handler_forged_id.rs:33:66
    |
-31 | / define_handler! { h, on: Order.created, as: causer,
-32 | |     uses: { o: self => reference },
-33 | |     do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: aprumo::run::Id(7) }),
-   | |                                                                  ^^^^^^^^^^^^^^^^^^ the trait `IntoField<'_, _>` is not implemented for `aprumo::run::Id`
-34 | | }
-   | |_- required by a bound introduced by this call
+33 |     do: |_ev, o| op!(order.reassign, o, OrderReassignInput { to: aprumo::run::Id(7) }),
+   |                                                                  ^^^^^^ this value goes to an `op!` input field of type `_`
    |
-   = note: a handler passes values of the field's own type; an `Id` comes only from `.id()` of one of its targets (until `Tainted` values, 0.3 milestone R4)
-   = help: the following other types implement trait `IntoField<'b, T>`:
-             `HandleId<'b>` implements `IntoField<'b, aprumo::run::Id>`
-             `Option<V>` implements `IntoField<'b, Option<T>>`
-             `String` implements `IntoField<'_, String>`
-             `Vec<HandleId<'b>>` implements `IntoField<'b, Vec<aprumo::run::Id>>`
-             `aprumo::money::Money` implements `IntoField<'_, aprumo::money::Money>`
-             `aprumo::money::MoneyDelta` implements `IntoField<'_, aprumo::money::MoneyDelta>`
-             `aprumo::money::Qty` implements `IntoField<'_, aprumo::money::Qty>`
-             `aprumo::money::QtyDelta` implements `IntoField<'_, aprumo::money::QtyDelta>`
+   = help: the trait `IntoField<'_, _, true>` is not implemented for `aprumo::run::Id`
+   = note: a handler passes values of the field's own type; an `Id` comes only from `.id()` of a clean target; a field the Operation finds Objects by takes only a clean `Id` or `value.trust("reason")`
+   = note: a target along a `ref` Link arrives `Tainted` and has no `.id()`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()`, or write `value.trust("reason")` as the whole field value, with its entry in `trust.lock`
+   = help: the following other types implement trait `IntoField<'b, T, KEY>`:
+             `HandleId<'b>` implements `IntoField<'b, aprumo::run::Id, KEY>`
+             `Option<V>` implements `IntoField<'b, Option<T>, KEY>`
+             `String` implements `IntoField<'_, String, false>`
+             `Trusted<'b, String>` implements `IntoField<'b, String, KEY>`
+             `Trusted<'b, aprumo::money::Money>` implements `IntoField<'b, aprumo::money::Money, KEY>`
+             `Trusted<'b, aprumo::money::MoneyDelta>` implements `IntoField<'b, aprumo::money::MoneyDelta, KEY>`
+             `Trusted<'b, aprumo::money::Qty>` implements `IntoField<'b, aprumo::money::Qty, KEY>`
+             `Trusted<'b, aprumo::money::QtyDelta>` implements `IntoField<'b, aprumo::money::QtyDelta, KEY>`
            and $N others
 note: required by a bound in `aprumo::handler::Scope::<'b>::field`
   --> src/handler.rs
    |
    | impl<'b> Scope<'b> {
 ...
-   |     pub fn field<T, V: IntoField<'b, T>>(&self, value: V) -> T {
-   |                        ^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'b>::field`
+   |     pub fn field<T, V: IntoField<'b, T, KEY>, const KEY: bool>(&self, value: V) -> T {
+   |                        ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'b>::field`

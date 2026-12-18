@@ -1,0 +1,38 @@
+error[E0277]: the trait bound `Clean: provenance::sealed::Sealed` is not satisfied
+ --> tests/macros/fail/apply_setter_foreign.rs:8:24
+  |
+8 | impl Given<String> for Clean {
+  |                        ^^^^^ unsatisfied trait bound
+  |
+help: the trait `provenance::sealed::Sealed` is not implemented for `Clean`
+ --> tests/macros/fail/apply_setter_foreign.rs:6:1
+  |
+6 | struct Clean(String);
+  | ^^^^^^^^^^^^
+  = note: `Clean` implements similarly named trait `unicode_width::private::Sealed`, but not `provenance::sealed::Sealed`
+  = help: the following other types implement trait `provenance::sealed::Sealed`:
+            &str
+            String
+            aprumo::money::Money
+            aprumo::money::MoneyDelta
+            aprumo::money::Qty
+            aprumo::money::QtyDelta
+            aprumo::provenance::Authored<String>
+            aprumo::provenance::Authored<aprumo::money::Money>
+          and $N others
+note: required by a bound in `Given`
+ --> src/provenance.rs
+  |
+  | pub trait Given<T>: sealed::Sealed {
+  |                     ^^^^^^^^^^^^^^ required by this bound in `Given`
+  = note: `Given` is a "sealed trait", because to implement it you also need to implement `aprumo::provenance::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            std::string::String
+            aprumo::provenance::Input<std::string::String>
+            aprumo::provenance::Input<bool>
+            aprumo::provenance::Input<i64>
+            aprumo::provenance::Input<aprumo::money::Money>
+            aprumo::provenance::Input<aprumo::money::Qty>
+            aprumo::provenance::Input<aprumo::money::MoneyDelta>
+            aprumo::provenance::Input<aprumo::money::QtyDelta>
+          and $N others

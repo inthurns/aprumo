@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+  --> tests/macros/fail/handler_trust_ufcs.rs:40:64
+   |
+40 |             let clean = ::aprumo::handler::Trust::clean(other, &calls);
+   |                         -------------------------------        ^^^^^^ expected `TrustKey<'_>`, found `&Calls`
+   |                         |
+   |                         arguments to this function are incorrect
+   |
+note: method defined here
+  --> src/handler.rs
+   |
+   |     fn clean(self, key: TrustKey<'b>) -> Self::Clean;
+   |        ^^^^^

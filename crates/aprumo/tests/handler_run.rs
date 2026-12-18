@@ -159,19 +159,16 @@ fn event(subject: &'static str, change: &'static str) -> HandlerEvent {
 }
 
 fn order(id: u128, total: i64) -> Loaded {
-    Loaded {
+    Loaded::new(
         id,
-        attrs: [("total".to_owned(), Value::Int(total))]
+        [("total".to_owned(), Value::Int(total))]
             .into_iter()
             .collect(),
-    }
+    )
 }
 
 fn store(id: u128) -> Loaded {
-    Loaded {
-        id,
-        attrs: Default::default(),
-    }
+    Loaded::new(id, Default::default())
 }
 
 /// Runs handler `H` over `targets`: how it ended, and what it asked for.

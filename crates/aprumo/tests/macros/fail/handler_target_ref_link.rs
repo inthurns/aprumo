@@ -1,5 +1,6 @@
 // A `ref` Link is written by whoever calls the Operation: its target is not
-// clean (RV-29). In 0.3 R1a a handler follows structural Links only.
+// clean (RV-29): its Objects arrive `Tainted`, never an `op!` target until
+// cleared (0.3 R4).
 use aprumo::{catalog, define_handler, define_link, define_operation, define_role, define_type};
 
 define_type! { Order {

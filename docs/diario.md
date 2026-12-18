@@ -16,8 +16,35 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a e R1b feitos (#30); R2 no PR #31 (`r2-tick`; revisões 1 e 2 corrigidas, falta a conferência final); depois o R4.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30) e R2 (#31) feitos; R4 em andamento (branch `r4-tainted`, PR #32, revisão 1 corrigida, aguardando a rodada 2); depois o R3.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — 0.3 R4, revisão (PR #32)
+- **Rodada 1:** segurança e DX não aprovaram (lavagem de autoria por Link, `.trust` contornável por UFCS, backfill tornando Link desconhecido limpo, execuções perdidas antes do backfill, `trust.lock` só pelo fonte). Corrigido em `edaa2fd..eabe6a9` (D-0080 a D-0087).
+- **Rodada 2:** as duas aprovaram. Ajustes de texto aqui: D-0086 corrigida (a forja por função auxiliar existe); a selagem de `WriteArg`/`__aprumo_read` vira pendência que **bloqueia a tag 0.3** (condição da segurança); CHANGELOG manda fazer o backfill de todas as raízes antes de ligar o worker da 0.3.
+- **Pendências novas:** as menores da rodada 2, no plano.
+- **Dono precisa:** nada novo (segue a R27 do R2).
+
+## 2026-12-18 — 0.3 R4, revisão 1 (branch `r4-tainted`, PR #32)
+- **Revisão (dois focos, rodada 1):** os dois NÃO APROVADO. Corrigido, item a item:
+  1. Autoria por Link: `to` de Link criado com os autores de quem o escolheu (`many` por caminho); ids de `op!` levam os autores do Link por onde vieram; a base escreve como um autor por `owner`; `if_authored_by_causer` não compila em `system` (D-0080).
+  2. `.trust` só pelo `op!` (`TrustKey`), lugares em `HandlerMeta::trusts`, worker recusa `.trust` não declarado e chave sem `.trust` (D-0081).
+  3. e 4. Estrutural com `by: null` não é limpo; proveniência não gravada mata a linha `provenance_unknown`, re-tentável após o backfill; Event `untrusted` com `target` (D-0082).
+  5. `base check` lê os `.trust` do catálogo (D-0083).
+  6. Notas nos erros de compilação e span no valor do campo (D-0084).
+  7. `trusted()`/`authored_by_causer()` sem parar; resíduo R7 escrito (D-0085).
+  - Menores: D-0086 (inclui o teste de ids que falhava ao acaso).
+- **Testes (antes):** commit `edaa2fd`; depois, dois testes para mutações que sobreviveram.
+- **Prova por mutação:** 21 mutações, todas derrubam testes (D-0087).
+- **Próximo:** rodada 2 da revisão.
+
+## 2026-12-18 — 0.3 R4, proveniência e `Tainted` (branch `r4-tainted`, sem PR)
+- **Feito:** migração 0015 (`objects.attr_meta`, `links.provenance`) e `Executor::backfill_provenance` em lotes por raiz (passo de adoção no CHANGELOG); setters com `Input<T>`/`Authored<T>`/derivado; `provenance` na leitura só com origem e contagem; alvos por Link `ref` chegam `Tainted`, com `if_authored_by_causer()?`/`if_trusted()?`; Link estrutural sem proveniência ou de agente: `skipped` (`untrusted`); campos chave de `op!` exigem valor limpo ou `.trust`; worker reconfere (`call_untrusted`); `base check --trust-lock`.
+- **Decisões:** D-0073 a D-0079 (o literal também é derivado, mais restritivo que o §4.1, escrito no §4 do desenho v31; `Tick` segue sem leitura na 0.3).
+- **Testes (antes):** commit próprio com os testes de ataque do plano; depois, cinco testes a mais para mutações que sobreviveram.
+- **Prova por mutação:** 17 mutações, todas derrubam testes (D-0079).
+- **Quebras de API:** `apply`/`check` recebem `Input<T>`; setters `impl Given<T>`; `encode_object(&Loaded)`; `Effect` com `source`; `Scope::field` com `KEY` (CHANGELOG).
+- **Próximo:** revisão independente (dois focos) e PR; depois o R3.
 
 ## 2026-12-18 — 0.3 R2, depois da revisão 3 (branch `r2-tick`, PR #31)
 - **Revisão 3:** segurança APROVADO; DX NÃO APROVADO com dois importantes. Rodadas esgotadas: corrigido pela opção mais restritiva (R1), sem nova rodada.

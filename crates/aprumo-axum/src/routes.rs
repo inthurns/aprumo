@@ -302,8 +302,9 @@ async fn run_call(
 /// `GET` of one Object (plan-leitura L1): root, token, identity, then the
 /// executor's read. Refused, missing, malformed or under another root: the
 /// same 404, byte for byte. No `Idempotency-Key`: nothing is written.
-/// Until `Tainted` exists (design §4.1), the answer does not mark values an
-/// agent wrote: whoever shows them must treat them as untrusted.
+/// Next to `attrs`, `provenance` marks the values not written `direct` by
+/// their own author (design §4, `wire::encode_object`): their origin and
+/// how many authors, never who.
 async fn read(
     State(api): State<Arc<Api>>,
     meta: &'static TypeMeta,
@@ -362,7 +363,7 @@ async fn read_on(
             return answer(refusal(error));
         }
     };
-    let body = match encode_object(object.id, meta.attrs, &object.attrs) {
+    let body = match encode_object(&object, meta.attrs) {
         Ok(body) => body,
         Err(error) => {
             api.report(Failure::Encode(&error));
@@ -381,8 +382,9 @@ async fn read_on(
 /// model. Root, token, identity, then the executor's list (the `view`
 /// first, then the filters, then the cursor). The answer is
 /// `{"rows": [{"id", "attrs"}], "next": "<cursor>" | null}`, `next` null
-/// when no more remain; rows show the read model's `fields`. Rows and the
-/// answer may gain keys later (`provenance` is reserved). Never cached.
+/// when no more remain; rows show the read model's `fields`, with
+/// `provenance` for those of them it marks (`wire::encode_object`). Rows
+/// and the answer may gain keys later. Never cached.
 async fn list(
     State(api): State<Arc<Api>>,
     model: &'static ReadModelMeta,
@@ -506,7 +508,7 @@ async fn list_on(
         .collect();
     let mut rows = Vec::with_capacity(page.rows.len());
     for row in &page.rows {
-        match encode_object(row.id, &shown, &row.attrs) {
+        match encode_object(row, &shown) {
             Ok(json) => rows.push(json),
             Err(error) => {
                 api.report(Failure::Encode(&error));
@@ -825,6 +827,8 @@ fn refusal(error: ExecError) -> Answer {
         | ExecError::CheckWrote
         | ExecError::Apply(_)
         | ExecError::StoredValue { .. }
+        | ExecError::StoredProvenance { .. }
+        | ExecError::StoredOrigin { .. }
         | ExecError::StoredPolicies { .. }
         | ExecError::Storage(_) => Answer::Internal,
     }

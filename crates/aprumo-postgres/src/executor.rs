@@ -40,6 +40,7 @@ use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
 use aprumo::money::{Currency, Money, MoneyError, Qty};
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
+use aprumo::provenance::{Authors, Provenance, Source};
 use aprumo::run::{
     ApplyContext, ApplyError, Delta, Effect, Input, InputError, InputValue, InputValues, Loaded,
     Mode, Operation, Origin, PathStep, Recorder, Runnable, Target, Value,
@@ -50,7 +51,9 @@ use tokio_postgres::{Client, Transaction};
 use crate::roles::Identity;
 
 mod aggregate;
+mod backfill;
 pub(crate) mod handler;
+pub use backfill::{BACKFILL_BATCH, Backfill};
 pub use handler::{DeadRow, MAX_DEAD_ROWS};
 
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
@@ -178,6 +181,22 @@ pub enum ExecError {
         /// The summed attribute.
         attr: &'static str,
     },
+    /// A stored provenance does not read (`objects.attr_meta` of this
+    /// Object, entry of this attribute): never read as `many` in silence.
+    #[error("stored provenance of `{attr}` of Object {object:032x} does not read")]
+    StoredProvenance {
+        /// The Object, raw.
+        object: u128,
+        /// The attribute.
+        attr: String,
+    },
+    /// An Event the provenance backfill reads has an origin that does not
+    /// read (the column's `CHECK` keeps this from happening).
+    #[error("stored Event {seq} has an origin that does not read")]
+    StoredOrigin {
+        /// The Event's `seq`.
+        seq: i64,
+    },
     /// The root's stored policies no longer pass `root_policies` (a rule
     /// added after they were written): nothing in the root is allowed until
     /// they are rewritten. A 500, so the operator sees the root and why.
@@ -300,8 +319,11 @@ fn gives_membership(run: &Runnable) -> bool {
 }
 
 /// The handler run that asked for an Operation (the worker sets it).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct HandlerOrigin {
+    /// The authors of the Operation's input: the acting principal and the
+    /// authors of everything the `do` read (plan 0.3, D12).
+    pub(crate) input_authors: Authors,
     /// The depth of its outbox row: the rows the Operation writes are one
     /// deeper.
     pub(crate) depth: i32,
@@ -337,6 +359,9 @@ pub struct Executor {
 struct Row {
     type_name: String,
     attrs: BTreeMap<String, Value>,
+    /// The provenance kept of each attribute (`objects.attr_meta`); an
+    /// attribute missing here is untrusted.
+    provenance: BTreeMap<String, Provenance>,
 }
 
 /// Whom an identity signs in as: a new principal (its id made by the
@@ -559,6 +584,7 @@ impl Executor {
         let object = Loaded {
             id,
             attrs: row.attrs,
+            provenance: row.provenance,
         };
         let read = format!("{}.read", snake(meta.name));
         if !self
@@ -766,9 +792,12 @@ impl Executor {
         let mut boundary = None;
         let mut overflow = false;
         for candidate in examined {
+            let attrs = decode_attrs(meta, &candidate.attrs);
+            let provenance = decode_provenance(candidate.id, candidate.attr_meta.as_ref(), &attrs)?;
             let object = Loaded {
                 id: candidate.id,
-                attrs: decode_attrs(meta, &candidate.attrs),
+                attrs,
+                provenance,
             };
             let shown = match view_own {
                 None => {
@@ -1475,10 +1504,7 @@ impl Executor {
             },
         };
         let draft_self = match (run.creates, this) {
-            (true, None) => Loaded {
-                id: new_id()?,
-                attrs: initial_attrs(self_type, &input)?,
-            },
+            (true, None) => Loaded::new(new_id()?, initial_attrs(self_type, &input)?),
             (false, Some(id)) => {
                 let row = self
                     .read_row(tx, root, id, None)
@@ -1490,6 +1516,7 @@ impl Executor {
                 Loaded {
                     id,
                     attrs: row.attrs,
+                    provenance: row.provenance,
                 }
             }
             _ => return Err(ExecError::NotFound),
@@ -1601,6 +1628,7 @@ impl Executor {
                 loaded.push(Loaded {
                     id: *id,
                     attrs: row.attrs.clone(),
+                    provenance: row.provenance.clone(),
                 });
             }
             targets.push(loaded);
@@ -1609,6 +1637,7 @@ impl Executor {
             Some(row) => Loaded {
                 id: draft_self.id,
                 attrs: row.attrs.clone(),
+                provenance: row.provenance.clone(),
             },
             None => draft_self,
         };
@@ -1668,6 +1697,7 @@ impl Executor {
             let object = Loaded {
                 id: *id,
                 attrs: row.attrs.clone(),
+                provenance: row.provenance.clone(),
             };
             let read = format!("{}.read", snake(&row.type_name));
             if !self
@@ -1709,6 +1739,44 @@ impl Executor {
         //    invariants, uniqueness and, for a new Object, `<type>.create`
         //    on it as it will be stored.
         let created = run.creates.then_some(this_loaded.id);
+        // Who wrote what (design §4): the input is the caller's (for a
+        // handler's `op!`, the acting principal's and the authors of what
+        // the `do` read); a derived value is never cleaner than the input
+        // together with everything this Operation read.
+        let input_authors = match &handler {
+            Some(origin) => origin.input_authors.clone(),
+            None => Authors::one(caller.actor.principal),
+        };
+        let mut derived = input_authors.clone();
+        for (target, objects) in run.targets.iter().zip(&targets) {
+            if !target.has_read() {
+                continue;
+            }
+            for object in objects {
+                for name in object.attrs.keys() {
+                    derived.extend(&object.authors_of(name));
+                }
+            }
+        }
+        let authors_from = |source: &Source| match source {
+            Source::Input => input_authors.clone(),
+            Source::Derived => derived.clone(),
+            Source::Authored(authors) => authors.clone(),
+        };
+        // The new authors of each attribute written, by Object.
+        let mut written_by: BTreeMap<u128, BTreeMap<&'static str, Authors>> = BTreeMap::new();
+        if let Some(id) = created {
+            let given = self_type.attrs.iter().map(|attr| {
+                // An attribute from the input is the caller's; an `init`,
+                // a literal of the app, is derived.
+                let authors = match input.get(attr.name) {
+                    Some(InputValue::Absent) | None => derived.clone(),
+                    Some(_) => input_authors.clone(),
+                };
+                (attr.name, authors)
+            });
+            written_by.insert(id, given.collect());
+        }
         let mut state: BTreeMap<u128, (String, BTreeMap<String, Value>)> = rows
             .iter()
             .map(|(id, row)| (*id, (row.type_name.clone(), row.attrs.clone())))
@@ -1728,6 +1796,7 @@ impl Executor {
                     object,
                     action,
                     delta,
+                    source,
                 } => {
                     let (type_name, attrs) = state.get_mut(object).ok_or(ExecError::Conflict)?;
                     let meta = self.type_meta(type_name).ok_or(ExecError::Conflict)?;
@@ -1743,13 +1812,37 @@ impl Executor {
                     let next = apply_delta(current, *delta, action_meta.direction)
                         .map_err(|_| ExecError::Conflict)?;
                     attrs.insert(action_meta.attr.to_owned(), next);
+                    // The new value is the old one moved by the delta: the
+                    // authors of both.
+                    let mut authors = written_by
+                        .get(object)
+                        .and_then(|w| w.get(action_meta.attr))
+                        .cloned()
+                        .or_else(|| {
+                            rows.get(object)
+                                .map(|row| authors_kept(&row.provenance, action_meta.attr))
+                        })
+                        .unwrap_or(Authors::Many);
+                    authors.extend(&authors_from(source));
+                    written_by
+                        .entry(*object)
+                        .or_default()
+                        .insert(action_meta.attr, authors);
                     changed.entry(*object).or_default().insert(action);
                     changed_attrs
                         .entry(*object)
                         .or_default()
                         .insert(action_meta.attr);
                 }
-                Effect::Set { attr, value } => {
+                Effect::Set {
+                    attr,
+                    value,
+                    source,
+                } => {
+                    written_by
+                        .entry(*owner)
+                        .or_default()
+                        .insert(attr, authors_from(source));
                     let (type_name, attrs) = state.get_mut(owner).ok_or(ExecError::Conflict)?;
                     let access = self
                         .type_meta(type_name)
@@ -1837,10 +1930,7 @@ impl Executor {
         // invariants, its unique values) is told to the actor.
         if let Some(id) = created {
             let (_, attrs) = state.get(&id).ok_or(ExecError::Conflict)?;
-            let new_object = Loaded {
-                id,
-                attrs: attrs.clone(),
-            };
+            let new_object = Loaded::new(id, attrs.clone());
             let new_links: Vec<(&str, u128)> = links
                 .iter()
                 .filter(|l| l.create && l.from == id)
@@ -1888,26 +1978,63 @@ impl Executor {
         self.check_unique(tx, root, &written, &state).await?;
         // 9. Write state and Events, then commit.
         let root_text = uuid_text(root.raw());
+        let origin_now = roles::origin_of(caller.actor);
+        // A Link's `to` chosen by the input (`input.x`, a lookup, a list,
+        // `actor`, with no step after) is the input's authors'; one reached
+        // along a path was chosen by whoever wrote that path: `many` (RV-31,
+        // the backfill's rule; review R4-1).
+        let mut chosen: BTreeSet<u128> = BTreeSet::new();
+        for (target, objects) in run.targets.iter().zip(&targets) {
+            let by_input = matches!(
+                target.origin,
+                Origin::Input(_) | Origin::Lookup { .. } | Origin::List { .. } | Origin::Actor
+            );
+            if by_input && target.steps.is_empty() {
+                chosen.extend(objects.iter().map(|o| o.id));
+            }
+        }
+        let link_meta = |to: u128| {
+            let authors = if chosen.contains(&to) {
+                input_authors.clone()
+            } else {
+                Authors::Many
+            };
+            Provenance {
+                origin: origin_now,
+                authors,
+                by: Some(caller.actor.principal),
+            }
+            .to_json()
+        };
         if let Some(id) = created {
             let (_, attrs) = state.get(&id).ok_or(ExecError::Conflict)?;
             tx.execute(
-                "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5)",
+                "INSERT INTO aprumo.objects (root, id, type, parent, attrs, attr_meta)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5, $6)",
                 &[
                     &root_text,
                     &uuid_text(id),
                     &self_type.name,
                     &parent.map(uuid_text),
                     &attrs_json(attrs),
+                    &meta_json(written_by.get(&id), origin_now, caller.actor.principal),
                 ],
             )
             .await?;
         }
         for id in written.iter().filter(|id| Some(**id) != created) {
             let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
+            // Only the attributes written get a new provenance; the rest
+            // keep theirs.
             tx.execute(
-                "UPDATE aprumo.objects SET attrs = $3 WHERE root = $1::text::uuid AND id = $2::text::uuid",
-                &[&root_text, &uuid_text(*id), &attrs_json(attrs)],
+                "UPDATE aprumo.objects SET attrs = $3, attr_meta = coalesce(attr_meta, '{}'::jsonb) || $4
+                 WHERE root = $1::text::uuid AND id = $2::text::uuid",
+                &[
+                    &root_text,
+                    &uuid_text(*id),
+                    &attrs_json(attrs),
+                    &meta_json(written_by.get(id), origin_now, caller.actor.principal),
+                ],
             )
             .await?;
             // A dimension, a summed value or an `access` attribute of a
@@ -1976,8 +2103,8 @@ impl Executor {
             }
             let inserted = tx
                 .execute(
-                    "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot)
-                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid, $6)
+                    "INSERT INTO aprumo.links (root, id, type, from_id, to_id, owner_slot, provenance)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid, $6, $7)
                      ON CONFLICT (root, type, from_id, to_id) DO NOTHING",
                     &[
                         &root_text,
@@ -1986,6 +2113,7 @@ impl Executor {
                         &uuid_text(write.from),
                         &uuid_text(write.to),
                         &owner,
+                        &link_meta(write.to),
                     ],
                 )
                 .await
@@ -2020,7 +2148,7 @@ impl Executor {
         );
         // A handler's Operation names the handler and the Event that woke
         // it: the chain links every effect to its cause.
-        if let Some(origin) = handler {
+        if let Some(origin) = &handler {
             operation_fields.insert(
                 HANDLER_FIELD.to_owned(),
                 field(origin.handler.as_bytes().to_vec()),
@@ -2108,7 +2236,7 @@ impl Executor {
         for ((kind, subject), event) in subjects.into_iter().zip(&sealed) {
             events.push((event.header.seq, kind, subject));
         }
-        let depth = handler.map_or(1, |origin| origin.depth + 1);
+        let depth = handler.as_ref().map_or(1, |origin| origin.depth + 1);
         self.write_outbox(tx, root, caller.actor, &snapshot_of, depth, &events)
             .await?;
         let outcome = Outcome {
@@ -3039,7 +3167,7 @@ impl Executor {
             Some(Strength::Update) => "FOR NO KEY UPDATE",
         };
         let sql = format!(
-            "SELECT type, attrs FROM aprumo.objects
+            "SELECT type, attrs, attr_meta FROM aprumo.objects
              WHERE root = $1::text::uuid AND id = $2::text::uuid {lock}"
         );
         let Some(row) = tx
@@ -3060,7 +3188,13 @@ impl Executor {
                 .unwrap_or_default(),
             None => BTreeMap::new(),
         };
-        Ok(Some(Row { type_name, attrs }))
+        let meta: Option<Json> = row.try_get(2)?;
+        let provenance = decode_provenance(id, meta.as_ref(), &attrs)?;
+        Ok(Some(Row {
+            type_name,
+            attrs,
+            provenance,
+        }))
     }
 
     /// Refuses a second Object of a type with the same `unique(lookup)` or
@@ -3292,6 +3426,61 @@ pub fn target_strength(modes: &[Mode]) -> Strength {
         .unwrap_or(Strength::KeyShare)
 }
 
+/// The authors kept of `attr` ([`Authors::Many`] when none).
+fn authors_kept(provenance: &BTreeMap<String, Provenance>, attr: &str) -> Authors {
+    provenance
+        .get(attr)
+        .map_or(Authors::Many, |p| p.authors.clone())
+}
+
+/// The `attr_meta` entries of the attributes written: each with `origin`,
+/// its authors and who wrote it.
+fn meta_json(
+    written: Option<&BTreeMap<&'static str, Authors>>,
+    origin: aprumo::event::Origin,
+    by: Principal,
+) -> Json {
+    let mut out = serde_json::Map::new();
+    for (attr, authors) in written.into_iter().flatten() {
+        let entry = Provenance {
+            origin,
+            authors: authors.clone(),
+            by: Some(by),
+        };
+        out.insert((*attr).to_owned(), entry.to_json());
+    }
+    Json::Object(out)
+}
+
+/// The provenance of each attribute in `attrs` from `objects.attr_meta`;
+/// an attribute with none (a row written before provenance existed, or an
+/// entry that does not read) is left out, and so untrusted.
+///
+/// An entry that is there but does not read is an error naming the Object
+/// and the attribute ([`ExecError::StoredProvenance`]), never `many` in
+/// silence.
+pub(crate) fn decode_provenance(
+    object: u128,
+    meta: Option<&Json>,
+    attrs: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Provenance>, ExecError> {
+    let Some(meta) = meta else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for name in attrs.keys() {
+        let Some(stored) = meta.get(name) else {
+            continue;
+        };
+        let entry = Provenance::from_json(stored).ok_or_else(|| ExecError::StoredProvenance {
+            object,
+            attr: name.clone(),
+        })?;
+        out.insert(name.clone(), entry);
+    }
+    Ok(out)
+}
+
 /// The declared attributes of a stored Object, each read by its type.
 fn decode_attrs(meta: &TypeMeta, json: &Json) -> BTreeMap<String, Value> {
     meta.attrs
@@ -3454,6 +3643,7 @@ fn check_and_apply(
         let nested_this = Loaded {
             id: *object,
             attrs: row.attrs.clone(),
+            provenance: row.provenance.clone(),
         };
         decide(nested.check, &nested_this, nested_input, &[])?;
         let nested_recorder = Recorder::default();
@@ -3463,7 +3653,17 @@ fn check_and_apply(
             targets: &[],
             recorder: &nested_recorder,
         });
-        nested_effects.extend(nested_recorder.finish()?.into_iter().map(|e| (*object, e)));
+        // The nested input is what the outer `apply` passed: its values
+        // are derived there, never the caller's own (design §4).
+        let written = nested_recorder.finish()?.into_iter().map(|mut e| {
+            if let Effect::Set { source, .. } | Effect::Action { source, .. } = &mut e
+                && *source == Source::Input
+            {
+                *source = Source::Derived;
+            }
+            (*object, e)
+        });
+        nested_effects.extend(written);
     }
     effects.extend(nested_effects);
     Ok(effects)
@@ -3520,7 +3720,7 @@ fn declared(
     };
     if owner != this {
         // Inside a nested Operation: it has no targets, only its `self`.
-        let Effect::Set { attr, value } = effect else {
+        let Effect::Set { attr, value, .. } = effect else {
             return false;
         };
         return effects.iter().any(|(top, nested)| {
@@ -3530,7 +3730,7 @@ fn declared(
         });
     }
     match effect {
-        Effect::Set { attr, value } => fits_attr(run.self_type, attr, value),
+        Effect::Set { attr, value, .. } => fits_attr(run.self_type, attr, value),
         Effect::Action { object, action, .. } => declares(
             *object,
             &|m| matches!(m, Mode::Action { action: declared, .. } if declared == action),
@@ -3868,6 +4068,7 @@ pub struct Page {
 struct Candidate {
     id: u128,
     attrs: Json,
+    attr_meta: Option<Json>,
     chain: Vec<u128>,
 }
 
@@ -3983,7 +4184,7 @@ async fn list_candidates(
         ListOrder::Dims => return Err(ExecError::NotFound),
     };
     let mut sql = format!(
-        "SELECT id::text, attrs, path::text FROM aprumo.objects
+        "SELECT id::text, attrs, path::text, attr_meta FROM aprumo.objects
          WHERE root = $3::text::uuid AND type = $1
            AND ($2::text IS NULL OR id {past} $2::text::uuid)"
     );
@@ -4044,6 +4245,7 @@ async fn list_candidates(
         let id: String = row.try_get(0)?;
         let attrs: Json = row.try_get(1)?;
         let path: String = row.try_get(2)?;
+        let attr_meta: Option<Json> = row.try_get(3)?;
         let Some(id) = parse_uuid(&id) else {
             continue;
         };
@@ -4051,7 +4253,12 @@ async fn list_candidates(
             .split('.')
             .filter_map(|label| u128::from_str_radix(label, 16).ok())
             .collect();
-        out.push(Candidate { id, attrs, chain });
+        out.push(Candidate {
+            id,
+            attrs,
+            attr_meta,
+            chain,
+        });
     }
     Ok(out)
 }

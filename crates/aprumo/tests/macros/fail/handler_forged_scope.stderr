@@ -4,7 +4,7 @@ error[E0521]: borrowed data escapes outside of closure
 30 | / define_handler! { h, on: Order.created, as: causer,
 31 | |     uses: { o: self => reference },
 32 | |     do: |ev, _o| {
-33 | |         let made_up = [Vec::from([aprumo::run::Loaded { id: 7, attrs: Default::default() }])];
+33 | |         let made_up = [Vec::from([aprumo::run::Loaded::new(7, Default::default())])];
 ...  |
 36 | |         cx.enter(&calls, <h as aprumo::handler::Handler>::RUN.targets, |scope| {
    | |                                                                         ----- `scope` is only valid in the closure body
@@ -27,7 +27,7 @@ error[E0521]: borrowed data escapes outside of closure
 30 | / define_handler! { h, on: Order.created, as: causer,
 31 | |     uses: { o: self => reference },
 32 | |     do: |ev, _o| {
-33 | |         let made_up = [Vec::from([aprumo::run::Loaded { id: 7, attrs: Default::default() }])];
+33 | |         let made_up = [Vec::from([aprumo::run::Loaded::new(7, Default::default())])];
 ...  |
 37 | |             let fake = scope.one::<Order, aprumo::handler::Reference>(0, "o")?;
    | |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

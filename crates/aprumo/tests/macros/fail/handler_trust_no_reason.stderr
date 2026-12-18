@@ -1,0 +1,5 @@
+error: write `.trust("reason")` with the reason as a non-empty string literal on one line, with no space at either end: `base check` lists it and `trust.lock` must hold it as written
+  --> tests/macros/fail/handler_trust_no_reason.rs:37:36
+   |
+37 |             op!(ticket.mark, other.trust(""), TicketMarkInput { note: "seen".to_owned() })?;
+   |                                    ^^^^^

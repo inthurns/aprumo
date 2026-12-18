@@ -897,6 +897,81 @@ expression: document
                         }
                       },
                       "additionalProperties": false
+                    },
+                    "provenance": {
+                      "type": "object",
+                      "properties": {
+                        "number": {
+                          "type": "object",
+                          "properties": {
+                            "origin": {
+                              "type": "string",
+                              "enum": [
+                                "direct",
+                                "by_agent",
+                                "system",
+                                "imported"
+                              ]
+                            },
+                            "authors": {
+                              "type": "string",
+                              "description": "How many authors, in decimal, or `many`."
+                            }
+                          },
+                          "required": [
+                            "origin",
+                            "authors"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "balance": {
+                          "type": "object",
+                          "properties": {
+                            "origin": {
+                              "type": "string",
+                              "enum": [
+                                "direct",
+                                "by_agent",
+                                "system",
+                                "imported"
+                              ]
+                            },
+                            "authors": {
+                              "type": "string",
+                              "description": "How many authors, in decimal, or `many`."
+                            }
+                          },
+                          "required": [
+                            "origin",
+                            "authors"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "frozen": {
+                          "type": "object",
+                          "properties": {
+                            "origin": {
+                              "type": "string",
+                              "enum": [
+                                "direct",
+                                "by_agent",
+                                "system",
+                                "imported"
+                              ]
+                            },
+                            "authors": {
+                              "type": "string",
+                              "description": "How many authors, in decimal, or `many`."
+                            }
+                          },
+                          "required": [
+                            "origin",
+                            "authors"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -959,7 +1034,7 @@ expression: document
         ],
         "responses": {
           "200": {
-            "description": "A page (never cached). It may hold fewer rows than the ceiling, or none, and still have `next` (filters apply after each row's decision and do not narrow what a page examines): follow `next` until it is null. No total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.",
+            "description": "A page (never cached). It may hold fewer rows than the ceiling, or none, and still have `next` (filters apply after each row's decision and do not narrow what a page examines): follow `next` until it is null. No total. A row may hold `provenance` (as in the GET of one Object). Rows and the page may gain keys in later versions: ignore unknown keys.",
             "content": {
               "application/json": {
                 "schema": {
@@ -997,6 +1072,58 @@ expression: document
                                 "required": [
                                   "minor",
                                   "currency"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "additionalProperties": false
+                          },
+                          "provenance": {
+                            "type": "object",
+                            "properties": {
+                              "number": {
+                                "type": "object",
+                                "properties": {
+                                  "origin": {
+                                    "type": "string",
+                                    "enum": [
+                                      "direct",
+                                      "by_agent",
+                                      "system",
+                                      "imported"
+                                    ]
+                                  },
+                                  "authors": {
+                                    "type": "string",
+                                    "description": "How many authors, in decimal, or `many`."
+                                  }
+                                },
+                                "required": [
+                                  "origin",
+                                  "authors"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "balance": {
+                                "type": "object",
+                                "properties": {
+                                  "origin": {
+                                    "type": "string",
+                                    "enum": [
+                                      "direct",
+                                      "by_agent",
+                                      "system",
+                                      "imported"
+                                    ]
+                                  },
+                                  "authors": {
+                                    "type": "string",
+                                    "description": "How many authors, in decimal, or `many`."
+                                  }
+                                },
+                                "required": [
+                                  "origin",
+                                  "authors"
                                 ],
                                 "additionalProperties": false
                               }

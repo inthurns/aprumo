@@ -1,0 +1,5 @@
+error: handler `h` acts as `system`, with its owner's authority: that the causer alone wrote a Link is no reason for it to act (RV-7). Use `x.if_trusted()?` or `x.trusted()` (written by the owner's members or base), or `x.trust("reason")` as a whole `op!` argument
+  --> tests/macros/fail/handler_system_authored_by_causer.rs:39:31
+   |
+39 |             let other = other.if_authored_by_causer()?;
+   |                               ^^^^^^^^^^^^^^^^^^^^^

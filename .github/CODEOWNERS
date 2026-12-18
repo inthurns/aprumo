@@ -19,4 +19,8 @@
 /crates/aprumo-postgres/tests/worker.rs            @inthurns/maintainers
 /crates/aprumo-postgres/tests/schedule.rs          @inthurns/maintainers
 /crates/aprumo-postgres/tests/calendars/           @inthurns/maintainers
+/crates/aprumo-postgres/tests/provenance.rs        @inthurns/maintainers
+/crates/aprumo-cli/tests/trust.rs                  @inthurns/maintainers
+/crates/aprumo-cli/src/trust.rs                    @inthurns/maintainers
+**/trust.lock                                      @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

@@ -135,8 +135,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "expose" => expose = parse_expose(&value)?,
             "input" => fields = parse_input(&value)?,
             "uses" => uses = parse_uses(&value)?,
-            "check" => check = Some(value),
-            "apply" => apply = Some(value),
+            "check" => check = Some(no_reserved(value)?),
+            "apply" => apply = Some(no_reserved(value)?),
             "triggers" => triggers = ident_list(&value, "`triggers: [handler, ...]`")?,
             other => {
                 return Err(syn::Error::new(
@@ -190,6 +190,20 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     // Names of everything generated.
     let marker = format_ident!("{}{}", on, camel(&short.to_string()));
     let input_struct = format_ident!("{}Input", marker);
+    let given_struct = format_ident!("{}Given", marker);
+    // The input fields the Operation finds Objects by: a handler passes
+    // them only clean or `.trust`ed (plan 0.3, RV-29).
+    let mut keys: Vec<String> = Vec::new();
+    for target in &uses {
+        let key = match &target.path.origin {
+            Origin::Input(field) => field.to_string(),
+            Origin::Lookup { input, .. } | Origin::List { input, .. } => input.to_string(),
+            Origin::SelfObject | Origin::Parent | Origin::Actor => continue,
+        };
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     let self_handle = format_ident!("{}Self", marker);
     let hidden = format_ident!("__aprumo_handles_{}", snake(&marker.to_string()));
     let on_path = quote!(<#on as ::aprumo::decl::Type>::PATH);
@@ -409,8 +423,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     });
                     methods.push(quote! {
                         #[doc = concat!("Writes `", #write_text, "` to this target.")]
-                        pub fn #write(&self, arg: #write_trait::Arg) {
-                            ::aprumo::run::record(self.recorder, #write_trait::effect(self.object.id, arg));
+                        pub fn #write(&self, arg: impl ::aprumo::provenance::WriteArg<#write_trait::Arg>) {
+                            let (arg, source) = ::aprumo::provenance::WriteArg::split(arg);
+                            ::aprumo::run::record(self.recorder, #write_trait::effect(self.object.id, arg, source));
                         }
                     });
                     if !has_read {
@@ -781,7 +796,30 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
 
     // apply and check, wrapped around the typed handles.
-    let params = quote!(&#self_handle<'_>, &#input_struct, #(#handle_params),*);
+    let given_fields = fields.iter().map(|f| {
+        let name = &f.name;
+        let ty = rust_type(&f.kind);
+        let ty = if f.optional {
+            quote!(::core::option::Option<::aprumo::provenance::Input<#ty>>)
+        } else {
+            quote!(::aprumo::provenance::Input<#ty>)
+        };
+        let doc = format!("Input field `{name}`, authored by the caller.");
+        quote!(#[doc = #doc] pub #name: #ty)
+    });
+    let given_values = fields.iter().map(|f| {
+        let name = &f.name;
+        if f.optional {
+            quote!(#name: #name.map(::aprumo::provenance::Input::__aprumo_given))
+        } else {
+            quote!(#name: ::aprumo::provenance::Input::__aprumo_given(#name))
+        }
+    });
+    let field_names: Vec<&Ident> = fields.iter().map(|f| &f.name).collect();
+    let given_doc = format!(
+        "Input of `{full}` as `apply` and `check` see it: each field an `Input<T>`, authored by the caller."
+    );
+    let params = quote!(&#self_handle<'_>, &#given_struct, #(#handle_params),*);
     let args = quote!(&__aprumo_self, &__aprumo_input, #(#handle_args),*);
     let call_apply = match &apply {
         Some(closure) => quote! {
@@ -811,6 +849,25 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct #input_struct {
             #(#input_fields,)*
+        }
+
+        impl #input_struct {
+            /// The fields the Operation finds Objects by (a handler's
+            /// `op!` passes them clean or `.trust`ed).
+            #[doc(hidden)]
+            pub const __APRUMO_KEYS: &'static [&'static str] = &[#(#keys),*];
+        }
+
+        impl ::aprumo::provenance::WriteArg<#input_struct> for #input_struct {
+            fn split(self) -> (Self, ::aprumo::provenance::Source) {
+                (self, ::aprumo::provenance::Source::Derived)
+            }
+        }
+
+        #[doc = #given_doc]
+        #[derive(Clone, Debug)]
+        pub struct #given_struct {
+            #(#given_fields,)*
         }
 
         impl ::aprumo::run::Input for #input_struct {
@@ -899,7 +956,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             #[allow(clippy::type_complexity)]
             fn __bind<'a>(
                 __aprumo_cx: &'a ::aprumo::run::ApplyContext<'a>,
-            ) -> ::core::option::Option<(#self_handle<'a>, #input_struct, #(#handle_types),*)> {
+            ) -> ::core::option::Option<(#self_handle<'a>, #given_struct, #(#handle_types),*)> {
                 let __aprumo_input = match <#input_struct as ::aprumo::run::Input>::from_values(__aprumo_cx.input) {
                     Ok(input) => input,
                     Err(error) => {
@@ -907,6 +964,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         return None;
                     }
                 };
+                let #input_struct { #(#field_names,)* } = __aprumo_input;
+                let __aprumo_input = #given_struct { #(#given_values,)* };
                 let __aprumo_self = #self_handle::__new(
                     __aprumo_cx.this,
                     <#on as ::aprumo::run::Settable>::setter(__aprumo_cx.recorder),
@@ -947,7 +1006,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const RUNNABLE: ::core::option::Option<&'static ::aprumo::run::Runnable> =
                 Some(&<#marker as ::aprumo::run::Operation>::RUN);
             type Arg = #input_struct;
-            fn effect(object: u128, arg: Self::Arg) -> ::core::result::Result<::aprumo::run::Effect, ::aprumo::run::ApplyError> {
+            fn effect(object: u128, arg: Self::Arg, _: ::aprumo::provenance::Source) -> ::core::result::Result<::aprumo::run::Effect, ::aprumo::run::ApplyError> {
                 Ok(::aprumo::run::Effect::Nested {
                     object,
                     run: &<#marker as ::aprumo::run::Operation>::RUN,
@@ -1384,4 +1443,30 @@ fn check_route(path: &str, creates: bool, short: &Ident) -> syn::Result<()> {
             "route `{path}`: segments of a-z, 0-9, `_`, `-`, starting with `/`, and `{{id}}` once when the Operation runs on an existing Object (never when it creates)"
         ),
     ))
+}
+
+/// `apply` and `check` as written, refusing any name that starts with
+/// `__aprumo`: those are the base's (`Authored::__aprumo_read` gives a
+/// value its authors), never the app's (review R4).
+fn no_reserved(tokens: TokenStream) -> syn::Result<TokenStream> {
+    for token in tokens.clone() {
+        match token {
+            proc_macro2::TokenTree::Ident(ident)
+                if syn::ext::IdentExt::unraw(&ident)
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .starts_with("__aprumo") =>
+            {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "names starting with `__aprumo` are reserved: `apply` and `check` take values from the input, the targets and `view().with_authors()`",
+                ));
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                no_reserved(group.stream())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(tokens)
 }

@@ -40,6 +40,7 @@ pub mod handler;
 pub mod id;
 pub mod money;
 pub mod principal;
+pub mod provenance;
 pub mod run;
 pub mod schedule;
 pub mod wire;

@@ -1,0 +1,5 @@
+error[E0599]: no method named `id` found for struct `Tainted<'b, H>` in the current scope
+  --> tests/macros/fail/handler_tainted_id_input.rs:38:66
+   |
+38 |             op!(ticket.about, t, TicketAboutInput { about: other.id() })?;
+   |                                                                  ^^ method not found in `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>`

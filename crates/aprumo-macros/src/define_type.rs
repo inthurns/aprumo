@@ -120,6 +120,20 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         quote!(None)
     };
 
+    // The view has `id()` and `with_authors()` of its own.
+    if let Some(clash) = attrs
+        .iter()
+        .find(|a| a.name == "with_authors" || a.name == "id")
+    {
+        return Err(syn::Error::new(
+            clash.name.span(),
+            format!(
+                "attribute `{}` would clash with the view's own `{}()`; rename it",
+                clash.name, clash.name
+            ),
+        ));
+    }
+
     // Every attribute an invariant, action or constraint names exists.
     let find = |attr: &Ident| attrs.iter().find(|a| a.name == *attr);
     for inv in &invariants {
@@ -303,11 +317,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 const OPERATION: ::core::option::Option<::aprumo::decl::OperationMeta> = None;
                 const RUNNABLE: ::core::option::Option<&'static ::aprumo::run::Runnable> = None;
                 type Arg = #arg;
-                fn effect(object: u128, arg: Self::Arg) -> ::core::result::Result<::aprumo::run::Effect, ::aprumo::run::ApplyError> {
+                fn effect(object: u128, arg: Self::Arg, source: ::aprumo::provenance::Source) -> ::core::result::Result<::aprumo::run::Effect, ::aprumo::run::ApplyError> {
                     Ok(::aprumo::run::Effect::Action {
                         object,
                         action: #short,
                         delta: ::aprumo::run::Delta::#delta(arg),
+                        source,
                     })
                 }
                 fn as_delta(arg: &Self::Arg) -> ::core::option::Option<::aprumo::run::Delta> {
@@ -405,6 +420,49 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     });
 
+    // The same getters, each value with its authors (`Authored<T>`).
+    let authored_view = format_ident!("{}Authored", name);
+    let authored_getters = attrs.iter().map(|a| {
+        let getter = &a.name;
+        let attr = a.name.to_string();
+        let (ty, pattern, value) = match a.ty {
+            AttrType::Text => (
+                quote!(::std::string::String),
+                quote!(::aprumo::run::Value::Text(v)),
+                quote!(v.clone()),
+            ),
+            AttrType::Bool => (
+                quote!(bool),
+                quote!(::aprumo::run::Value::Bool(v)),
+                quote!(*v),
+            ),
+            AttrType::Int => (
+                quote!(i64),
+                quote!(::aprumo::run::Value::Int(v)),
+                quote!(*v),
+            ),
+            AttrType::Money(_) => (
+                quote!(::aprumo::money::Money),
+                quote!(::aprumo::run::Value::Money(v)),
+                quote!(*v),
+            ),
+            AttrType::Qty => (
+                quote!(::aprumo::money::Qty),
+                quote!(::aprumo::run::Value::Qty(v)),
+                quote!(*v),
+            ),
+        };
+        quote! {
+            #[doc = concat!("`", #attr, "`, if stored, with its authors: a setter given it records them.")]
+            pub fn #getter(&self) -> ::core::option::Option<::aprumo::provenance::Authored<#ty>> {
+                match self.0.attrs.get(#attr) {
+                    Some(#pattern) => Some(::aprumo::provenance::Authored::__aprumo_read(#value, self.0.authors_of(#attr))),
+                    _ => None,
+                }
+            }
+        }
+    });
+
     // Typed setters for `self` (an Operation on this type writes its own
     // attributes only through them).
     let setter = format_ident!("{}Set", name);
@@ -414,8 +472,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let attr = a.name.to_string();
         let (ty, value) = match a.ty {
             AttrType::Text => (
-                quote!(impl ::core::convert::Into<::std::string::String>),
-                quote!(::aprumo::run::Value::Text(value.into())),
+                quote!(::std::string::String),
+                quote!(::aprumo::run::Value::Text(value)),
             ),
             AttrType::Bool => (quote!(bool), quote!(::aprumo::run::Value::Bool(value))),
             AttrType::Int => (quote!(i64), quote!(::aprumo::run::Value::Int(value))),
@@ -429,9 +487,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             ),
         };
         quote! {
-            #[doc = concat!("Sets `", #attr, "` of `self`.")]
-            pub fn #method(&self, value: #ty) {
-                ::aprumo::run::set(&<#name as ::aprumo::decl::Type>::META, self.0, #attr, #value);
+            #[doc = concat!("Sets `", #attr, "` of `self`: to a value (derived: its authors are the caller's and those of everything the Operation read), an input field (`input.x`, the caller's) or a value read with its authors (`view().with_authors()`, theirs).")]
+            pub fn #method(&self, value: impl ::aprumo::provenance::Given<#ty>) {
+                let (value, source) = ::aprumo::provenance::Given::given(value);
+                ::aprumo::run::set(&<#name as ::aprumo::decl::Type>::META, self.0, #attr, #value, source);
             }
         }
     });
@@ -472,7 +531,18 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             pub fn id(&self) -> ::aprumo::run::Id {
                 ::aprumo::run::Id(self.0.id)
             }
+            /// The same attributes, each with its authors.
+            pub fn with_authors(&self) -> #authored_view<'a> {
+                #authored_view(self.0)
+            }
             #(#getters)*
+        }
+
+        #[doc = concat!("View of a `", #type_name, "` whose values keep their authors.")]
+        pub struct #authored_view<'a>(&'a ::aprumo::run::Loaded);
+
+        impl<'a> #authored_view<'a> {
+            #(#authored_getters)*
         }
 
         impl ::aprumo::run::Viewable for #name {

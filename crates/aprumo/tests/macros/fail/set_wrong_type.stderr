@@ -1,13 +1,22 @@
-error[E0308]: mismatched types
+error[E0277]: `&str` cannot be written as a `bool`
  --> tests/macros/fail/set_wrong_type.rs:6:49
   |
 6 |     apply: |account, _input| account.set_frozen("yes"),
-  |                                      ---------- ^^^^^ expected `bool`, found `&str`
+  |                                      ---------- ^^^^^ the trait `Given<bool>` is not implemented for `&str`
   |                                      |
-  |                                      arguments to this method are incorrect
+  |                                      required by a bound introduced by this call
   |
-note: method defined here
- --> tests/macros/fail/set_wrong_type.rs:4:35
+  = note: a setter takes the value itself, an input field (`input.x`, cloned) or a value read with `view().with_authors()`
+help: the trait `Given<bool>` is not implemented for `&str`
+      but trait `Given<String>` is implemented for it
+ --> src/provenance.rs
+  |
+  | impl Given<String> for &str {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `String`, found `bool`
+note: required by a bound in `AccountSet::<'a>::set_frozen`
+ --> tests/macros/fail/set_wrong_type.rs:4:1
   |
 4 | define_type! { Account { attrs: { frozen: Bool }, ops: [freeze] } }
-  | ----------------------------------^^^^^^---------------------------
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AccountSet::<'a>::set_frozen`
+  = note: this error originates in the macro `define_type` (in Nightly builds, run with -Z macro-backtrace for more info)

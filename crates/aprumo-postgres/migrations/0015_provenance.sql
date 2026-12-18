@@ -1,0 +1,31 @@
+-- Proveniência por atributo e por Link (plano 0.3, R4: D11, RV-6, RV-31;
+-- D-0073). Migração nova (R10): nenhuma anterior muda.
+--
+-- objects.attr_meta: por atributo, a origem e os autores da última escrita,
+-- e quem a escreveu: {"<attr>": {"origin": "direct|by_agent|system|imported",
+-- "authors": ["<kind>:<uuid>", ...] | "many", "by": "<kind>:<uuid>"}}.
+-- links.provenance: o mesmo formato, para o `to` do Link (RV-31: `by` é o
+-- `created_by`, `origin` a origem).
+--
+-- Sem backfill aqui: preencher exige ler os Events de cada raiz, e uma
+-- migração não entra numa raiz (one_root_per_transaction) sem desligar
+-- gatilhos, o que fica proibido. Linha antiga fica com NULL (ou sem a
+-- chave do atributo), que o executor lê como `"authors": "many"`: não
+-- confiável em tudo, nunca mais limpa do que era. O backfill é
+-- `Executor::backfill_provenance`, por raiz, em lotes curtos e retomável
+-- (CHANGELOG). Objects e Links da própria base (principais, cargos,
+-- delegações) ficam NULL.
+--
+-- Quantos atributos ainda não sabem os autores, por raiz (a consulta que a
+-- RV-31 pede documentada):
+--   SELECT root, count(*) FROM aprumo.objects o, jsonb_object_keys(o.attrs) k
+--   WHERE o.attr_meta IS NULL OR NOT o.attr_meta ? k
+--      OR o.attr_meta -> k ->> 'authors' = 'many' GROUP BY root;
+-- e quantos vieram de agente:
+--   SELECT root, count(*) FROM aprumo.objects o, jsonb_each(o.attr_meta) m
+--   WHERE m.value ->> 'origin' = 'by_agent' GROUP BY root;
+
+ALTER TABLE aprumo.objects ADD COLUMN attr_meta jsonb
+    CHECK (attr_meta IS NULL OR jsonb_typeof(attr_meta) = 'object');
+ALTER TABLE aprumo.links ADD COLUMN provenance jsonb
+    CHECK (provenance IS NULL OR jsonb_typeof(provenance) = 'object');

@@ -29,8 +29,11 @@
 //!   `base new operation <type>.<op> --group <g>` (`--dir <src>`, default
 //!   `src`): writes a new file with every limit written, never overwrites,
 //!   and prints the lines to add.
-//! - `base check [--src <dir>] [--policies <file>]`: see [`check`]; exits
-//!   with an error if anything is found.
+//! - `base check [--src <dir>] [--policies <file>] [--trust-lock <file>]`:
+//!   see [`check`]; exits with an error if anything is found. Every
+//!   `.trust("reason")` the catalog's handlers compiled is listed and must
+//!   have its line in the `--trust-lock` file (see [`trust`]); without
+//!   `--trust-lock`, any `.trust` fails the check.
 //! - `base explain <type.op | handler | calendar> [--policies <file>]`: see
 //!   [`explain`].
 //! - `base fix [--src <dir>]`: rewrites the `triggers` of each Operation
@@ -44,6 +47,7 @@ pub mod check;
 pub mod explain;
 pub mod fix;
 pub mod new;
+pub mod trust;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -68,7 +72,7 @@ pub fn main(declarations: Declarations, catalog: Catalog) -> ExitCode {
 
 /// What a usage error says.
 const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Name> <From> <To> | base new operation <type>.<op> --group <g> | base new read_model <name> <Type> --group <g> [--dir <src>]
-       base check [--src <dir>] [--policies <file>]
+       base check [--src <dir>] [--policies <file>] [--trust-lock <file>]
        base explain <type.op | type.read | read_model | handler | calendar> [--policies <file>]
        base fix [--src <dir>]
 ";
@@ -87,7 +91,7 @@ impl<'a> Line<'a> {
     fn parse(args: &'a [String]) -> Option<Self> {
         let (command, rest) = args.split_first()?;
         let allowed: &[&str] = match command.as_str() {
-            "check" => &["--src", "--policies"],
+            "check" => &["--src", "--policies", "--trust-lock"],
             "explain" => &["--policies"],
             "fix" => &["--src"],
             "new" => &["--group", "--dir"],
@@ -152,8 +156,23 @@ pub fn run(
                     );
                 }
             };
-            let findings =
+            let lock = match line.flag("--trust-lock").map(std::fs::read_to_string) {
+                None => None,
+                Some(Ok(text)) => Some(text),
+                Some(Err(error)) => {
+                    return (
+                        ExitCode::from(2),
+                        String::new(),
+                        format!("base check: --trust-lock: {error}\n"),
+                    );
+                }
+            };
+            let mut findings =
                 check::check_sources(&sources, &declarations, &catalog, policies.as_ref());
+            // The catalog's `.trust`s, shown where the source has them.
+            let uses = trust::from_handlers(declarations.handlers, &trust::trust_uses(&sources));
+            findings.extend(trust::check_lock(&uses, lock.as_deref()));
+            findings.sort();
             let text: String = findings.iter().map(|f| format!("{f}\n")).collect();
             // Warnings are reported; only errors fail.
             if findings.iter().any(check::Finding::is_error) {

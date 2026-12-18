@@ -30,7 +30,7 @@ define_role! { clerk: [sales, staff] }
 define_handler! { h, on: Order.created, as: causer,
     uses: { o: self => reference },
     do: |ev, _o| {
-        let made_up = [Vec::from([aprumo::run::Loaded { id: 7, attrs: Default::default() }])];
+        let made_up = [Vec::from([aprumo::run::Loaded::new(7, Default::default())])];
         let calls = aprumo::handler::Calls::new();
         let cx = aprumo::handler::HandlerContext::new(*ev, &made_up);
         cx.enter(&calls, <h as aprumo::handler::Handler>::RUN.targets, |scope| {
