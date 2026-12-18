@@ -1112,11 +1112,13 @@ fn a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it()
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.ticks, 0, "{report:?}");
         assert_eq!(s.schedules(ROOT_A).await?[1].1, due);
-        // Nor does its index point at it (its rounds would visit the root
-        // for nothing): only at `morning`.
-        assert_eq!(s.index(ROOT_A).await?.1, Some(morning));
+        // It says so: the schedule it skipped is in its report, and its
+        // index keeps pointing at it, so its rounds keep finding the root
+        // and keep saying so (D-0070).
+        assert_eq!(report.skipped_ticks, 1, "{report:?}");
+        assert_eq!(s.index(ROOT_A).await?.1, Some(due));
         let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
-        assert_eq!(report.ticks, 0, "{report:?}");
+        assert_eq!((report.ticks, report.skipped_ticks), (0, 1), "{report:?}");
         // The newer one fires it, then 04:00 again.
         let report = worker::run_pending(&mut s.worker, &new, &settings, ROOT_A).await?;
         assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
@@ -1373,4 +1375,148 @@ fn the_executor_refuses_a_calendar_it_cannot_trust() -> TestResult {
     );
     assert!(refused.is_err(), "a shadow calendar was accepted");
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Review 2 of R2 (D-0068 revised, D-0070, D-0071).
+
+impl Office {
+    /// Sets `ticks_since` of `root`'s index row, as the app (D-0066).
+    async fn set_ticks_since(&mut self, root: RootId, since: i64) -> TestResult {
+        let tx = begin_root(&mut self.app, root).await?;
+        tx.execute("UPDATE aprumo.work_index SET ticks_since = $1", &[&since])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn rows_of_an_after_enter_the_queue_only_when_it_has_room() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        s.request(ROOT_A).await?;
+        s.request(ROOT_A).await?;
+        // Four rows of an `after`, all due now (as `after: 1s` would be).
+        s.age_rows(ROOT_A, "remind_later", 31).await?;
+        s.age_rows(ROOT_A, "escalate_sla", 8 * 24 * 60).await?;
+        assert_eq!(s.counters(ROOT_A).await?, (0, 4));
+        // A full queue: none of them enters it, none runs; they wait.
+        s.set_pending(ROOT_A, MAX_PENDING_PER_ROOT).await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.rows(), 0, "{report:?}");
+        assert_eq!(s.counters(ROOT_A).await?, (MAX_PENDING_PER_ROOT, 4));
+        for handler in ["remind_later", "escalate_sla"] {
+            let rows = s.rows(ROOT_A, handler).await?;
+            assert!(rows.iter().all(|r| r.0 == "pending"), "{rows:?}");
+        }
+        // Room for one: each enters as one leaves, never past the ceiling.
+        s.set_pending(ROOT_A, MAX_PENDING_PER_ROOT - 1).await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.done, 4, "{report:?}");
+        assert_eq!(s.counters(ROOT_A).await?, (MAX_PENDING_PER_ROOT - 1, 0));
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn an_older_process_that_wins_and_exits_leaves_the_skip_visible() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let settings = settings(PARTITION)?;
+        // The 04:00 binary realigns; then an old 03:00 process restarts
+        // (later) and wins back; then it exits.
+        let new = later(nightly_at("0 4 * * *")?).await?;
+        worker::run_round(&mut s.worker, &new, &settings).await?;
+        let old = later(app::DECLARATIONS).await?;
+        worker::run_round(&mut s.worker, &old, &settings).await?;
+        drop(old);
+        // The 04:00 binary does not fire nor rewrite what it reads
+        // differently: its report and its rounds say so, every time.
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
+        assert_eq!((report.ticks, report.skipped_ticks), (0, 1), "{report:?}");
+        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
+        assert_eq!((report.ticks, report.skipped_ticks), (0, 1), "{report:?}");
+        // Restarted after the old one exited, it realigns and fires.
+        let restarted = later(nightly_at("0 4 * * *")?).await?;
+        worker::run_round(&mut s.worker, &restarted, &settings).await?;
+        let next = s.schedules(ROOT_A).await?[1].1;
+        assert_eq!(
+            next.rem_euclid(MICROS_PER_DAY),
+            4 * 3_600 * MICROS_PER_SECOND
+        );
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_since_ahead_of_the_database_clock_is_ignored() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let settings = settings(PARTITION)?;
+        // A process whose clock ran a day ahead aligned this root.
+        let ahead = db_now(&s.app).await? + MICROS_PER_DAY;
+        s.set_ticks_since(ROOT_A, ahead).await?;
+        // A process started now, with the 04:00 cron, still realigns.
+        let new = later(nightly_at("0 4 * * *")?).await?;
+        worker::run_round(&mut s.worker, &new, &settings).await?;
+        let next = s.schedules(ROOT_A).await?[1].1;
+        assert_eq!(
+            next.rem_euclid(MICROS_PER_DAY),
+            4 * 3_600 * MICROS_PER_SECOND
+        );
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_root_from_before_0_3_is_scheduled_by_executor_schedule_not_by_the_worker() -> TestResult {
+    run(async {
+        let mut s = office_with(app::DECLARATIONS, &[]).await?;
+        // A root as 0.2 left it: no index row, no schedule.
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.roots (id, policies) VALUES ($1::text::uuid, '')",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        tx.commit().await?;
+        // The worker cannot find it (documented): nothing happens.
+        let settings = settings(PARTITION)?;
+        let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
+        assert_eq!(report, Report::default());
+        assert!(s.schedules(ROOT_A).await?.is_empty());
+        // Executor::schedule, once, writes its index row and schedules.
+        assert_eq!(s.executor.schedule(&mut s.app, ROOT_A).await?, 2);
+        assert_eq!(s.schedules(ROOT_A).await?.len(), 2);
+        // From then on the worker finds it.
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
+        assert_eq!(report.ticks, 1, "{report:?}");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn create_root_writes_the_index_row_even_without_a_tick() -> TestResult {
+    run(async {
+        let handlers: Vec<HandlerRun> = app::DECLARATIONS
+            .handlers
+            .iter()
+            .filter(|h| matches!(h.meta.on, On::Event(_)))
+            .copied()
+            .collect();
+        let mut s = office_with(
+            Declarations {
+                handlers: leak(handlers),
+                ..app::DECLARATIONS
+            },
+            &[ROOT_A],
+        )
+        .await?;
+        assert_eq!(s.counters(ROOT_A).await?, (0, 0));
+        assert_eq!(s.index(ROOT_A).await?.1, None);
+        s.db.drop().await
+    })
 }
