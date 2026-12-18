@@ -452,7 +452,8 @@ pub const fn role_groups_exist(
 }
 
 /// The first of a role's `groups` no Operation, permission or read model's
-/// `view` is in (other than `role_admin`), if any.
+/// `view` is in (other than `role_admin` and the base's
+/// [`crate::handler::INBOX_OWN_GROUP`]), if any.
 pub const fn role_group_unknown(
     types: &[TypeMeta],
     operations: &[OperationMeta],
@@ -465,7 +466,8 @@ pub const fn role_group_unknown(
         let known = group_exists(operations, groups[i])
             || permission_group_exists(types, groups[i])
             || view_group_exists(models, groups[i]);
-        if !known && !str_eq(groups[i], role_admin) {
+        let base = str_eq(groups[i], crate::handler::INBOX_OWN_GROUP);
+        if !known && !base && !str_eq(groups[i], role_admin) {
             return Some(groups[i]);
         }
         i += 1;
@@ -1509,9 +1511,10 @@ pub const MAX_PAGE_CEILING: u32 = 200;
 pub const MAX_SCAN_CEILING: u32 = 2_000;
 
 /// First path segments the base serves itself (`/r/{root}/grants/...`,
-/// `/r/{root}/views/...`): no type is named after one (its routes would
-/// start with it) and no Operation's own path starts with one.
-pub const RESERVED_PREFIXES: [&str; 2] = ["grants", "views"];
+/// `/r/{root}/views/...`, `/r/{root}/messages/...`, and `handlers`, kept
+/// for the base's handler routes): no type is named after one (its routes
+/// would start with it) and no Operation's own path starts with one.
+pub const RESERVED_PREFIXES: [&str; 4] = ["grants", "views", "messages", "handlers"];
 
 /// Whether `route`'s first segment (`/views/x` → `views`) is reserved.
 pub const fn route_reserved(route: &str) -> bool {
@@ -1704,7 +1707,8 @@ pub const fn base_name_taken(
         if base_name(roles[i].name) {
             return Some(roles[i].name);
         }
-        if let Some(group) = first_base_name(roles[i].groups) {
+        // The base's own group a role may name (plan 0.3, R3).
+        if let Some(group) = first_base_name_but_inbox(roles[i].groups) {
             return Some(group);
         }
         i += 1;
@@ -1750,6 +1754,19 @@ const fn first_base_name(names: &[&'static str]) -> Option<&'static str> {
     let mut i = 0;
     while i < names.len() {
         if base_name(names[i]) {
+            return Some(names[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// As [`first_base_name`], but the base's group of one's own inbox
+/// ([`crate::handler::INBOX_OWN_GROUP`]) is a role's to name.
+const fn first_base_name_but_inbox(names: &[&'static str]) -> Option<&'static str> {
+    let mut i = 0;
+    while i < names.len() {
+        if base_name(names[i]) && !str_eq(names[i], crate::handler::INBOX_OWN_GROUP) {
             return Some(names[i]);
         }
         i += 1;

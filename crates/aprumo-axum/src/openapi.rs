@@ -55,6 +55,102 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
             "responses": responses(false),
         }}),
     );
+    // One's own messages (plan 0.3, R3).
+    let message = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "format": "uuid" },
+            "kind": { "type": "string", "description": "The handler that delivered it." },
+            "read": { "type": "boolean" },
+            "archived": { "type": "boolean" },
+            "subject": {
+                "description": "What it is about, read now with the caller's authorization: the attributes the message names (none when the caller only references it), or null when the caller may not see it.",
+                "oneOf": [
+                    { "type": "null" },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": { "type": "string", "description": "The Object's type." },
+                            "id": { "type": "string", "format": "uuid" },
+                            "attrs": { "type": "object", "description": "The attributes the message names, as the caller reads them now." },
+                            "provenance": { "type": "object", "description": "As in a read: each shown attribute not written only by whoever wrote it." },
+                        },
+                        "required": ["type", "id", "attrs"],
+                        "additionalProperties": false,
+                    },
+                ],
+            },
+        },
+        "required": ["id", "kind", "read", "archived", "subject"],
+        "additionalProperties": false,
+    });
+    let page = json!({
+        "type": "object",
+        "properties": {
+            "rows": { "type": "array", "items": message.clone(), "maxItems": aprumo_postgres::executor::INBOX_MAX_PAGE },
+            "next": { "type": ["string", "null"] },
+        },
+        "required": ["rows", "next"],
+        "additionalProperties": false,
+    });
+    let gate = "Not a person with `aprumo.inbox_own`, or an agent: before anything about the request is looked at.";
+    let ok = |schema: Value| {
+        json!({
+            "200": { "description": "OK", "content": { "application/json": { "schema": schema } } },
+            "400": { "description": "A query parameter the route does not take, or a cursor that does not open (another read model, another caller, expired)." },
+            "401": { "description": "Unauthenticated" },
+            "403": { "description": gate },
+            "404": { "description": "Not found (another person's message, or none)" },
+        })
+    };
+    paths.insert(
+        format!("/r/{{root}}/views/{}", aprumo_postgres::executor::INBOX),
+        json!({ "get": {
+            "operationId": "aprumo.inbox",
+            "summary": "The caller's own messages not archived, newest first.",
+            "parameters": [path_param("root"), { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }],
+            "responses": ok(page),
+        }}),
+    );
+    paths.insert(
+        "/r/{root}/messages/{id}".to_owned(),
+        json!({ "get": {
+            "operationId": "aprumo.message",
+            "summary": "One of the caller's own messages.",
+            "parameters": [path_param("root"), path_param("id")],
+            "responses": ok(message),
+        }}),
+    );
+    for (action, summary, again) in [
+        (
+            "read",
+            "Mark one of the caller's messages read.",
+            "Already read.",
+        ),
+        (
+            "archive",
+            "Archive one of the caller's messages.",
+            "Already archived.",
+        ),
+    ] {
+        paths.insert(
+            format!("/r/{{root}}/messages/{{id}}/{action}"),
+            json!({ "post": {
+                "operationId": format!("aprumo.message.{action}"),
+                "summary": summary,
+                "parameters": [path_param("root"), path_param("id")],
+                "responses": {
+                    "200": { "description": "Done: the Event's sequence.", "content": { "application/json": { "schema": { "type": "object", "properties": { "event": { "type": "string", "pattern": POSITIVE } }, "required": ["event"] } } } },
+                    "400": { "description": "A query parameter (the route takes none)." },
+                    "401": { "description": "Unauthenticated" },
+                    "403": { "description": gate },
+                    "404": { "description": "Not found (another person's message, or none)" },
+                    "409": { "description": again },
+                    "500": { "description": "An internal error (nothing was written)." },
+                },
+            }}),
+        );
+    }
     json!({
         "openapi": "3.1.0",
         "info": { "title": title, "version": env!("CARGO_PKG_VERSION") },

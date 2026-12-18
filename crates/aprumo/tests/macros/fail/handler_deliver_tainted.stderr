@@ -1,0 +1,25 @@
+error[E0277]: `Tainted<'_, Handle<'_, PersonPrincipal, aprumo::handler::Reference>>` cannot receive a `deliver`
+  --> tests/macros/fail/handler_deliver_tainted.rs:27:13
+   |
+27 |             deliver(person, fields: [body], channel: inbox)?;
+   |             ^^^^^^^ the trait `Recipient<'_>` is not implemented for `Tainted<'_, Handle<'_, PersonPrincipal, aprumo::handler::Reference>>`
+   |
+   = note: `deliver` goes to a person: a target along a Link `-> Person` that the handler's `uses` declares (a Contact is reached by e-mail, from 0.8)
+   = note: a target along a `ref` Link arrives `Tainted`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`), or write `x.trust("reason")` as the whole recipient, with its entry in `trust.lock`
+help: the following other types implement trait `Recipient<'b>`
+  --> src/handler.rs
+   |
+   | impl<'b> Recipient<'b> for Handle<'b, PersonPrincipal, Reference> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Handle<'b, PersonPrincipal, aprumo::handler::Reference>`
+...
+   | impl<'b, H: Recipient<'b> + ?Sized> Recipient<'b> for &H {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&H`
+note: required by a bound in `aprumo::handler::Scope::<'b>::deliver`
+  --> src/handler.rs
+   |
+   | impl<'b> Scope<'b> {
+...
+   |     pub fn deliver<H>(&self, index: usize, to: &H) -> Result<(), HandlerStop>
+   |     where
+   |         H: Recipient<'b> + ?Sized,
+   |            ^^^^^^^^^^^^^ required by this bound in `Scope::<'b>::deliver`

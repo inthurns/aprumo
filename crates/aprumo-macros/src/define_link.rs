@@ -212,8 +212,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let grant_names: Vec<String> = grants.iter().map(ToString::to_string).collect();
         // Structural: creating or removing it changes who may do what.
         let structural = has_cedar_attr || kind.to_string() != "Ref";
+        // A person can receive a `deliver` (plan 0.3, R3); other
+        // principals cannot.
         let to_object = if to_type {
             quote!(#to)
+        } else if to_name == "Person" {
+            quote!(::aprumo::handler::PersonPrincipal)
         } else {
             quote!(::aprumo::handler::NotAnObject)
         };

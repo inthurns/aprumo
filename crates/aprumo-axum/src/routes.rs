@@ -2,7 +2,9 @@
 //! `/r/{root}`, one `GET /r/{root}/<type>/{id}` per type with
 //! `expose: http(read)`, one `GET /r/{root}/views/<name>` per read model
 //! (a list or an aggregate), and the base's
-//! `POST /r/{root}/grants/{id}/renounce`.
+//! `POST /r/{root}/grants/{id}/renounce` and one's own messages (plan 0.3,
+//! R3): `GET /r/{root}/views/aprumo.inbox`, `GET /r/{root}/messages/{id}`,
+//! `POST /r/{root}/messages/{id}/read` and `.../archive`.
 //!
 //! Read `call` top to bottom: root, token, identity, `Idempotency-Key`,
 //! body, `self`, then the executor. Every refusal is one of a few fixed
@@ -20,8 +22,8 @@ use aprumo::principal::{Actor, Delegator, PrincipalKind};
 use aprumo::run::Runnable;
 use aprumo::wire::{EncodeError, MAX_JSON_INT, decode_input, encode_object, parse_uuid, uuid_text};
 use aprumo_postgres::executor::{
-    AggScope, Call, Caller, DimValue, ExecError, Executor, ListFrom, Measured, Once, Outcome,
-    RESERVED_KEY_PREFIX,
+    AggScope, Call, Caller, DimValue, ExecError, Executor, INBOX, ListFrom, Measured, Once,
+    Outcome, RESERVED_KEY_PREFIX,
 };
 use aprumo_postgres::roles::Identity;
 use axum::Router;
@@ -181,7 +183,26 @@ pub fn router(api: Arc<Api>, declarations: &Declarations) -> Router {
             ),
         );
     }
+    // One's own messages (plan 0.3, R3).
+    let inbox = |what: Inbox| {
+        move |state: State<Arc<Api>>,
+              Path(params): Path<Vec<(String, String)>>,
+              RawQuery(query): RawQuery,
+              headers: HeaderMap| async move {
+            never_cached(messages(state, what, params, query, headers).await)
+        }
+    };
     router
+        .route(
+            &format!("/r/{{root}}/views/{INBOX}"),
+            get(inbox(Inbox::List)),
+        )
+        .route("/r/{root}/messages/{id}", get(inbox(Inbox::Get)))
+        .route("/r/{root}/messages/{id}/read", post(inbox(Inbox::Read)))
+        .route(
+            "/r/{root}/messages/{id}/archive",
+            post(inbox(Inbox::Archive)),
+        )
         .route("/r/{root}/grants/{id}/renounce", post(renounce))
         // Bodies above the limit are refused before anything is read.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -707,6 +728,218 @@ async fn renounce(
     };
     api.pool.put(leased);
     response
+}
+
+/// What a route of one's own messages does.
+#[derive(Clone, Copy, Debug)]
+enum Inbox {
+    /// `GET /r/{root}/views/aprumo.inbox[?cursor=...]`: a page,
+    /// `{"rows": [...], "next": <cursor> | null}`.
+    List,
+    /// `GET /r/{root}/messages/{id}`: one message.
+    Get,
+    /// `POST /r/{root}/messages/{id}/read`.
+    Read,
+    /// `POST /r/{root}/messages/{id}/archive`.
+    Archive,
+}
+
+/// One's own messages. The same gate for all four: a token of the root,
+/// then the executor's (a person, not an agent, with `aprumo.inbox_own`:
+/// 403 otherwise, whatever the id or the query); another's message and
+/// none are the same 404, an id that is not one too. The list takes only
+/// `cursor`, the others no query (400, after the gate).
+async fn messages(
+    State(api): State<Arc<Api>>,
+    what: Inbox,
+    params: Vec<(String, String)>,
+    query: Option<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(root) = param(&params, "root")
+        .and_then(parse_uuid)
+        .map(RootId::from_raw)
+    else {
+        return answer(Answer::NotFound);
+    };
+    let token = match bearer(&headers) {
+        Some(token) => verify(&api.config, token, SystemTime::now()).await,
+        None => return answer(Answer::Unauthenticated),
+    };
+    let token = match token {
+        Ok(token) => token,
+        Err(invalid) => {
+            api.report(Failure::Token(&invalid));
+            return answer(Answer::Unauthenticated);
+        }
+    };
+    if token.root != root {
+        return answer(Answer::NotFound);
+    }
+    // Nothing about the request is answered before the gate (review R3):
+    // an id that is not one is looked for as [`NO_MESSAGE`], which no
+    // message has (the same 404), and a query the route does not take is
+    // a 400 the executor gives after its gate.
+    let id = match what {
+        Inbox::List => None,
+        _ => Some(
+            param(&params, "id")
+                .and_then(parse_uuid)
+                .unwrap_or(NO_MESSAGE),
+        ),
+    };
+    let mut cursors = Vec::new();
+    let mut refused_query = false;
+    for (name, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if name != "cursor" || id.is_some() {
+            refused_query = true;
+            continue;
+        }
+        cursors.push(value.into_owned());
+    }
+    if refused_query {
+        cursors.clear();
+    }
+    let Ok(mut leased) = api.pool.get().await else {
+        api.report(Failure::Connect);
+        return answer(Answer::Internal);
+    };
+    let asked = Asked {
+        what,
+        id,
+        cursors: &cursors,
+        refused_query,
+    };
+    let response = messages_on(&api, &mut leased.client, root, &token, asked).await;
+    api.pool.put(leased);
+    response
+}
+
+/// The id no message has (the nil UUID: ids are UUIDv7): what an id that
+/// does not parse is looked for as, so it gets the same answers as a
+/// message that never was.
+const NO_MESSAGE: u128 = 0;
+
+/// What a request to [`messages`] asks.
+struct Asked<'a> {
+    what: Inbox,
+    id: Option<u128>,
+    cursors: &'a [String],
+    /// A query parameter the route does not take: 400 after the gate.
+    refused_query: bool,
+}
+
+/// The executor's part of [`messages`], on a connection.
+async fn messages_on(
+    api: &Api,
+    client: &mut tokio_postgres::Client,
+    root: RootId,
+    token: &Verified,
+    asked: Asked<'_>,
+) -> Response {
+    let Asked {
+        what,
+        id,
+        cursors,
+        refused_query,
+    } = asked;
+    let caller = match caller(api, client, root, token).await {
+        Ok(caller) => caller,
+        Err(refusal) => return answer(refusal),
+    };
+    if refused_query {
+        // The executor's gate first (403), then the 400 of a page asked
+        // from nowhere.
+        let refused = api
+            .executor
+            .inbox(client, root, caller, ListFrom::BadCursor)
+            .await;
+        let error = match refused {
+            Ok(_) => ExecError::BadCursor,
+            Err(error) => error,
+        };
+        api.report(Failure::Executor(&error));
+        return answer(refusal(error));
+    }
+    let context = cursor::Context {
+        root,
+        actor: caller.actor,
+        read_model: INBOX,
+        order: "id_desc",
+        filters: &[],
+    };
+    let now = SystemTime::now();
+    let result = match (what, id) {
+        (Inbox::List, _) => {
+            let mut keys = vec![&api.config.cursor_key];
+            keys.extend(api.config.previous_cursor_key.as_ref());
+            let from = match cursors {
+                [] => ListFrom::Start,
+                [text] => cursor::open(&keys, &context, text, now)
+                    .map_or(ListFrom::BadCursor, ListFrom::After),
+                _ => ListFrom::BadCursor,
+            };
+            api.executor
+                .inbox(client, root, caller, from)
+                .await
+                .map(|page| {
+                    let rows: Vec<serde_json::Value> =
+                        page.rows.iter().map(|m| m.to_json()).collect();
+                    (serde_json::json!({ "rows": rows, "next": null }), page.next)
+                })
+        }
+        (Inbox::Get, Some(id)) => api
+            .executor
+            .message(client, root, caller, id)
+            .await
+            .map(|m| (m.to_json(), None)),
+        (Inbox::Read, Some(id)) => {
+            let read = api.executor.read_message(client, root, caller, id).await;
+            return marked(api, read);
+        }
+        (Inbox::Archive, Some(id)) => {
+            let archived = api.executor.archive_message(client, root, caller, id).await;
+            return marked(api, archived);
+        }
+        (_, None) => return answer(Answer::NotFound),
+    };
+    let (mut body, next) = match result {
+        Ok(found) => found,
+        Err(error) => {
+            api.report(Failure::Executor(&error));
+            return answer(refusal(error));
+        }
+    };
+    if let Some(next) = next {
+        let Ok(sealed) = cursor::seal(&api.config.cursor_key, &context, next, now) else {
+            api.report(Failure::Cursor);
+            return answer(Answer::Internal);
+        };
+        body["next"] = serde_json::Value::String(sealed);
+    }
+    let mut response = (StatusCode::OK, Body::from(body.to_string())).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// The answer of a message marked read or archived.
+fn marked(api: &Api, result: Result<u64, ExecError>) -> Response {
+    match result {
+        Ok(event) => success(
+            Outcome {
+                event,
+                created: None,
+            },
+            false,
+        ),
+        Err(error) => {
+            api.report(Failure::Executor(&error));
+            answer(refusal(error))
+        }
+    }
 }
 
 /// The caller a token stands for: its subject's principal, or an agent

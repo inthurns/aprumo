@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`)
+error[E0080]: evaluation panicked: catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`, `/messages`, `/handlers`)
   --> tests/macros/fail/route_taken_twice.rs:8:1
    |
  8 | / catalog! {

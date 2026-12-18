@@ -577,6 +577,373 @@ expression: document
           }
         }
       }
+    },
+    "/r/{root}/views/aprumo.inbox": {
+      "get": {
+        "operationId": "aprumo.inbox",
+        "summary": "The caller's own messages not archived, newest first.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "description": "The handler that delivered it."
+                          },
+                          "read": {
+                            "type": "boolean"
+                          },
+                          "archived": {
+                            "type": "boolean"
+                          },
+                          "subject": {
+                            "description": "What it is about, read now with the caller's authorization: the attributes the message names (none when the caller only references it), or null when the caller may not see it.",
+                            "oneOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "description": "The Object's type."
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "attrs": {
+                                    "type": "object",
+                                    "description": "The attributes the message names, as the caller reads them now."
+                                  },
+                                  "provenance": {
+                                    "type": "object",
+                                    "description": "As in a read: each shown attribute not written only by whoever wrote it."
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "id",
+                                  "attrs"
+                                ],
+                                "additionalProperties": false
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "kind",
+                          "read",
+                          "archived",
+                          "subject"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "maxItems": 50
+                    },
+                    "next": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "next"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter the route does not take, or a cursor that does not open (another read model, another caller, expired)."
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Not a person with `aprumo.inbox_own`, or an agent: before anything about the request is looked at."
+          },
+          "404": {
+            "description": "Not found (another person's message, or none)"
+          }
+        }
+      }
+    },
+    "/r/{root}/messages/{id}": {
+      "get": {
+        "operationId": "aprumo.message",
+        "summary": "One of the caller's own messages.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "description": "The handler that delivered it."
+                    },
+                    "read": {
+                      "type": "boolean"
+                    },
+                    "archived": {
+                      "type": "boolean"
+                    },
+                    "subject": {
+                      "description": "What it is about, read now with the caller's authorization: the attributes the message names (none when the caller only references it), or null when the caller may not see it.",
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "description": "The Object's type."
+                            },
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "attrs": {
+                              "type": "object",
+                              "description": "The attributes the message names, as the caller reads them now."
+                            },
+                            "provenance": {
+                              "type": "object",
+                              "description": "As in a read: each shown attribute not written only by whoever wrote it."
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "id",
+                            "attrs"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "kind",
+                    "read",
+                    "archived",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter the route does not take, or a cursor that does not open (another read model, another caller, expired)."
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Not a person with `aprumo.inbox_own`, or an agent: before anything about the request is looked at."
+          },
+          "404": {
+            "description": "Not found (another person's message, or none)"
+          }
+        }
+      }
+    },
+    "/r/{root}/messages/{id}/read": {
+      "post": {
+        "operationId": "aprumo.message.read",
+        "summary": "Mark one of the caller's messages read.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter (the route takes none)."
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Not a person with `aprumo.inbox_own`, or an agent: before anything about the request is looked at."
+          },
+          "404": {
+            "description": "Not found (another person's message, or none)"
+          },
+          "409": {
+            "description": "Already read."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
+    },
+    "/r/{root}/messages/{id}/archive": {
+      "post": {
+        "operationId": "aprumo.message.archive",
+        "summary": "Archive one of the caller's messages.",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done: the Event's sequence.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter (the route takes none)."
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Not a person with `aprumo.inbox_own`, or an agent: before anything about the request is looked at."
+          },
+          "404": {
+            "description": "Not found (another person's message, or none)"
+          },
+          "409": {
+            "description": "Already archived."
+          },
+          "500": {
+            "description": "An internal error (nothing was written)."
+          }
+        }
+      }
     }
   },
   "components": {

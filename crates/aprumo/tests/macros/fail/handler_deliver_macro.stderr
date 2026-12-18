@@ -1,0 +1,5 @@
+error: write `deliver(to, fields: [...], channel: inbox)`, as a call: `deliver!` is the base's own
+  --> tests/macros/fail/handler_deliver_macro.rs:26:13
+   |
+26 |             deliver!(person.if_authored_by_causer()?, fields: [body], channel: inbox)?;
+   |             ^^^^^^^

@@ -42,8 +42,8 @@ use std::time::Duration;
 use aprumo::decl::same_name;
 use aprumo::event::DraftField;
 use aprumo::handler::{
-    Authority as Acts, Call, Calls, EventAt, HandlerContext, HandlerEvent, HandlerRun, HandlerStop,
-    On, TargetTrust, TrustAt,
+    Authority as Acts, Call, Calls, Delivery, EventAt, HandlerContext, HandlerEvent, HandlerRun,
+    HandlerStop, On, TargetTrust, TrustAt, TrustCall,
 };
 use aprumo::id::RootId;
 use aprumo::provenance::{Authors, system_author};
@@ -58,6 +58,7 @@ use crate::executor::handler::{
     DEAD_EVENT, Found, SKIPPED_EVENT, Snapshot, TargetsRead, TrustBy, handler_draft,
     refresh_index_tick, sync_schedules, system_snapshot,
 };
+use crate::executor::inbox::{MessageDraft, Recipient};
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
 use crate::schedule::{self, ZoneError};
 use crate::{Error, TRANSACTION_LIMIT_MS, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
@@ -134,8 +135,11 @@ pub const TRANSIENT_SQLSTATES: [&str; 4] = ["40001", "40P01", "57014", "25P04"];
 
 /// Domain of the hash of a handler call's input (RV-28).
 const INPUT_DOMAIN: &[u8] = b"aprumo/handler-input/v1";
-/// Prefix of the idempotency key of a handler call (RV-4).
+/// Prefix of the idempotency key of a handler call (RV-4), and of a
+/// delivery (D3: the same scheme, in the domain [`DELIVER_DOMAIN`]).
 const KEY_PREFIX: &str = "aprumo/handler/v1:";
+/// Domain of the key and body hash of a delivery (plan 0.3, R3).
+const DELIVER_DOMAIN: &[u8] = b"aprumo/deliver/v1";
 
 /// The reason of a run skipped because an Object it needed is not trusted.
 const UNTRUSTED: &str = "untrusted";
@@ -1094,14 +1098,28 @@ async fn attempt(
         link_authors,
     } = found;
     let loaded: BTreeSet<u128> = targets.iter().flatten().map(|o| o.id).collect();
+    // What the `do` reads (every Object of a target with `read`): a
+    // recipient of a `deliver` must read it all (plan 0.3, RV-33).
+    let read: BTreeSet<u128> = handler
+        .targets
+        .iter()
+        .zip(&targets)
+        .filter(|(target, _)| target.has_read())
+        .flat_map(|(_, objects)| objects.iter().map(|o| o.id))
+        .collect();
     let event = HandlerEvent {
         root,
         at: leased.at,
         kind: handler.meta.on,
         causer: snapshot.actor.principal,
     };
-    let (calls, cleared, trusted) = match run_do(handler, event, targets, trust).await {
-        DoEnd::Calls(calls, cleared, trusted) => (calls, cleared, trusted),
+    let Done {
+        calls,
+        cleared,
+        trusted,
+        deliveries,
+    } = match run_do(handler, event, targets, trust).await {
+        DoEnd::Calls(done) => done,
         DoEnd::Stopped(HandlerStop::Guard) => return Ok(Verdict::Skipped("guard")),
         // A tainted target not cleared: no effect (plan 0.3, RV-29).
         DoEnd::Stopped(HandlerStop::Untrusted { target }) => {
@@ -1130,8 +1148,8 @@ async fn attempt(
         DoEnd::Stuck | DoEnd::NoThread => return Ok(Verdict::Release),
     };
     // The `do` already stops at the ceiling; checked again here, where
-    // the calls are run.
-    if calls.len() > MAX_EFFECTS_PER_RUN {
+    // the calls are run: `op!`s and `deliver`s together (RV-22).
+    if calls.len() + deliveries.len() > MAX_EFFECTS_PER_RUN {
         return Ok(Verdict::Dead("too_many_effects"));
     }
     // A `.trust` only where the handler declares one (its `trusts`, which
@@ -1157,6 +1175,40 @@ async fn attempt(
             return Ok(Verdict::Dead("call_untrusted"));
         }
         checked.push((call, run));
+    }
+    // Every delivery checked before anything runs, too: declared, to a
+    // person the run holds clean (else the row dies and nothing is
+    // written). Then each person on their own (plan 0.3, RV-33; review
+    // R3-1): one who may read what the handler read gets the message; one
+    // who may not is passed over, with no Event and no reason on the row.
+    // Nothing else depends on it: not the `op!`s, not the others'
+    // messages, not the row's state, so nobody learns from a run what a
+    // third party may read, and nobody holds back a handler by naming
+    // someone who cannot read.
+    let subject = match (deliveries.is_empty(), leased.subject) {
+        (true, _) => None,
+        (false, Some(subject)) if !tick => Some(subject),
+        (false, _) => return Ok(Verdict::Dead("deliver_without_self")),
+    };
+    let mut to_deliver = Vec::with_capacity(deliveries.len());
+    for delivery in &deliveries {
+        let Some(spec) = handler.meta.delivers.get(delivery.index) else {
+            return Ok(Verdict::Dead("deliver_undeclared"));
+        };
+        if !loaded.contains(&delivery.to) || !held_clean.contains(&delivery.to) {
+            return Ok(Verdict::Dead("deliver_untrusted"));
+        }
+        let Some(subject) = subject else {
+            return Ok(Verdict::Dead("deliver_without_self"));
+        };
+        match executor
+            .recipient_reads(tx, root, delivery.to, subject, &read)
+            .await?
+        {
+            Recipient::Reads => to_deliver.push((*delivery, spec.fields, subject)),
+            Recipient::Unreadable => {}
+            Recipient::NotAPerson => return Ok(Verdict::Dead("deliver_not_a_person")),
+        }
     }
     // The input of every call carries who acts (the causer, or the base
     // writing for the handler's owner), the authors of everything the
@@ -1198,7 +1250,88 @@ async fn attempt(
             )
             .await?;
     }
+    // The messages, after the calls, in the same transaction (RV-20).
+    let actor = acting.caller.actor;
+    let mut delivered: Vec<usize> = Vec::with_capacity(to_deliver.len());
+    for (delivery, fields, subject) in to_deliver {
+        let iteration = delivered.iter().filter(|i| **i == delivery.index).count();
+        delivered.push(delivery.index);
+        let (key, body_hash) = deliver_key(
+            root,
+            leased.at,
+            handler.meta.name,
+            &delivery,
+            iteration,
+            fields,
+        );
+        let to_authors = link_authors
+            .get(&delivery.to)
+            .cloned()
+            .unwrap_or(Authors::Many);
+        executor
+            .write_message(
+                tx,
+                root,
+                MessageDraft {
+                    handler: handler.meta.name,
+                    at: leased.at,
+                    fields,
+                    to: delivery.to,
+                    subject,
+                    actor,
+                    authors: &base_authors,
+                    to_authors,
+                    once: Once {
+                        key: &key,
+                        body_hash,
+                    },
+                },
+            )
+            .await?;
+    }
     Ok(Verdict::Done)
+}
+
+/// The base's idempotency key of a delivery (D3: as a call's, in its own
+/// domain), and the hash of what it shows: the root, the Event, the
+/// handler, the `deliver`'s index, its iteration and the person.
+fn deliver_key(
+    root: RootId,
+    at: EventAt,
+    handler: &str,
+    delivery: &Delivery,
+    iteration: usize,
+    fields: &[&str],
+) -> (String, [u8; 32]) {
+    let mut hasher = Sha256::new();
+    part(&mut hasher, DELIVER_DOMAIN);
+    part(&mut hasher, &root.raw().to_be_bytes());
+    match at {
+        EventAt::Seq(seq) => {
+            part(&mut hasher, b"seq");
+            part(&mut hasher, &seq.to_be_bytes());
+        }
+        EventAt::Tick(micros) => {
+            part(&mut hasher, b"tick");
+            part(&mut hasher, &micros.to_be_bytes());
+        }
+    }
+    part(&mut hasher, handler.as_bytes());
+    part(&mut hasher, &(delivery.index as u64).to_be_bytes());
+    part(&mut hasher, &(iteration as u64).to_be_bytes());
+    part(&mut hasher, &delivery.to.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(KEY_PREFIX.len() + 64);
+    key.push_str(KEY_PREFIX);
+    for byte in digest {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    let mut body = Sha256::new();
+    part(&mut body, DELIVER_DOMAIN);
+    for field in fields {
+        part(&mut body, field.as_bytes());
+    }
+    (key, body.finalize().into())
 }
 
 /// Checks a call the `do` recorded against the handler's declaration, as
@@ -1276,7 +1409,7 @@ fn keys_trusted(call: &Call, run: &Runnable, trusted: &[TrustAt]) -> bool {
         !needs
             || trusted
                 .iter()
-                .any(|at| at.op == call.index && at.argument == field)
+                .any(|at| at.call == TrustCall::Op(call.index) && at.argument == field)
     })
 }
 
@@ -1368,11 +1501,22 @@ fn input_hash(input: &InputValues) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// What a `do` that ended well asked for.
+struct Done {
+    calls: Vec<Call>,
+    /// The tainted Objects it cleared.
+    cleared: BTreeSet<u128>,
+    /// Where it trusted a value.
+    trusted: Vec<TrustAt>,
+    /// The messages it asked for.
+    deliveries: Vec<Delivery>,
+}
+
 /// How a `do` ended.
 enum DoEnd {
     /// The calls, the tainted Objects the `do` cleared, and where it
     /// trusted a value.
-    Calls(Vec<Call>, BTreeSet<u128>, Vec<TrustAt>),
+    Calls(Done),
     Stopped(HandlerStop),
     TimedOut,
     Panicked,
@@ -1406,7 +1550,13 @@ async fn run_do(
             let result = (handler.run)(&cx, &calls).map(|()| {
                 let cleared = calls.cleared();
                 let trusted = calls.trusted();
-                (calls.finish(), cleared, trusted)
+                let deliveries = calls.deliveries();
+                Done {
+                    calls: calls.finish(),
+                    cleared,
+                    trusted,
+                    deliveries,
+                }
             });
             // Ended in time: nothing to count. Ended after the worker gave
             // up on it: it counted this run in STUCK, which ends now.
@@ -1423,7 +1573,7 @@ async fn run_do(
         return DoEnd::NoThread;
     }
     match tokio::time::timeout(DO_TIME_LIMIT, receiver).await {
-        Ok(Ok(Ok((calls, cleared, trusted)))) => DoEnd::Calls(calls, cleared, trusted),
+        Ok(Ok(Ok(done))) => DoEnd::Calls(done),
         Ok(Ok(Err(stop))) => DoEnd::Stopped(stop),
         // The thread ended without sending: it panicked.
         Ok(Err(_)) => DoEnd::Panicked,

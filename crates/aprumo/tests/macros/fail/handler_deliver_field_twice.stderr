@@ -1,0 +1,5 @@
+error: `body` is named twice in `fields`
+  --> tests/macros/fail/handler_deliver_field_twice.rs:25:77
+   |
+25 |             deliver(person.if_authored_by_causer()?, fields: [body, secret, body], channel: inbox)?;
+   |                                                                             ^^^^

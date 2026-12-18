@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: handler `h`: `deliver` shows `title`, which type `Note` (of `self`) does not have
+  --> tests/macros/fail/handler_deliver_unknown_field.rs:25:63
+   |
+25 |             deliver(person.if_authored_by_causer()?, fields: [title], channel: inbox)?;
+   |                                                               ^^^^^ evaluation of `_` failed here

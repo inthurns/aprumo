@@ -366,6 +366,7 @@ fn meta(
         authority,
         calls,
         trusts: &[],
+        delivers: &[],
     }
 }
 

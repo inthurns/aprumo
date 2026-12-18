@@ -2,6 +2,7 @@
 //! `.trust` is listed, and one without its entry, or an entry without its
 //! `.trust`, fails the check.
 
+use aprumo::handler::TrustCall;
 use aprumo_cli::check::Finding;
 use aprumo_cli::trust::{TrustUse, check_lock, from_handlers, trust_uses};
 
@@ -50,14 +51,17 @@ fn every_trust_is_found_with_where_and_why() {
     assert_eq!(
         (
             uses[0].handler.as_str(),
-            uses[0].op,
+            uses[0].call,
             uses[0].argument.as_str()
         ),
-        ("vouched", 0, "target")
+        ("vouched", TrustCall::Op(0), "target")
     );
     assert_eq!(uses[0].reason, "a lead reviews every citation");
     assert_eq!(uses[0].line, 8);
-    assert_eq!((uses[1].op, uses[1].argument.as_str()), (1, "title"));
+    assert_eq!(
+        (uses[1].call, uses[1].argument.as_str()),
+        (TrustCall::Op(1), "title")
+    );
     assert_eq!(uses[1].occurrence, 1);
     assert_eq!(uses[0].hash.len(), aprumo_cli::trust::HASH_DIGITS);
 }
@@ -230,4 +234,116 @@ fn base_check_reads_the_lock_end_to_end() -> Result<(), Box<dyn std::error::Erro
     assert_eq!(code, std::process::ExitCode::FAILURE, "{err}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+/// A handler that trusts a recipient of `deliver` (plan 0.3, R3), after
+/// an `op!`: the `deliver` has its own place, never an `op!`'s.
+const DELIVER_SOURCE: &str = r#"
+use aprumo::define_handler;
+
+define_handler! { notify, on: note.mention, as: causer,
+    uses: { n: self => read, to: n.links(Mention).to => reference },
+    do: |_ev, n, to| {
+        op!(note.stamp, n, NoteStampInput {})?;
+        for person in to.iter() {
+            deliver(person.trust("every mention is reviewed"), fields: [body], channel: inbox)?;
+        }
+        Ok(())
+    },
+}
+"#;
+
+#[test]
+fn a_trusted_recipient_of_deliver_needs_its_entry() -> Result<(), String> {
+    let uses = trust_uses(&sources(DELIVER_SOURCE));
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    let found = &uses[0];
+    assert_eq!(
+        (found.call, found.argument.as_str()),
+        (TrustCall::Deliver(0), "to")
+    );
+    assert_eq!(found.line, 9);
+    assert_eq!(found.reason, "every mention is reviewed");
+    assert!(
+        found.entry().starts_with("notify deliver0.to #0 "),
+        "{}",
+        found.entry()
+    );
+    // Not locked: the check fails, and names the line to add.
+    let findings = check_lock(&uses, Some("# reviewed\n"));
+    let errors = errors(&findings);
+    assert_eq!(errors.len(), 1, "{findings:?}");
+    let Finding::TrustUnlocked { entry, .. } = errors[0] else {
+        return Err(format!("{errors:?}"));
+    };
+    assert_eq!(entry, &found.entry());
+    // An entry for an `op!` at the same index is another place.
+    let as_op = found.entry().replace("deliver0.to", "op0.to");
+    let findings = check_lock(&uses, Some(&format!("{as_op}\n")));
+    assert!(
+        crate::errors(&findings)
+            .iter()
+            .any(|f| matches!(f, Finding::TrustUnlocked { .. })),
+        "{findings:?}"
+    );
+    // Locked: it passes.
+    let findings = check_lock(&uses, Some(&lock_of(&uses)));
+    assert!(crate::errors(&findings).is_empty(), "{findings:?}");
+    Ok(())
+}
+
+#[path = "trust_deliver_app/mod.rs"]
+mod deliver_app;
+
+const DELIVER_APP: &str = include_str!("trust_deliver_app/mod.rs");
+const DELIVER_APP_FILE: &str = "tests/trust_deliver_app/mod.rs";
+
+/// From the catalog (what `base check` reads), a `.trust` on a
+/// `deliver`'s recipient is that `deliver`'s, with the entry the source
+/// gives.
+#[test]
+fn the_catalog_tells_a_deliver_from_an_op() -> Result<(), String> {
+    let sources = vec![(DELIVER_APP_FILE.to_owned(), DELIVER_APP.to_owned())];
+    let scanned = trust_uses(&sources);
+    let uses = from_handlers(deliver_app::DECLARATIONS.handlers, &scanned);
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert_eq!(uses[0].call, TrustCall::Deliver(0), "{uses:?}");
+    assert!(
+        uses[0].entry().starts_with("notify deliver0.to #0 "),
+        "{}",
+        uses[0].entry()
+    );
+    assert_eq!(scanned.len(), 1, "{scanned:?}");
+    assert_eq!(uses[0].entry(), scanned[0].entry());
+    assert_eq!(uses[0].line, scanned[0].line);
+    Ok(())
+}
+
+/// A path call named `deliver` (`helpers::deliver(...)`) is not a
+/// `deliver` for the macro, so not for the lock either: the numbering is
+/// the same rule (nothing after `.` or `:`).
+const PATH_DELIVER_SOURCE: &str = r#"
+use aprumo::define_handler;
+
+define_handler! { notify, on: note.mention, as: causer,
+    uses: { n: self => read, to: n.links(Mention).to => reference },
+    do: |_ev, _n, to| {
+        helpers::deliver(1);
+        for person in to.iter() {
+            deliver(person.trust("every mention is reviewed"), fields: [body], channel: inbox)?;
+        }
+        Ok(())
+    },
+}
+"#;
+
+#[test]
+fn a_path_named_deliver_is_not_counted() {
+    let uses = trust_uses(&sources(PATH_DELIVER_SOURCE));
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert!(
+        uses[0].entry().starts_with("notify deliver0.to #0 "),
+        "{}",
+        uses[0].entry()
+    );
 }

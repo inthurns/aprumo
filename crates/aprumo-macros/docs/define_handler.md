@@ -63,7 +63,8 @@ define_handler! { review_reassigned, on: order.reassign,
 - **`do: |ev, targets...| ...`**: gets the Event (a `HandlerEvent`: root,
   position, kind, causer) and one handle per target (a `Handle`, or
   `Handles` for a Link followed; `view()` when `read`, `id()` always);
-  returns `Result<(), HandlerStop>`. Only two macros are allowed in it:
+  returns `Result<(), HandlerStop>`. Only two macros and `deliver` are
+  allowed in it:
   - `guard!(cond)?`: when `cond` does not hold, the run ends with no
     effect. That is *skipped*, not an error (an Operation's `check` that
     refuses is the error, 422). The `?` is required.
@@ -81,8 +82,35 @@ define_handler! { review_reassigned, on: order.reassign,
     kept; and a `guard!` that did not hold or an `op!` that failed fails
     the whole run even when its `Result` was dropped (in a closure, a
     labeled block, an `if` used as a value).
+  - `deliver(person, fields: [attr, ...], channel: inbox)?` (since 0.3):
+    a message to `person`'s inbox about `self`. The `?` is required.
+    `person` is a clean handle of a `Person` (a target along a Link
+    `-> Person`, which the handler sees as `PersonPrincipal`): along a
+    structural Link it is clean; along a `ref` Link it arrives `Tainted`
+    and needs `x.if_authored_by_causer()?`, `x.if_trusted()?` (or the
+    `Option` forms), or `x.trust("reason")` as the whole recipient, whose
+    `trust.lock` entry is `<handler> deliver<i>.to #<k> <hash> <reason>`.
+    A `Tainted` handle, a `Contact`, an agent or any other type does not
+    compile. `fields` are attributes of `self`'s type, each once, at most
+    `MAX_DELIVER_FIELDS` (16); naming any needs `uses { s: self => read }`
+    (`fields: []` sends the reference alone). A `Tick` has no `self`, so
+    it cannot `deliver`. `channel: email` comes in 0.8. Every `op!` and
+    `deliver` of a run count together against `MAX_CALLS_PER_RUN` (64):
+    past it the run dies (`too_many_effects`).
+
+    Each person who may read, by their own roles and grants when the
+    worker runs, every Object the handler reads (and `self`) gets the
+    message; anyone else is passed over with no trace, and nothing else
+    of the run depends on it (the `op!`s, the other messages, the row).
+    Nothing is copied: a read of the message reads `self` again, as the
+    reader may see it then. People read their inbox through the group
+    `aprumo.inbox_own`, which some role must include.
   - The type an `op!` names must resolve, in the `do`, to the same type
     as in the handler's module (a `use` in the `do` cannot rename one).
+  - Listen on the Operation's own Event (`comment.post`) to reach every
+    mention of a comment once: a handler on `<Link>.created` runs once
+    per Link, and its `uses` reaches all the Links of `self`, not the one
+    of its Event.
 
   Handles and ids carry a brand of their run: the compiler refuses one
   made elsewhere as a target or an input (E0521, "borrowed data escapes
