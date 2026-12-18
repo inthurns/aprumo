@@ -132,7 +132,7 @@ async fn backfill_objects(
         let actor_kind: String = row.try_get(5)?;
         let actor_id: String = row.try_get(6)?;
         let entry = Provenance {
-            origin: Origin::parse(&origin).unwrap_or(Origin::Direct),
+            origin: Origin::parse(&origin).ok_or(ExecError::StoredValue { attr: "origin" })?,
             authors: authors(&kinds, &author_ids),
             by: principal(&actor_kind, &actor_id),
         };
@@ -202,9 +202,12 @@ async fn link_entry(
     let created = format!("{kind}.created");
     // The `to` as the input of the Operation that caused it holds it: an
     // `Id` is 32 hex digits in JSON (alone or in a list).
-    let to_hex = parse_uuid(to)
-        .map(|id| format!("{id:032x}"))
-        .unwrap_or_default();
+    // A `to` that does not read never matches (an empty needle would
+    // match every input).
+    let Some(to_id) = parse_uuid(to) else {
+        return Ok(Provenance::unknown());
+    };
+    let to_hex = format!("{to_id:032x}");
     let row = tx
         .query_opt(
             "SELECT e.origin, e.actor_kind, e.actor_id::text,
@@ -228,13 +231,13 @@ async fn link_entry(
     let actor_id: String = row.try_get(2)?;
     let from_input: bool = row.try_get(3)?;
     let by = principal(&actor_kind, &actor_id);
-    let own = by.is_some_and(|p| Some(p.id) == parse_uuid(to));
+    let own = by.is_some_and(|p| p.id == to_id);
     let authors = match (by, from_input || own) {
         (Some(by), true) => Authors::one(by),
         _ => Authors::Many,
     };
     Ok(Provenance {
-        origin: Origin::parse(&origin).unwrap_or(Origin::Direct),
+        origin: Origin::parse(&origin).ok_or(ExecError::StoredValue { attr: "origin" })?,
         authors,
         by,
     })
