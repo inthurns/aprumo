@@ -431,15 +431,22 @@ mod tests {
 /// `Bool` native. Only the declared attributes (in whatever key order
 /// `serde_json` keeps; JSON object order carries no meaning). An `Int`
 /// beyond [`MAX_JSON_INT`] is an error, never a rounded number.
+///
+/// Next to `attrs`, `provenance` (design §4, plan 0.3 D11): for each
+/// attribute shown whose last write was not `direct`, or whose authors are
+/// not exactly who wrote it (a copy, a value derived from what others
+/// wrote, a value from before provenance existed), its origin and the
+/// count of its authors (`"2"`, `"many"`), never who they are. Left out
+/// when no attribute needs it.
 pub fn encode_object(
-    id: u128,
+    object: &crate::run::Loaded,
     declared: &[crate::decl::AttrMeta],
-    attrs: &std::collections::BTreeMap<String, crate::run::Value>,
 ) -> Result<serde_json::Value, EncodeError> {
     use crate::run::Value;
     let mut out = serde_json::Map::new();
+    let mut provenance = serde_json::Map::new();
     for attr in declared {
-        let Some(value) = attrs.get(attr.name) else {
+        let Some(value) = object.attrs.get(attr.name) else {
             continue;
         };
         let json = match value {
@@ -456,8 +463,19 @@ pub fn encode_object(
             Value::Qty(qty) => serde_json::Value::String(qty.0.to_string()),
         };
         out.insert(attr.name.to_owned(), json);
+        let written = object.provenance_of(attr.name);
+        if written.shown() {
+            provenance.insert(attr.name.to_owned(), written.public_json());
+        }
     }
-    Ok(serde_json::json!({ "id": uuid_text(id), "attrs": out }))
+    let mut body = serde_json::json!({ "id": uuid_text(object.id), "attrs": out });
+    if let (false, Some(map)) = (provenance.is_empty(), body.as_object_mut()) {
+        map.insert(
+            "provenance".to_owned(),
+            serde_json::Value::Object(provenance),
+        );
+    }
+    Ok(body)
 }
 
 /// Why an Object cannot be written as JSON.

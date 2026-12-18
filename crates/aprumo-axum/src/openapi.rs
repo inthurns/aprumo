@@ -106,8 +106,29 @@ fn operation(run: &Runnable) -> Value {
     })
 }
 
-/// The GET of one Object: its declared attributes, as `wire::encode_object`
-/// writes them.
+/// `provenance` of an Object: for each attribute marked (not written
+/// `direct` by its own author), its origin and how many authors (`"2"`,
+/// `"many"`), never who.
+fn provenance_schema(meta: &TypeMeta) -> Value {
+    let entry = json!({
+        "type": "object",
+        "properties": {
+            "origin": { "type": "string", "enum": ["direct", "by_agent", "system", "imported"] },
+            "authors": { "type": "string", "description": "How many authors, in decimal, or `many`." },
+        },
+        "required": ["origin", "authors"],
+        "additionalProperties": false,
+    });
+    let properties: Map<String, Value> = meta
+        .attrs
+        .iter()
+        .map(|attr| (attr.name.to_owned(), entry.clone()))
+        .collect();
+    json!({ "type": "object", "properties": properties, "additionalProperties": false })
+}
+
+/// The GET of one Object: its declared attributes and, for those it marks,
+/// their provenance, as `wire::encode_object` writes them.
 fn read(meta: &TypeMeta) -> Value {
     let properties: Map<String, Value> = meta
         .attrs
@@ -126,6 +147,7 @@ fn read(meta: &TypeMeta) -> Value {
                 "properties": {
                     "id": { "type": "string", "format": "uuid" },
                     "attrs": { "type": "object", "properties": properties, "additionalProperties": false },
+                    "provenance": provenance_schema(meta),
                 },
                 "required": ["id", "attrs"],
                 "additionalProperties": false,
@@ -198,7 +220,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
         ),
         "parameters": parameters,
         "responses": {
-            "200": { "description": "A page (never cached). It may hold fewer rows than the ceiling, or none, and still have `next` (filters apply after each row's decision and do not narrow what a page examines): follow `next` until it is null. No total. Rows and the page may gain keys in later versions (`provenance` is reserved): ignore unknown keys.", "content": { "application/json": { "schema": {
+            "200": { "description": "A page (never cached). It may hold fewer rows than the ceiling, or none, and still have `next` (filters apply after each row's decision and do not narrow what a page examines): follow `next` until it is null. No total. A row may hold `provenance` (as in the GET of one Object). Rows and the page may gain keys in later versions: ignore unknown keys.", "content": { "application/json": { "schema": {
                 "type": "object",
                 "properties": {
                     "rows": { "type": "array", "maxItems": model.max_page, "items": {

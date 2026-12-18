@@ -366,8 +366,12 @@ pub trait Write<const KEY: u64> {
     /// What a handle passes: a positive delta for an action, the input for
     /// an Operation.
     type Arg;
-    /// The effect of writing `arg` to Object `object`.
-    fn effect(object: u128, arg: Self::Arg) -> Result<crate::run::Effect, crate::run::ApplyError>;
+    /// The effect of writing `arg` (from `source`) to Object `object`.
+    fn effect(
+        object: u128,
+        arg: Self::Arg,
+        source: crate::provenance::Source,
+    ) -> Result<crate::run::Effect, crate::run::ApplyError>;
     /// The delta of an action's argument (for `available`); `None` for an
     /// Operation.
     fn as_delta(arg: &Self::Arg) -> Option<crate::run::Delta>;

@@ -428,7 +428,7 @@ fn run_structural(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerS
             0,
             &o,
             app::OrderAttachInput {
-                shop: scope.field(shop),
+                shop: scope.field::<_, _, true>(shop),
             },
         )
     })
@@ -504,10 +504,7 @@ fn real_self(cx: &HandlerContext<'_>) -> Result<u128, HandlerStop> {
 /// Asks for `order.mark` on an Object it never read: its own scope over a
 /// made-up Object, recording into the run's real `Calls`.
 fn run_unread_target(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
-    let fake = [vec![Loaded {
-        id: MADE_UP,
-        attrs: BTreeMap::new(),
-    }]];
+    let fake = [vec![Loaded::new(MADE_UP, BTreeMap::new())]];
     let _ = cx;
     let forged = HandlerContext::new(fake_event(), &fake);
     forged.enter(calls, SELF_REFERENCE, |scope| {
@@ -530,14 +527,8 @@ fn fake_event() -> aprumo::handler::HandlerEvent {
 fn run_unread_input(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
     let this = real_self(cx)?;
     let fake = [
-        vec![Loaded {
-            id: this,
-            attrs: BTreeMap::new(),
-        }],
-        vec![Loaded {
-            id: MADE_UP,
-            attrs: BTreeMap::new(),
-        }],
+        vec![Loaded::new(this, BTreeMap::new())],
+        vec![Loaded::new(MADE_UP, BTreeMap::new())],
     ];
     let forged = HandlerContext::new(fake_event(), &fake);
     forged.enter(calls, PING_SHOPS_TARGETS, |scope| {
@@ -550,7 +541,7 @@ fn run_unread_input(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), Handle
             0,
             &o,
             app::OrderCiteInput {
-                about: scope.field(shop.id()),
+                about: scope.field::<_, _, false>(shop.id()),
             },
         )
     })

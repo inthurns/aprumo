@@ -5,6 +5,8 @@
 //!   shadow another, design §4);
 //! - no Operation resolves a Link other than the listed one (shadows);
 //! - the catalog's warnings (e.g. a group in no role);
+//! - every `.trust` of a handler, listed, with its entry in `trust.lock`
+//!   (see [`crate::trust`]);
 //! - with the root policies: a policy that makes an `access` or
 //!   `cedar_attr` attribute unlock a `sensitive` Operation (existing
 //!   assignments of that attribute need a reconfirmation with step-up).
@@ -128,6 +130,38 @@ pub enum Finding {
         /// The file.
         file: String,
     },
+    /// A `.trust` in a handler, listed with its reason (not an error).
+    TrustListed {
+        /// The file.
+        file: String,
+        /// The line of `.trust`.
+        line: usize,
+        /// The handler.
+        handler: String,
+        /// Why it is trusted.
+        reason: String,
+    },
+    /// A `.trust` with no entry in `trust.lock`.
+    TrustUnlocked {
+        /// The file.
+        file: String,
+        /// The line of `.trust`.
+        line: usize,
+        /// The line `trust.lock` needs.
+        entry: String,
+    },
+    /// An entry of `trust.lock` that matches no `.trust`.
+    TrustStale {
+        /// The entry.
+        entry: String,
+    },
+    /// The sources use `.trust` and no `--trust-lock` was given.
+    TrustLockMissing {
+        /// How many `.trust`.
+        count: usize,
+        /// The entry of the first.
+        first: String,
+    },
 }
 
 impl fmt::Display for Finding {
@@ -210,6 +244,27 @@ impl fmt::Display for Finding {
                 "warning: structural Link `{link}` requires nothing to create or remove it (write `requires: [...]`)"
             ),
             Self::Unreadable { file } => write!(f, "{file}: not valid Rust"),
+            Self::TrustListed {
+                file,
+                line,
+                handler,
+                reason,
+            } => write!(
+                f,
+                "trust: {file}:{line}: handler `{handler}` trusts a value: {reason}"
+            ),
+            Self::TrustUnlocked { file, line, entry } => write!(
+                f,
+                "{file}:{line}: `.trust` has no entry in trust.lock; after review, add the line: {entry}"
+            ),
+            Self::TrustStale { entry } => write!(
+                f,
+                "trust.lock: entry matches no `.trust` in the source (moved or removed?); remove it: {entry}"
+            ),
+            Self::TrustLockMissing { count, first } => write!(
+                f,
+                "{count} `.trust` in handlers and no --trust-lock <file>; the first needs: {first}"
+            ),
         }
     }
 }
@@ -222,6 +277,7 @@ impl Finding {
             Self::IndirectUnlock { .. }
                 | Self::EmptyRequires { .. }
                 | Self::SensitiveAccessWrite { .. }
+                | Self::TrustListed { .. }
         )
     }
 }

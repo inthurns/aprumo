@@ -48,7 +48,11 @@ fn every_trust_is_found_with_where_and_why() {
     let uses = uses();
     assert_eq!(uses.len(), 2, "{uses:?}");
     assert_eq!(
-        (uses[0].handler.as_str(), uses[0].op, uses[0].argument.as_str()),
+        (
+            uses[0].handler.as_str(),
+            uses[0].op,
+            uses[0].argument.as_str()
+        ),
         ("vouched", 0, "target")
     );
     assert_eq!(uses[0].reason, "a lead reviews every citation");
@@ -105,7 +109,10 @@ fn no_lock_given_fails_when_the_source_trusts() {
 #[test]
 fn an_entry_whose_trust_is_gone_fails_the_check() {
     let uses = uses();
-    let lock = format!("{}vouched op7.target #9 0000000000000000 left over\n", lock_of(&uses));
+    let lock = format!(
+        "{}vouched op7.target #9 0000000000000000 left over\n",
+        lock_of(&uses)
+    );
     let findings = check_lock(&uses, Some(&lock));
     let errors = errors(&findings);
     assert_eq!(errors.len(), 1, "{findings:?}");

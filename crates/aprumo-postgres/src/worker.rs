@@ -42,17 +42,18 @@ use std::time::Duration;
 use aprumo::decl::same_name;
 use aprumo::handler::{
     Authority as Acts, Call, Calls, EventAt, HandlerContext, HandlerEvent, HandlerRun, HandlerStop,
-    On,
+    On, TargetTrust,
 };
 use aprumo::id::RootId;
+use aprumo::provenance::Authors;
 use aprumo::run::{InputValue, InputValues, Loaded, Runnable, check_field};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, Transaction};
 
 use crate::executor::handler::{
-    DEAD_EVENT, SKIPPED_EVENT, Snapshot, TargetsRead, handler_draft, refresh_index_tick,
-    sync_schedules, system_snapshot,
+    DEAD_EVENT, Found, SKIPPED_EVENT, Snapshot, TargetsRead, TrustBy, handler_draft,
+    refresh_index_tick, sync_schedules, system_snapshot,
 };
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
 use crate::schedule::{self, ZoneError};
@@ -1020,21 +1021,44 @@ async fn attempt(
         Ok(acting) => acting,
         Err(code) => return Ok(Verdict::Dead(code)),
     };
-    let targets = if tick {
-        Vec::new()
+    let owner = match handler.meta.authority {
+        Acts::Causer => None,
+        Acts::System { owner, .. } => Some(owner),
+    };
+    let found = if tick {
+        Found {
+            targets: Vec::new(),
+            trust: Vec::new(),
+            clean: BTreeSet::new(),
+            read_authors: Authors::Listed(BTreeSet::new()),
+        }
     } else {
         let Some(subject) = leased.subject else {
             return Ok(Verdict::Skipped("target_missing"));
         };
+        let causer = snapshot.actor.principal;
         match executor
-            .handler_targets(tx, root, &acting, handler.targets, subject)
+            .handler_targets(
+                tx,
+                root,
+                &acting,
+                handler.targets,
+                subject,
+                TrustBy { causer, owner },
+            )
             .await?
         {
-            TargetsRead::Loaded(targets) => targets,
+            TargetsRead::Loaded(found) => found,
             TargetsRead::Skipped(code) => return Ok(Verdict::Skipped(code)),
             TargetsRead::Refused(code) => return Ok(Verdict::Dead(code)),
         }
     };
+    let Found {
+        targets,
+        trust,
+        clean,
+        read_authors,
+    } = found;
     let loaded: BTreeSet<u128> = targets.iter().flatten().map(|o| o.id).collect();
     let event = HandlerEvent {
         root,
@@ -1042,9 +1066,13 @@ async fn attempt(
         kind: handler.meta.on,
         causer: snapshot.actor.principal,
     };
-    let calls = match run_do(handler, event, targets).await {
-        DoEnd::Calls(calls) => calls,
+    let (calls, cleared) = match run_do(handler, event, targets, trust).await {
+        DoEnd::Calls(calls, cleared) => (calls, cleared),
         DoEnd::Stopped(HandlerStop::Guard) => return Ok(Verdict::Skipped("guard")),
+        // A tainted target not cleared: no effect (plan 0.3, RV-29).
+        DoEnd::Stopped(HandlerStop::Untrusted { .. }) => {
+            return Ok(Verdict::Skipped("untrusted"));
+        }
         DoEnd::Stopped(HandlerStop::MissingTarget { .. }) => {
             return Ok(Verdict::Skipped("target_missing"));
         }
@@ -1070,13 +1098,25 @@ async fn attempt(
     }
     // Every call checked before any runs (S1).
     let mut checked = Vec::with_capacity(calls.len());
+    // What an `op!` may act on or pass as an id: `self`, the Objects along
+    // structural Links, and the tainted ones the `do` cleared.
+    let held_clean: BTreeSet<u128> = clean.union(&cleared).copied().collect();
     for call in calls {
-        match check_call(executor, handler, &call, &loaded) {
-            Ok(run) => checked.push((call, run)),
+        let run = match check_call(executor, handler, &call, &loaded) {
+            Ok(run) => run,
             Err(code) => return Ok(Verdict::Dead(code)),
+        };
+        if !clean_call(&call, &held_clean) {
+            return Ok(Verdict::Dead("call_untrusted"));
         }
+        checked.push((call, run));
     }
+    // The input of every call carries the acting principal and the authors
+    // of everything the `do` read (plan 0.3, D12).
+    let mut input_authors = Authors::one(acting.principal());
+    input_authors.extend(&read_authors);
     let origin = HandlerOrigin {
+        input_authors,
         depth: leased.depth,
         handler: handler.meta.name,
         event: leased.at,
@@ -1097,7 +1137,7 @@ async fn attempt(
                 tx,
                 root,
                 &acting,
-                origin,
+                origin.clone(),
                 call.object.0,
                 run,
                 call.input,
@@ -1154,6 +1194,17 @@ fn check_call(
         return Err("call_input");
     }
     Ok(run)
+}
+
+/// Whether a call acts only on clean Objects: its `self` and every id of
+/// its input are in `held_clean` (S1, again where the calls are run).
+fn clean_call(call: &Call, held_clean: &BTreeSet<u128>) -> bool {
+    let ids_clean = call.input.values().all(|value| match value {
+        InputValue::Id(id) => held_clean.contains(id),
+        InputValue::Ids(ids) => ids.iter().all(|id| held_clean.contains(id)),
+        _ => true,
+    });
+    held_clean.contains(&call.object.0) && ids_clean
 }
 
 /// The input has exactly the Operation's fields, each fitting its
@@ -1226,7 +1277,8 @@ fn input_hash(input: &InputValues) -> [u8; 32] {
 
 /// How a `do` ended.
 enum DoEnd {
-    Calls(Vec<Call>),
+    /// The calls, and the tainted Objects the `do` cleared.
+    Calls(Vec<Call>, BTreeSet<u128>),
     Stopped(HandlerStop),
     TimedOut,
     Panicked,
@@ -1244,6 +1296,7 @@ async fn run_do(
     handler: &'static HandlerRun,
     event: HandlerEvent,
     targets: Vec<Vec<Loaded>>,
+    trust: Vec<Vec<TargetTrust>>,
 ) -> DoEnd {
     if STUCK.load(Ordering::SeqCst) >= MAX_STUCK_RUNS {
         return DoEnd::Stuck;
@@ -1255,8 +1308,11 @@ async fn run_do(
         .name("aprumo-handler-do".to_owned())
         .spawn(move || {
             let calls = Calls::new();
-            let cx = HandlerContext::new(event, &targets);
-            let result = (handler.run)(&cx, &calls).map(|()| calls.finish());
+            let cx = HandlerContext::with_trust(event, &targets, &trust);
+            let result = (handler.run)(&cx, &calls).map(|()| {
+                let cleared = calls.cleared();
+                (calls.finish(), cleared)
+            });
             // Ended in time: nothing to count. Ended after the worker gave
             // up on it: it counted this run in STUCK, which ends now.
             let ended_in_time = shared
@@ -1272,7 +1328,7 @@ async fn run_do(
         return DoEnd::NoThread;
     }
     match tokio::time::timeout(DO_TIME_LIMIT, receiver).await {
-        Ok(Ok(Ok(calls))) => DoEnd::Calls(calls),
+        Ok(Ok(Ok((calls, cleared)))) => DoEnd::Calls(calls, cleared),
         Ok(Ok(Err(stop))) => DoEnd::Stopped(stop),
         // The thread ended without sending: it panicked.
         Ok(Err(_)) => DoEnd::Panicked,

@@ -77,6 +77,7 @@ dependencies = [
  "aprumo",
  "aprumo-postgres",
  "proc-macro2",
+ "sha2",
  "syn 2.0.119",
  "thiserror",
  "trybuild",

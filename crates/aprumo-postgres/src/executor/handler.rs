@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aprumo::decl::same_name;
 use aprumo::event::{Draft, DraftField, Origin as EventOrigin};
-use aprumo::handler::{Authority as Acts, EventAt, HandlerRun, On};
+use aprumo::handler::{Authority as Acts, EventAt, HandlerRun, On, TargetTrust};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
+use aprumo::provenance::{Authors, Provenance};
 use aprumo::run::{InputValues, Loaded, Origin, PathStep, Runnable, Target};
 use aprumo::schedule::{After, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use serde_json::{Value as Json, json};
@@ -74,6 +75,15 @@ const BORN_DEAD: [&str; 5] = [
     "after_too_far",
 ];
 
+/// Whom a handler's targets are trusted by (plan 0.3, RV-7): the
+/// principal that caused the Event, and the owner role of a `system`
+/// handler (`None` for `causer`).
+#[derive(Clone, Copy)]
+pub(crate) struct TrustBy<'a> {
+    pub(crate) causer: Principal,
+    pub(crate) owner: Option<&'a str>,
+}
+
 /// Whose authority a handler runs with, established in the worker's
 /// transaction.
 #[derive(Clone, Debug)]
@@ -82,17 +92,40 @@ pub(crate) struct HandlerAs {
     authority: Authority,
 }
 
+impl HandlerAs {
+    /// Who the handler acts as: the causer, or the base.
+    pub(crate) fn principal(&self) -> Principal {
+        self.caller.actor.principal
+    }
+}
+
 /// What reading a handler's `uses` again found.
 #[derive(Debug)]
 pub(crate) enum TargetsRead {
     /// Every target, in `uses` order.
-    Loaded(Vec<Vec<Loaded>>),
+    Loaded(Found),
     /// A target is missing, changed under the read, or the handler may
     /// not read it: `skipped` (plan 0.3, RV-3, RV-27), with this reason.
     Skipped(&'static str),
     /// The `uses` is not one a handler may declare (a `HandlerRun` written
     /// by hand): `dead`, with this reason.
     Refused(&'static str),
+}
+
+/// The targets of a handler run, as read again.
+#[derive(Debug)]
+pub(crate) struct Found {
+    /// The Objects of each target, in `uses` order.
+    pub(crate) targets: Vec<Vec<Loaded>>,
+    /// The trust of each, from the Link that leads to it (none for `self`).
+    pub(crate) trust: Vec<Vec<TargetTrust>>,
+    /// `self` and the Objects along structural Links: what the `do` holds
+    /// clean before clearing anything.
+    pub(crate) clean: BTreeSet<u128>,
+    /// The authors of everything the `do` reads (every attribute of every
+    /// target it reads): with the acting principal, the authors of what its
+    /// `op!` inputs carry (plan 0.3, D12).
+    pub(crate) read_authors: Authors,
 }
 
 /// The causer, as the snapshot of its outbox row holds it.
@@ -844,12 +877,19 @@ impl Executor {
     }
 
     /// Reads a handler's `uses` again, as it runs (plan 0.3, D6): `self`
-    /// (the Event's Object) and the Objects of structural Links from it,
-    /// each locked in canonical order and authorized for its mode (`read`
-    /// or `reference`) with the handler's authority. `self` must at least
-    /// be referenced, and every other Object a path goes through must be
-    /// read (design §12). Missing or unreadable: [`TargetsRead::Skipped`];
-    /// a shape or type the base does not run: [`TargetsRead::Refused`].
+    /// (the Event's Object) and the Objects of the Links from it, each
+    /// locked in canonical order and authorized for its mode (`read` or
+    /// `reference`) with the handler's authority. `self` must at least be
+    /// referenced, and every other Object a path goes through must be read
+    /// (design §12). Missing or unreadable: [`TargetsRead::Skipped`]; a
+    /// shape or type the base does not run: [`TargetsRead::Refused`].
+    ///
+    /// Each Object along a Link gets its trust from the Link's provenance
+    /// (plan 0.3, RV-7, RV-29): `by_causer` when the causer alone wrote it,
+    /// `trusted` by the handler's authority (the owner role, for `system`). A
+    /// structural Link an agent wrote, one imported, or one whose
+    /// provenance is not known (written before 0.3 R4 and not backfilled)
+    /// is not clean: [`TargetsRead::Skipped`], `untrusted` (RV-16).
     pub(crate) async fn handler_targets(
         &self,
         tx: &Transaction<'_>,
@@ -857,17 +897,18 @@ impl Executor {
         acting: &HandlerAs,
         targets: &'static [Target],
         subject: u128,
+        trust: TrustBy<'_>,
     ) -> Result<TargetsRead, ExecError> {
+        let TrustBy { causer, owner } = trust;
         for target in targets {
             if !matches!(target.origin, Origin::SelfObject) {
                 return Ok(TargetsRead::Refused("target_shape"));
             }
-            let structural = target.steps.iter().all(|step| match step {
-                PathStep::Links(link) => link.structural,
-                PathStep::To => true,
+            let along_links = target.steps.iter().all(|step| match step {
+                PathStep::Links(_) | PathStep::To => true,
                 PathStep::Parent | PathStep::Children(_) => false,
             });
-            if !structural {
+            if !along_links {
                 return Ok(TargetsRead::Refused("target_shape"));
             }
         }
@@ -880,6 +921,7 @@ impl Executor {
         let this = Loaded {
             id: subject,
             attrs: row.attrs,
+            provenance: row.provenance,
         };
         let holder = acting.authority.holder;
         let no_input = InputValues::new();
@@ -980,10 +1022,7 @@ impl Executor {
             let Some(meta) = self.type_meta(&row.type_name) else {
                 return Ok(TargetsRead::Refused("target_type"));
             };
-            let object = Loaded {
-                id,
-                attrs: row.attrs.clone(),
-            };
+            let object = Loaded::new(id, row.attrs.clone());
             let read = format!("{}.read", snake(&row.type_name));
             if !self
                 .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
@@ -993,8 +1032,16 @@ impl Executor {
             }
         }
         let mut loaded = Vec::with_capacity(targets.len());
+        let mut trust = Vec::with_capacity(targets.len());
+        let mut clean = BTreeSet::from([subject]);
+        let mut read_authors = Authors::Listed(BTreeSet::new());
         for (target, resolved) in targets.iter().zip(&found) {
             let mut objects = Vec::with_capacity(resolved.ids.len());
+            let mut trusts = Vec::with_capacity(resolved.ids.len());
+            let link = target.steps.iter().rev().find_map(|step| match step {
+                PathStep::Links(link) => Some(*link),
+                _ => None,
+            });
             for id in &resolved.ids {
                 let Some(row) = rows.get(id) else {
                     return Ok(TargetsRead::Skipped("target_missing"));
@@ -1002,7 +1049,35 @@ impl Executor {
                 let object = Loaded {
                     id: *id,
                     attrs: row.attrs.clone(),
+                    provenance: row.provenance.clone(),
                 };
+                if let Some(link) = link {
+                    let written = link_provenance(tx, root, link.name, subject, *id).await?;
+                    if link.structural {
+                        // Clean only when a person or the base wrote it.
+                        if !written.as_ref().is_some_and(|p| human_or_base(p.origin)) {
+                            return Ok(TargetsRead::Skipped("untrusted"));
+                        }
+                        clean.insert(*id);
+                    }
+                    let by_causer = written
+                        .as_ref()
+                        .is_some_and(|p| human_or_base(p.origin) && p.authors.is_only(causer));
+                    let trusted = match (owner, &written) {
+                        (None, _) => by_causer,
+                        (Some(owner), Some(p)) => {
+                            human_or_base(p.origin)
+                                && owner_wrote(tx, root, owner, &p.authors).await?
+                        }
+                        (Some(_), None) => false,
+                    };
+                    trusts.push(TargetTrust { by_causer, trusted });
+                }
+                if target.has_read() {
+                    for name in object.attrs.keys() {
+                        read_authors.extend(&object.authors_of(name));
+                    }
+                }
                 if !self
                     .modes_allowed(&scope, target, row, &object, &this, self_type)
                     .await?
@@ -1014,17 +1089,20 @@ impl Executor {
                 let object = if target.has_read() {
                     object
                 } else {
-                    Loaded {
-                        id: object.id,
-                        attrs: BTreeMap::new(),
-                    }
+                    Loaded::new(object.id, BTreeMap::new())
                 };
                 objects.push(object);
             }
             loaded.push(objects);
+            trust.push(trusts);
         }
         drop(scope);
-        Ok(TargetsRead::Loaded(loaded))
+        Ok(TargetsRead::Loaded(Found {
+            targets: loaded,
+            trust,
+            clean,
+            read_authors,
+        }))
     }
 
     /// Runs one Operation a handler asked for, in the worker's transaction
@@ -1170,4 +1248,63 @@ impl Executor {
         }
         Ok(out)
     }
+}
+
+/// The provenance of Link `link` from `from` to `to`, when kept (written
+/// since 0.3 R4, or backfilled).
+async fn link_provenance(
+    tx: &Transaction<'_>,
+    root: RootId,
+    link: &str,
+    from: u128,
+    to: u128,
+) -> Result<Option<Provenance>, ExecError> {
+    let row = tx
+        .query_opt(
+            "SELECT provenance FROM aprumo.links
+             WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid AND to_id = $4::text::uuid",
+            &[&uuid_text(root.raw()), &link, &uuid_text(from), &uuid_text(to)],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let json: Option<Json> = row.try_get(0)?;
+    Ok(json.as_ref().and_then(Provenance::from_json))
+}
+
+/// Whether a write of this origin can be clean: never one by an agent
+/// (RV-16) nor one imported.
+fn human_or_base(origin: EventOrigin) -> bool {
+    matches!(origin, EventOrigin::Direct | EventOrigin::System)
+}
+
+/// Whether every author is a person who holds role `owner` now, or the
+/// base (RV-7); never with authors not known.
+async fn owner_wrote(
+    tx: &Transaction<'_>,
+    root: RootId,
+    owner: &str,
+    authors: &Authors,
+) -> Result<bool, ExecError> {
+    let Authors::Listed(authors) = authors else {
+        return Ok(false);
+    };
+    if authors.is_empty() {
+        return Ok(false);
+    }
+    let system = roles::system_principal();
+    for author in authors {
+        if *author == system {
+            continue;
+        }
+        if author.kind != PrincipalKind::Person {
+            return Ok(false);
+        }
+        let held = roles::load(tx, root, *author).await?;
+        if !held.iter().any(|role| role == owner) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
