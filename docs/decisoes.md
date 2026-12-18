@@ -907,4 +907,25 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
   - **Não rodada como mutação:** a remoção de `Authored::__aprumo_read` (o teste `apply_helper_forges_authored` é a prova: o método não existe; devolvê-lo é desfazer a correção, e o caminho de dado equivalente, um `Loaded` falso, é a mutação M1/M2). O selo e a conferência são camadas: com `WriteArg` aberto, o executor ainda rebaixaria uma alegação falsa, e o trybuild é quem pega.
 - **Muda:** testes `provenance.rs`, `worker.rs`, `http.rs`, trybuild.
 
-<!-- Próxima: D-0102 -->
+## D-0102 — Revisão 1 do R5: o `apply` recebe só o que pode ler (2026-12-18)
+- **Achado (segurança, importante; PoC do revisor):** o derivado e o `readable()` só somavam os autores dos alvos com `read`, mas o executor entregava ao `check`/`apply` o `self`, todos os alvos e o `self` de uma Operation escrita através com atributos e proveniência inteiros. Como `Runnable`, `ApplyContext`, `Operation` e `decl::Write` são públicos e o `catalog!` aceita um `impl Write` escrito à mão, uma Operation sem `read` copiava `self.body` (de um Contact) para `title` com autores só de quem chamou. Também era leitura além do declarado.
+- **Opções:** (a) entregar só o que a declaração deixa ler; (b) somar ao derivado os autores de todo `Loaded` entregue, inteiro; (c) as duas.
+- **Escolha: (c), começando pela (a), a preferida.** O `self` chega sem atributos (só o id; o handle da macro só usa o id e os setters, e ler `self` pede `self => read`, que o põe entre os alvos); alvo sem `read` chega com o id e só o atributo de que um `reveals` declarado nos seus modos responde (`available`); a Operation escrita através chega sem atributos (não tem alvos). O derivado passa a somar os autores de **todo** atributo entregue, o do `reveals` inclusive: a resposta "cabe/não cabe" vem de `units`, e quem o gravou influi no valor (mais restritivo, R1; antes nem a macro o contava). Nada legítimo quebrou (a suíte inteira passa); o executor segue usando o `Loaded` inteiro para autorizar, conferir invariantes e gravar.
+- **Menores da mesma rodada:**
+  - **`Input` nomeia o campo** (seg 2): `Claim::Input { field }`; `Input::__aprumo_given(campo, valor)`; o executor só aceita o valor que o input tem naquele campo (antes, qualquer campo igual valia: num domínio pequeno, `bool`, passava por coincidência). Resíduo escrito na D-0098 e no §4.
+  - **Backfill devolve cada linha uma vez** (seg 3): coluna `outbox.backfill_requeued` (na 0017, que não foi publicada: editada neste PR, como a 0016 na D-0095); a linha que morre de novo pelo mesmo motivo fica `dead`, só volta com `retry_handler`. O Event do lote lista as linhas devolvidas (`rows`, ids separados por `,`; DX 6).
+  - **API (DX 7):** sem `Given`/`WriteArg` para `Authored<MoneyDelta>`/`<QtyDelta>` (um delta nunca é gravado; `Authored<T>` só para os `T: Stored`); `Claim` é `#[non_exhaustive]` (o executor trata uma alegação que não conhece como derivada).
+  - **Textos (DX 3, 4, 5, 8):** doc de `Backfill.done` (pode vir `true` com linhas `provenance_unknown` ainda `dead`) e do módulo; "cada `.trust` registrado cobre uma chamada" e o `HandlerRun` escrito à mão fora da garantia (D-0099, §5); resíduo do `Input` reescrito (D-0098, §4); D-0100 no formato Dúvida/Opções/Escolha; diário com o PR; comentário do teste de `STUCK` cita a D-0099.
+  - **Planos (DX 1):** uma linha por pendência remarcada pela D-0100 nas Pendências dos planos 0.4, 0.6, 0.7 e 1.0 (o 0.7 e o 1.0 ganharam a seção), e a D-0096 no 0.4.
+- **Por quê:** R1, R7, desenho §4.
+- **Quebras (CHANGELOG):** `Claim::Input { field }`, `__aprumo_given` com o campo, sem `Authored<MoneyDelta>`/`<QtyDelta>`, Event do backfill com `rows`.
+- **Muda:** `executor.rs`, `executor/backfill.rs`, migração 0017, `provenance.rs`, `define_operation.rs`, desenho v35, CHANGELOG, planos, diário.
+
+## D-0103 — Revisão 1 do R5: testes de ataque, mutações e medição (2026-12-18)
+- **Testes de ataque antes (commit próprio `b00650e`), cada um falhando pelo motivo certo:** `a_hand_written_operation_cannot_launder_what_self_holds` (o PoC: `title` com {Bruno} e o corpo de {Contact}), `a_hand_written_operation_cannot_launder_what_it_only_references` (o mesmo por um alvo só `reference`), `a_made_up_input_holds_only_for_the_field_it_names` (`true` alegado como `quiet`, igual ao `urgent`), `the_backfill_puts_back_a_run_once` (a linha voltava a `pending`). As duas primeiras afirmam a regra, não a forma da correção: se `title` tem o corpo, tem todos os autores dele.
+- **Vieram com a correção, não antes:** `what_a_reveals_answers_from_counts_among_the_authors` (a soma do atributo do `reveals` ao derivado é regra nova, mais restritiva) e a conferência das linhas no Event em `the_backfill_puts_back_a_run_once`. O auxiliar `as_typed_bool` (e os outros do teste) passou a nomear o campo, porque a assinatura de `__aprumo_given` mudou; o corpo dos testes não mudou.
+- **Mutações (uma por vez, arquivo restaurado):** MUTACOES2
+- **Medição (DX 2):** AGG2
+- **Muda:** testes `provenance.rs` e `worker.rs`, trybuild (`apply_setter_foreign`, `apply_write_arg_forged`: a lista de tipos sem `Authored<MoneyDelta>`).
+
+<!-- Próxima: D-0104 -->

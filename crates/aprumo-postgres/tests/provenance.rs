@@ -37,7 +37,7 @@ mod app {
         attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false },
         actions: { upvote: votes += Qty+ },
         permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag, gauge],
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag, gauge, relay, unread],
     }}
     // Units a desk member without `read` may only ask about (`reveals`).
     define_type! { Stock {
@@ -348,6 +348,118 @@ mod app {
         }
     }
 
+    /// Written through by `relay`: copies its own `self`'s body into its
+    /// title, claiming nothing (derived).
+    const UNREAD_META: OperationMeta = OperationMeta {
+        name: "ticket.unread",
+        short: "unread",
+        event: EventKind {
+            subject: "ticket",
+            change: "unread",
+        },
+        triggers: &[],
+        ..<TicketStamp as Operation>::RUN.meta
+    };
+    const UNREAD_RUN: Runnable = Runnable {
+        meta: UNREAD_META,
+        apply: launder_apply,
+        route: None,
+        ..<TicketStamp as Operation>::RUN
+    };
+    impl Write<{ name_key("unread") }> for Ticket {
+        const WRITE: aprumo::decl::WriteMeta = <Ticket as Write<{ name_key("stamp") }>>::WRITE;
+        const OPERATION: Option<OperationMeta> = Some(UNREAD_META);
+        const RUNNABLE: Option<&'static Runnable> = Some(&UNREAD_RUN);
+        type Arg = TicketStampInput;
+        fn effect(
+            object: u128,
+            arg: Self::Arg,
+            _: aprumo::provenance::Source,
+        ) -> Result<Effect, aprumo::run::ApplyError> {
+            Ok(Effect::Nested {
+                object,
+                run: &UNREAD_RUN,
+                input: aprumo::run::Input::values(&arg)?,
+            })
+        }
+        fn as_delta(_: &Self::Arg) -> Option<aprumo::run::Delta> {
+            None
+        }
+        fn operation_decl() -> Option<aprumo::catalog::OperationDecl> {
+            <Ticket as Write<{ name_key("stamp") }>>::operation_decl().map(|d| {
+                aprumo::catalog::OperationDecl {
+                    name: "ticket.unread",
+                    ..d
+                }
+            })
+        }
+    }
+
+    /// Writes `unread` through to a ticket of the input, which it does not
+    /// read (`input.other => ticket.unread`, no `read`).
+    pub struct TicketRelay;
+    const RELAY_META: OperationMeta = OperationMeta {
+        name: "ticket.relay",
+        short: "relay",
+        event: EventKind {
+            subject: "ticket",
+            change: "relay",
+        },
+        triggers: &[],
+        ..<TicketCite as Operation>::RUN.meta
+    };
+    const RELAY_TARGETS: &[aprumo::run::Target] = &[aprumo::run::Target {
+        name: "other",
+        type_name: Some("Ticket"),
+        origin: aprumo::run::Origin::Input("other"),
+        steps: &[],
+        modes: &[aprumo::run::Mode::Operation(&UNREAD_RUN)],
+    }];
+    const RELAY_RUN: Runnable = Runnable {
+        meta: RELAY_META,
+        targets: RELAY_TARGETS,
+        apply: relay_apply,
+        route: None,
+        ..<TicketCite as Operation>::RUN
+    };
+    fn relay_apply(cx: &ApplyContext<'_>) {
+        for other in cx.targets.iter().flatten() {
+            cx.recorder.push(Effect::Nested {
+                object: other.id,
+                run: &UNREAD_RUN,
+                input: aprumo::run::InputValues::new(),
+            });
+        }
+    }
+    impl Operation for TicketRelay {
+        type Input = TicketCiteInput;
+        const RUN: Runnable = RELAY_RUN;
+    }
+    impl Write<{ name_key("relay") }> for Ticket {
+        const WRITE: aprumo::decl::WriteMeta = <Ticket as Write<{ name_key("cite") }>>::WRITE;
+        const OPERATION: Option<OperationMeta> = Some(RELAY_META);
+        const RUNNABLE: Option<&'static Runnable> = Some(&RELAY_RUN);
+        type Arg = TicketCiteInput;
+        fn effect(
+            object: u128,
+            arg: Self::Arg,
+            source: aprumo::provenance::Source,
+        ) -> Result<Effect, aprumo::run::ApplyError> {
+            <Ticket as Write<{ name_key("cite") }>>::effect(object, arg, source)
+        }
+        fn as_delta(_: &Self::Arg) -> Option<aprumo::run::Delta> {
+            None
+        }
+        fn operation_decl() -> Option<aprumo::catalog::OperationDecl> {
+            <Ticket as Write<{ name_key("cite") }>>::operation_decl().map(|d| {
+                aprumo::catalog::OperationDecl {
+                    name: "ticket.relay",
+                    ..d
+                }
+            })
+        }
+    }
+
     /// Copies the body of a target it only references (`cite`'s `uses`)
     /// into `self`'s title, claiming nothing (derived).
     pub struct TicketPeek;
@@ -549,7 +661,7 @@ mod app {
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
             ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
-            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag, ticket.gauge, stock.open,
+            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag, ticket.gauge, stock.open, ticket.relay, ticket.unread,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
@@ -2445,6 +2557,8 @@ fn a_hand_written_operation_cannot_launder_what_self_holds() -> TestResult {
             )
             .await?;
         never_cleaner(&mut desk, source, "title", source).await?;
+        // Handed no attribute of `self`, it had nothing to copy.
+        assert_eq!(desk.attr(source, "title").await?, "from the customer");
         desk.db.drop().await
     })
 }
@@ -2466,6 +2580,9 @@ fn a_hand_written_operation_cannot_launder_what_it_only_references() -> TestResu
             )
             .await?;
         never_cleaner(&mut desk, mine, "title", source).await?;
+        // Handed no attribute of a target it does not read, it had nothing
+        // to copy.
+        assert_eq!(desk.attr(mine, "title").await?, "mine");
         desk.db.drop().await
     })
 }
@@ -2582,6 +2699,28 @@ fn what_a_reveals_answers_from_counts_among_the_authors() -> TestResult {
             return Err("many authors".into());
         };
         assert!(authors.contains(&ANA), "{authors:?}");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_hand_written_operation_written_through_reads_nothing() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "pay IBAN X").await?;
+        let mine = desk.open(caller(BRUNO), "mine").await?;
+        desk.executor
+            .execute::<app::TicketRelay>(
+                &mut desk.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(mine),
+                &app::TicketCiteInput { other: Id(source) },
+            )
+            .await?;
+        never_cleaner(&mut desk, source, "title", source).await?;
+        assert_eq!(desk.attr(source, "title").await?, "from the customer");
         desk.db.drop().await
     })
 }
