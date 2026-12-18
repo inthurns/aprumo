@@ -15,9 +15,9 @@ help: the trait `handler::sealed::MadeByAprumo` is not implemented for `Fake`
              HandleId<'_>
              Option<V>
              String
+             Tainted<'_, Handle<'_, T, M>>
+             Trusted<'_, V>
              Vec<V>
-             aprumo::money::Money
-             aprumo::money::MoneyDelta
            and $N others
 note: required by a bound in `AsHandle`
   --> src/handler.rs
@@ -26,6 +26,7 @@ note: required by a bound in `AsHandle`
    |                         ^^^^^^^^^^^^^^^^^^^^ required by this bound in `AsHandle`
    = note: `AsHandle` is a "sealed trait", because to implement it you also need to implement `aprumo::handler::sealed::MadeByAprumo`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
    = help: the following types implement the trait:
+             aprumo::handler::Tainted<'_, aprumo::handler::Handle<'_, T, M>>
              aprumo::handler::Handle<'_, T, M>
              &H
              std::string::String
@@ -33,5 +34,4 @@ note: required by a bound in `AsHandle`
              i64
              aprumo::money::Money
              aprumo::money::MoneyDelta
-             aprumo::money::Qty
            and $N others

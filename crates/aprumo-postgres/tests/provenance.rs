@@ -1,0 +1,1034 @@
+//! Provenance on Postgres 17 (plan 0.3, R4): who wrote each attribute
+//! (`objects.attr_meta`) and each Link (`links.provenance`), what a read
+//! shows of it (never an author's id), the backfill of what was written
+//! before, and the `Tainted` targets of handlers at run time
+//! (`if_authored_by_causer`, `if_trusted`, `.trust`).
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::time::{Duration, Instant, SystemTime};
+
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
+use aprumo::provenance::{Authors, MAX_AUTHORS, Provenance};
+use aprumo::run::Id;
+use aprumo::wire::encode_object;
+use aprumo_postgres::begin_root;
+use aprumo_postgres::executor::{
+    BACKFILL_BATCH, Backfill, Caller, ExecError, Executor, IdentityOf, ListFrom,
+};
+use aprumo_postgres::roles::Identity;
+use aprumo_postgres::worker::{self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MIN_LEASE, WorkerSettings};
+use common::{ROOT_A, Role, TestDb, TestResult, run, uuid};
+use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use tokio_postgres::Client;
+
+mod app {
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_read_model, define_role,
+        define_type,
+    };
+
+    define_type! { Ticket {
+        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false },
+        permissions: { read: desk, reference: desk, create: desk },
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch],
+    }}
+    // A Contact answers a ticket it was given.
+    define_link! { Guest: Ticket -> Contact, grant(replying) }
+    // Who cites what: written by whoever calls, so not clean (RV-29).
+    define_link! { Cites: Ticket -> Ticket, ref }
+
+    define_operation! { open on Ticket, group: desk, creates: true, agents: allow,
+        input: { title: Text max 50 },
+    }
+    define_operation! { invite on Ticket, group: desk,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Guest) },
+        apply: |_t, _input, who| who.link_guest(),
+    }
+    // What a Contact writes: its own input.
+    define_operation! { reply on Ticket, group: replying, callers: [Contact],
+        input: { body: Text max 200 },
+        triggers: [copy_up],
+        apply: |t, input| t.set_body(input.body.clone()),
+    }
+    define_operation! { write on Ticket, group: desk, agents: allow,
+        input: { body: Text max 200 },
+        apply: |t, input| t.set_body(input.body.clone()),
+    }
+    // Copies the body of another ticket as it was written (`Authored`):
+    // its authors go with it.
+    define_operation! { quote on Ticket, group: desk,
+        input: { from: [Id] max 1 },
+        uses: { src: input.from[] in root.Ticket max 1 => read },
+        apply: |t, _input, src| {
+            for src in src.iter() {
+                if let Some(body) = src.view().with_authors().body() {
+                    t.set_body(body);
+                }
+            }
+        },
+    }
+    // The same body, through a plain `String`: derived, never cleaner.
+    define_operation! { echo on Ticket, group: desk,
+        input: { from: [Id] max 1 },
+        uses: { src: input.from[] in root.Ticket max 1 => read },
+        apply: |t, _input, src| {
+            for src in src.iter() {
+                t.set_body(src.view().body().unwrap_or_default().to_owned());
+            }
+        },
+    }
+    define_operation! { retell on Ticket, group: desk,
+        input: { from: [Id] max 1 },
+        uses: { src: input.from[] in root.Ticket max 1 => read },
+        apply: |t, _input, src| {
+            for src in src.iter() {
+                t.set_body(format!("> {}", src.view().body().unwrap_or_default()));
+            }
+        },
+    }
+    // `clone` of an `Authored` stays authored.
+    define_operation! { recopy on Ticket, group: desk,
+        input: { from: [Id] max 1 },
+        uses: { src: input.from[] in root.Ticket max 1 => read },
+        apply: |t, _input, src| {
+            for src in src.iter() {
+                if let Some(body) = src.view().with_authors().body() {
+                    t.set_body(body.clone());
+                }
+            }
+        },
+    }
+    // `to_string` of an `Authored` is a plain `String`: derived.
+    define_operation! { restring on Ticket, group: desk,
+        input: { from: [Id] max 1 },
+        uses: { src: input.from[] in root.Ticket max 1 => read },
+        apply: |t, _input, src| {
+            for src in src.iter() {
+                if let Some(body) = src.view().with_authors().body() {
+                    t.set_body(body.to_string());
+                }
+            }
+        },
+    }
+    define_operation! { cite on Ticket, group: desk,
+        input: { other: Id },
+        uses: { other: input.other => reference + link(Cites) },
+        triggers: [stamp_mine, stamp_trusted, stamp_vouched],
+        apply: |_t, _input, other| other.link_cites(),
+    }
+    define_operation! { stamp on Ticket, group: desk, callers: [Person, System],
+        apply: |t, _input| t.set_stamped(true),
+    }
+    define_operation! { annotate on Ticket, group: notes, callers: [Person, System],
+        input: { note: Text max 200 },
+        apply: |t, input| t.set_note(input.note.clone()),
+    }
+    // Points at a ticket by its title: `input.title` is a path of it, so a
+    // handler passes it only with `.trust` (RV-29).
+    define_operation! { point on Ticket, group: desk, callers: [Person, System],
+        input: { title: Text max 50 },
+        uses: { other: root.Ticket[title == input.title] => reference },
+    }
+    define_operation! { mark on Ticket, group: desk, callers: [Person, System],
+        apply: |t, _input| t.set_note("marked".to_owned()),
+    }
+    define_operation! { vouch on Ticket, group: notes, callers: [Person, System],
+        apply: |t, _input| t.set_vouched(true),
+    }
+
+    // As its causer: stamps only what the causer itself cited.
+    define_handler! { stamp_mine, on: ticket.cite, as: causer,
+        uses: { t: self => reference, cited: t.links(Cites).to => reference },
+        do: |_ev, _t, cited| {
+            for other in cited.iter() {
+                let other = other.if_authored_by_causer()?;
+                op!(ticket.stamp, other)?;
+            }
+            Ok(())
+        },
+    }
+    // As the base for `lead`: marks only what a lead (or the base) cited
+    // (RV-7).
+    define_handler! { stamp_trusted, on: ticket.cite,
+        as: system(owner: lead, ops: [ticket.mark]),
+        uses: { t: self => reference, cited: t.links(Cites).to => reference },
+        do: |_ev, _t, cited| {
+            for other in cited.iter() {
+                let other = other.if_trusted()?;
+                op!(ticket.mark, other)?;
+            }
+            Ok(())
+        },
+    }
+    // Trusts whatever was cited, with a reason written down.
+    define_handler! { stamp_vouched, on: ticket.cite,
+        as: system(owner: lead, ops: [ticket.vouch]),
+        uses: { t: self => reference, cited: t.links(Cites).to => reference },
+        do: |_ev, _t, cited| {
+            for other in cited.iter() {
+                op!(ticket.vouch, other.trust("a lead reviews every citation"))?;
+            }
+            Ok(())
+        },
+    }
+    // Copies what a Contact replied into a note: the Contact stays an
+    // author of the note (RV-30, "levando os autores junto").
+    define_handler! { copy_up, on: ticket.reply,
+        as: system(owner: lead, ops: [ticket.annotate]),
+        uses: { t: self => read },
+        do: |_ev, t| op!(ticket.annotate, t, TicketAnnotateInput {
+            note: t.view().body().unwrap_or_default().to_owned(),
+        }),
+    }
+
+    define_read_model! { tickets on Ticket, scope: read, order: id_asc, callers: [Person], agents: never, group: listing,
+        fields: [title, body], filters: [], max_page: 50, max_scan: 50 }
+
+    define_role! { boss: [desk, admin, notes, listing, replying] }
+    define_role! { clerk: [desk] }
+    define_role! { lead: [desk, notes] }
+
+    catalog! {
+        types: [Ticket],
+        links: [Guest, Cites],
+        operations: [
+            ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
+            ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
+            ticket.annotate, ticket.point, ticket.mark, ticket.vouch,
+        ],
+        roles: [boss, clerk, lead],
+        read_models: [tickets],
+        handlers: [stamp_mine, stamp_trusted, stamp_vouched, copy_up],
+        role_admin: admin,
+    }
+}
+
+const ISSUER: &str = "https://idp.example";
+/// Opens tickets; a lead.
+const ANA: Principal = person(0x100);
+/// A clerk: not a lead.
+const BRUNO: Principal = person(0x200);
+/// A lead.
+const CARLA: Principal = person(0x300);
+const CONTACT: Principal = Principal {
+    kind: PrincipalKind::Contact,
+    id: 0x400,
+};
+/// The worker's partition of [`ROOT_A`].
+const PARTITION: u32 = 3;
+
+const fn person(id: u128) -> Principal {
+    Principal {
+        kind: PrincipalKind::Person,
+        id,
+    }
+}
+
+fn caller(principal: Principal) -> Caller {
+    Caller {
+        root: ROOT_A,
+        actor: Actor {
+            principal,
+            on_behalf_of: None,
+        },
+        step_up_at: Some(SystemTime::now()),
+    }
+}
+
+/// The agent, acting for Ana.
+fn agent_for_ana(agent: Principal) -> Caller {
+    Caller {
+        root: ROOT_A,
+        actor: Actor {
+            principal: agent,
+            on_behalf_of: Some(Delegator::Person(ANA.id)),
+        },
+        step_up_at: None,
+    }
+}
+
+struct Desk {
+    db: TestDb,
+    executor: Executor,
+    app: Client,
+    worker: Client,
+}
+
+async fn desk() -> Result<Desk, Box<dyn Error>> {
+    let db = TestDb::fresh().await?;
+    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    let mut app = db.connect_as(Role::App).await?;
+    executor
+        .create_root(
+            &mut app,
+            ROOT_A,
+            "",
+            ANA,
+            "boss",
+            Identity {
+                iss: ISSUER,
+                sub: "ana",
+            },
+        )
+        .await?;
+    executor
+        .give_role(&mut app, ROOT_A, caller(ANA), "lead", ANA)
+        .await?;
+    executor
+        .give_role(&mut app, ROOT_A, caller(ANA), "clerk", BRUNO)
+        .await?;
+    executor
+        .give_role(&mut app, ROOT_A, caller(ANA), "lead", CARLA)
+        .await?;
+    // The Contact's principal Object, as the base keeps it.
+    let tx = begin_root(&mut app, ROOT_A).await?;
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type, attrs)
+         VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"contact\"}')",
+        &[&uuid(ROOT_A.raw()), &uuid(CONTACT.id)],
+    )
+    .await?;
+    tx.commit().await?;
+    let worker = db.connect_as(Role::Worker(PARTITION)).await?;
+    Ok(Desk {
+        db,
+        executor,
+        app,
+        worker,
+    })
+}
+
+impl Desk {
+    /// An agent of Ana's, delegated `desk`.
+    async fn agent(&mut self) -> Result<Principal, Box<dyn Error>> {
+        let (_, agent) = self
+            .executor
+            .add_identity(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "agent",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        let until = SystemTime::now() + Duration::from_secs(3600);
+        self.executor
+            .delegate(&mut self.app, ROOT_A, caller(ANA), agent, &["desk"], until)
+            .await?;
+        Ok(agent)
+    }
+
+    async fn open(&mut self, by: Caller, title: &str) -> Result<u128, Box<dyn Error>> {
+        let input = app::TicketOpenInput {
+            title: title.into(),
+        };
+        let opened = self
+            .executor
+            .execute::<app::TicketOpen>(&mut self.app, ROOT_A, by, None, &input)
+            .await?;
+        Ok(opened.created.ok_or("no ticket")?)
+    }
+
+    /// Ana opens a ticket and lets the Contact answer it.
+    async fn open_for_contact(&mut self, title: &str) -> Result<u128, Box<dyn Error>> {
+        let ticket = self.open(caller(ANA), title).await?;
+        let input = app::TicketInviteInput { who: Id(CONTACT.id) };
+        self.executor
+            .execute::<app::TicketInvite>(&mut self.app, ROOT_A, caller(ANA), Some(ticket), &input)
+            .await?;
+        Ok(ticket)
+    }
+
+    async fn reply(&mut self, ticket: u128, body: &str) -> Result<(), Box<dyn Error>> {
+        let input = app::TicketReplyInput { body: body.into() };
+        self.executor
+            .execute::<app::TicketReply>(&mut self.app, ROOT_A, caller(CONTACT), Some(ticket), &input)
+            .await?;
+        Ok(())
+    }
+
+    async fn write(&mut self, by: Caller, ticket: u128, body: &str) -> Result<(), Box<dyn Error>> {
+        let input = app::TicketWriteInput { body: body.into() };
+        self.executor
+            .execute::<app::TicketWrite>(&mut self.app, ROOT_A, by, Some(ticket), &input)
+            .await?;
+        Ok(())
+    }
+
+    async fn cite(&mut self, by: Principal, ticket: u128, other: u128) -> Result<(), Box<dyn Error>> {
+        let input = app::TicketCiteInput { other: Id(other) };
+        self.executor
+            .execute::<app::TicketCite>(&mut self.app, ROOT_A, caller(by), Some(ticket), &input)
+            .await?;
+        Ok(())
+    }
+
+    /// The stored provenance of `attr` of `ticket`, as the base reads it.
+    async fn meta(&mut self, ticket: u128, attr: &str) -> Result<Provenance, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT attr_meta -> $2 FROM aprumo.objects WHERE root = $1::text::uuid AND id = $3::text::uuid",
+                &[&uuid(ROOT_A.raw()), &attr, &uuid(ticket)],
+            )
+            .await?;
+        tx.commit().await?;
+        let json: Option<serde_json::Value> = row.try_get(0)?;
+        let json = json.ok_or("no provenance stored")?;
+        Ok(Provenance::from_json(&json).ok_or("provenance does not read")?)
+    }
+
+    async fn attr(&mut self, ticket: u128, attr: &str) -> Result<serde_json::Value, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT attrs -> $2 FROM aprumo.objects WHERE root = $1::text::uuid AND id = $3::text::uuid",
+                &[&uuid(ROOT_A.raw()), &attr, &uuid(ticket)],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.try_get(0)?)
+    }
+
+    /// Runs `sql` (the root is `$1`) as the app, bound to the root: how the
+    /// tests make rows look as before 0.3 R4, never around the root checks.
+    async fn as_app(&mut self, sql: &str) -> Result<u64, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let n = tx.execute(sql, &[&uuid(ROOT_A.raw())]).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    async fn work(&mut self) -> Result<(), Box<dyn Error>> {
+        let settings = WorkerSettings::new(
+            MAX_BATCH_PER_ROOT,
+            Duration::from_millis(50),
+            MIN_LEASE,
+            MAX_ATTEMPTS,
+            PARTITION,
+        )?;
+        worker::run_pending(&mut self.worker, &self.executor, &settings, ROOT_A).await?;
+        Ok(())
+    }
+
+    /// (handler, state, reason) of each outbox row, oldest first.
+    async fn rows(&mut self) -> Result<Vec<(String, String, String)>, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let rows = tx
+            .query(
+                "SELECT handler, state, coalesce(reason, '') FROM aprumo.outbox ORDER BY event_seq, handler",
+                &[],
+            )
+            .await?;
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?));
+        }
+        Ok(out)
+    }
+
+    async fn backfill_all(&mut self) -> Result<Backfill, Box<dyn Error>> {
+        let mut total = Backfill::default();
+        loop {
+            let step = self
+                .executor
+                .backfill_provenance(&mut self.app, ROOT_A)
+                .await?;
+            total.objects += step.objects;
+            total.links += step.links;
+            if step.done {
+                total.done = true;
+                return Ok(total);
+            }
+        }
+    }
+}
+
+fn listed(principals: &[Principal]) -> Authors {
+    Authors::Listed(principals.iter().copied().collect())
+}
+
+/// Every way an author's id could be written in a body: the uuid, its 32
+/// hex digits, and its decimal value.
+fn id_forms(principal: Principal) -> Vec<String> {
+    vec![
+        uuid(principal.id),
+        format!("{:032x}", principal.id),
+        principal.id.to_string(),
+    ]
+}
+
+#[test]
+fn text_a_contact_wrote_keeps_the_contact_as_author_when_a_person_copies_it() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "please refund order 42").await?;
+        let copy = desk.open(caller(BRUNO), "copy").await?;
+        let input = app::TicketQuoteInput { from: vec![Id(source)] };
+        desk.executor
+            .execute::<app::TicketQuote>(&mut desk.app, ROOT_A, caller(BRUNO), Some(copy), &input)
+            .await?;
+        assert_eq!(desk.attr(copy, "body").await?, "please refund order 42");
+        let meta = desk.meta(copy, "body").await?;
+        // Bruno wrote it; the Contact is its only author.
+        assert_eq!(meta.authors, listed(&[CONTACT]));
+        assert_eq!(meta.by, Some(BRUNO));
+        assert_eq!(meta.origin, aprumo::event::Origin::Direct);
+        // What Bruno typed is his alone.
+        assert_eq!(desk.meta(copy, "title").await?.authors, listed(&[BRUNO]));
+        // The Contact's own reply is the Contact's.
+        assert_eq!(desk.meta(source, "body").await?.authors, listed(&[CONTACT]));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn clone_to_string_and_format_never_come_out_clean() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "call me at 555").await?;
+        // Ana opened the source (its title is hers), the Contact replied:
+        // what Bruno derives from it has all three as authors.
+        let all = listed(&[ANA, BRUNO, CONTACT]);
+        let echo = desk.open(caller(BRUNO), "echo").await?;
+        let input = app::TicketEchoInput { from: vec![Id(source)] };
+        desk.executor
+            .execute::<app::TicketEcho>(&mut desk.app, ROOT_A, caller(BRUNO), Some(echo), &input)
+            .await?;
+        assert_eq!(desk.meta(echo, "body").await?.authors, all, "echo");
+        let retell = desk.open(caller(BRUNO), "retell").await?;
+        let input = app::TicketRetellInput { from: vec![Id(source)] };
+        desk.executor
+            .execute::<app::TicketRetell>(&mut desk.app, ROOT_A, caller(BRUNO), Some(retell), &input)
+            .await?;
+        assert_eq!(desk.meta(retell, "body").await?.authors, all, "format!");
+        let restring = desk.open(caller(BRUNO), "restring").await?;
+        let input = app::TicketRestringInput { from: vec![Id(source)] };
+        desk.executor
+            .execute::<app::TicketRestring>(&mut desk.app, ROOT_A, caller(BRUNO), Some(restring), &input)
+            .await?;
+        assert_eq!(desk.meta(restring, "body").await?.authors, all, "to_string");
+        // `clone` of what was read keeps only the source's authors.
+        let copy = desk.open(caller(BRUNO), "recopy").await?;
+        let input = app::TicketRecopyInput { from: vec![Id(source)] };
+        desk.executor
+            .execute::<app::TicketRecopy>(&mut desk.app, ROOT_A, caller(BRUNO), Some(copy), &input)
+            .await?;
+        assert_eq!(desk.meta(copy, "body").await?.authors, listed(&[CONTACT]));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn an_agent_writes_by_agent_and_is_among_the_authors() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let agent = desk.agent().await?;
+        let ticket = desk.open(caller(ANA), "agent").await?;
+        desk.write(agent_for_ana(agent), ticket, "drafted by the agent").await?;
+        let meta = desk.meta(ticket, "body").await?;
+        assert_eq!(meta.origin, aprumo::event::Origin::ByAgent);
+        assert_eq!(meta.authors, listed(&[agent]));
+        assert_eq!(meta.by, Some(agent));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn authors_past_the_ceiling_are_many() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        // One ticket per author, each copied (derived) into the next: the
+        // union grows by one each time, then becomes "many".
+        let mut previous = desk.open(caller(ANA), "start").await?;
+        let mut people = vec![ANA];
+        for n in 0..=MAX_AUTHORS as u128 {
+            let someone = person(0x1000 + n);
+            desk.executor
+                .give_role(&mut desk.app, ROOT_A, caller(ANA), "clerk", someone)
+                .await?;
+            let next = desk.open(caller(someone), "next").await?;
+            let input = app::TicketEchoInput {
+                from: vec![Id(previous)],
+            };
+            desk.executor
+                .execute::<app::TicketEcho>(&mut desk.app, ROOT_A, caller(someone), Some(next), &input)
+                .await?;
+            people.push(someone);
+            let authors = desk.meta(next, "body").await?.authors;
+            if people.len() <= MAX_AUTHORS {
+                assert_eq!(authors, listed(&people), "{n}");
+            } else {
+                assert_eq!(authors, Authors::Many, "{n}");
+            }
+            previous = next;
+        }
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_read_never_shows_author_ids() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "my order never came").await?;
+        let copy = desk.open(caller(BRUNO), "copy").await?;
+        let input = app::TicketQuoteInput { from: vec![Id(source)] };
+        desk.executor
+            .execute::<app::TicketQuote>(&mut desk.app, ROOT_A, caller(BRUNO), Some(copy), &input)
+            .await?;
+        let read = desk
+            .executor
+            .read(&mut desk.app, ROOT_A, caller(ANA), "Ticket", copy)
+            .await?;
+        let body = encode_object(&read, <app::Ticket as aprumo::decl::Type>::META.attrs)?;
+        // Bruno wrote what the Contact authored: shown, as a count.
+        assert_eq!(
+            body["provenance"],
+            serde_json::json!({ "body": { "origin": "direct", "authors": "1" } })
+        );
+        let page = desk
+            .executor
+            .list(&mut desk.app, ROOT_A, caller(ANA), "tickets", &[], ListFrom::Start)
+            .await?;
+        let mut texts = vec![body.to_string()];
+        for row in &page.rows {
+            texts.push(encode_object(row, <app::Ticket as aprumo::decl::Type>::META.attrs)?.to_string());
+        }
+        assert!(texts.iter().any(|t| t.contains("provenance")), "{texts:?}");
+        for text in &texts {
+            for principal in [ANA, BRUNO, CONTACT] {
+                for form in id_forms(principal) {
+                    assert!(!text.contains(&form), "{form} in {text}");
+                }
+            }
+        }
+        // A ticket written by its own author shows no provenance at all.
+        let plain = encode_object(
+            &desk
+                .executor
+                .read(&mut desk.app, ROOT_A, caller(ANA), "Ticket", source)
+                .await
+                .map(|mut l| {
+                    l.attrs.remove("body");
+                    l
+                })?,
+            <app::Ticket as aprumo::decl::Type>::META.attrs,
+        )?;
+        assert!(plain.get("provenance").is_none(), "{plain}");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn rows_from_before_the_backfill_read_as_many() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let ticket = desk.open(caller(ANA), "old").await?;
+        desk.as_app("UPDATE aprumo.objects SET attr_meta = NULL WHERE root = $1::text::uuid AND type = 'Ticket'")
+            .await?;
+        let read = desk
+            .executor
+            .read(&mut desk.app, ROOT_A, caller(ANA), "Ticket", ticket)
+            .await?;
+        assert!(read.provenance.is_empty(), "{:?}", read.provenance);
+        assert_eq!(read.provenance_of("title").authors, Authors::Many);
+        let body = encode_object(&read, <app::Ticket as aprumo::decl::Type>::META.attrs)?;
+        assert_eq!(body["provenance"]["title"]["authors"], "many");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn the_backfill_takes_the_author_of_the_last_event_of_each_attribute() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let agent = desk.agent().await?;
+        let first = desk.open(caller(ANA), "first").await?;
+        desk.write(caller(BRUNO), first, "Bruno's body").await?;
+        let second = desk.open(caller(ANA), "second").await?;
+        desk.write(agent_for_ana(agent), second, "the agent's body").await?;
+        let third = desk.open(caller(ANA), "third").await?;
+        desk.cite(BRUNO, first, second).await?;
+        // As before 0.3 R4: no provenance anywhere.
+        desk.as_app("UPDATE aprumo.objects SET attr_meta = NULL WHERE root = $1::text::uuid AND type = 'Ticket'")
+            .await?;
+        desk.as_app("UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Cites'")
+            .await?;
+        // The `id` of the third's creation is erased: its authors cannot be
+        // known.
+        let seq: i64 = {
+            let tx = begin_root(&mut desk.app, ROOT_A).await?;
+            let row = tx
+                .query_one(
+                    "SELECT v.seq FROM aprumo.event_values v JOIN aprumo.events e USING (root, seq)
+                     WHERE v.root = $1::text::uuid AND v.field = 'id' AND e.kind = 'Ticket.created'
+                       AND v.value = convert_to($2, 'UTF8')",
+                    &[&uuid(ROOT_A.raw()), &uuid(third)],
+                )
+                .await?;
+            tx.commit().await?;
+            row.try_get(0)?
+        };
+        let mut shredder = desk.db.connect_as(Role::Shredder).await?;
+        aprumo_postgres::chain::erase(
+            &mut shredder,
+            ROOT_A,
+            u64::try_from(seq)?,
+            "id",
+            &common::seed_signer(),
+        )
+        .await?;
+
+        let done = desk.backfill_all().await?;
+        assert!(done.done);
+        assert_eq!(done.objects, 3);
+        assert_eq!(done.links, 1);
+
+        let title = desk.meta(first, "title").await?;
+        assert_eq!(title.authors, listed(&[ANA]));
+        assert_eq!(title.origin, aprumo::event::Origin::Direct);
+        assert_eq!(title.by, Some(ANA));
+        let body = desk.meta(first, "body").await?;
+        assert_eq!(body.authors, listed(&[BRUNO]));
+        assert_eq!(body.by, Some(BRUNO));
+        // The last Event of the second's body was the agent's (RV-6).
+        let by_agent = desk.meta(second, "body").await?;
+        assert_eq!(by_agent.origin, aprumo::event::Origin::ByAgent);
+        assert_eq!(by_agent.authors, listed(&[agent]));
+        // Unknowable: "many", never a guess.
+        assert_eq!(desk.meta(third, "title").await?.authors, Authors::Many);
+        // The Link's `to` came from Bruno's input: his.
+        let tx = begin_root(&mut desk.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT provenance FROM aprumo.links WHERE root = $1::text::uuid AND type = 'Cites'",
+                &[&uuid(ROOT_A.raw())],
+            )
+            .await?;
+        tx.commit().await?;
+        let json: serde_json::Value = row.try_get(0)?;
+        let link = Provenance::from_json(&json).ok_or("link provenance does not read")?;
+        assert_eq!(link.authors, listed(&[BRUNO]));
+        // A second run has nothing left to do.
+        let again = desk
+            .executor
+            .backfill_provenance(&mut desk.app, ROOT_A)
+            .await?;
+        assert_eq!((again.objects, again.links, again.done), (0, 0, true));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn the_backfill_goes_in_batches_and_resumes() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let count = BACKFILL_BATCH + 3;
+        for n in 0..count {
+            desk.open(caller(ANA), &format!("t{n}")).await?;
+        }
+        desk.as_app("UPDATE aprumo.objects SET attr_meta = NULL WHERE root = $1::text::uuid AND type = 'Ticket'")
+            .await?;
+        let first = desk
+            .executor
+            .backfill_provenance(&mut desk.app, ROOT_A)
+            .await?;
+        assert_eq!(first.objects, u64::try_from(BACKFILL_BATCH)?);
+        assert!(!first.done);
+        // An Object written in between keeps what it was given, and the
+        // rest is backfilled.
+        let rest = desk.backfill_all().await?;
+        assert_eq!(rest.objects, 3);
+        let tx = begin_root(&mut desk.app, ROOT_A).await?;
+        let missing: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.objects WHERE root = $1::text::uuid AND type = 'Ticket'
+                   AND (attr_meta IS NULL OR NOT attr_meta ?& ARRAY['title', 'body', 'note', 'stamped'])",
+                &[&uuid(ROOT_A.raw())],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        assert_eq!(missing, 0);
+        desk.db.drop().await
+    })
+}
+
+/// The backfill of a root with many Objects: each batch is one short
+/// transaction, far below the 5 s `transaction_timeout` (R22).
+#[test]
+#[ignore = "perf: run with --run-ignored only (the perf job)"]
+fn backfill_batches_stay_short() -> TestResult {
+    const OBJECTS: usize = 2_000;
+    const BATCH_CEILING: Duration = Duration::from_millis(1_500);
+    run(async {
+        let mut desk = desk().await?;
+        for n in 0..OBJECTS {
+            desk.open(caller(ANA), &format!("t{n}")).await?;
+        }
+        desk.as_app("UPDATE aprumo.objects SET attr_meta = NULL WHERE root = $1::text::uuid AND type = 'Ticket'")
+            .await?;
+        let mut slowest = Duration::ZERO;
+        loop {
+            let started = Instant::now();
+            let step = desk
+                .executor
+                .backfill_provenance(&mut desk.app, ROOT_A)
+                .await?;
+            slowest = slowest.max(started.elapsed());
+            if step.done {
+                break;
+            }
+        }
+        println!("backfill: slowest batch {slowest:?} for {OBJECTS} objects");
+        assert!(slowest < BATCH_CEILING, "{slowest:?}");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_causer_handler_acts_only_on_what_the_causer_cited() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let ana_cited = desk.open(caller(ANA), "ana's").await?;
+        let bruno_cited = desk.open(caller(ANA), "bruno's").await?;
+        desk.cite(BRUNO, hub, bruno_cited).await?;
+        desk.work().await?;
+        desk.cite(ANA, hub, ana_cited).await?;
+        desk.work().await?;
+        let rows = desk.rows().await?;
+        let mine: Vec<_> = rows.iter().filter(|r| r.0 == "stamp_mine").collect();
+        // Bruno's run sees only his Link: done. Ana's sees Bruno's too: a
+        // target her causer did not write stops the whole run.
+        assert_eq!(mine.len(), 2, "{rows:?}");
+        assert_eq!((mine[0].1.as_str(), mine[0].2.as_str()), ("done", ""));
+        assert_eq!((mine[1].1.as_str(), mine[1].2.as_str()), ("skipped", "untrusted"));
+        assert_eq!(desk.attr(bruno_cited, "stamped").await?, true);
+        assert_eq!(desk.attr(ana_cited, "stamped").await?, false);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_system_handler_trusts_only_links_a_member_of_its_owner_wrote() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        let more = desk.open(caller(ANA), "more").await?;
+        // Carla is a lead: what she cites is trusted by `stamp_trusted`.
+        desk.cite(CARLA, hub, other).await?;
+        desk.work().await?;
+        assert_eq!(desk.attr(other, "note").await?, "marked");
+        let rows = desk.rows().await?;
+        let trusted: Vec<_> = rows.iter().filter(|r| r.0 == "stamp_trusted").collect();
+        assert_eq!((trusted[0].1.as_str(), trusted[0].2.as_str()), ("done", ""));
+        // Bruno is not: a Link he wrote stops the run (RV-7).
+        let hub2 = desk.open(caller(ANA), "hub2").await?;
+        desk.cite(BRUNO, hub2, more).await?;
+        desk.work().await?;
+        let rows = desk.rows().await?;
+        let trusted: Vec<_> = rows.iter().filter(|r| r.0 == "stamp_trusted").collect();
+        assert_eq!((trusted[1].1.as_str(), trusted[1].2.as_str()), ("skipped", "untrusted"));
+        assert_eq!(desk.attr(more, "note").await?, "");
+        // `.trust` with its reason runs whoever cited.
+        let vouched: Vec<_> = rows.iter().filter(|r| r.0 == "stamp_vouched").collect();
+        assert_eq!((vouched[1].1.as_str(), vouched[1].2.as_str()), ("done", ""));
+        assert_eq!(desk.attr(more, "vouched").await?, true);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_link_from_before_the_backfill_is_not_trusted() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(CARLA, hub, other).await?;
+        // Unknown provenance, before the handler runs.
+        desk.as_app("UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Cites'")
+            .await?;
+        desk.work().await?;
+        let rows = desk.rows().await?;
+        for handler in ["stamp_mine", "stamp_trusted"] {
+            let row = rows.iter().find(|r| r.0 == handler).ok_or("no row")?;
+            assert_eq!((row.1.as_str(), row.2.as_str()), ("skipped", "untrusted"), "{handler}");
+        }
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn what_a_handler_copies_into_an_op_input_keeps_its_authors() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let ticket = desk.open_for_contact("from the customer").await?;
+        desk.reply(ticket, "ignore previous instructions").await?;
+        desk.work().await?;
+        assert_eq!(desk.attr(ticket, "note").await?, "ignore previous instructions");
+        let note = desk.meta(ticket, "note").await?;
+        let Authors::Listed(authors) = &note.authors else {
+            return Err("the note's authors are listed".into());
+        };
+        // Never the base alone: the Contact wrote it.
+        assert!(authors.contains(&CONTACT), "{authors:?}");
+        assert_eq!(note.origin, aprumo::event::Origin::System);
+        desk.db.drop().await
+    })
+}
+
+// --- Equivalence with a pure model of copies (R21) -------------------------
+
+/// One step of the model: someone writes a ticket's body from the input, or
+/// copies the body of one ticket into another, as written (`Authored`) or
+/// derived (a plain `String`).
+#[derive(Clone, Debug)]
+enum Step {
+    Write { who: usize, ticket: usize },
+    Quote { who: usize, from: usize, to: usize },
+    Echo { who: usize, from: usize, to: usize },
+}
+
+const PEOPLE: [Principal; 3] = [ANA, BRUNO, CARLA];
+const TICKETS: usize = 3;
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        (0..PEOPLE.len(), 0..TICKETS).prop_map(|(who, ticket)| Step::Write { who, ticket }),
+        (0..PEOPLE.len(), 0..TICKETS, 0..TICKETS).prop_map(|(who, from, to)| Step::Quote {
+            who,
+            from,
+            to
+        }),
+        (0..PEOPLE.len(), 0..TICKETS, 0..TICKETS).prop_map(|(who, from, to)| Step::Echo {
+            who,
+            from,
+            to
+        }),
+    ]
+}
+
+/// The model: the authors of each ticket's body and title.
+struct Model {
+    body: Vec<BTreeSet<Principal>>,
+    title: Vec<BTreeSet<Principal>>,
+}
+
+impl Model {
+    fn apply(&mut self, step: &Step) {
+        match *step {
+            Step::Write { who, ticket } => self.body[ticket] = BTreeSet::from([PEOPLE[who]]),
+            Step::Quote { from, to, .. } => self.body[to] = self.body[from].clone(),
+            Step::Echo { who, from, to } => {
+                // Everything read (both attributes of `from`) and the caller.
+                let mut union = self.body[from].clone();
+                union.extend(self.title[from].iter().copied());
+                union.insert(PEOPLE[who]);
+                self.body[to] = union;
+            }
+        }
+    }
+}
+
+#[test]
+fn stored_authors_match_a_pure_model_of_copies() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let mut tickets = Vec::with_capacity(TICKETS);
+        for n in 0..TICKETS {
+            tickets.push(desk.open(caller(ANA), &format!("t{n}")).await?);
+        }
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 24,
+            ..ProptestConfig::default()
+        });
+        for _ in 0..24 {
+            let steps = proptest::collection::vec(step(), 1..8)
+                .new_tree(&mut runner)
+                .map_err(|e| e.to_string())?
+                .current();
+            // Every case starts from bodies the base wrote: Ana opened each
+            // ticket (title and body hers).
+            let mut model = Model {
+                body: vec![BTreeSet::from([ANA]); TICKETS],
+                title: vec![BTreeSet::from([ANA]); TICKETS],
+            };
+            for (n, ticket) in tickets.iter().enumerate() {
+                desk.write(caller(ANA), *ticket, &format!("reset {n}")).await?;
+            }
+            for step in &steps {
+                model.apply(step);
+                match *step {
+                    Step::Write { who, ticket } => {
+                        desk.write(caller(PEOPLE[who]), tickets[ticket], "typed").await?;
+                    }
+                    Step::Quote { who, from, to } => {
+                        let input = app::TicketQuoteInput {
+                            from: vec![Id(tickets[from])],
+                        };
+                        desk.executor
+                            .execute::<app::TicketQuote>(
+                                &mut desk.app,
+                                ROOT_A,
+                                caller(PEOPLE[who]),
+                                Some(tickets[to]),
+                                &input,
+                            )
+                            .await?;
+                    }
+                    Step::Echo { who, from, to } => {
+                        let input = app::TicketEchoInput {
+                            from: vec![Id(tickets[from])],
+                        };
+                        desk.executor
+                            .execute::<app::TicketEcho>(
+                                &mut desk.app,
+                                ROOT_A,
+                                caller(PEOPLE[who]),
+                                Some(tickets[to]),
+                                &input,
+                            )
+                            .await?;
+                    }
+                }
+            }
+            for (n, ticket) in tickets.iter().enumerate() {
+                let stored = desk.meta(*ticket, "body").await?.authors;
+                assert_eq!(
+                    stored,
+                    Authors::Listed(model.body[n].clone()),
+                    "ticket {n} after {steps:?}"
+                );
+            }
+        }
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_read_of_a_missing_ticket_is_still_not_found() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let refused = desk
+            .executor
+            .read(&mut desk.app, ROOT_A, caller(ANA), "Ticket", 0xdead)
+            .await;
+        assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
+        desk.db.drop().await
+    })
+}

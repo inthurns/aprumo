@@ -1,0 +1,24 @@
+error[E0277]: `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>` is not a target of this handler
+  --> tests/macros/fail/handler_system_ref_target.rs:39:13
+   |
+39 |             op!(ticket.mark, other, TicketMarkInput { note: "seen".to_owned() })?;
+   |             ^^ the trait `AsHandle<'_>` is not implemented for `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>`
+   |
+   = note: an `op!` acts on a target the handler's `uses` declares
+help: the following other types implement trait `AsHandle<'b>`
+  --> src/handler.rs
+   |
+   | impl<'b, T, M> AsHandle<'b> for Handle<'b, T, M> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Handle<'b, T, M>`
+...
+   | impl<'b, H: AsHandle<'b> + ?Sized> AsHandle<'b> for &H {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&H`
+note: required by a bound in `aprumo::handler::Scope::<'b>::call`
+  --> src/handler.rs
+   |
+   | impl<'b> Scope<'b> {
+...
+   |     pub fn call<T, const K: u64, H>(
+...
+   |         H: AsHandle<'b, Object = T> + ?Sized,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'b>::call`

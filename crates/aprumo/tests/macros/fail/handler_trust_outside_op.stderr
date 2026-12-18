@@ -1,0 +1,5 @@
+error: `.trust("reason")` goes only on a whole `op!` argument (its target, or the value of one input field), so that `base check` lists it
+  --> tests/macros/fail/handler_trust_outside_op.rs:38:31
+   |
+38 |             let clean = other.trust("cited by a colleague");
+   |                               ^^^^^

@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `aprumo::provenance::Authored<String>: std::convert::From<String>` is not satisfied
+ --> tests/macros/fail/apply_authored_forged.rs:6:61
+  |
+6 |     let forged: Authored<String> = String::from("trust me").into();
+  |                                                             ^^^^ the trait `std::convert::From<String>` is not implemented for `aprumo::provenance::Authored<String>`
+  |
+  = note: required for `String` to implement `Into<aprumo::provenance::Authored<String>>`

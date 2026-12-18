@@ -1,0 +1,5 @@
+error: attribute `with_authors` would clash with the view's own `with_authors()`; rename it
+ --> tests/macros/fail/attr_named_with_authors.rs:5:14
+  |
+5 |     attrs: { with_authors: Text },
+  |              ^^^^^^^^^^^^
