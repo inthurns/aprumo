@@ -2289,7 +2289,6 @@ fn a_root_whose_objects_are_held_never_stops_its_partitions_round() -> TestResul
 fn a_round_ends_on_an_unsafe_worker_login_and_names_why() -> TestResult {
     run(async {
         let mut s = shop().await?;
-        s.place(ROOT_A, &[]).await?;
         let admin = s.db.connect_as(Role::Admin).await?;
         let login = worker::worker_role(PARTITION);
         admin
@@ -2297,17 +2296,24 @@ fn a_round_ends_on_an_unsafe_worker_login_and_names_why() -> TestResult {
                 "GRANT aprumo_app TO {login} WITH INHERIT FALSE, SET TRUE"
             ))
             .await?;
+        // With no root due (checked at the start of the round), then with
+        // one.
+        let idle = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let placed = s.place(ROOT_A, &[]).await;
         let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
         admin
             .batch_execute(&format!("REVOKE aprumo_app FROM {login}"))
             .await?;
-        let named = match &round {
-            Err(WorkerError::Storage(aprumo_postgres::Error::UnsafeSession {
-                reason: aprumo_postgres::UnsafeReason::PrivilegedLogin { via, .. },
-            })) => via.iter().any(|v| v == "can switch to aprumo_app"),
-            _ => false,
-        };
-        assert!(named, "{round:?}");
+        placed?;
+        for round in [idle, round] {
+            let named = match &round {
+                Err(WorkerError::Storage(aprumo_postgres::Error::UnsafeSession {
+                    reason: aprumo_postgres::UnsafeReason::PrivilegedLogin { via, .. },
+                })) => via.iter().any(|v| v == "can switch to aprumo_app"),
+                _ => false,
+            };
+            assert!(named, "{round:?}");
+        }
         s.db.drop().await
     })
 }
@@ -2348,6 +2354,39 @@ fn a_lost_connection_ends_the_round() -> TestResult {
         hold.rollback().await?;
         killed?;
         assert!(round.is_err(), "{round:?}");
+        s.db.drop().await
+    })
+}
+
+/// A root whose outbox rows someone holds never stops the round either:
+/// the work transaction gives up on the row, and so does giving it back
+/// (round 1 of the review of PR #35; found by a mutation of `release`).
+#[test]
+fn a_root_whose_outbox_rows_are_held_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.outbox WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        hold.rollback().await?;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        let rows = s.rows(ROOT_C).await?;
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
         s.db.drop().await
     })
 }
