@@ -2,6 +2,7 @@
 //! writes, from the app's compiled declarations (no database).
 
 use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
 use aprumo::catalog::{Catalog, LinkKind};
@@ -10,20 +11,38 @@ use aprumo::decl::{
     MAX_AGG_LINK_CHANGES, MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY,
     MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, OperationMeta, ReadModelMeta, ReadScope,
 };
-use aprumo::handler::{self, Authority};
+use aprumo::handler::{self, Authority, On};
 use aprumo::principal::PrincipalKind;
 use aprumo::run::{InputField, InputKind, Mode, Origin, PathStep, Runnable, Target};
+use aprumo::schedule::{After, CalendarMeta, Date, LocalMinute, TickMeta, Weekday};
 use aprumo_postgres::executor::{
     AGGREGATE_EVENT, MAX_DEPTH, MAX_READS, MAX_WRITES, Strength, target_strength,
 };
 
-/// The explanation of `operation`, or `None` if the app has no such
-/// Operation. Deterministic: the same declarations give the same text.
+/// The explanation of `operation` (an Operation, a read model, a handler or
+/// a calendar), or `None` if the app has no such name. Deterministic for
+/// the same declarations, but for the next firing of a `Tick` handler,
+/// which is counted from now (see [`explain_at`]).
 pub fn explain(
     operation: &str,
     declarations: &Declarations,
     catalog: &Catalog,
     policies: Option<&RootPolicies>,
+) -> Option<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    explain_at(operation, declarations, catalog, policies, now)
+}
+
+/// [`explain`], with the next firing of a `Tick` counted from `now`
+/// (seconds since 1970-01-01 UTC). Deterministic.
+pub fn explain_at(
+    operation: &str,
+    declarations: &Declarations,
+    catalog: &Catalog,
+    policies: Option<&RootPolicies>,
+    now: i64,
 ) -> Option<String> {
     let found = declarations
         .runnables
@@ -33,7 +52,8 @@ pub fn explain(
     let Some(run) = found else {
         return explain_read(operation, declarations, catalog, policies)
             .or_else(|| explain_list(operation, declarations, catalog, policies))
-            .or_else(|| explain_handler(operation, declarations));
+            .or_else(|| explain_handler(operation, declarations, now))
+            .or_else(|| explain_calendar(operation, declarations));
     };
     let decl = catalog.operations.iter().find(|o| o.name == operation)?;
     let group = run.meta.group;
@@ -348,7 +368,7 @@ fn authority(authority: &Authority) -> String {
 
 /// `base explain <handler>`: what it listens to, who it acts as, what it
 /// reads and calls, and which Operations wake it.
-fn explain_handler(name: &str, declarations: &Declarations) -> Option<String> {
+fn explain_handler(name: &str, declarations: &Declarations, now: i64) -> Option<String> {
     let found = declarations.handlers.iter().find(|h| h.meta.name == name)?;
     let meta = &found.meta;
     let ops = declarations.operations;
@@ -358,11 +378,29 @@ fn explain_handler(name: &str, declarations: &Declarations) -> Option<String> {
             .map_or_else(|| format!("?.{short}"), |o| o.name.to_owned())
     };
     let mut out = format!("handler {}\n", meta.name);
-    out.push_str(&format!(
-        "  on: {} ({}; kinds are case-sensitive)\n",
-        meta.on,
-        meta.source.name()
-    ));
+    match &meta.on {
+        On::Event(_) => out.push_str(&format!(
+            "  on: {} ({}; kinds are case-sensitive)\n",
+            meta.on,
+            meta.source.name()
+        )),
+        On::Tick(tick) => {
+            out.push_str(&format!("  on: {} ({})\n", meta.on, meta.source.name()));
+            out.push_str(&format!("  {}\n", next_firing(tick, now)));
+        }
+    }
+    match meta.after {
+        None => {}
+        Some(After::Duration { secs }) => out.push_str(&format!(
+            "  after: {secs} s after its Event (the row waits; then the worker runs it)\n"
+        )),
+        Some(After::BusinessDays { days, calendar }) => out.push_str(&format!(
+            "  after: {days} business days of calendar {} after its Event, at the same local time ({}); {}\n",
+            calendar.name,
+            calendar.zone,
+            last_holiday(calendar)
+        )),
+    }
     match meta.authority {
         Authority::Causer => out.push_str(
             "  as: causer (who caused the Event, with the authority it holds when the handler runs; never a step-up, so no sensitive Operation)\n",
@@ -395,6 +433,70 @@ fn explain_handler(name: &str, declarations: &Declarations) -> Option<String> {
         .collect();
     out.push_str(&format!("  woken by: {}\n", list(&woken_by)));
     out.push_str("  a guard! that does not hold ends it with no effect (skipped, not an error)\n");
+    Some(out)
+}
+
+/// The next firing of `tick` after `now` (seconds since 1970), as the
+/// worker would count it (D5, RV-35). In a calendar's zone, only the local
+/// time: the instant is the database's to tell.
+fn next_firing(tick: &TickMeta, now: i64) -> String {
+    let day = now.div_euclid(86_400);
+    let minute = u16::try_from(now.rem_euclid(86_400) / 60).unwrap_or(0);
+    let start = Date::from_days_since_epoch(day).and_then(|d| LocalMinute::new(d, minute));
+    let Some(start) = start else {
+        return "next firing: (now is outside the calendar's years)".to_owned();
+    };
+    let Some(zone) = tick.zone else {
+        return match tick.cron.next_after(start) {
+            Some(next) => format!("next firing: {next} UTC (missed firings fire once)"),
+            None => "next firing: none (the cron names no minute left)".to_owned(),
+        };
+    };
+    format!(
+        "next firing: the first minute of its cron after now in {} (local time; the worker reads the zone from the database; missed firings fire once); {}",
+        zone.zone,
+        last_holiday(zone)
+    )
+}
+
+/// What a calendar's holidays file covers.
+fn last_holiday(calendar: &CalendarMeta) -> String {
+    match calendar.last_holiday() {
+        Some(last) => format!(
+            "its holidays end at {last}: after that every day outside its weekend is a business day"
+        ),
+        None => {
+            "its holidays file is empty: every day outside its weekend is a business day".to_owned()
+        }
+    }
+}
+
+/// `base explain <calendar>`: its weekend, zone and holidays (D5).
+fn explain_calendar(name: &str, declarations: &Declarations) -> Option<String> {
+    let calendar = declarations.calendars.iter().find(|c| c.name == name)?;
+    let weekend: Vec<String> = (0..7u8)
+        .filter_map(Weekday::from_index)
+        .filter(|d| calendar.in_weekend(*d))
+        .map(|d| format!("{d:?}").to_lowercase())
+        .collect();
+    let mut out = format!("calendar {}\n", calendar.name);
+    out.push_str(&format!("  weekend: {}\n", list(&weekend)));
+    out.push_str(&format!(
+        "  zone: {} (checked against the database when a worker starts)\n",
+        calendar.zone
+    ));
+    out.push_str(&format!(
+        "  holidays: {}; {}\n",
+        calendar.holiday_count(),
+        last_holiday(calendar)
+    ));
+    let users: Vec<&str> = declarations
+        .handlers
+        .iter()
+        .filter(|h| handler::calendar_of(&h.meta).is_some_and(|c| c.path == calendar.path))
+        .map(|h| h.meta.name)
+        .collect();
+    out.push_str(&format!("  used by: {}\n", list(&users)));
     Some(out)
 }
 
