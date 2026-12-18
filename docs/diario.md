@@ -6,7 +6,7 @@
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011), e a isenção da D-0024 fica sem o dono no meio.
 - [ ] No crates.io, a 0.1.0 dos cinco crates está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa. Conferir se foi de propósito (yank é seu, parada 1).
 - [x] ~~**PR #27 (D-0030) espera você:**~~ feito: você autorizou e o renome foi declarado no corpo do PR. o `tests-guard` acusa dois testes removidos, `a_row_whose_seller_left_counts_for_nobody_during_the_grace` e `residue_sealing_a_row_or_editing_a_sum_counts_at_once`. Os dois fixavam o resíduo que a sua D-0030 manda fechar, e os testes novos afirmam a regra mais restritiva no mesmo cenário (lista no PR). Declarar o renome no corpo do PR é decisão sua (remover teste de ataque é parada): se concordar, acrescente ao corpo do #27 as duas linhas `tests-guard: rename aprumo-postgres::aggregates::a_row_whose_seller_left_counts_for_nobody_during_the_grace -> aprumo-postgres::aggregates::a_row_whose_seller_left_counts_for_her_during_the_grace` e `tests-guard: rename aprumo-postgres::aggregates::residue_sealing_a_row_or_editing_a_sum_counts_at_once -> aprumo-postgres::aggregates::sealing_a_row_hides_its_groups_during_the_grace`. O PR também explica como "carência ao selar" foi lida (escopo oculto, não `forbid` atrasado).
-- [ ] **R2 (D-0066):** o plano 0.3 pede envelhecer `due_at`/`next_at` "pelo papel dono do banco nos testes"; para não abrir exceção na lint sem você (regra da D-0024), os testes do R2 envelhecem pelo papel do app com `begin_root`, como o R1b. Se preferir o texto do plano, é uma exceção nomeada sua (como a D-0039) para `crates/aprumo-postgres/tests/schedule.rs`; senão, nada a fazer.
+- [ ] **R2 (D-0066): decidir a R27 do plano 0.3.** Ela pede envelhecer `due_at`/`next_at` "pelo papel dono do banco nos testes, nunca pelo papel do app"; para não abrir exceção na lint sem você (regra da D-0024), os testes do R2 envelhecem pelo papel do app com `begin_root`, como o R1b. **Até você decidir, a R27 não está sendo seguida.** Duas saídas, suas: uma exceção nomeada (como a D-0039) para `crates/aprumo-postgres/tests/schedule.rs`, ou rever a R27 para aceitar o app com `begin_root`.
 - [ ] Release 0.2.0: daqui não deu para rodar `gh attestation verify` (a rede da sessão não alcança `tuf-repo-cdn.sigstore.dev`). Se quiser a conferência completa: `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` nos cinco `.crate`. (O docs.rs já foi conferido: a doc da 0.2.0 dos cinco crates compilou, `doc_status: true`.)
 
 ---
@@ -16,8 +16,19 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a e R1b feitos (#30); R2 no PR #31 (`r2-tick`; revisão 1 corrigida, falta a rodada seguinte da revisão); depois o R4.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a e R1b feitos (#30); R2 no PR #31 (`r2-tick`; revisões 1 e 2 corrigidas, falta a conferência final); depois o R4.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — 0.3 R2, revisão 2 (branch `r2-tick`, PR #31; última rodada)
+- **Revisão (dois focos, rodada 2):** os dois NÃO APROVADO. Corrigido:
+  - **A (segurança):** a linha de `after` não contorna mais o teto da fila: fica em `waiting` até vencer e entra na fila no arrendamento só com vaga (índice travado); a fila nunca passa de `MAX_PENDING_PER_ROOT` (D-0068 revista).
+  - **B:** a agenda que o binário lê diferente aparece em `Report::skipped_ticks` a cada visita (o índice continua apontando para ela); início de processo ou `ticks_since` adiantado mais de `MAX_CLOCK_AHEAD` não vale; a regra do deploy que muda um `Tick` está escrita. A ordem declarada ficou pendência (D-0070).
+  - **C:** raízes de antes da 0.3 sem linha no índice precisam de `Executor::schedule` (CHANGELOG e doc); o `create_root` escreve a linha mesmo sem `Tick`; binário sem `Tick` não abre transação nem procura raízes para alinhar (D-0071).
+  - Menores: D-0066 e "Para o dono" citam a R27 e dizem que ela não está sendo seguida até a decisão; os dois 429 como resíduo R7 nas pendências.
+- **Decisões:** D-0066 e D-0068 revistas; D-0070 e D-0071.
+- **Testes de ataque (antes):** `rows_of_an_after_enter_the_queue_only_when_it_has_room`, `an_older_process_that_wins_and_exits_leaves_the_skip_visible`, `a_since_ahead_of_the_database_clock_is_ignored`, `a_root_from_before_0_3_is_scheduled_by_executor_schedule_not_by_the_worker`, `create_root_writes_the_index_row_even_without_a_tick`; o teste do cron mudado passa a exigir o pulo visível.
+- **Prova por mutação:** 9 mutações, uma a uma; 8 derrubam testes; o lado do próprio processo adiantado sobrevive (sem como testar) e está registrado como não provado (D-0070).
+- **Dono precisa:** decidir a R27 (item em "Para o dono").
 
 ## 2026-12-18 — 0.3 R2, revisão 1 (branch `r2-tick`, PR #31)
 - **Revisão (dois focos, rodada 1):** os dois NÃO APROVADO. Corrigido:

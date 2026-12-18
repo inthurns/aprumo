@@ -36,15 +36,16 @@ define_handler! { review_reassigned, on: order.reassign,
     day fields restricted, a cron that never fires. A `Tick` acts as
     `system`, with no `uses` (no `self`), no causer and no `after`. Missed
     firings fire once. A new `Tick`, or a changed cron or zone, reaches
-    roots that exist at the worker's first visit after the deploy.
+    roots the worker finds at its first visit after the deploy; a root
+    created before 0.3 needs `Executor::schedule` once.
 - **`after`** (since 0.3): `after: 30m` (`s`, `m`, `h`, `d`; 1 s to
   `MAX_AFTER`, 365 days) or `after: N business_days(<calendar>)` (1 to
   `MAX_BUSINESS_DAYS`, 200; same local time, in the calendar's zone). The
   row waits until then; a count past `MAX_AFTER_DAYS` days is born `dead`
-  (`after_too_far`). Waiting rows count apart from the queue: up to
+  (`after_too_far`). Until due, the row stays out of the queue, in
   `MAX_WAITING_PER_ROOT` (100 000) per root, past which the Operation is
-  refused whole (`too_many_waiting`, a 429), never against
-  `MAX_PENDING_PER_ROOT`.
+  refused whole (`too_many_waiting`, a 429); due, it enters the queue
+  (`MAX_PENDING_PER_ROOT`) only when there is room.
 - **`as`** (required): whose authority its Operations run with.
   - `causer`: whoever caused the Event, with her permissions when the
     handler runs. It calls no `sensitive` Operation.
