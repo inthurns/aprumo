@@ -189,7 +189,10 @@ Provenance and `Tainted` (0.3, milestone R4).
   `aprumo.provenance.backfill` with its counts. Until then, a value from
   before reads as `many` authors, and **a handler that judges a Link
   without provenance dies `provenance_unknown`: after the backfill,
-  retry those rows** (`Executor::retry_handler`). A Link whose Event was
+  retry those rows** (`Executor::retry_handler`, one row per call;
+  `dead_handler_rows` lists only the newest 100). **Backfill every root
+  before you start the 0.3 worker**: 0.2 had no worker, so until then the
+  rows stay `pending` and none dies `provenance_unknown`. A Link whose Event was
   erased is backfilled `many` with no writer (`by: null`), and is never
   clean. A stored provenance that does not read is an error
   (`ExecError::StoredProvenance`, naming the Object or Link and the

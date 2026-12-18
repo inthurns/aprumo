@@ -785,10 +785,10 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Muda:** `aprumo::handler`, `pass/handler_tainted_optional.rs`, plano (pendências).
 
 ## D-0086 — Revisão 1 do R4: menores (2026-12-18)
-- `apply`/`check` recusam nomes `__aprumo*` (não se forja `Authored::__aprumo_read`); motivo do `.trust` numa linha, sem espaço nas pontas; `Input<T>` com `Display` (sem `Default`, no CHANGELOG); OpenAPI da lista descreve `provenance` por linha (só os `fields`); README e doc do `aprumo-cli` com `--trust-lock`; D-0073 registra a divergência da RV-31.
+- `apply`/`check` recusam nomes `__aprumo*` escritos dentro deles (corrigido na revisão 2: uma função auxiliar do app, fora da macro, ainda chama `Authored::__aprumo_read` e forja autoria; é o mesmo buraco do `impl WriteArg` local, na pendência abaixo); motivo do `.trust` numa linha, sem espaço nas pontas; `Input<T>` com `Display` (sem `Default`, no CHANGELOG); OpenAPI da lista descreve `provenance` por linha (só os `fields`); README e doc do `aprumo-cli` com `--trust-lock`; D-0073 registra a divergência da RV-31.
 - Desenho §5 e D11: "copiar pela UI" passa a ser "por uma Operation que lê a fonte"; texto colado no input é de quem chama (a base não vê a área de transferência): resíduo escrito no §5.
 - Resíduo R7 escrito no desenho: a contagem de autores de um valor derivado muda conforme o que se leu (nunca quem).
-- Ficam como pendência (plano, antes da release): selar `WriteArg` e tornar `Authors`/`Source` opacos (o código do app pode hoje implementar `WriteArg` e declarar autores; o selo fecharia também o `impl` que o `define_operation!` gera no crate do app, então pede outro desenho).
+- Ficam como pendência (plano, **bloqueia a tag 0.3**, R5): selar `WriteArg`, fechar `Authored::__aprumo_read`/`Input::__aprumo_given` por função auxiliar e tornar `Authors`/`Source` opacos (o código do app pode hoje implementar `WriteArg` e declarar autores; o selo fecharia também o `impl` que o `define_operation!` gera no crate do app, então pede outro desenho).
 - O teste `a_read_never_shows_author_ids` procurava os ids curtos dos testes em decimal (`256`) como substring; passou a procurar como token (falhava ao acaso quando outro id continha os dígitos).
 
 ## D-0087 — Revisão 1 do R4: testes de ataque e prova por mutação (2026-12-18)

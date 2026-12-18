@@ -19,6 +19,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30) e R2 (#31) feitos; R4 em andamento (branch `r4-tainted`, PR #32, revisão 1 corrigida, aguardando a rodada 2); depois o R3.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
+## 2026-12-18 — 0.3 R4, revisão (PR #32)
+- **Rodada 1:** segurança e DX não aprovaram (lavagem de autoria por Link, `.trust` contornável por UFCS, backfill tornando Link desconhecido limpo, execuções perdidas antes do backfill, `trust.lock` só pelo fonte). Corrigido em `edaa2fd..eabe6a9` (D-0080 a D-0087).
+- **Rodada 2:** as duas aprovaram. Ajustes de texto aqui: D-0086 corrigida (a forja por função auxiliar existe); a selagem de `WriteArg`/`__aprumo_read` vira pendência que **bloqueia a tag 0.3** (condição da segurança); CHANGELOG manda fazer o backfill de todas as raízes antes de ligar o worker da 0.3.
+- **Pendências novas:** as menores da rodada 2, no plano.
+- **Dono precisa:** nada novo (segue a R27 do R2).
+
 ## 2026-12-18 — 0.3 R4, revisão 1 (branch `r4-tainted`, PR #32)
 - **Revisão (dois focos, rodada 1):** os dois NÃO APROVADO. Corrigido, item a item:
   1. Autoria por Link: `to` de Link criado com os autores de quem o escolheu (`many` por caminho); ids de `op!` levam os autores do Link por onde vieram; a base escreve como um autor por `owner`; `if_authored_by_causer` não compila em `system` (D-0080).
