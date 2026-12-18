@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::time::{Duration, SystemTime};
 
+use aprumo::catalog::Catalog;
 use aprumo::decl::Declarations;
 use aprumo::handler::{
     Calls, Handler, HandlerContext, HandlerRun, HandlerStop, PersonPrincipal, Reference,
@@ -83,6 +84,79 @@ mod app {
     }
 }
 
+/// Memos, with two handlers: `notify` (as in [`app`]) and `relay`, which
+/// delivers to the mentioned again when a memo is rewritten, through a
+/// `.trust`: whoever rewrites did not choose whom it goes to. Referencing
+/// a memo (`glance`) is apart from reading it (`memos`).
+mod relay {
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_role, define_type,
+    };
+
+    define_type! { Memo {
+        attrs: { body: Text init "", secret: Text init "" },
+        permissions: { read: memos, reference: glance, create: memos },
+        ops: [open, mention, rewrite],
+    }}
+    define_link! { Mention: Memo -> Person, ref }
+
+    define_operation! { open on Memo, group: memos, creates: true,
+        input: { body: Text max 50, secret: Text max 50 },
+        apply: |m, input| {
+            m.set_body(input.body.clone());
+            m.set_secret(input.secret.clone());
+        },
+    }
+    define_operation! { mention on Memo, group: memos,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Mention) },
+        triggers: [notify],
+        apply: |_m, _input, who| who.link_mention(),
+    }
+    define_operation! { rewrite on Memo, group: memos,
+        input: { body: Text max 50, secret: Text max 50 },
+        triggers: [relay],
+        apply: |m, input| {
+            m.set_body(input.body.clone());
+            m.set_secret(input.secret.clone());
+        },
+    }
+
+    define_handler! { notify, on: memo.mention, as: causer,
+        uses: { m: self => read, to: m.links(Mention).to => reference },
+        do: |_ev, _m, to| {
+            for person in to.iter() {
+                deliver(person.if_authored_by_causer()?, fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+    define_handler! { relay, on: memo.rewrite, as: causer,
+        uses: { m: self => read, to: m.links(Mention).to => reference },
+        do: |_ev, _m, to| {
+            for person in to.iter() {
+                deliver(person.trust("every mention of a memo is reviewed"), fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+
+    define_role! { boss: [memos, glance, admin, aprumo.inbox_own] }
+    define_role! { writer: [memos, glance, aprumo.inbox_own] }
+    // References a memo, never reads one.
+    define_role! { reader: [glance, aprumo.inbox_own] }
+    define_role! { plain: [memos] }
+
+    catalog! {
+        types: [Memo],
+        links: [Mention],
+        operations: [memo.open, memo.mention, memo.rewrite],
+        roles: [boss, writer, reader, plain],
+        handlers: [notify, relay],
+        role_admin: admin,
+    }
+}
+
 const ISSUER: &str = "https://idp.example";
 /// Opens and mentions; a boss.
 const ANA: Principal = person(0x100);
@@ -127,8 +201,14 @@ async fn office() -> Result<Office, Box<dyn Error>> {
 }
 
 async fn office_with(declarations: Declarations) -> Result<Office, Box<dyn Error>> {
+    office_of(declarations, app::catalog()).await
+}
+
+/// An office of another app with the same roles (`boss`, `writer`,
+/// `reader`, `plain`).
+async fn office_of(declarations: Declarations, catalog: Catalog) -> Result<Office, Box<dyn Error>> {
     let db = TestDb::fresh().await?;
-    let executor = Executor::new(declarations, app::catalog())?;
+    let executor = Executor::new(declarations, catalog)?;
     let mut app = db.connect_as(Role::App).await?;
     executor
         .create_root(
@@ -862,6 +942,111 @@ fn the_database_keeps_a_message_as_the_worker_wrote_it() -> TestResult {
                 "{sql}: {error}"
             );
         }
+        office.db.drop().await
+    })
+}
+
+impl Office {
+    async fn open_memo(&mut self, by: Principal) -> Result<u128, Box<dyn Error>> {
+        let input = relay::MemoOpenInput {
+            body: "draft".into(),
+            secret: "s3cret".into(),
+        };
+        let opened = self
+            .executor
+            .execute::<relay::MemoOpen>(&mut self.app, ROOT_A, caller(by), None, &input)
+            .await?;
+        Ok(opened.created.ok_or("no memo")?)
+    }
+
+    async fn mention_in_memo(
+        &mut self,
+        memo: u128,
+        by: Principal,
+        who: u128,
+    ) -> Result<(), Box<dyn Error>> {
+        let input = relay::MemoMentionInput {
+            who: aprumo::run::Id(who),
+        };
+        self.executor
+            .execute::<relay::MemoMention>(&mut self.app, ROOT_A, caller(by), Some(memo), &input)
+            .await?;
+        Ok(())
+    }
+
+    async fn rewrite_memo(&mut self, memo: u128, by: Principal) -> Result<(), Box<dyn Error>> {
+        let input = relay::MemoRewriteInput {
+            body: "final".into(),
+            secret: "other".into(),
+        };
+        self.executor
+            .execute::<relay::MemoRewrite>(&mut self.app, ROOT_A, caller(by), Some(memo), &input)
+            .await?;
+        Ok(())
+    }
+
+    /// The authors of the `aprumo.MessageTo` of `message`.
+    async fn chosen_by(&mut self, message: u128) -> Result<Authors, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT provenance FROM aprumo.links
+                 WHERE root = $1::text::uuid AND type = 'aprumo.MessageTo' AND from_id = $2::text::uuid",
+                &[&uuid(ROOT_A.raw()), &uuid(message)],
+            )
+            .await?;
+        tx.commit().await?;
+        let json: Json = row.try_get(0)?;
+        Ok(Provenance::from_json(&json).ok_or("no provenance")?.authors)
+    }
+}
+
+/// Bruno writes the memo and rewrites it; Ana mentioned him. The message
+/// `relay` sends on Bruno's rewrite goes to whom Ana chose: Ana is among
+/// the authors of its `aprumo.MessageTo`, though nothing the `do` read is
+/// hers (no laundering through `deliver`).
+#[test]
+fn a_trusted_recipient_keeps_who_chose_it() -> TestResult {
+    run(async {
+        let mut office = office_of(relay::DECLARATIONS, relay::catalog()).await?;
+        let memo = office.open_memo(BRUNO).await?;
+        office.mention_in_memo(memo, ANA, BRUNO.id).await?;
+        office.work().await?;
+        let first = office.only_message(BRUNO).await?;
+        office.rewrite_memo(memo, BRUNO).await?;
+        office.work().await?;
+        assert_eq!(
+            office.rows_of("relay").await?,
+            [("done".into(), String::new())]
+        );
+        let inbox = office.inbox(BRUNO).await?;
+        assert_eq!(inbox.len(), 2, "{inbox:?}");
+        let relayed = inbox
+            .into_iter()
+            .find(|id| *id != first)
+            .ok_or("no relayed message")?;
+        assert_eq!(
+            office.chosen_by(relayed).await?,
+            Authors::Listed(BTreeSet::from([ANA, BRUNO]))
+        );
+        office.db.drop().await
+    })
+}
+
+/// Carla may reference a memo but not read it: `notify` reads the memo,
+/// so she gets nothing, and the run is `skipped`.
+#[test]
+fn a_recipient_who_only_references_what_the_handler_read_gets_nothing() -> TestResult {
+    run(async {
+        let mut office = office_of(relay::DECLARATIONS, relay::catalog()).await?;
+        let memo = office.open_memo(ANA).await?;
+        office.mention_in_memo(memo, ANA, CARLA.id).await?;
+        office.work().await?;
+        assert_eq!(
+            office.rows_of("notify").await?,
+            [("skipped".into(), "recipient_unreadable".into())]
+        );
+        assert_eq!(office.inbox(CARLA).await?, Vec::<u128>::new());
         office.db.drop().await
     })
 }
