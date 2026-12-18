@@ -1112,13 +1112,22 @@ fn a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it()
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.ticks, 0, "{report:?}");
         assert_eq!(s.schedules(ROOT_A).await?[1].1, due);
-        // It says so: the schedule it skipped is in its report, and its
-        // index keeps pointing at it, so its rounds keep finding the root
-        // and keep saying so (D-0070).
+        // It says so: the schedule it skipped is in its report, and in
+        // the read an operator polls (D-0070, D-0072).
         assert_eq!(report.skipped_ticks, 1, "{report:?}");
-        assert_eq!(s.index(ROOT_A).await?.1, Some(due));
+        let skipped = worker::skipped_ticks(&mut s.worker, &s.executor, ROOT_A).await?;
+        assert_eq!(skipped, ["nightly"]);
+        // Its index puts the skipped schedule at the back (never before
+        // now, D4 fairness), so its rounds do not visit the root for it
+        // every time.
+        let now = db_now(&s.app).await?;
+        let index = s.index(ROOT_A).await?.1.ok_or("no next_tick")?;
+        assert!(index > now, "{index} {now}");
         let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
-        assert_eq!((report.ticks, report.skipped_ticks), (0, 1), "{report:?}");
+        assert_eq!((report.ticks, report.skipped_ticks), (0, 0), "{report:?}");
+        // The binary that reads it the same way skips nothing.
+        let skipped = worker::skipped_ticks(&mut s.worker, &new, ROOT_A).await?;
+        assert!(skipped.is_empty(), "{skipped:?}");
         // The newer one fires it, then 04:00 again.
         let report = worker::run_pending(&mut s.worker, &new, &settings, ROOT_A).await?;
         assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
@@ -1432,12 +1441,16 @@ fn an_older_process_that_wins_and_exits_leaves_the_skip_visible() -> TestResult 
         worker::run_round(&mut s.worker, &old, &settings).await?;
         drop(old);
         // The 04:00 binary does not fire nor rewrite what it reads
-        // differently: its report and its rounds say so, every time.
+        // differently: its report says so, and so does the read, every
+        // time it is asked.
         age_tick(&mut s, ROOT_A, "nightly", 1).await?;
         let report = worker::run_round(&mut s.worker, &new, &settings).await?;
         assert_eq!((report.ticks, report.skipped_ticks), (0, 1), "{report:?}");
-        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
-        assert_eq!((report.ticks, report.skipped_ticks), (0, 1), "{report:?}");
+        for _ in 0..2 {
+            worker::run_round(&mut s.worker, &new, &settings).await?;
+            let skipped = worker::skipped_ticks(&mut s.worker, &new, ROOT_A).await?;
+            assert_eq!(skipped, ["nightly"]);
+        }
         // Restarted after the old one exited, it realigns and fires.
         let restarted = later(nightly_at("0 4 * * *")?).await?;
         worker::run_round(&mut s.worker, &restarted, &settings).await?;
@@ -1517,6 +1530,36 @@ fn create_root_writes_the_index_row_even_without_a_tick() -> TestResult {
         .await?;
         assert_eq!(s.counters(ROOT_A).await?, (0, 0));
         assert_eq!(s.index(ROOT_A).await?.1, None);
+        s.db.drop().await
+    })
+}
+
+// ---------------------------------------------------------------------
+// After review 3 of R2 (D-0072).
+
+#[test]
+fn a_skipped_schedule_goes_to_the_back_of_the_round() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let settings = settings(PARTITION)?;
+        // The 04:00 binary aligns; the 03:00 one (s.executor) is older.
+        let new = later(nightly_at("0 4 * * *")?).await?;
+        worker::run_round(&mut s.worker, &new, &settings).await?;
+        // Its schedule, long overdue for the old binary.
+        age_tick(&mut s, ROOT_A, "nightly", 48).await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.skipped_ticks, 1, "{report:?}");
+        // A handler row due now in the same root would be found by its
+        // own due time; the skipped schedule is not ahead of anything:
+        // at least SKIPPED_TICK_BACKOFF from now.
+        let now = db_now(&s.app).await?;
+        let index = s.index(ROOT_A).await?.1.ok_or("no next_tick")?;
+        let backoff = i64::try_from(worker::SKIPPED_TICK_BACKOFF.as_micros())?;
+        assert!(index >= now + backoff - MICROS_PER_SECOND, "{index} {now}");
+        // The schedule itself is untouched: the binary that reads it the
+        // same way fires the missed firing.
+        let report = worker::run_pending(&mut s.worker, &new, &settings, ROOT_A).await?;
+        assert_eq!(report.ticks, 1, "{report:?}");
         s.db.drop().await
     })
 }
