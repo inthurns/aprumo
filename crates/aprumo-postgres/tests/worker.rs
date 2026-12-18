@@ -2359,8 +2359,7 @@ fn a_lost_connection_ends_the_round() -> TestResult {
 }
 
 /// A root whose outbox rows someone holds never stops the round either:
-/// the work transaction gives up on the row, and so does giving it back
-/// (round 1 of the review of PR #35; found by a mutation of `release`).
+/// the lease passes over a held row (round 1 of the review of PR #35).
 #[test]
 fn a_root_whose_outbox_rows_are_held_never_stops_its_partitions_round() -> TestResult {
     run(async {
@@ -2383,6 +2382,65 @@ fn a_root_whose_outbox_rows_are_held_never_stops_its_partitions_round() -> TestR
         assert!(!rows.is_empty());
         assert!(
             rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// Giving a row back after a transient failure waits for its outbox row
+/// only so long: held by someone from the moment the work transaction let
+/// it go, it never makes the round wait out a transaction's limit (round
+/// 1 of the review of PR #35; found by a mutation of `release`). A's
+/// Objects are held, so its run gives up; meanwhile a second session
+/// takes A's outbox row as soon as the run lets it go.
+#[test]
+fn giving_a_row_back_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut objects = s.db.connect_as(Role::Admin).await?;
+        let hold = objects.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let mut rows_of_a = s.db.connect_as(Role::Admin).await?;
+        let settings = settings(PARTITION)?;
+        let started = Instant::now();
+        let (round, held) = tokio::join!(
+            async {
+                let round = worker::run_round(&mut s.worker, &s.executor, &settings).await;
+                (round, started.elapsed())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let tx = rows_of_a.transaction().await?;
+                // Waits for the run to let A's row go, then keeps it.
+                tx.execute(
+                    "SELECT 1 FROM aprumo.outbox WHERE root = $1::text::uuid FOR UPDATE",
+                    &[&uuid(ROOT_A.raw())],
+                )
+                .await?;
+                tokio::time::sleep(Duration::from_millis(
+                    u64::try_from(TRANSACTION_LIMIT_MS)? + 1_000,
+                ))
+                .await;
+                tx.rollback().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            }
+        );
+        hold.rollback().await?;
+        held?;
+        let (round, took) = round;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
             "C was not served: {rows:?} ({round:?})"
         );
         let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
