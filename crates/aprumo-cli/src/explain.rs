@@ -427,6 +427,17 @@ fn explain_handler(name: &str, declarations: &Declarations, now: i64) -> Option<
     }
     let calls: Vec<String> = meta.calls.iter().map(|op| op_name(*op)).collect();
     out.push_str(&format!("  calls (op!, in order): {}\n", list(&calls)));
+    // Each `deliver`: a message to a person's inbox, read again (as she may
+    // see it then) whenever she opens it.
+    for deliver in meta.delivers {
+        let channel = match deliver.channel {
+            handler::Channel::Inbox => "inbox",
+        };
+        out.push_str(&format!(
+            "  delivers (to each person who may read what it reads): fields [{}], channel {channel}; only to a person, never by an agent's run in 0.3\n",
+            deliver.fields.join(", ")
+        ));
+    }
     let woken_by: Vec<&str> = (0..ops.len())
         .filter(|i| handler::wakes(ops, *i, &meta.on))
         .map(|i| ops[i].name)

@@ -333,7 +333,13 @@ fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>> {
         let key: Ident = syn::ext::IdentExt::parse_any(input)?;
         let _optional: Option<Token![?]> = input.parse()?;
         input.parse::<Token![:]>()?;
-        if key == "check" || key == "apply" || key == "do" {
+        if key == "do" {
+            // A handler's `do` may hold `deliver(p, fields: [..], channel:
+            // inbox)`, which is not a Rust expression: skip it by tokens,
+            // its `|...|` (commas inside) and then up to the next comma.
+            skip_closure(input)?;
+            out.push((key, TokenStream::new()));
+        } else if key == "check" || key == "apply" {
             // Only its position counts (where `triggers` goes before it).
             let _expr: syn::Expr = input.parse()?;
             out.push((key, TokenStream::new()));
@@ -350,6 +356,26 @@ fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>> {
         }
     }
     Ok(out)
+}
+
+/// Skips a closure written in a macro body: `move`, its parameters
+/// between `|` (or `||`), then every token up to the next top-level comma
+/// (a body in braces is one token).
+fn skip_closure(input: ParseStream<'_>) -> syn::Result<()> {
+    let _move: Option<Token![move]> = input.parse()?;
+    if input.peek(Token![||]) {
+        input.parse::<Token![||]>()?;
+    } else {
+        input.parse::<Token![|]>()?;
+        while !input.is_empty() && !input.peek(Token![|]) {
+            let _param: TokenTree = input.parse()?;
+        }
+        input.parse::<Token![|]>()?;
+    }
+    while !input.is_empty() && !input.peek(Token![,]) {
+        let _body: TokenTree = input.parse()?;
+    }
+    Ok(())
 }
 
 fn read_operation(file: usize, text: &str, tokens: &TokenStream) -> Result<Operation, String> {
