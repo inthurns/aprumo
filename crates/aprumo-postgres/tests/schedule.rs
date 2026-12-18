@@ -347,6 +347,15 @@ fn model_due(base: i64, n: u32, weekend: u8, holidays: &BTreeSet<i64>, offset: i
 }
 
 const MWF: CalendarMeta = <app::mwf as aprumo::schedule::Calendar>::META;
+/// Every day a business day: past MAX_BUSINESS_DAYS, still within
+/// MAX_AFTER_DAYS (only the first ceiling refuses it).
+const EVERY_DAY: CalendarMeta = CalendarMeta {
+    name: "every_day",
+    path: "tests::every_day",
+    weekend: 0,
+    holidays: "",
+    zone: "UTC",
+};
 
 fn fixed(zone: &'static str, weekend: u8) -> CalendarMeta {
     CalendarMeta {
@@ -512,7 +521,13 @@ fn an_unknown_zone_is_named_before_the_worker_starts() -> TestResult {
             app::catalog(),
         )?;
         let mut worker = db.connect_as(Role::Worker(PARTITION)).await?;
-        let ran = worker::run(&mut worker, &executor, &settings(PARTITION)?).await;
+        // Bounded: a worker that did not check would run forever.
+        let ran = tokio::time::timeout(
+            Duration::from_secs(10),
+            worker::run(&mut worker, &executor, &settings(PARTITION)?),
+        )
+        .await
+        .map_err(|_| "the worker started with an unknown zone")?;
         assert!(
             matches!(&ran, Err(WorkerError::UnknownZone { calendar, zone })
                 if calendar == "mars" && zone == "Mars/Olympus"),
@@ -970,7 +985,7 @@ fn hand_written_afters_past_their_ceilings_are_born_dead() -> TestResult {
             "too_many",
             After::BusinessDays {
                 days: MAX_BUSINESS_DAYS + 1,
-                calendar: &MWF,
+                calendar: &EVERY_DAY,
             },
         );
         let mut handlers = app::DECLARATIONS.handlers.to_vec();
