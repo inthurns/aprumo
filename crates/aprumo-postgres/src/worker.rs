@@ -81,6 +81,11 @@ pub const MAX_LEASE: Duration = Duration::from_secs(10 * 60);
 /// ahead aligns nothing, and a `ticks_since` written that far ahead stops
 /// no one.
 pub const MAX_CLOCK_AHEAD: Duration = Duration::from_secs(60);
+/// How far back a round puts a root for a schedule this binary reads
+/// differently (D-0072): its index's next firing is never before this
+/// long from now, so such roots come after every root with work due and
+/// never starve them (D4); each visit still reports the skip.
+pub const SKIPPED_TICK_BACKOFF: Duration = Duration::from_secs(10 * 60);
 /// The longest pause between rounds with nothing to do.
 pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
 /// Deepest chain of handler runs (RV-22): a row deeper than this is born
@@ -259,6 +264,14 @@ pub enum WorkerError {
         /// Its zone, as written.
         zone: String,
     },
+    /// The process started more than [`MAX_CLOCK_AHEAD`] ahead of the
+    /// database's clock: it would align no schedule (D-0072). Fix the
+    /// clock.
+    #[error("the process clock is {micros} µs ahead of the database's")]
+    ClockAhead {
+        /// How far ahead, in µs.
+        micros: i64,
+    },
     /// Storage failed outside a row (the connection, the lease).
     #[error(transparent)]
     Storage(#[from] Error),
@@ -323,10 +336,12 @@ impl Report {
 /// Runs the worker of `settings.partition()` until it fails: a round over
 /// the due roots of its partition ([`run_round`]), then, when it had
 /// nothing to do, a pause of the settings' interval. The login must be
-/// `aprumo_worker_<partition>`, and the database must know the zone of
-/// each calendar of the catalog (else [`WorkerError::UnknownZone`], before
-/// any row). A lost connection ends it: restart it (the leases it held end
-/// by themselves).
+/// `aprumo_worker_<partition>`, the database must know the zone of each
+/// calendar of the catalog (else [`WorkerError::UnknownZone`], before any
+/// row), and the process clock may not be more than [`MAX_CLOCK_AHEAD`]
+/// ahead of the database's ([`WorkerError::ClockAhead`]). Schedules it
+/// skips do not stop it: poll [`skipped_ticks`]. A lost connection ends
+/// it: restart it (the leases it held end by themselves).
 pub async fn run(
     client: &mut Client,
     executor: &Executor,
@@ -334,6 +349,20 @@ pub async fn run(
 ) -> Result<Infallible, WorkerError> {
     check_login(client, settings).await?;
     schedule::check_zones(&*client, executor.calendars()).await?;
+    // A start further ahead of the database's clock than MAX_CLOCK_AHEAD
+    // would align no schedule, in silence: refuse to start (D-0072).
+    let row = client
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+            &[],
+        )
+        .await?;
+    let now: i64 = row.try_get(0)?;
+    let ahead = executor.tick_set().since.saturating_sub(now);
+    let limit = i64::try_from(MAX_CLOCK_AHEAD.as_micros()).unwrap_or(i64::MAX);
+    if ahead > limit {
+        return Err(WorkerError::ClockAhead { micros: ahead });
+    }
     loop {
         let report = run_round(client, executor, settings).await?;
         if report.rows() == 0 {
@@ -458,6 +487,37 @@ pub async fn lag(client: &mut Client, root: RootId) -> Result<Option<Duration>, 
     };
     let seconds: Option<f64> = row.try_get(0)?;
     Ok(seconds.map(|s| Duration::from_secs_f64(s.max(0.0))))
+}
+
+/// The due schedules of `root` this binary does not fire because it reads
+/// them differently (another cron or zone, aligned by a process that
+/// started later, D-0070): the names of their handlers. For the operator
+/// to poll, as [`lag`]: a non-empty answer means this process should be
+/// restarted after the last process of the other version exits. `run`
+/// keeps running either way (a process that stopped would be restarted
+/// old, and win again).
+pub async fn skipped_ticks(
+    client: &mut Client,
+    executor: &Executor,
+    root: RootId,
+) -> Result<Vec<String>, Error> {
+    let set = executor.tick_set();
+    let tx = begin_root(client, root).await?;
+    let rows = tx
+        .query(
+            "SELECT handler FROM aprumo.schedules
+             WHERE root = $1::text::uuid AND handler = ANY($2::text[]) AND next_at <= now()
+               AND spec IS DISTINCT FROM ($3::text[])[array_position($2::text[], handler)]
+             ORDER BY handler",
+            &[&uuid_text(root.raw()), &set.names, &set.specs],
+        )
+        .await?;
+    tx.commit().await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.try_get(0)?);
+    }
+    Ok(out)
 }
 
 /// Deletes the `done` and `skipped` rows of `root` finished more than

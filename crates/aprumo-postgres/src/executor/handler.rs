@@ -408,9 +408,11 @@ pub(crate) async fn sync_schedules(
 }
 
 /// The index's next firing for `root`: the earliest `next_at` among the
-/// schedules of the handlers this binary knows, whatever their identity:
-/// one it reads differently keeps the root found, and each visit reports it
-/// skipped (`Report::skipped_ticks`, D-0070), never a silent stop. A
+/// schedules of the handlers this binary knows. One it reads differently
+/// counts too, but never before `SKIPPED_TICK_BACKOFF` from now (D-0072):
+/// the root is still found, and the skip reported
+/// (`Report::skipped_ticks`, `worker::skipped_ticks`, D-0070), at the back
+/// of the round, so such roots never starve the partition's rows (D4). A
 /// handler it does not know waits for a binary that knows it.
 pub(crate) async fn refresh_index_tick(
     tx: &Transaction<'_>,
@@ -419,10 +421,19 @@ pub(crate) async fn refresh_index_tick(
 ) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index
-         SET next_tick = (SELECT min(next_at) FROM aprumo.schedules
-                          WHERE root = $1::text::uuid AND handler = ANY($2::text[]))
+         SET next_tick = (
+             SELECT min(CASE WHEN s.spec = ($3::text[])[array_position($2::text[], s.handler)]
+                             THEN s.next_at
+                             ELSE greatest(s.next_at, now() + make_interval(secs => $4)) END)
+             FROM aprumo.schedules s
+             WHERE s.root = $1::text::uuid AND s.handler = ANY($2::text[]))
          WHERE root = $1::text::uuid",
-        &[&uuid_text(root.raw()), &set.names],
+        &[
+            &uuid_text(root.raw()),
+            &set.names,
+            &set.specs,
+            &crate::worker::SKIPPED_TICK_BACKOFF.as_secs_f64(),
+        ],
     )
     .await?;
     Ok(())

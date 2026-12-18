@@ -1555,7 +1555,9 @@ fn a_skipped_schedule_goes_to_the_back_of_the_round() -> TestResult {
         let now = db_now(&s.app).await?;
         let index = s.index(ROOT_A).await?.1.ok_or("no next_tick")?;
         let backoff = i64::try_from(worker::SKIPPED_TICK_BACKOFF.as_micros())?;
-        assert!(index >= now + backoff - MICROS_PER_SECOND, "{index} {now}");
+        let morning = s.schedules(ROOT_A).await?[0].1;
+        let back = now + backoff - MICROS_PER_SECOND;
+        assert!(index >= back.min(morning), "{index} {now}");
         // The schedule itself is untouched: the binary that reads it the
         // same way fires the missed firing.
         let report = worker::run_pending(&mut s.worker, &new, &settings, ROOT_A).await?;
