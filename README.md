@@ -218,8 +218,9 @@ is a whole `main`, compiled in CI. In order:
    log in as `aprumo_worker_<n>` (roles of migration 0012; give each a
    password yourself) and call `aprumo_postgres::worker::run(&mut client,
    &executor, &WorkerSettings::new(batch, interval, lease, max_attempts,
-   n)?)` with the app's own `Executor` (a handler's `do` is the app's
-   code). `worker::partition_of(root)` says which `n` serves a root, and
+   n)?, |report| ...)` with the app's own `Executor` (a handler's `do` is
+   the app's code); log each round's `report.failed` (roots that failed
+   on their own, with a code). `worker::partition_of(root)` says which `n` serves a root, and
    `sweep_outbox(&mut shredder, root)` (as `aprumo_shredder`) deletes
    finished rows older than `OUTBOX_RETENTION`.
    [`examples/sales/examples/worker.rs`](examples/sales/examples/worker.rs)

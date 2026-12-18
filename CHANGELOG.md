@@ -470,6 +470,35 @@ Fixes from the final review of 0.3 (milestone R5).
 - What a `reveals` hands an `apply` follows the type of the row: an
   action named for another type hands nothing.
 
+Round 1 of the review of the fixes (PR #35).
+
+- **A root never closes the worker's session:** a row's work transaction
+  waits for a lock at most `worker::ROW_LOCK_TIMEOUT` (1 s) and giving a
+  row back at most `WORK_INDEX_LOCK_TIMEOUT`, well under the 5 s
+  `transaction_timeout` whose end closes the session (FATAL in Postgres
+  17). `55P03` (a lock not had in time) joins `TRANSIENT_SQLSTATES`; a root
+  whose run fails transiently leaves the rest of its batch to the next
+  round.
+- **`run_round` ends on the worker's own failures, with the error:** the
+  session (checked once at the start, so an unsafe login is named even
+  with no root due), a privilege (`42501`) or an authentication (class
+  `28`) refused, a calendar's zone, a connection really closed. A root's
+  own failure is counted and named in `Report::failed` (root, SQLSTATE or
+  kind; never a value). `Report` is no longer `Copy`.
+- **Breaking:** `worker::run(client, executor, settings, report)` takes a
+  callback that gets each round's `Report` (log `report.failed`).
+- **What the operator sees in `migrate()`:** it records the migrations
+  first, in one transaction; then it builds the inbox's index
+  `CONCURRENTLY` and validates the `CHECK`s of 0015. Both wait, without a
+  limit, for the transactions already open on `aprumo.links` and
+  `aprumo.objects` (close the long ones), and hold a snapshot while they
+  read. If one fails, the migrations stay applied and
+  `Error::IndexNotBuilt { name, source }` or
+  `Error::CheckNotValidated { name, source }` (new) says what and why:
+  run `migrate()` again. Until then the inbox only reads more slowly.
+- A run that comes back after its deliveries were written writes no
+  second `aprumo.message.delivered` (the run has a key of its own).
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on
