@@ -9,3 +9,9 @@ CREATE INDEX outbox_dead ON aprumo.outbox (root, finished_at DESC, id) WHERE sta
 -- pelo mesmo motivo, fica `dead` para o admin, em vez de voltar a cada
 -- chamada do backfill.
 ALTER TABLE aprumo.outbox ADD COLUMN backfill_requeued boolean NOT NULL DEFAULT false;
+
+-- Revisão do PR #35 (rodada 2): até quando uma raiz tem uma linha em
+-- trabalho (o lease a marca; o fim da linha a limpa). Se a conexão cai no
+-- meio da linha, a marca fica até o lease acabar, e a volta seguinte deixa
+-- essa raiz por último: as outras da partição são atendidas antes dela.
+ALTER TABLE aprumo.work_index ADD COLUMN busy_until timestamptz;

@@ -21,7 +21,9 @@ use aprumo_postgres::executor::{
     BACKFILL_BATCH, Backfill, Caller, ExecError, Executor, IdentityOf, ListFrom,
 };
 use aprumo_postgres::roles::Identity;
-use aprumo_postgres::worker::{self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MIN_LEASE, WorkerSettings};
+use aprumo_postgres::worker::{
+    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MIN_LEASE, QueryCancel, WorkerSettings,
+};
 use common::{ROOT_A, Role, TestDb, TestResult, run, uuid};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -1043,6 +1045,7 @@ impl Desk {
             MIN_LEASE,
             MAX_ATTEMPTS,
             PARTITION,
+            QueryCancel::new(tokio_postgres::NoTls),
         )?;
         worker::run_pending(&mut self.worker, &self.executor, &settings, ROOT_A).await?;
         Ok(())

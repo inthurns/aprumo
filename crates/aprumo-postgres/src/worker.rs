@@ -34,6 +34,9 @@
 //! another root, sees and writes nothing there.
 
 use core::convert::Infallible;
+use core::fmt;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -50,7 +53,8 @@ use aprumo::provenance::{Authors, system_author};
 use aprumo::run::{InputValue, InputValues, Loaded, Origin, Runnable, check_field};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
+use tokio_postgres::{CancelToken, Client, Socket, Transaction};
 
 use std::collections::BTreeMap;
 
@@ -137,20 +141,27 @@ pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
 /// a root whose row its own Operations (or anything else) hold never
 /// stops its partition (final review of 0.3, isolation 1).
 pub const WORK_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
-/// The longest the work transaction of a row waits for a lock (the
+/// The longest the work transaction of a row waits for one lock (the
 /// memberships, an Object's row, the index; `lock_timeout`): past it, the
 /// row is given back (`55P03`, transient) and the root's batch ends for
-/// this round. Well under [`TRANSACTION_LIMIT_MS`], whose end closes the
-/// session (FATAL in Postgres 17): a root whose locks someone holds
-/// (its users' Operations on one Object, a handler that gives a role)
-/// never closes the worker's session (round 1 of the review of PR #35).
-///
-/// No `statement_timeout` is set here: it is a setting only the base's
-/// sanctioned places change (lint, B1). What is left: a row's own work
-/// (its statements, its `do` under [`DO_TIME_LIMIT`]) longer than the
-/// transaction's limit still closes the session and ends the round; it
-/// is bounded by the ceilings of an Operation, not by anyone's locks.
+/// this round. It bounds each wait; the waits of a row together are
+/// bounded by [`ROW_DEADLINE`].
 pub const ROW_LOCK_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// The longest the work transaction of a row runs, counted from its
+/// start, whatever it waits for (many locks one after another, each under
+/// [`ROW_LOCK_TIMEOUT`]) or does (a long statement): past it, the worker
+/// cancels the statement running ([`QueryCancel`]; `57014`, transient),
+/// so the row is given back and the root's batch ends for this round.
+/// Well under [`TRANSACTION_LIMIT_MS`], whose end closes the session
+/// (FATAL in Postgres 17): a root never closes the worker's session by
+/// what its row waits for or runs (round 2 of the review of PR #35). Its
+/// `do` (at most [`DO_TIME_LIMIT`]) runs no statement: the cancel is sent
+/// again every [`ROW_CANCEL_EVERY`] until the work ends.
+pub const ROW_DEADLINE: Duration = Duration::from_millis(3_000);
+/// How often, past [`ROW_DEADLINE`], the worker cancels again the
+/// statement a row runs (the first cancel may land between statements),
+/// and the longest it waits for the server to take one cancel.
+pub const ROW_CANCEL_EVERY: Duration = Duration::from_millis(250);
 /// The SQLSTATEs of a transient failure (RV-20): serialization, deadlock,
 /// cancel, `transaction_timeout`, a lock not
 /// had in time (`lock_timeout`). Everything else is definitive.
@@ -196,14 +207,52 @@ pub fn worker_role(partition: u32) -> String {
     format!("aprumo_worker_{partition}")
 }
 
+/// A cancel request in flight to the server.
+type CancelSent = Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + Send>>;
+
+/// How the worker cancels the statement of a row past [`ROW_DEADLINE`]:
+/// a cancel request on a connection of its own to the server, with the
+/// TLS the worker's connection was made with (the same connector the app
+/// passed to `tokio_postgres::connect`, `NoTls` included).
+#[derive(Clone)]
+pub struct QueryCancel {
+    send: Arc<dyn Fn(CancelToken) -> CancelSent + Send + Sync>,
+}
+
+impl QueryCancel {
+    /// Cancels with `tls`, the worker connection's TLS connector.
+    pub fn new<T>(tls: T) -> Self
+    where
+        T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
+        T::Stream: Send,
+        T::TlsConnect: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        let send = move |token: CancelToken| -> CancelSent {
+            let tls = tls.clone();
+            Box::pin(async move { token.cancel_query(tls).await })
+        };
+        Self {
+            send: Arc::new(send),
+        }
+    }
+}
+
+impl fmt::Debug for QueryCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QueryCancel")
+    }
+}
+
 /// How a worker runs: every value written by the app (no `Default`, R18).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct WorkerSettings {
     batch: u32,
     interval: Duration,
     lease: Duration,
     max_attempts: u32,
     partition: u32,
+    cancel: QueryCancel,
 }
 
 /// Why [`WorkerSettings::new`] refused.
@@ -230,13 +279,15 @@ impl WorkerSettings {
     /// Checks every value against its ceiling: `batch` rows per root per
     /// round, `interval` between idle rounds, the `lease` of a row,
     /// `max_attempts` per row, the `partition` this worker serves (its
-    /// login must be `aprumo_worker_<partition>`, checked when it starts).
+    /// login must be `aprumo_worker_<partition>`, checked when it starts),
+    /// and how it `cancel`s a row's statement past [`ROW_DEADLINE`].
     pub fn new(
         batch: u32,
         interval: Duration,
         lease: Duration,
         max_attempts: u32,
         partition: u32,
+        cancel: QueryCancel,
     ) -> Result<Self, SettingsError> {
         if batch == 0 || batch > MAX_BATCH_PER_ROOT {
             return Err(SettingsError::Batch(batch));
@@ -259,6 +310,7 @@ impl WorkerSettings {
             lease,
             max_attempts,
             partition,
+            cancel,
         })
     }
 
@@ -363,7 +415,8 @@ pub struct Report {
     pub failed_roots: u32,
     /// Each root of [`Report::failed_roots`] with the code of its failure:
     /// the SQLSTATE the database gave (`55P03`: a lock not had in time),
-    /// or `client`/`storage` (a code, never a value). [`run`] hands every
+    /// or the name of the error's variant in snake case (`local_time`,
+    /// `wrong_partition`, `client`, ...): a code, never a value. [`run`] hands every
     /// round's report to its caller, so an operator sees them.
     pub failed: Vec<(RootId, String)>,
 }
@@ -395,7 +448,10 @@ impl Report {
 /// row), and the process clock may not be more than [`MAX_CLOCK_AHEAD`]
 /// ahead of the database's ([`WorkerError::ClockAhead`]). Schedules it
 /// skips do not stop it: poll [`skipped_ticks`]. A lost connection ends
-/// it: restart it (the leases it held end by themselves). Each round's
+/// it: restart it (the leases it held end by themselves, and the root it
+/// was working on comes last in the next round, see [`run_round`]). A
+/// row's work transaction past [`ROW_DEADLINE`] is cancelled with the
+/// settings' [`QueryCancel`] and given back. Each round's
 /// [`Report`] goes to `report` (to log or count; [`Report::failed`] names
 /// the roots that failed on their own, with a code): a failure of the
 /// worker itself ends `run` with the error instead.
@@ -433,7 +489,10 @@ pub async fn run(
 /// One round: the roots of the partition with rows or `Tick`s due (oldest
 /// first, up to [`MAX_ROOTS_PER_ROUND`]), and those whose schedules a
 /// process started before this one wrote, each for one batch
-/// ([`run_pending`]). A
+/// ([`run_pending`]). A root that still has a row in work under a lease
+/// (the connection was lost during its row) comes after the others, until
+/// that lease ends: a restarted worker serves the rest of the partition
+/// first (round 2 of the review of PR #35). A
 /// root with many rows waits for the next round after its batch, so it
 /// never delays the others by more than a round (D4). A root that fails
 /// on its own (a lock it waited for past [`WORK_INDEX_LOCK_TIMEOUT`], any
@@ -469,7 +528,8 @@ pub async fn run_round(
                     OR ($4 AND (ticks_since IS NULL OR ticks_since < $3
                                 OR ticks_since > (extract(epoch FROM now()) * 1000000)::bigint
                                                  + $5)))
-             ORDER BY least(CASE WHEN pending > 0 OR waiting > 0 THEN next_due END, next_tick)
+             ORDER BY coalesce(busy_until > now(), false),
+                      least(CASE WHEN pending > 0 OR waiting > 0 THEN next_due END, next_tick)
                       NULLS LAST, root
              LIMIT $2",
             &[
@@ -530,12 +590,41 @@ fn the_workers(error: &Error) -> bool {
 }
 
 /// The code of a root's failure in [`Report::failed`]: the SQLSTATE, or
-/// the kind of the error (never a value).
+/// the name of the error's variant (never a value).
 fn failure_code(error: &WorkerError) -> String {
+    let code = match error {
+        WorkerError::Storage(error) => storage_code(error),
+        WorkerError::WrongLogin { .. } => "wrong_login",
+        WorkerError::WrongPartition { .. } => "wrong_partition",
+        WorkerError::TooManyStuck => "too_many_stuck",
+        WorkerError::UnknownZone { .. } => "unknown_zone",
+        WorkerError::ClockAhead { .. } => "clock_ahead",
+    };
+    code.to_owned()
+}
+
+/// The SQLSTATE of a storage error, or the name of its variant.
+fn storage_code(error: &Error) -> &str {
     match error {
-        WorkerError::Storage(Error::Database { code, .. }) => code.clone(),
-        WorkerError::Storage(Error::Client(_)) => "client".to_owned(),
-        _ => "storage".to_owned(),
+        Error::Database { code, .. } => code,
+        Error::RootChanged => "root_changed",
+        Error::RootNotApplied => "root_not_applied",
+        Error::UnsafeSession { .. } => "unsafe_session",
+        Error::AppendOnly { .. } => "append_only",
+        Error::ErasureNotListed => "erasure_not_listed",
+        Error::ValueErased => "value_erased",
+        Error::UnsupportedIsolation => "unsupported_isolation",
+        Error::Chain(_) => "chain",
+        Error::PrincipalKind => "principal_kind",
+        Error::NoSuchRole => "no_such_role",
+        Error::NoSuchField => "no_such_field",
+        Error::Malformed { .. } => "malformed",
+        Error::UnknownZone { .. } => "unknown_zone",
+        Error::LocalTime { .. } => "local_time",
+        Error::Randomness => "randomness",
+        Error::Client(_) => "client",
+        Error::IndexNotBuilt { .. } => "index_not_built",
+        Error::CheckNotValidated { .. } => "check_not_validated",
     }
 }
 
@@ -606,7 +695,7 @@ pub async fn run_pending(
         };
         let ended = match leased.state {
             Leased::Dead => Ended::Dead,
-            Leased::Work => work(client, executor, root, &leased).await?,
+            Leased::Work => work(client, executor, settings, root, &leased).await?,
         };
         match ended {
             Ended::Done => report.done += 1,
@@ -987,6 +1076,15 @@ async fn lease(
         one_less_pending(&tx, root, id).await?;
     } else {
         next_due(&tx, root).await?;
+        // The root has a row in work until the row ends or its lease does:
+        // if the connection is lost meanwhile, the next round serves the
+        // partition's other roots before this one (run_round).
+        tx.execute(
+            "UPDATE aprumo.work_index SET busy_until = now() + make_interval(secs => $2)
+             WHERE root = $1::text::uuid",
+            &[&root_text, &lease_secs],
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(Some(Lease {
@@ -1017,12 +1115,13 @@ pub(crate) async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), E
 /// Row `id` of `root` stopped being `pending` (RV-22: its counter goes
 /// down in the transaction that marks it): `pending` for a row in the
 /// queue, `waiting` for a row of an `after` that never entered it (D-0068),
-/// as the row says.
+/// as the row says. The root has no row in work any more (`busy_until`).
 async fn one_less_pending(tx: &Transaction<'_>, root: RootId, id: u128) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index w
          SET pending = w.pending - (NOT o.waits)::int,
-             waiting = w.waiting - o.waits::int
+             waiting = w.waiting - o.waits::int,
+             busy_until = NULL
          FROM aprumo.outbox o
          WHERE w.root = $1::text::uuid AND o.root = $1::text::uuid AND o.id = $2::text::uuid",
         &[&uuid_text(root.raw()), &uuid_text(id)],
@@ -1055,10 +1154,14 @@ enum Step {
 async fn work(
     client: &mut Client,
     executor: &Executor,
+    settings: &WorkerSettings,
     root: RootId,
     leased: &Lease,
 ) -> Result<Ended, WorkerError> {
-    let step = run_row(client, executor, root, leased).await;
+    let token = client.cancel_token();
+    let row = run_row(client, executor, root, leased);
+    let cancel = || (settings.cancel.send)(token.clone());
+    let step = within_deadline(row, ROW_DEADLINE, ROW_CANCEL_EVERY, cancel).await;
     match step {
         Ok(Step::Ended(ended)) => Ok(ended),
         // All or nothing: what ran was rolled back with the transaction.
@@ -1077,6 +1180,38 @@ async fn work(
             Failure::Connection(error) => Err(WorkerError::Storage(error)),
             Failure::Definitive(code) => mark_dead(client, root, leased, &code).await,
         },
+    }
+}
+
+/// Runs a row's work transaction (`row`) under `deadline` ([`ROW_DEADLINE`]),
+/// counted from its start: past it, `cancel`s the statement running
+/// (`57014`, transient), again `every` ([`ROW_CANCEL_EVERY`]) until the
+/// work ends. The work always ends: at the latest, the server ends the
+/// transaction at its limit.
+async fn within_deadline<F, C, S>(
+    row: F,
+    deadline: Duration,
+    every: Duration,
+    cancel: C,
+) -> F::Output
+where
+    F: Future,
+    C: Fn() -> S,
+    S: Future,
+{
+    let mut row = core::pin::pin!(row);
+    let mut wait = deadline;
+    loop {
+        if let Ok(ended) = tokio::time::timeout(wait, &mut row).await {
+            return ended;
+        }
+        wait = every;
+        // Waited for, so the server took it before the row's next
+        // statement. Its result says nothing of the statement (the server
+        // does not answer whether it cancelled): a cancel not taken in
+        // time, or that landed between statements (during the `do`), is
+        // sent again on the next turn.
+        let _sent = tokio::time::timeout(every, cancel()).await;
     }
 }
 
@@ -1992,32 +2127,105 @@ mod tests {
 
     #[test]
     fn settings_have_ceilings() {
-        let ok = |batch, lease, attempts, partition| {
-            WorkerSettings::new(batch, Duration::from_secs(1), lease, attempts, partition)
+        let cancel = QueryCancel::new(tokio_postgres::NoTls);
+        let ok = |batch, interval, lease, attempts, partition| {
+            WorkerSettings::new(batch, interval, lease, attempts, partition, cancel.clone()).err()
         };
-        assert!(ok(50, MIN_LEASE, 10, 3).is_ok());
-        assert_eq!(ok(0, MIN_LEASE, 10, 0), Err(SettingsError::Batch(0)));
-        assert_eq!(ok(51, MIN_LEASE, 10, 0), Err(SettingsError::Batch(51)));
-        assert_eq!(ok(1, MIN_LEASE, 11, 0), Err(SettingsError::Attempts(11)));
-        assert_eq!(ok(1, MIN_LEASE, 0, 0), Err(SettingsError::Attempts(0)));
+        let second = Duration::from_secs(1);
+        assert_eq!(ok(50, second, MIN_LEASE, 10, 3), None);
         assert_eq!(
-            ok(1, MIN_LEASE - Duration::from_millis(1), 1, 0),
-            Err(SettingsError::Lease(MIN_LEASE - Duration::from_millis(1)))
+            ok(0, second, MIN_LEASE, 10, 0),
+            Some(SettingsError::Batch(0))
         );
-        assert_eq!(ok(1, MIN_LEASE, 1, 4), Err(SettingsError::Partition(4)));
         assert_eq!(
-            WorkerSettings::new(1, Duration::ZERO, MIN_LEASE, 1, 0),
-            Err(SettingsError::Interval(Duration::ZERO))
+            ok(51, second, MIN_LEASE, 10, 0),
+            Some(SettingsError::Batch(51))
+        );
+        assert_eq!(
+            ok(1, second, MIN_LEASE, 11, 0),
+            Some(SettingsError::Attempts(11))
+        );
+        assert_eq!(
+            ok(1, second, MIN_LEASE, 0, 0),
+            Some(SettingsError::Attempts(0))
+        );
+        assert_eq!(
+            ok(1, second, MIN_LEASE - Duration::from_millis(1), 1, 0),
+            Some(SettingsError::Lease(MIN_LEASE - Duration::from_millis(1)))
+        );
+        assert_eq!(
+            ok(1, second, MIN_LEASE, 1, 4),
+            Some(SettingsError::Partition(4))
+        );
+        assert_eq!(
+            ok(1, Duration::ZERO, MIN_LEASE, 1, 0),
+            Some(SettingsError::Interval(Duration::ZERO))
         );
     }
 
-    /// A row's work transaction gives up on a lock well
-    /// before the transaction's limit, whose end closes the session.
+    /// A row's work transaction gives up (on a lock, then on all it
+    /// waits for or runs) well before the transaction's limit, whose end
+    /// closes the session: the ceilings in their order.
     #[test]
     fn a_row_gives_up_before_the_transaction_limit() {
         let limit = Duration::from_millis(TRANSACTION_LIMIT_MS as u64);
-        assert!(ROW_LOCK_TIMEOUT * 4 < limit);
         assert!(WORK_INDEX_LOCK_TIMEOUT < ROW_LOCK_TIMEOUT);
+        assert!(ROW_LOCK_TIMEOUT < ROW_DEADLINE);
+        // Past the deadline, a `do` (no statement to cancel) may still
+        // run, then a cancel may wait and miss once before one lands.
+        let last_cancel = ROW_DEADLINE + DO_TIME_LIMIT + ROW_CANCEL_EVERY * 2;
+        assert!(last_cancel + Duration::from_millis(500) <= limit);
+        assert!(ROW_CANCEL_EVERY < ROW_LOCK_TIMEOUT);
+    }
+
+    /// Past its deadline, a row's statement is cancelled, and again until
+    /// the work ends (a cancel may land between statements, during the
+    /// `do`); before it, never.
+    #[tokio::test]
+    async fn past_its_deadline_a_row_is_cancelled_until_it_ends() {
+        let ms = Duration::from_millis;
+        let sent = AtomicUsize::new(0);
+        let cancel = || {
+            sent.fetch_add(1, Ordering::SeqCst);
+            async {}
+        };
+        let slow = async {
+            tokio::time::sleep(ms(150)).await;
+            7
+        };
+        assert_eq!(within_deadline(slow, ms(20), ms(25), cancel).await, 7);
+        assert!(sent.load(Ordering::SeqCst) >= 3, "{sent:?}");
+        sent.store(0, Ordering::SeqCst);
+        assert_eq!(
+            within_deadline(async { 8 }, ms(20), ms(25), cancel).await,
+            8
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+
+    /// A root's failure is named by a code, never by a value.
+    #[test]
+    fn a_failure_code_names_the_variant() {
+        let code = |error| failure_code(&WorkerError::Storage(error));
+        let local = Error::LocalTime {
+            calendar: "c".to_owned(),
+            zone: "z".to_owned(),
+            micros: 7,
+            local: "secret".to_owned(),
+        };
+        assert_eq!(code(local), "local_time");
+        let db = Error::Database {
+            code: "55P03".to_owned(),
+            table: Some("t".to_owned()),
+            constraint: None,
+        };
+        assert_eq!(code(db), "55P03");
+        assert_eq!(code(Error::Malformed { seq: 3 }), "malformed");
+        let wrong = WorkerError::WrongPartition {
+            root: 1,
+            partition: 2,
+        };
+        assert_eq!(failure_code(&wrong), "wrong_partition");
     }
 
     #[test]

@@ -368,22 +368,25 @@ async fn migrate_in_one_transaction(client: &mut Client) -> Result<(), Error> {
 }
 
 /// Builds [`CONCURRENT_INDEXES`] outside any transaction (see [`migrate`]).
-/// Every failure names the index and says the migrations are applied
-/// ([`Error::IndexNotBuilt`]).
+/// Every failure, its reads of the catalog included, names the index and
+/// says the migrations are applied ([`Error::IndexNotBuilt`]).
 async fn build_concurrent_indexes(client: &Client) -> Result<(), Error> {
     for (name, create) in CONCURRENT_INDEXES {
         let not_built = |source: Option<Error>| Error::IndexNotBuilt {
             name,
             source: source.map(Box::new),
         };
-        if index_valid(client, name).await? {
+        let named = |error: Error| not_built(Some(error));
+        if index_valid(client, name).await.map_err(named)? {
             continue;
         }
         // Two calls at once: one builds, the other skips the name (or
         // fails on it); the state is read again either way, and the
         // failure is kept, to name it if the second build fails too.
         let first = client.batch_execute(create).await.err().map(Error::from);
-        if index_valid(client, name).await? || index_being_built(client, name).await? {
+        if index_valid(client, name).await.map_err(named)?
+            || index_being_built(client, name).await.map_err(named)?
+        {
             continue;
         }
         // A build cut short left the index invalid: drop it, build again.
@@ -396,7 +399,7 @@ async fn build_concurrent_indexes(client: &Client) -> Result<(), Error> {
         if let Err(error) = again.await {
             return Err(not_built(Some(error.into())));
         }
-        if !index_valid(client, name).await? {
+        if !index_valid(client, name).await.map_err(named)? {
             return Err(not_built(first));
         }
     }
@@ -428,9 +431,15 @@ async fn index_being_built(client: &Client, name: &str) -> Result<bool, Error> {
     Ok(row.try_get(0)?)
 }
 
-/// Validates [`LATE_CHECKS`] still not validated (see [`migrate`]).
+/// Validates [`LATE_CHECKS`] still not validated (see [`migrate`]). Every
+/// failure, its read of the catalog included, names the constraint
+/// ([`Error::CheckNotValidated`]).
 async fn validate_late_checks(client: &Client) -> Result<(), Error> {
     for (table, constraint) in LATE_CHECKS {
+        let named = |error: tokio_postgres::Error| Error::CheckNotValidated {
+            name: constraint,
+            source: Box::new(error.into()),
+        };
         let row = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
@@ -438,8 +447,9 @@ async fn validate_late_checks(client: &Client) -> Result<(), Error> {
                                   AND c.conname = $2 AND NOT c.convalidated)",
                 &[&table, &constraint],
             )
-            .await?;
-        if !row.try_get::<_, bool>(0)? {
+            .await
+            .map_err(named)?;
+        if !row.try_get::<_, bool>(0).map_err(named)? {
             continue;
         }
         let validated = client

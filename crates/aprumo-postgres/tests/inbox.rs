@@ -23,7 +23,8 @@ use aprumo_postgres::executor::{
 };
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::worker::{
-    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_EFFECTS_PER_RUN, MIN_LEASE, WorkerSettings,
+    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_EFFECTS_PER_RUN, MIN_LEASE, QueryCancel,
+    WorkerSettings,
 };
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, sqlstate, uuid};
 use serde_json::Value as Json;
@@ -351,6 +352,7 @@ impl Office {
             MIN_LEASE,
             MAX_ATTEMPTS,
             PARTITION,
+            QueryCancel::new(tokio_postgres::NoTls),
         )?;
         for _ in 0..3 {
             worker::run_pending(&mut self.worker, &self.executor, &settings, ROOT_A).await?;

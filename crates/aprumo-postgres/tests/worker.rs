@@ -23,7 +23,7 @@ use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, Once};
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::worker::{
     self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_HANDLER_DEPTH, MAX_PENDING_PER_ROOT, MIN_LEASE,
-    Report, WorkerError, WorkerSettings,
+    QueryCancel, Report, WorkerError, WorkerSettings,
 };
 use aprumo_postgres::{TRANSACTION_LIMIT_MS, begin_root};
 use common::{ROOT_A, ROOT_B, ROOT_TABLES, Role, TestDb, TestResult, run, uuid};
@@ -181,6 +181,7 @@ fn settings(partition: u32) -> Result<WorkerSettings, Box<dyn Error>> {
         MIN_LEASE,
         MAX_ATTEMPTS,
         partition,
+        QueryCancel::new(tokio_postgres::NoTls),
     )?)
 }
 
@@ -935,6 +936,7 @@ fn a_transient_failure_gives_the_row_back_to_wait_its_backoff() -> TestResult {
             MIN_LEASE,
             MAX_ATTEMPTS,
             PARTITION,
+            QueryCancel::new(tokio_postgres::NoTls),
         )?;
         let (report, cancelled) =
             tokio::join!(worker::run_pending(worker, executor, &one, ROOT_A), cancel);
@@ -2647,6 +2649,35 @@ fn a_root_that_lost_the_connection_is_not_first_again() -> TestResult {
             !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
             "C was not served before A: {rows:?} ({second:?})"
         );
+        s.db.drop().await
+    })
+}
+
+/// A root whose rows ended is not kept last: only a row still in work
+/// (the connection lost during it) puts its root after the others (round
+/// 2 of the review of PR #35; found by a mutation of the end of a row).
+/// A, worked to the end, then due before C, is served before C.
+#[test]
+fn a_root_whose_rows_ended_is_not_kept_last() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        let first = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await?;
+        assert!(first.done > 0 && first.failed.is_empty(), "{first:?}");
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let second = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await?;
+        assert!(second.failed.is_empty(), "{second:?}");
+        let ended = "SELECT (extract(epoch FROM max(finished_at)) * 1000000)::bigint,
+                            (extract(epoch FROM min(finished_at)) * 1000000)::bigint
+                     FROM aprumo.outbox WHERE state = 'done'";
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        let a: i64 = tx.query_one(ended, &[]).await?.try_get(0)?;
+        tx.commit().await?;
+        let tx = begin_root(&mut s.app, ROOT_C).await?;
+        let c: i64 = tx.query_one(ended, &[]).await?.try_get(1)?;
+        tx.commit().await?;
+        assert!(a < c, "A ended at {a}, after C began at {c}");
         s.db.drop().await
     })
 }

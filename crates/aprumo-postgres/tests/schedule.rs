@@ -23,7 +23,7 @@ use aprumo_postgres::roles::Identity;
 use aprumo_postgres::schedule;
 use aprumo_postgres::worker::{
     self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_PENDING_PER_ROOT, MAX_WAITING_PER_ROOT, MIN_LEASE,
-    Report, WorkerError, WorkerSettings,
+    QueryCancel, Report, WorkerError, WorkerSettings,
 };
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, uuid};
 use proptest::strategy::{Strategy, ValueTree};
@@ -136,6 +136,7 @@ fn settings(partition: u32) -> Result<WorkerSettings, Box<dyn Error>> {
         MIN_LEASE,
         MAX_ATTEMPTS,
         partition,
+        QueryCancel::new(tokio_postgres::NoTls),
     )?)
 }
 
