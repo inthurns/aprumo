@@ -1044,4 +1044,82 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Mutações (uma por vez, arquivo restaurado da cópia), 7 rodadas válidas (uma oitava, a primeira forma da marca no passado, quebrava o SQL e foi refeita), todas derrubam teste ao fim:** sem cancelamento (os dois primeiros de ataque); `ROW_DEADLINE` de 10 s (os dois e o teste da ordem dos tetos); cancelar uma vez só (`past_its_deadline_...`); sem a ordem por `busy_until` e marca no passado (`a_root_that_lost_...`); marca nunca limpa (`a_root_whose_rows_ended_...`); código genérico para `LocalTime` (`a_failure_code_names_the_variant`). **Não testável aqui:** a leitura do catálogo que falha em `build_concurrent_indexes`/`validate_late_checks` (pede o catálogo falhar entre duas consultas); a mudança é só de embrulho do erro.
 - **Muda:** testes `worker.rs`, `worker.rs` (unidade).
 
-<!-- Próxima: D-0118 -->
+## D-0118 — R5, preparo da 0.3.0: data do CHANGELOG (2026-12-18)
+- **Dúvida:** o pedido diz `## 0.3.0 — <data>`, mas também "não date a versão como publicada se o `release.md` disser outra coisa". O `release.md` manda só "adicionar a versão ao CHANGELOG"; a 0.2.0 entrou sem data no PR de preparo e ganhou a data depois da tag (D-0038, PR #24).
+- **Opções:** (a) a data de hoje no título; (b) `## 0.3.0` sem data, data acrescentada depois da publicação; (c) "unreleased".
+- **Escolha: (b).** O título é `## 0.3.0`; a data entra no PR pós-tag, como na 0.2.0.
+- **Por quê:** R1 (não afirmar publicação que ainda depende da parada da tag) e o precedente da D-0038. (c) contradiz o pedido de não ter "unreleased".
+- **Muda:** `CHANGELOG.md`; item no diário para datar depois da tag.
+
+## D-0119 — R5: o worker confere na partida que o cancelamento chega ao servidor (2026-12-18)
+- **Dúvida:** revisão menor do PR #35: o `QueryCancel` pode vir de um conector que não alcança o servidor (outro host, um pooler no meio), e então `ROW_DEADLINE` não cancela nada e a sessão cai no FATAL do `transaction_timeout`. A sugestão era conferir na partida com uma sessão ociosa.
+- **Opções:** (a) conferir só que o pedido de cancelamento é enviado; (b) conferir com um comando de verdade: `run` dispara `pg_sleep(CANCEL_PROBE)` (2 s) na própria conexão e manda cancelamentos (o primeiro após `CANCEL_PROBE_FIRST`, 50 ms) até ele terminar cancelado (`57014`).
+- **Escolha: (b)**, mais restritiva que a sessão ociosa sugerida (um cancelamento sobre sessão ociosa é ignorado pelo servidor e não prova nada). Recusas novas: `WorkerError::CancelNotSent(erro)` (o envio falhou; guarda o primeiro erro) e `CancelNotTaken` (o comando terminou sem ser cancelado). Ambas encerram a partida, com código em `failure_code`.
+- **Por quê:** R1, R18 (o cancelamento é a garantia de `ROW_DEADLINE`; partir sem ele é garantia de papel), desenho B1.
+- **Teste antes:** `a_worker_that_cannot_cancel_refuses_to_start` (um `MakeTlsConnect` que sempre falha: antes, `run` partia e ficava rodando). `CancelNotTaken` não tem teste determinístico (pede um pooler que engula o cancelamento).
+- **Muda:** `worker.rs`, testes `worker.rs`, desenho v39 (B1), CHANGELOG.
+
+## D-0120 — R5: cancelamento em curso esperado e absorvido (2026-12-18)
+- **Dúvida:** `cancel_query` do tokio-postgres só escreve o pedido e fecha; não espera o servidor. Um cancelamento mandado perto do fim da linha pode chegar depois, e cancelar um comando da linha seguinte (da mesma raiz ou de outra).
+- **Opções:** (a) esperar cada envio antes de seguir (já era assim, até `ROW_CANCEL_EVERY`), aceitando o resíduo; (b) os envios correm ao lado do trabalho e, no fim, todos são esperados (até `CANCEL_SEND_LIMIT`, 2 s); depois, se algum foi mandado, comandos curtos de nenhuma raiz (`pg_sleep(CANCEL_SETTLE)`, 50 ms, repetido enquanto volta `57014`, até `MAX_SETTLES` = 8) absorvem um sinal atrasado.
+- **Escolha: (b).** Desvio da sugestão da revisão (`SELECT 1`): um `SELECT 1` termina rápido demais para que um sinal atrasado o encontre; `pg_sleep` dá ao sinal um comando para cancelar. O resíduo escrito no B1: um sinal que chegue depois de tudo isso cai num comando de outra linha como falha transitória (a linha volta), nunca como efeito pela metade.
+- **Por quê:** R1, R7 (resíduo documentado), desenho B1.
+- **Teste antes:** unidade `a_cancel_on_its_way_is_never_dropped` (antes: 2 envios começados, 0 terminados). O `settle` não tem teste determinístico (o atraso é corrida).
+- **Muda:** `worker.rs`, desenho v39 (B1).
+
+## D-0121 — R5: `max_attempts` com o último código transitório (2026-12-18)
+- **Dúvida:** uma linha que morre em `max_attempts` não dizia por quê (disputa de trava, prazo, serialização); o admin não sabe se é disputa ou trabalho longo.
+- **Escolha:** `release` grava o SQLSTATE da falha transitória em `outbox.reason` da linha pendente; o arrendamento que a passa do limite grava `max_attempts:<SQLSTATE>` (ou `max_attempts` sem falha conhecida), e o Event `aprumo.handler.dead` leva o mesmo código. Só código, nunca valor.
+- **Por quê:** R18 (nada escondido), DX do operador; não abre brecha (o código só vai ao admin).
+- **Teste antes:** `a_row_that_dies_of_its_attempts_names_its_last_transient_failure` (antes: `max_attempts`).
+- **Muda:** `worker.rs`, tabela de códigos (doc do módulo, `DeadRow`, `define_handler.md`), desenho v39, CHANGELOG.
+
+## D-0122 — R5: reexecução que entrega arquiva sob o Event já gravado (2026-12-18)
+- **Dúvida:** uma execução que volta depois de gravar o `aprumo.message.delivered` (a chave da execução já existe) não arquivava as mensagens novas: quem ganhou leitura entre as duas execuções ficava sem a mensagem, mesmo com o Event dizendo "uma por execução".
+- **Escolha:** quando a chave já existe, `deliveries_event` registra cada mensagem nova sob o Event existente (`remember` com o mesmo `event`) e não grava segundo Event. A contagem de Events da raiz segue sem depender de quem lê (D-0093).
+- **Por quê:** R1 (a garantia "uma por execução" não pode perder entrega), R7.
+- **Teste antes:** `a_rerun_files_its_new_messages_under_the_event_already_written` (antes: 0 arquivadas, esperado 1).
+- **Mutação:** não arquivar nada na reexecução derruba o teste.
+- **Muda:** `executor/inbox.rs`, testes `inbox.rs`.
+
+## D-0123 — R5: `#[non_exhaustive]` nos erros (2026-12-18)
+- **Dúvida:** variantes novas de erro quebram todo `match` do app a cada versão.
+- **Opções:** marcar todos; marcar nenhum; marcar os que o app só registra.
+- **Escolha:** `Error`, `StartError`, `WorkerError` e `SettingsError` ficam `#[non_exhaustive]` (o app os registra ou encerra; uma variante nova não muda o que fazer). `ExecError` fica exaustivo: o `refusal` do `aprumo-axum` faz `match` sem `_` e dá a cada variante uma resposta HTTP pensada; uma variante nova tem de forçar essa decisão (R1, R2), e o app que mapeia `ExecError` também.
+- **Por quê:** R1, R2.
+- **Muda:** `lib.rs`, `executor.rs`, `worker.rs`; CHANGELOG (quebra: `_` nos `match`).
+
+## D-0124 — R5: RV-35 (`aprumo.dead_handlers`) substituído por `dead_handler_rows` (2026-12-18)
+- **Dúvida:** a RV-35 pedia um read model da base `aprumo.dead_handlers` no grupo `aprumo.ops_view`. O R1b fez `Executor::dead_handler_rows` (D-0060) e o R5 `dead_handler_rows_after` (D-0099), sem read model nem grupo.
+- **Escolha:** registrar a substituição: a leitura é do `Executor`, com o portão de `role_admin` com step-up (mais estrito que um grupo `aprumo.ops_view`, R1), paginada por cursor; o read model, o grupo e a rota HTTP ficam para o feed da 0.7, que decide quem vê o quê (pendência no plano 0.7). A tabela de códigos (`skipped`/`dead`/nasce morta) que a RV-35 pedia está na doc do módulo `worker`, em `DeadRow` e na doc do `define_handler!`.
+- **Por quê:** R1; nada de grupo da base sem caso de uso e sem o feed.
+- **Muda:** plano 0.7 (pendência), doc.
+
+## D-0125 — R5: `BORN_DEAD` público, `ROW_DEADLINE` das Operations de handler, `busy_until` na devolução (2026-12-18)
+- **Escolhas:**
+  - `BORN_DEAD` (os motivos de quem nasce morta) fica público em `executor` e reexportado em `worker`, com a doc de cada código; `DeadRow::born_dead` aponta para ele.
+  - A doc diz que as Operations que o `op!` chama correm dentro de `ROW_DEADLINE` (3 s, desde o início da linha), além do `do`.
+  - `run_round` documenta que a raiz cuja linha foi devolvida (falha transitória, prazo) também vai para o fim: `busy_until` só é limpo quando a linha termina (D-0115). Resíduo de ordem, nunca de correção.
+- **Por quê:** R18.
+- **Muda:** `executor/handler.rs`, `executor.rs`, `worker.rs`, `define_handler.md`, CHANGELOG.
+
+## D-0126 — R5: critério da rustdoc pública (2026-12-18)
+- **Dúvida:** a rustdoc publicada citava o plano ("plan 0.3, RV-22", "D-0068", "review of PR #35", "milestone R2"), sem sentido para quem lê no docs.rs, e "before 0.3 milestone R2"/"written before 0.3 R4" para o que agora é "antes da 0.3.0".
+- **Escolha:** em `///` e `//!` não entram referências ao plano, a decisões, a marcos nem a revisões; vão para um comentário `// Refs: ...` logo depois do bloco de doc (o rastro fica para quem mantém). Marcos viram versão ("before 0.3.0"). Referências ao desenho (`design §5`) ficam: o desenho é público no repositório. Feito em todo o código (itens públicos e privados), por script conferido à mão.
+- **Por quê:** R18; DX de quem lê a doc publicada.
+- **Muda:** `crates/*/src`, docs das macros.
+
+## D-0127 — R5: exemplo de ponta a ponta com `after`, calendário e `Tick` (D-0100) (2026-12-18)
+- **Escolha:** `examples/sales` ganha `define_calendar! { br_business }` (feriados nacionais 2026–2027), `review_stale_orders` (`system`, `after: 2 business_days(br_business)`), `morning_round` (`Tick("0 6 * * 1-5", tz: br_business)`, sem chamadas: um `Tick` não lê Objects) e `tell_new_seller` (`causer`, `deliver` à pessoa do Link `Seller`). `seller` e `director` ganham `aprumo.inbox_own` (o director precisa dele para dar `seller` sem escalar). `examples/worker.rs` roda duas voltas: a primeira (3 `done`, 1 `skipped`), lê a caixa da vendedora; envelhece as linhas e a agenda **pelo app com `begin_root`** (nada de `SET`/`set_config` fora da lint, como os testes do R2; a R27 segue com o dono, D-0066), e a segunda dispara o `after` e o `Tick`.
+- **Achado no caminho:** o `base fix` recusava qualquer handler cujo `do` tivesse `deliver(..., fields: [...])` (o leitor do `do` não pulava o fecho). Teste antes (`a_handler_that_delivers_is_read`, em `aprumo-cli/tests/fix.rs`) e correção (`skip_closure`). `base explain <handler>` passa a mostrar cada `deliver`.
+- **Testes instáveis:** os `pg_stat_activity` de `tests/worker.rs` que derrubam/cancelam sessões passam a filtrar `datname = current_database()`; testes paralelos derrubavam o worker uns dos outros.
+- **Por quê:** D-0100 (exemplo prometido para o preparo da 0.3), R27 pendente com o dono.
+- **Muda:** `examples/sales`, `aprumo-cli` (`fix.rs`, `explain.rs`), testes.
+
+## D-0128 — R5: testes de ataque e mutações do preparo (2026-12-18)
+- **Testes antes (commit próprio `958315b`), falhando pelo motivo certo:** `a_worker_that_cannot_cancel_refuses_to_start` (o worker partia sem cancelamento: tempo esgotado em 5 s), `a_row_that_dies_of_its_attempts_names_its_last_transient_failure` (`max_attempts` em vez de `max_attempts:57014`), `a_rerun_files_its_new_messages_under_the_event_already_written` (0 arquivadas), unidade `a_cancel_on_its_way_is_never_dropped` (0 terminados de 2).
+- **Mutações (uma por vez, arquivo restaurado), todas derrubam teste:** M1 sem a conferência na partida e M2 conferência que aceita comando não cancelado (`a_worker_that_cannot_cancel_refuses_to_start`); M3 envios em curso descartados (`a_cancel_on_its_way_is_never_dropped`); M4 `release` sem código e M5 morte no arrendamento sem o código (`a_row_that_dies_of_its_attempts_...`); M6 reexecução que não arquiva (`a_rerun_files_...`).
+- **Não testável aqui:** o `settle` (o atraso do sinal é corrida) e `CancelNotTaken` (pede um pooler).
+- **Muda:** testes `worker.rs`, `inbox.rs`, `worker.rs` (unidade).
+
+<!-- Próxima: D-0129 -->
