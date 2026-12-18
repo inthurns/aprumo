@@ -2038,3 +2038,109 @@ fn a_full_root_never_starves_another_of_its_partition() -> TestResult {
         s.db.drop().await
     })
 }
+
+/// Bruno's `mark_big` row dies (`denied`), retriable; then `born` rows
+/// born dead, newer, are put next to it by the app (as a flood of rows
+/// born dead would). Returns the retriable row.
+async fn dead_under_a_flood(s: &mut Shop, born: i64) -> Result<u128, Box<dyn Error>> {
+    let order = s.place(ROOT_A, &[]).await?;
+    let _ = order;
+    s.executor
+        .take_role(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), "clerk", BRUNO)
+        .await?;
+    s.work(ROOT_A).await?;
+    let dead = row_id(s, "mark_big").await?;
+    let tx = begin_root(&mut s.app, ROOT_A).await?;
+    tx.execute(
+        "INSERT INTO aprumo.outbox (root, id, event_seq, kind, subject, handler, state, attempts,
+                                    due_at, depth, reason, finished_at)
+         SELECT root, gen_random_uuid(), event_seq, kind, subject, handler, 'dead', 0,
+                due_at, depth, 'too_deep', finished_at + n * interval '1 second'
+         FROM aprumo.outbox, generate_series(1, $2::bigint) AS n
+         WHERE id = $1::text::uuid",
+        &[&uuid(dead), &born],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(dead)
+}
+
+#[test]
+fn rows_born_dead_never_hide_one_that_can_be_retried() -> TestResult {
+    run(async {
+        let declarations = with_handlers(vec![hand_written(
+            "mark_flagged",
+            FLAG,
+            Authority::Causer,
+            leak(vec![order_op("mark")]),
+            run_mark,
+        )]);
+        let mut s = shop_with(declarations, &[ROOT_A]).await?;
+        let dead = dead_under_a_flood(&mut s, executor_max_dead_rows()).await?;
+        let first = s
+            .executor
+            .dead_handler_rows(&mut s.app, ROOT_A, caller(ROOT_A, BOSS))
+            .await?;
+        assert_eq!(first.len() as i64, executor_max_dead_rows());
+        assert!(first.iter().all(|r| r.born_dead), "{first:?}");
+        // The next page, from the last row read, has the retriable one.
+        let last = first.last().ok_or("no rows")?;
+        let next = s
+            .executor
+            .dead_handler_rows_after(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), last.cursor())
+            .await?;
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!((next[0].id, next[0].born_dead), (dead, false));
+        // Nothing past it, and nothing read twice.
+        let after = s
+            .executor
+            .dead_handler_rows_after(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), next[0].cursor())
+            .await?;
+        assert!(after.is_empty(), "{after:?}");
+        assert!(first.iter().all(|r| r.id != dead));
+        // The same gate as the first page.
+        let bruno = s
+            .executor
+            .dead_handler_rows_after(&mut s.app, ROOT_A, caller(ROOT_A, BRUNO), last.cursor())
+            .await;
+        assert!(matches!(bruno, Err(ExecError::Denied)), "{bruno:?}");
+        s.db.drop().await
+    })
+}
+
+fn executor_max_dead_rows() -> i64 {
+    aprumo_postgres::executor::MAX_DEAD_ROWS
+}
+
+#[test]
+fn reading_the_dead_rows_does_not_stop_the_roots_operations() -> TestResult {
+    run(async {
+        let declarations = with_handlers(vec![hand_written(
+            "mark_flagged",
+            FLAG,
+            Authority::Causer,
+            leak(vec![order_op("mark")]),
+            run_mark,
+        )]);
+        let mut s = shop_with(declarations, &[ROOT_A]).await?;
+        dead_under_a_flood(&mut s, 0).await?;
+        // An Operation of the root holds the membership lock, shared, as
+        // every Operation does while it runs.
+        let mut other = s.db.connect_as(Role::App).await?;
+        let tx = begin_root(&mut other, ROOT_A).await?;
+        aprumo_postgres::roles::lock_memberships(&tx, ROOT_A, false).await?;
+        // Reading the dead rows takes it shared too: it does not wait.
+        let read = tokio::time::timeout(
+            Duration::from_secs(2),
+            s.executor
+                .dead_handler_rows(&mut s.app, ROOT_A, caller(ROOT_A, BOSS)),
+        )
+        .await;
+        assert!(
+            matches!(read, Ok(Ok(ref rows)) if rows.len() == 1),
+            "{read:?}"
+        );
+        tx.commit().await?;
+        s.db.drop().await
+    })
+}
