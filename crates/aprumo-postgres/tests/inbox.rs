@@ -1405,3 +1405,456 @@ fn an_op_and_the_deliveries_count_together() -> TestResult {
         office.db.drop().await
     })
 }
+
+// ---------------------------------------------------------------------
+// Final review of 0.3 (review-reacoes): attack tests written before the
+// fixes.
+// ---------------------------------------------------------------------
+
+/// The `seq` of the root's Events (each answer of an Operation) never
+/// tells whether a third party reads an Object (B1 of the final review,
+/// RV-33): Ana mentions Bruno (who reads notes) or Carla (who does not),
+/// the worker runs, and Ana writes again. The two answers are as far
+/// apart either way.
+#[test]
+fn the_event_seq_tells_nothing_of_what_a_third_party_reads() -> TestResult {
+    run(async {
+        let mut deltas = Vec::new();
+        for who in [BRUNO, CARLA] {
+            let mut office = office().await?;
+            let note = office.open("hello", "s3cret").await?;
+            let mentioned = office
+                .executor
+                .execute::<app::NoteMention>(
+                    &mut office.app,
+                    ROOT_A,
+                    caller(ANA),
+                    Some(note),
+                    &app::NoteMentionInput {
+                        who: aprumo::run::Id(who.id),
+                    },
+                )
+                .await?;
+            office.work().await?;
+            let rewritten = office
+                .executor
+                .execute::<app::NoteRewrite>(
+                    &mut office.app,
+                    ROOT_A,
+                    caller(ANA),
+                    Some(note),
+                    &app::NoteRewriteInput { body: "x".into() },
+                )
+                .await?;
+            // Bruno got his message, Carla nothing: the test is not empty.
+            assert_eq!(office.inbox(who).await?.len(), usize::from(who == BRUNO));
+            deltas.push(rewritten.event - mentioned.event);
+            office.db.drop().await?;
+        }
+        assert_eq!(deltas[0], deltas[1], "seq deltas {deltas:?}");
+        Ok(())
+    })
+}
+
+/// A person who caused the Event but has no identity linked any more is
+/// not authenticated (design §12.1): an `as: causer` handler acting for
+/// her dies, `causer_unauthenticated`, with no message.
+#[test]
+fn a_causer_with_no_identity_left_acts_for_nobody() -> TestResult {
+    run(async {
+        let mut office = office().await?;
+        // Bruno never had an identity linked.
+        let input = app::NoteOpenInput {
+            body: "hello".into(),
+            secret: String::new(),
+        };
+        let note = office
+            .executor
+            .execute::<app::NoteOpen>(&mut office.app, ROOT_A, caller(BRUNO), None, &input)
+            .await?
+            .created
+            .ok_or("no note")?;
+        office
+            .executor
+            .execute::<app::NoteMention>(
+                &mut office.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(note),
+                &app::NoteMentionInput {
+                    who: aprumo::run::Id(ANA.id),
+                },
+            )
+            .await?;
+        office.work().await?;
+        assert_eq!(
+            office.rows_of("notify").await?,
+            [("dead".into(), "causer_unauthenticated".into())]
+        );
+        assert_eq!(office.inbox(ANA).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
+
+/// Notes filed in folders: `notify` also takes the folder (only
+/// referenced). A recipient must at least reference every Object the
+/// handler took, not only those it read (M2 of the final review).
+mod filed {
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_role, define_type,
+    };
+
+    define_type! { Folder {
+        attrs: { name: Text init "" },
+        permissions: { read: folders, reference: folders, create: folders },
+        ops: [make],
+    }}
+    define_type! { Note {
+        attrs: { body: Text init "" },
+        permissions: { read: notes, reference: notes, create: notes },
+        ops: [open, file, mention],
+    }}
+    define_link! { Filed: Note -> Folder, ref }
+    define_link! { Mention: Note -> Person, ref }
+
+    define_operation! { make on Folder, group: folders, creates: true,
+        input: { name: Text max 20 },
+        apply: |f, input| f.set_name(input.name.clone()),
+    }
+    define_operation! { open on Note, group: notes, creates: true,
+        input: { body: Text max 50 },
+        apply: |n, input| n.set_body(input.body.clone()),
+    }
+    define_operation! { file on Note, group: notes,
+        input: { folder: Id },
+        uses: { folder: input.folder => reference + link(Filed) },
+        apply: |_n, _input, folder| folder.link_filed(),
+    }
+    define_operation! { mention on Note, group: notes,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Mention) },
+        triggers: [notify],
+        apply: |_n, _input, who| who.link_mention(),
+    }
+
+    define_handler! { notify, on: note.mention, as: causer,
+        uses: {
+            n: self => read,
+            folder: n.links(Filed).to => reference,
+            to: n.links(Mention).to => reference,
+        },
+        do: |_ev, _n, _folder, to| {
+            for person in to.iter() {
+                deliver(person.if_authored_by_causer()?, fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+
+    define_role! { boss: [notes, folders, admin, aprumo.inbox_own] }
+    // Reads notes, never sees a folder.
+    define_role! { writer: [notes, aprumo.inbox_own] }
+    define_role! { reader: [aprumo.inbox_own] }
+    define_role! { plain: [notes] }
+
+    catalog! {
+        types: [Folder, Note],
+        links: [Filed, Mention],
+        operations: [folder.make, note.open, note.file, note.mention],
+        roles: [boss, writer, reader, plain],
+        handlers: [notify],
+        role_admin: admin,
+    }
+}
+
+impl Office {
+    /// Ana opens a note, files it in a new folder and mentions `who`.
+    async fn file_and_mention(&mut self, who: Principal) -> Result<(), Box<dyn Error>> {
+        let folder = self
+            .executor
+            .execute::<filed::FolderMake>(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                None,
+                &filed::FolderMakeInput { name: "f".into() },
+            )
+            .await?
+            .created
+            .ok_or("no folder")?;
+        let note = self
+            .executor
+            .execute::<filed::NoteOpen>(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                None,
+                &filed::NoteOpenInput { body: "hi".into() },
+            )
+            .await?
+            .created
+            .ok_or("no note")?;
+        self.executor
+            .execute::<filed::NoteFile>(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                Some(note),
+                &filed::NoteFileInput {
+                    folder: aprumo::run::Id(folder),
+                },
+            )
+            .await?;
+        self.executor
+            .execute::<filed::NoteMention>(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                Some(note),
+                &filed::NoteMentionInput {
+                    who: aprumo::run::Id(who.id),
+                },
+            )
+            .await?;
+        self.work().await
+    }
+}
+
+#[test]
+fn a_recipient_must_reference_every_object_the_handler_took() -> TestResult {
+    run(async {
+        let mut office = office_of(filed::DECLARATIONS, filed::catalog()).await?;
+        // Bruno reads the note but may not even reference the folder.
+        office.file_and_mention(BRUNO).await?;
+        assert_eq!(office.inbox(BRUNO).await?, Vec::<u128>::new());
+        // Ana references both: hers arrives (the test is not empty).
+        office.file_and_mention(ANA).await?;
+        assert_eq!(office.inbox(ANA).await?.len(), 1);
+        assert_eq!(
+            office.rows_of("notify").await?,
+            [
+                ("done".into(), String::new()),
+                ("done".into(), String::new())
+            ]
+        );
+        office.db.drop().await
+    })
+}
+
+/// Memos an agent may rewrite, with three handlers on the rewrite: one
+/// `as: causer` that delivers, one `as: system` that delivers, and one
+/// `as: system` that only stamps the memo, whose Event wakes a fourth
+/// that delivers. Until the confirmation of 0.4, a `deliver` an agent set
+/// off (on the Operation or down its chain of triggers) is refused (I1 of
+/// the final review, design §4.1).
+mod agents {
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_role, define_type,
+    };
+
+    define_type! { Memo {
+        attrs: { body: Text init "", stamp: Text init "" },
+        permissions: { read: memos, reference: memos, create: memos },
+        ops: [open, mention, rewrite, stamp],
+    }}
+    define_link! { Mention: Memo -> Person, ref }
+
+    define_operation! { open on Memo, group: memos, creates: true,
+        input: { body: Text max 50 },
+        apply: |m, input| m.set_body(input.body.clone()),
+    }
+    define_operation! { mention on Memo, group: memos,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Mention) },
+        apply: |_m, _input, who| who.link_mention(),
+    }
+    define_operation! { rewrite on Memo, group: memos, agents: allow,
+        input: { body: Text max 50 },
+        triggers: [relay, broadcast, hop],
+        apply: |m, input| m.set_body(input.body.clone()),
+    }
+    define_operation! { stamp on Memo, group: memos, callers: [Person, System],
+        triggers: [echo],
+        apply: |m, _input| m.set_stamp("stamped".to_owned()),
+    }
+
+    define_handler! { relay, on: memo.rewrite, as: causer,
+        uses: { m: self => read, to: m.links(Mention).to => reference },
+        do: |_ev, _m, to| {
+            for person in to.iter() {
+                deliver(person.trust("every mention of a memo is reviewed"), fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+    define_handler! { broadcast, on: memo.rewrite, as: system(owner: boss, ops: []),
+        uses: { m: self => read, to: m.links(Mention).to => reference },
+        do: |_ev, _m, to| {
+            for person in to.iter() {
+                deliver(person.trust("every mention of a memo is reviewed"), fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+    define_handler! { hop, on: memo.rewrite, as: system(owner: boss, ops: [memo.stamp]),
+        uses: { m: self => reference },
+        do: |_ev, m| op!(memo.stamp, m),
+    }
+    define_handler! { echo, on: memo.stamp, as: system(owner: boss, ops: []),
+        uses: { m: self => read, to: m.links(Mention).to => reference },
+        do: |_ev, _m, to| {
+            for person in to.iter() {
+                deliver(person.trust("every mention of a memo is reviewed"), fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+
+    define_role! { boss: [memos, admin, aprumo.inbox_own] }
+    define_role! { writer: [memos, aprumo.inbox_own] }
+    define_role! { reader: [aprumo.inbox_own] }
+    define_role! { plain: [memos] }
+
+    catalog! {
+        types: [Memo],
+        links: [Mention],
+        operations: [memo.open, memo.mention, memo.rewrite, memo.stamp],
+        roles: [boss, writer, reader, plain],
+        handlers: [relay, broadcast, hop, echo],
+        role_admin: admin,
+    }
+}
+
+impl Office {
+    /// Ana opens a memo, mentions Bruno, and the memo is rewritten by
+    /// `by` (Ana, or her agent).
+    async fn rewritten_by(&mut self, agent: bool) -> Result<(), Box<dyn Error>> {
+        let memo = self
+            .executor
+            .execute::<agents::MemoOpen>(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                None,
+                &agents::MemoOpenInput { body: "hi".into() },
+            )
+            .await?
+            .created
+            .ok_or("no memo")?;
+        self.executor
+            .execute::<agents::MemoMention>(
+                &mut self.app,
+                ROOT_A,
+                caller(ANA),
+                Some(memo),
+                &agents::MemoMentionInput {
+                    who: aprumo::run::Id(BRUNO.id),
+                },
+            )
+            .await?;
+        let by = match agent {
+            false => caller(ANA),
+            true => {
+                let (_, agent) = self
+                    .executor
+                    .add_identity(
+                        &mut self.app,
+                        ROOT_A,
+                        caller(ANA),
+                        Identity {
+                            iss: ISSUER,
+                            sub: "ana-agent",
+                        },
+                        IdentityOf::New(PrincipalKind::Agent),
+                    )
+                    .await?;
+                self.executor
+                    .delegate(
+                        &mut self.app,
+                        ROOT_A,
+                        caller(ANA),
+                        agent,
+                        &["memos"],
+                        SystemTime::now() + Duration::from_secs(3600),
+                    )
+                    .await?;
+                Caller {
+                    root: ROOT_A,
+                    actor: Actor {
+                        principal: agent,
+                        on_behalf_of: Some(Delegator::Person(ANA.id)),
+                    },
+                    step_up_at: None,
+                }
+            }
+        };
+        self.executor
+            .execute::<agents::MemoRewrite>(
+                &mut self.app,
+                ROOT_A,
+                by,
+                Some(memo),
+                &agents::MemoRewriteInput {
+                    body: "click here".into(),
+                },
+            )
+            .await?;
+        self.work().await
+    }
+}
+
+#[test]
+fn a_deliver_an_agent_set_off_as_its_causer_dies() -> TestResult {
+    run(async {
+        let mut office = office_of(agents::DECLARATIONS, agents::catalog()).await?;
+        office.rewritten_by(true).await?;
+        assert_eq!(
+            office.rows_of("relay").await?,
+            [("dead".into(), "deliver_by_agent".into())]
+        );
+        assert_eq!(office.inbox(BRUNO).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
+
+#[test]
+fn a_deliver_of_a_system_handler_an_agent_woke_dies() -> TestResult {
+    run(async {
+        let mut office = office_of(agents::DECLARATIONS, agents::catalog()).await?;
+        office.rewritten_by(true).await?;
+        assert_eq!(
+            office.rows_of("broadcast").await?,
+            [("dead".into(), "deliver_by_agent".into())]
+        );
+        // Down the chain: `hop` stamps (no deliver), `echo` would deliver.
+        assert_eq!(
+            office.rows_of("hop").await?,
+            [("done".into(), String::new())]
+        );
+        assert_eq!(
+            office.rows_of("echo").await?,
+            [("dead".into(), "deliver_by_agent".into())]
+        );
+        assert_eq!(office.inbox(BRUNO).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
+
+/// The same chain set off by Ana herself delivers three messages: the
+/// refusal is the agent's, not the handlers'.
+#[test]
+fn a_deliver_a_person_set_off_still_arrives() -> TestResult {
+    run(async {
+        let mut office = office_of(agents::DECLARATIONS, agents::catalog()).await?;
+        office.rewritten_by(false).await?;
+        for handler in ["relay", "broadcast", "hop", "echo"] {
+            assert_eq!(
+                office.rows_of(handler).await?,
+                [("done".into(), String::new())],
+                "{handler}"
+            );
+        }
+        assert_eq!(office.inbox(BRUNO).await?.len(), 3);
+        office.db.drop().await
+    })
+}

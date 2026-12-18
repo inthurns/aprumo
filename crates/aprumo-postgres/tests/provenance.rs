@@ -34,10 +34,11 @@ mod app {
     };
 
     define_type! { Ticket {
-        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false },
-        actions: { upvote: votes += Qty+ },
-        permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag, gauge, relay, unread],
+        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false, units: Qty init 0 },
+        // `reserve` has the name of `Stock`'s, without its `reveals`.
+        actions: { upvote: votes += Qty+, reserve: units -= Qty+ },
+        permissions: { read: desk, reference: desk, create: desk, upvote: replying, reserve: desk },
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag, gauge, relay, unread, sneak],
     }}
     // Units a desk member without `read` may only ask about (`reveals`).
     define_type! { Stock {
@@ -522,6 +523,83 @@ mod app {
         }
     }
 
+    /// Declares on a ticket of the input the mode `Stock.reserve` (whose
+    /// `reveals` answers from `units`), which a ticket is authorized for
+    /// as `ticket.reserve` (its own action of that name, without
+    /// `reveals`): what is handed must follow the type of the row, never
+    /// the type a hand-written mode names (PR #34 review, f). Tags `self`
+    /// when it was handed the ticket's `units`.
+    pub struct TicketSneak;
+    const SNEAK_META: OperationMeta = OperationMeta {
+        name: "ticket.sneak",
+        short: "sneak",
+        event: EventKind {
+            subject: "ticket",
+            change: "sneak",
+        },
+        triggers: &[],
+        ..<TicketCite as Operation>::RUN.meta
+    };
+    const SNEAK_TARGETS: &[aprumo::run::Target] = &[aprumo::run::Target {
+        name: "other",
+        type_name: Some("Ticket"),
+        origin: aprumo::run::Origin::Input("other"),
+        steps: &[],
+        modes: &[aprumo::run::Mode::Action {
+            type_name: "Stock",
+            action: "reserve",
+        }],
+    }];
+    const SNEAK_RUN: Runnable = Runnable {
+        meta: SNEAK_META,
+        targets: SNEAK_TARGETS,
+        apply: sneak_apply,
+        route: None,
+        ..<TicketCite as Operation>::RUN
+    };
+    fn sneak_apply(cx: &ApplyContext<'_>) {
+        let handed = cx
+            .targets
+            .iter()
+            .flatten()
+            .any(|o| o.attrs.contains_key("units"));
+        if handed {
+            cx.recorder.push(Effect::Set {
+                attr: "tagged",
+                value: aprumo::run::Value::Bool(true),
+                source: aprumo::provenance::Source::derived(),
+            });
+        }
+    }
+    impl Operation for TicketSneak {
+        type Input = TicketCiteInput;
+        const RUN: Runnable = SNEAK_RUN;
+    }
+    impl Write<{ name_key("sneak") }> for Ticket {
+        const WRITE: aprumo::decl::WriteMeta = <Ticket as Write<{ name_key("cite") }>>::WRITE;
+        const OPERATION: Option<OperationMeta> = Some(SNEAK_META);
+        const RUNNABLE: Option<&'static Runnable> = Some(&SNEAK_RUN);
+        type Arg = TicketCiteInput;
+        fn effect(
+            object: u128,
+            arg: Self::Arg,
+            source: aprumo::provenance::Source,
+        ) -> Result<Effect, aprumo::run::ApplyError> {
+            <Ticket as Write<{ name_key("cite") }>>::effect(object, arg, source)
+        }
+        fn as_delta(_: &Self::Arg) -> Option<aprumo::run::Delta> {
+            None
+        }
+        fn operation_decl() -> Option<aprumo::catalog::OperationDecl> {
+            <Ticket as Write<{ name_key("cite") }>>::operation_decl().map(|d| {
+                aprumo::catalog::OperationDecl {
+                    name: "ticket.sneak",
+                    ..d
+                }
+            })
+        }
+    }
+
     // As its causer: stamps only what the causer itself cited.
     define_handler! { stamp_mine, on: ticket.cite, as: causer,
         uses: { t: self => reference, cited: t.links(Cites).to => reference },
@@ -661,7 +739,7 @@ mod app {
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
             ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
-            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag, ticket.gauge, stock.open, ticket.relay, ticket.unread,
+            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag, ticket.gauge, stock.open, ticket.relay, ticket.unread, ticket.sneak,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
@@ -2721,6 +2799,27 @@ fn a_hand_written_operation_written_through_reads_nothing() -> TestResult {
             .await?;
         never_cleaner(&mut desk, source, "title", source).await?;
         assert_eq!(desk.attr(source, "title").await?, "from the customer");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn what_is_handed_follows_the_type_of_the_row() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        let mine = desk.open(caller(BRUNO), "mine").await?;
+        desk.executor
+            .execute::<app::TicketSneak>(
+                &mut desk.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(mine),
+                &app::TicketCiteInput { other: Id(other) },
+            )
+            .await?;
+        // A ticket's `reserve` reveals nothing: `units` was not handed.
+        assert_eq!(desk.attr(mine, "tagged").await?, false);
         desk.db.drop().await
     })
 }

@@ -1007,3 +1007,210 @@ fn stored_policies_a_new_rule_refuses_deny_and_say_so() -> TestResult {
         db.drop().await
     })
 }
+
+// ---------------------------------------------------------------------
+// Final review of 0.3 (isolation 3): the worker's tables and logins.
+// ---------------------------------------------------------------------
+
+/// Root B's rows of the worker's tables (`outbox`, `work_index`,
+/// `schedules`), planted by a superuser bound to B: the app bound to A
+/// inserts none for B, and updates or deletes none of B's.
+#[test]
+fn root_a_cannot_write_root_bs_worker_tables() -> TestResult {
+    run(async {
+        let (db, _, b) = seeded().await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        let tx = superuser_tx(&mut admin, ROOT_B).await?;
+        tx.batch_execute(&format!(
+            "INSERT INTO aprumo.outbox (root, id, tick_at, kind, handler, state, due_at, depth)
+             VALUES ('{root}', '{row}', now(), 'Tick', 'h', 'pending', now(), 1);
+             INSERT INTO aprumo.work_index (root, pending) VALUES ('{root}', 1)
+             ON CONFLICT (root) DO UPDATE SET pending = 1;
+             INSERT INTO aprumo.schedules (root, handler, next_at, spec)
+             VALUES ('{root}', 'h', now(), '');",
+            root = b.root,
+            row = uuid(0x777),
+        ))
+        .await?;
+        tx.commit().await?;
+
+        let mut app = db.connect_as(Role::App).await?;
+        let inserts = [
+            "INSERT INTO aprumo.outbox (root, id, tick_at, kind, handler, state, due_at, depth)
+             VALUES ($1::text::uuid, gen_random_uuid(), now(), 'Tick', 'x', 'pending', now(), 1)",
+            "INSERT INTO aprumo.work_index (root, pending) VALUES ($1::text::uuid, 0)
+             ON CONFLICT (root) DO UPDATE SET pending = 99",
+            "INSERT INTO aprumo.schedules (root, handler, next_at, spec)
+             VALUES ($1::text::uuid, 'x', now(), '')",
+        ];
+        for sql in inserts {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            let error = tx
+                .execute(sql, &[&b.root])
+                .await
+                .err()
+                .ok_or("a write into another root succeeded")?;
+            assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{sql}");
+        }
+        let changes = [
+            "UPDATE aprumo.outbox SET state = 'done', finished_at = now() WHERE root = $1::text::uuid",
+            "UPDATE aprumo.work_index SET pending = 0 WHERE root = $1::text::uuid",
+            "UPDATE aprumo.schedules SET next_at = 'infinity' WHERE root = $1::text::uuid",
+            "DELETE FROM aprumo.outbox WHERE root = $1::text::uuid",
+            "DELETE FROM aprumo.work_index WHERE root = $1::text::uuid",
+            "DELETE FROM aprumo.schedules WHERE root = $1::text::uuid",
+        ];
+        for sql in changes {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            // No row of B is seen (0), or the app may not do it at all.
+            match tx.execute(sql, &[&b.root]).await {
+                Ok(n) => assert_eq!(n, 0, "{sql}"),
+                Err(error) => assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{sql}"),
+            }
+            tx.commit().await?;
+        }
+        // B's rows are as planted.
+        let tx = superuser_tx(&mut admin, ROOT_B).await?;
+        // A superuser sees every root: B's rows by name.
+        let row = tx
+            .query_one(
+                "SELECT (SELECT count(*) FROM aprumo.outbox
+                         WHERE root = $1::text::uuid AND state = 'pending' AND handler = 'h'),
+                        (SELECT pending FROM aprumo.work_index WHERE root = $1::text::uuid),
+                        (SELECT count(*) FROM aprumo.schedules
+                         WHERE root = $1::text::uuid AND handler = 'h' AND next_at <> 'infinity')",
+                &[&b.root],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, i64>(0)?, 1);
+        assert_eq!(row.try_get::<_, i64>(1)?, 1);
+        assert_eq!(row.try_get::<_, i64>(2)?, 1);
+        tx.rollback().await?;
+        db.drop().await
+    })
+}
+
+/// A worker login never becomes the app (whose rows no partition policy
+/// limits), the worker group, or another partition's worker: each grant
+/// is `SET FALSE` (migration 0012).
+#[test]
+fn a_worker_login_cannot_set_role() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let worker = db.connect_as(Role::Worker(3)).await?;
+        for role in [
+            "aprumo_app",
+            "aprumo_worker",
+            "aprumo_worker_0",
+            "aprumo_owner",
+        ] {
+            let error = worker
+                .batch_execute(&format!("SET ROLE {role}"))
+                .await
+                .err()
+                .ok_or(format!("the worker became {role}"))?;
+            assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{role}");
+        }
+        db.drop().await
+    })
+}
+
+/// A login of the worker group that can become the app, the group or
+/// another partition's worker (`SET TRUE`), or whose current role is not
+/// itself, gets around the partition policy: `begin_root` refuses it,
+/// naming how (isolation 2 of the final review). A worker login with
+/// nothing else opens. Runs alone (`.config/nextest.toml`): it makes
+/// cluster roles.
+#[test]
+fn begin_root_refuses_a_worker_login_that_can_change_role() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        let n = |suffix: &str| format!("{}_{suffix}", db.name);
+        let worker_grant = "GRANT aprumo_worker TO {login} WITH INHERIT TRUE, SET FALSE;";
+        // (login, extra setup, a statement after connecting, the culprit).
+        let cases: Vec<(String, String, &str, Option<String>)> = vec![
+            (
+                n("wk_app"),
+                "GRANT aprumo_app TO {login} WITH INHERIT FALSE, SET TRUE;".to_owned(),
+                "",
+                Some("can SET ROLE aprumo_app".to_owned()),
+            ),
+            (
+                n("wk_group"),
+                "GRANT aprumo_worker TO {login} WITH SET TRUE;".to_owned(),
+                "",
+                Some("can SET ROLE aprumo_worker".to_owned()),
+            ),
+            (
+                n("wk_other"),
+                "GRANT aprumo_worker_0 TO {login} WITH INHERIT FALSE, SET TRUE;".to_owned(),
+                "",
+                Some("can SET ROLE aprumo_worker_0".to_owned()),
+            ),
+            (
+                n("wk_switched"),
+                "GRANT aprumo_worker TO {login} WITH SET TRUE;".to_owned(),
+                "SET ROLE aprumo_worker;",
+                Some("current role aprumo_worker is not the login".to_owned()),
+            ),
+            (n("wk_plain"), String::new(), "", None),
+        ];
+        let mut setup = String::new();
+        for (login, extra, _, _) in &cases {
+            setup.push_str(&format!(
+                "CREATE ROLE {login} LOGIN PASSWORD 'escape_test';
+                 ALTER ROLE {login} SET transaction_timeout = '5s';
+                 ALTER ROLE {login} SET idle_in_transaction_session_timeout = '5s';
+                 {} {}",
+                worker_grant.replace("{login}", login),
+                extra.replace("{login}", login),
+            ));
+        }
+        let made = admin
+            .batch_execute(&format!("BEGIN; {setup} COMMIT;"))
+            .await;
+        let mut answers = Vec::new();
+        let mut failed: Option<Box<dyn std::error::Error>> = made.err().map(Into::into);
+        if failed.is_none() {
+            for (login, _, after, culprit) in &cases {
+                let answer = async {
+                    let mut client = db.connect_as_user(login, "escape_test").await?;
+                    if !after.is_empty() {
+                        client.batch_execute(after).await?;
+                    }
+                    refusal(&mut client).await
+                }
+                .await;
+                match answer {
+                    Ok(answer) => answers.push((login.clone(), culprit.clone(), answer)),
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut cleanup = String::new();
+        for (login, _, _, _) in &cases {
+            cleanup.push_str(&format!(
+                "DROP OWNED BY {login}; DROP ROLE IF EXISTS {login};"
+            ));
+        }
+        admin.batch_execute(&cleanup).await?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        for (who, expected, answer) in answers {
+            let named = match (&expected, &answer) {
+                (None, None) => true,
+                (Some(culprit), Some(UnsafeReason::PrivilegedLogin { via, .. })) => {
+                    via.contains(culprit)
+                }
+                _ => false,
+            };
+            assert!(named, "{who}: expected {expected:?}, got {answer:?}");
+        }
+        db.drop().await
+    })
+}

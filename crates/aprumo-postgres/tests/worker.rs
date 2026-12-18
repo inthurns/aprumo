@@ -2190,3 +2190,38 @@ fn a_malformed_row_is_born_dead_for_the_admin() -> TestResult {
         s.db.drop().await
     })
 }
+
+/// A root whose row of the worker's index stays locked (by its own users'
+/// Operations, or anything else) never stops the round of its partition
+/// (isolation 1 of the final review): the round moves on to root C, of
+/// the same partition, and runs its rows. Held here by a superuser
+/// session, which no time limit ends (row-level security does not apply
+/// to it; `FOR UPDATE` writes nothing).
+#[test]
+fn a_root_held_locked_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        hold.rollback().await?;
+        let round = round.map_err(|e| format!("the round stopped: {e}"))?;
+        let rows = s.rows(ROOT_C).await?;
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        // A waits for a later round: nothing of it ran.
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        s.db.drop().await
+    })
+}
