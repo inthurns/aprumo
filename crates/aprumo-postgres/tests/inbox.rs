@@ -234,6 +234,20 @@ impl Office {
         Ok(tx.commit().await.map(|()| n))
     }
 
+    /// Runs `sql` (the root is `$1`) as the worker of the root's
+    /// partition: the database's answer, as is.
+    async fn as_worker(
+        &mut self,
+        sql: &str,
+    ) -> Result<Result<u64, tokio_postgres::Error>, Box<dyn Error>> {
+        let tx = begin_root(&mut self.worker, ROOT_A).await?;
+        let n = match tx.execute(sql, &[&uuid(ROOT_A.raw())]).await {
+            Ok(n) => n,
+            Err(error) => return Ok(Err(error)),
+        };
+        Ok(tx.commit().await.map(|()| n))
+    }
+
     /// How many rows `sql` (the root is `$1`) counts, as the app.
     async fn count(&mut self, sql: &str) -> Result<i64, Box<dyn Error>> {
         let tx = begin_root(&mut self.app, ROOT_A).await?;
@@ -742,5 +756,112 @@ fn a_hand_written_deliver_the_macro_refuses_dies_with_no_message() -> TestResult
             office.db.drop().await?;
         }
         Ok(())
+    })
+}
+
+/// Each rule of the database on messages, alone (migration 0016): the
+/// worker cannot write a message born read or under a parent, nor a Link
+/// of the base from what is not a message, a second one, or one to what
+/// is not a person; nobody changes a message's type or provenance, sets
+/// it unread again, or changes its Links; the app never writes its Links.
+#[test]
+fn the_database_keeps_a_message_as_the_worker_wrote_it() -> TestResult {
+    run(async {
+        let mut office = office().await?;
+        let note = office.open("hello", "s3cret").await?;
+        office.mention(note, BRUNO).await?;
+        office.work().await?;
+        let id = office.only_message(BRUNO).await?;
+        let message = uuid(id);
+        let note_id = uuid(note);
+        let bruno = uuid(BRUNO.id);
+        // A bare message (no Links yet), as the worker may write one.
+        let bare = uuid(0xb0b0);
+        office
+            .as_worker(&format!(
+                "INSERT INTO aprumo.objects (root, id, type, attrs)
+                 VALUES ($1::text::uuid, '{bare}', 'aprumo.Message',
+                         '{{\"kind\": \"notify\", \"fields\": [], \"read\": false, \"archived\": false}}')"
+            ))
+            .await??;
+        let by_worker = [
+            // Born read, or under a parent.
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000b0b1', 'aprumo.Message',
+                     '{\"kind\": \"notify\", \"fields\": [], \"read\": true, \"archived\": false}')"
+                .to_owned(),
+            format!(
+                "INSERT INTO aprumo.objects (root, id, type, parent, attrs)
+                 VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000b0b2', 'aprumo.Message', '{note_id}',
+                         '{{\"kind\": \"notify\", \"fields\": [], \"read\": false, \"archived\": false}}')"
+            ),
+            // A Link of the base from a note, a second one, one to a note.
+            format!(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                 VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000c0c1', 'aprumo.MessageTo',
+                         '{note_id}', '{bruno}')"
+            ),
+            format!(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                 VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000c0c2', 'aprumo.MessageAbout',
+                         '{message}', '{note_id}')"
+            ),
+            format!(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                 VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000c0c3', 'aprumo.MessageTo',
+                         '{bare}', '{note_id}')"
+            ),
+            // Its Links never change, not even by the worker.
+            format!("DELETE FROM aprumo.links WHERE root = $1::text::uuid AND from_id = '{message}'"),
+            format!(
+                "UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND from_id = '{message}'"
+            ),
+        ];
+        for sql in &by_worker {
+            let error = office
+                .as_worker(sql)
+                .await?
+                .err()
+                .ok_or_else(|| format!("the worker ran: {sql}"))?;
+            assert!(
+                sqlstate(&error).is_some_and(|s| s.starts_with("AP")),
+                "{sql}: {error}"
+            );
+        }
+        office
+            .executor
+            .read_message(&mut office.app, ROOT_A, caller(BRUNO), id)
+            .await?;
+        let by_app = [
+            // A Link the worker could write: the app cannot.
+            format!(
+                "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                 VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000c0c4', 'aprumo.MessageTo',
+                         '{bare}', '{bruno}')"
+            ),
+            // Its type, its provenance, and read back to unread.
+            format!(
+                "UPDATE aprumo.objects SET type = 'Note' WHERE root = $1::text::uuid AND id = '{message}'"
+            ),
+            format!(
+                "UPDATE aprumo.objects SET attr_meta = '{{}}' WHERE root = $1::text::uuid AND id = '{message}'"
+            ),
+            format!(
+                "UPDATE aprumo.objects SET attrs = jsonb_set(attrs, '{{read}}', 'false')
+                 WHERE root = $1::text::uuid AND id = '{message}'"
+            ),
+        ];
+        for sql in &by_app {
+            let error = office
+                .as_app(sql)
+                .await?
+                .err()
+                .ok_or_else(|| format!("the app ran: {sql}"))?;
+            assert!(
+                sqlstate(&error).is_some_and(|s| s.starts_with("AP")),
+                "{sql}: {error}"
+            );
+        }
+        office.db.drop().await
     })
 }
