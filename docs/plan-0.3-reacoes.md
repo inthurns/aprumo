@@ -132,7 +132,7 @@ Kind inexistente não compila.
 - `define_handler!` com `on` (sem `Tick` ainda), `as`, `do` só com `op!` e `guard!`, e o `catalog! { handlers: [...] }`.
 - `triggers` conferido (D8).
 - Migração do outbox (D2).
-- Worker no crate novo `aprumo-worker`, com binário de exemplo.
+- Worker no módulo `aprumo_postgres::worker` (sem crate novo, RV-11), com binário de exemplo.
 - Idempotência (D3), tentativas e `dead` (D4), releitura (D6) e `as` (D7).
 
 **Testes de ataque:**
@@ -187,7 +187,7 @@ Kind inexistente não compila.
 ### R5 — Revisão final e preparo da 0.3
 Mesmo formato do L5 da leitura:
 - quatro revisores, com no máximo 3 rodadas;
-- CHANGELOG com a migração da 0.2 (`attr_meta`, `triggers` obrigatório quando houver handler, crate `aprumo-worker`);
+- CHANGELOG com a migração da 0.2 (`attr_meta`, `triggers` obrigatório quando houver handler, worker no módulo `aprumo_postgres::worker`, RV-11);
 - README com um exemplo de handler;
 - versão 0.3.0;
 - parada da tag.
