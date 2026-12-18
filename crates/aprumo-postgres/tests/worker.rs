@@ -2234,3 +2234,75 @@ fn a_root_held_locked_never_stops_its_partitions_round() -> TestResult {
         s.db.drop().await
     })
 }
+
+/// A root whose Objects stay locked longer than a transaction's limit (its
+/// users' concurrent Operations on one Object, a handler that gives a
+/// role) never stops the round of its partition (isolation 1, round 1 of
+/// the review of PR #35): the run of A gives up on the lock well before
+/// the limit, keeps the session open, and the round runs root C, of the
+/// same partition. Held here by a superuser session.
+#[test]
+fn a_root_whose_objects_are_held_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        for _ in 0..4 {
+            s.place(ROOT_A, &[]).await?;
+        }
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        hold.rollback().await?;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        assert!(!s.worker.is_closed(), "a root closed the worker's session");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A worker login that can switch to `aprumo_app` is the worker's fault,
+/// not a root's: the round ends with the culprit named, even with roots
+/// due (DX I-1, round 1 of the review of PR #35). Changes the cluster's
+/// role `aprumo_worker_3`: runs alone under nextest (`.config/nextest.toml`).
+#[test]
+fn a_round_ends_on_an_unsafe_worker_login_and_names_why() -> TestResult {
+    run(async {
+        let mut s = shop().await?;
+        s.place(ROOT_A, &[]).await?;
+        let admin = s.db.connect_as(Role::Admin).await?;
+        let login = worker::worker_role(PARTITION);
+        admin
+            .batch_execute(&format!(
+                "GRANT aprumo_app TO {login} WITH INHERIT FALSE, SET TRUE"
+            ))
+            .await?;
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        admin
+            .batch_execute(&format!("REVOKE aprumo_app FROM {login}"))
+            .await?;
+        let named = match &round {
+            Err(WorkerError::Storage(aprumo_postgres::Error::UnsafeSession {
+                reason: aprumo_postgres::UnsafeReason::PrivilegedLogin { via, .. },
+            })) => via.iter().any(|v| v == "can switch to aprumo_app"),
+            _ => false,
+        };
+        assert!(named, "{round:?}");
+        s.db.drop().await
+    })
+}

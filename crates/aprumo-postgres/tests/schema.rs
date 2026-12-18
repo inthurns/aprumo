@@ -489,3 +489,38 @@ fn migrate_builds_again_an_index_left_invalid() -> TestResult {
         db.drop().await
     })
 }
+
+/// When the index cannot be built after the migrations, `migrate()` says
+/// which, why, and that the migrations are already applied, so running it
+/// again is the fix (DX I-2, round 1 of the review of PR #35). A table
+/// squatting the index's name makes every build fail.
+#[test]
+fn migrate_names_the_index_it_could_not_build() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        admin
+            .batch_execute(
+                "DROP INDEX aprumo.message_to;
+                 CREATE TABLE aprumo.message_to (x int);",
+            )
+            .await?;
+        let failed = aprumo_postgres::migrate(&mut admin).await;
+        let named = match &failed {
+            Err(aprumo_postgres::Error::IndexNotBuilt { name, .. }) => *name == "message_to",
+            _ => false,
+        };
+        assert!(named, "{failed:?}");
+        let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            message.contains("applied") && message.contains("migrate"),
+            "{message}"
+        );
+        let version: i32 = admin
+            .query_one("SELECT max(version) FROM aprumo.migrations", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(version, 17);
+        db.drop().await
+    })
+}

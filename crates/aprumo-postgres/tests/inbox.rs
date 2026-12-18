@@ -1906,3 +1906,46 @@ fn a_deliver_a_person_set_off_still_arrives() -> TestResult {
         office.db.drop().await
     })
 }
+
+/// A run that comes back after its deliveries were written (a worker that
+/// died after its commit, as if) writes no second
+/// `aprumo.message.delivered`, whoever got a message the first time: how
+/// many Events the root has still depends on nobody's permissions (DX 2,
+/// round 1 of the review of PR #35).
+#[test]
+fn a_rerun_writes_no_second_delivered_event() -> TestResult {
+    run(async {
+        let delivered = "SELECT count(*) FROM aprumo.events
+                         WHERE root = $1::text::uuid AND kind = 'aprumo.message.delivered'";
+        for who in [BRUNO, CARLA] {
+            let mut office = office().await?;
+            let note = office.open("hello", "s3cret").await?;
+            office.mention(note, who).await?;
+            office.work().await?;
+            assert_eq!(office.count(delivered).await?, 1);
+            let n = office
+                .as_app(
+                    "UPDATE aprumo.outbox SET state = 'pending', finished_at = NULL, reason = NULL,
+                            due_at = now(), leased_until = NULL
+                     WHERE root = $1::text::uuid AND handler = 'notify'",
+                )
+                .await??;
+            assert_eq!(n, 1);
+            office
+                .as_app(
+                    "UPDATE aprumo.work_index SET pending = pending + 1, next_due = now()
+                     WHERE root = $1::text::uuid",
+                )
+                .await??;
+            office.work().await?;
+            assert_eq!(
+                office.rows_of("notify").await?,
+                [("done".into(), String::new())]
+            );
+            assert_eq!(office.count(delivered).await?, 1, "{who:?}");
+            assert_eq!(office.inbox(who).await?.len(), usize::from(who == BRUNO));
+            office.db.drop().await?;
+        }
+        Ok(())
+    })
+}
