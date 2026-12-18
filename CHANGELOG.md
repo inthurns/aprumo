@@ -108,34 +108,54 @@ Handlers, run (0.3, milestone R1b).
 
 `after`, calendars and `Tick` (0.3, milestone R2).
 
-- **Migration 0013** (`aprumo.schedules`, `work_index.next_tick`, one
-  outbox row per `Tick` firing). Nothing to do by hand.
+- **Migrations 0013 and 0014** (`aprumo.schedules` with each schedule's
+  identity, `work_index.next_tick`, `ticks_since` and `waiting`,
+  `outbox.waits`, one outbox row per `Tick` firing). Nothing to do by
+  hand.
 - **`after:`** on `define_handler!`: a duration (`after: 30m`, 1 s to
   `MAX_AFTER`, 365 days) or `after: N business_days(<calendar>)` (1 to
   `MAX_BUSINESS_DAYS`, 200). The row is due then; a count that ends more
-  than `MAX_AFTER_DAYS` (365) days later is born `dead`
-  (`after_too_far`).
+  than `MAX_AFTER_DAYS` (365, derived from `MAX_AFTER`) days later is
+  born `dead` (`after_too_far`). **Rows of an `after` wait apart from the
+  queue:** they count in `MAX_WAITING_PER_ROOT` (100 000), not in
+  `MAX_PENDING_PER_ROOT`; past it the Operation is refused whole with
+  `ExecError::TooManyWaiting`, a fixed 429 `{"error":"too_many_waiting"}`.
+  `too_many_pending` keeps meaning a full queue.
 - **`define_calendar!`** (`weekend`, `holidays` file, `tz`, all required)
   and **`catalog! { calendars: [...] }`**: a handler's calendar is listed.
   The holidays file is the whole truth: past its last date every weekday
   is a business day; `base explain <calendar>` shows the last one. Time
   zones come from Postgres; **a worker refuses to start**
-  (`WorkerError::UnknownZone`) when a calendar's zone is unknown there.
+  (`WorkerError::UnknownZone`) when a calendar's zone is unknown there,
+  and a zone unknown in the middle of `create_root` or an `after` is
+  `Error::UnknownZone`, naming the calendar. **`Executor::new` refuses**
+  (`StartError::Calendar`) a calendar written by hand that
+  `define_calendar!` would refuse, and a handler using a calendar that is
+  not exactly the listed one.
 - **`on: Tick("<cron>"[, tz: <calendar>])`**: five fields, compile-checked
   (no seconds: `MIN_TICK` is one minute; not both day fields; a cron that
   never fires is refused). A `Tick` handler acts as `system`, with no
-  `uses`, no `after`, no causer. `create_root` schedules each one; for
-  roots created before, call **`Executor::schedule(client, root)`** once
-  per root after deploying. Missed firings fire once.
+  `uses`, no `after`, no causer. `create_root` schedules each one; in
+  roots that exist, **the worker schedules a new `Tick` and reschedules a
+  changed one** (cron or zone) from now, the first time a process started
+  after the last one that did visits the root (its rounds find those
+  roots). During a deploy, a binary started earlier neither fires nor
+  rewrites a schedule it reads differently: the one started last wins.
+  `Executor::schedule(client, root)` does the same on demand. Missed
+  firings fire once.
 - **API changes:** `HandlerMeta.on` is an `On` (`On::Event(kind)` or
   `On::Tick(..)`) and `HandlerMeta` gains `after`; `HandlerEvent.kind` is
   an `On` (`ev.kind.event()` gives the `EventKind` of an Event);
   `EventAt` gains `Tick(µs)` and is no longer `non_exhaustive`;
-  `Declarations` gains `calendars`; `DeadRow` gains `tick`;
+  `Declarations` gains `calendars` (and `check_calendars`); `StartError`
+  gains `Calendar`; `Error` gains `UnknownZone` and `LocalTime`;
+  `ExecError` gains `TooManyWaiting`; `DeadRow` gains `tick`;
   `worker::Report` gains `ticks`. Code that builds these by hand adds the
   fields. `handler::wakes` replaces `generates` where an `On` is at hand.
 - `base explain` shows a handler's `after`, the next firing of a `Tick`
-  and a calendar; `base check` finds a `define_calendar!` outside the
+  in UTC (for a `Tick` with `tz:`, only that it fires at local time
+  there: no instant, the CLI has no zone data) and a calendar; a `Tick`
+  shows as written (`Tick("0 3 * * *")`, `Tick("..", tz: <calendar>)`); `base check` finds a `define_calendar!` outside the
   catalog; `base fix` reads `Tick` handlers (no Operation lists them).
 
 ### Changed
