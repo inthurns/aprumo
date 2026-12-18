@@ -918,7 +918,8 @@ fn a_transient_failure_gives_the_row_back_to_wait_its_backoff() -> TestResult {
                 let n = canceller
                     .execute(
                         "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-                         WHERE usename = 'aprumo_worker_3' AND wait_event_type = 'Lock'",
+                         WHERE usename = 'aprumo_worker_3' AND wait_event_type = 'Lock'
+                           AND datname = current_database()",
                         &[],
                     )
                     .await?;
@@ -2466,7 +2467,8 @@ async fn end_holders_after(
         let rows = monitor
             .query(
                 "SELECT b FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) b
-                 WHERE a.usename = $1 AND a.wait_event_type = 'Lock'",
+                 WHERE a.usename = $1 AND a.wait_event_type = 'Lock'
+                   AND a.datname = current_database()",
                 &[&worker::worker_role(PARTITION)],
             )
             .await?;
@@ -2621,7 +2623,8 @@ fn a_root_that_lost_the_connection_is_not_first_again() -> TestResult {
                 killer
                     .execute(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-                         WHERE usename = $1 AND wait_event_type = 'Lock'",
+                         WHERE usename = $1 AND wait_event_type = 'Lock'
+                           AND datname = current_database()",
                         &[&worker::worker_role(PARTITION)],
                     )
                     .await?;
@@ -2754,7 +2757,8 @@ fn a_row_that_dies_of_its_attempts_names_its_last_transient_failure() -> TestRes
                 let n = canceller
                     .execute(
                         "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-                         WHERE usename = $1 AND wait_event_type = 'Lock'",
+                         WHERE usename = $1 AND wait_event_type = 'Lock'
+                           AND datname = current_database()",
                         &[&worker::worker_role(PARTITION)],
                     )
                     .await?;

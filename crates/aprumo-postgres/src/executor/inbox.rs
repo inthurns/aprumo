@@ -313,9 +313,10 @@ impl Executor {
     /// with their persons (ids, `,`-separated, in the same order; none
     /// when nobody could read). Then each message written keeps this
     /// Event's seq under its key. A run that comes back after its Event
-    /// was written (its key already claimed) writes none: whether a run
-    /// writes the Event depends on the run's key, never on who got a
-    /// message. Returns the Event's seq, if written.
+    /// was written (its key already claimed) writes none, and keeps the
+    /// messages it wrote now under that Event's seq: whether a run writes
+    /// the Event depends on the run's key, never on who got a message.
+    /// Returns the Event's seq, if written.
     pub(crate) async fn deliveries_event(
         &self,
         tx: &Transaction<'_>,
@@ -330,10 +331,24 @@ impl Executor {
             written,
             once,
         } = delivered;
-        if claim(tx, root, actor, DELIVERED_RUN, Some(subject), once)
-            .await?
-            .is_some()
-        {
+        if let Some(first) = claim(tx, root, actor, DELIVERED_RUN, Some(subject), once).await? {
+            // The run came back: its Event is written. A message it wrote
+            // now (to someone who could not read the first time) is kept
+            // under that Event, and no Event is added.
+            for (id, _, once) in written {
+                remember(
+                    tx,
+                    root,
+                    actor,
+                    DELIVER_OPERATION,
+                    *once,
+                    Outcome {
+                        event: first.event,
+                        created: Some(*id),
+                    },
+                )
+                .await?;
+            }
             return Ok(None);
         }
         let cause = match at {

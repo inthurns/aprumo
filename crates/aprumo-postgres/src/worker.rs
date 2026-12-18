@@ -38,6 +38,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::task::Poll;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +54,7 @@ use aprumo::provenance::{Authors, system_author};
 use aprumo::run::{InputValue, InputValues, Loaded, Origin, Runnable, check_field};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{CancelToken, Client, Socket, Transaction};
 
@@ -159,9 +161,29 @@ pub const ROW_LOCK_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// again every [`ROW_CANCEL_EVERY`] until the work ends.
 pub const ROW_DEADLINE: Duration = Duration::from_millis(3_000);
 /// How often, past [`ROW_DEADLINE`], the worker cancels again the
-/// statement a row runs (the first cancel may land between statements),
-/// and the longest it waits for the server to take one cancel.
+/// statement a row runs (the first cancel may land between statements).
 pub const ROW_CANCEL_EVERY: Duration = Duration::from_millis(250);
+/// The longest the worker waits for one cancel request to end (its own
+/// connection to the server, the request written) once the row it was
+/// sent for ended. A cancel is never dropped on its way before that: one
+/// dropped half sent could still reach the session later.
+pub const CANCEL_SEND_LIMIT: Duration = Duration::from_millis(2_000);
+/// How long each statement that absorbs a late cancel waits (`pg_sleep`):
+/// after a row the worker cancelled, a cancel whose signal reaches the
+/// session late lands in one of these statements, of no root, never in
+/// the next row's (see [`MAX_SETTLES`]).
+pub const CANCEL_SETTLE: Duration = Duration::from_millis(50);
+/// Most statements the worker runs to absorb late cancels after a row it
+/// cancelled, each of [`CANCEL_SETTLE`]: it runs them while they are
+/// cancelled (`57014`), and fails the root if the last one still is.
+pub const MAX_SETTLES: u32 = 8;
+/// How long the statement [`run`] cancels when it starts may run (a
+/// `pg_sleep`): the cancel it sends must stop it before this, or the
+/// worker refuses to start ([`WorkerError::CancelNotTaken`]).
+pub const CANCEL_PROBE: Duration = Duration::from_millis(2_000);
+/// When, after that statement starts, [`run`] sends its first cancel
+/// (then one every [`ROW_CANCEL_EVERY`]).
+pub const CANCEL_PROBE_FIRST: Duration = Duration::from_millis(50);
 /// The SQLSTATEs of a transient failure (RV-20): serialization, deadlock,
 /// cancel, `transaction_timeout`, a lock not
 /// had in time (`lock_timeout`). Everything else is definitive.
@@ -362,6 +384,23 @@ pub enum WorkerError {
         /// How far ahead, in µs.
         micros: i64,
     },
+    /// [`run`] could not send the cancel it tries when it starts: the
+    /// settings' [`QueryCancel`] cannot reach the server (build it with the
+    /// TLS connector the worker's connection was made with). Without it, a
+    /// row past [`ROW_DEADLINE`] would run to the transaction's limit,
+    /// which closes the session.
+    #[error(
+        "QueryCancel could not send a cancel to the server (build it with the TLS connector of the worker's connection): {0}"
+    )]
+    CancelNotSent(#[source] tokio_postgres::Error),
+    /// The cancel [`run`] tries when it starts was sent but did not stop
+    /// the worker's statement within [`CANCEL_PROBE`]: the cancel reaches
+    /// another server or session (a pooler or proxy that does not pass
+    /// cancels on), so the settings' [`QueryCancel`] cannot cancel a row.
+    #[error(
+        "a cancel sent with QueryCancel did not stop the worker's statement: does the connection go through a pooler or proxy that does not pass cancels on?"
+    )]
+    CancelNotTaken,
     /// Storage failed outside a row (the connection, the lease).
     #[error(transparent)]
     Storage(#[from] Error),
@@ -477,11 +516,60 @@ pub async fn run(
     if ahead > limit {
         return Err(WorkerError::ClockAhead { micros: ahead });
     }
+    check_cancel(client, settings).await?;
     loop {
         let round = run_round(client, executor, settings).await?;
         report(&round);
         if round.rows() == 0 {
             tokio::time::sleep(settings.interval).await;
+        }
+    }
+}
+
+/// Tries the settings' [`QueryCancel`] once, when [`run`] starts: cancels
+/// a statement of the worker's own session that waits up to
+/// [`CANCEL_PROBE`] (first after [`CANCEL_PROBE_FIRST`], then every
+/// [`ROW_CANCEL_EVERY`]). The statement must end cancelled (`57014`);
+/// else the worker refuses to start, naming why: a cancel it could not
+/// send ([`WorkerError::CancelNotSent`]) or one that did not stop it
+/// ([`WorkerError::CancelNotTaken`]). Late cancels are absorbed after it
+/// ([`settle`]).
+async fn check_cancel(client: &mut Client, settings: &WorkerSettings) -> Result<(), WorkerError> {
+    let token = client.cancel_token();
+    let failed: std::sync::Mutex<Option<tokio_postgres::Error>> = std::sync::Mutex::new(None);
+    let cancel = || {
+        let send = (settings.cancel.send)(token.clone());
+        let failed = &failed;
+        async move {
+            let Err(error) = send.await else {
+                return;
+            };
+            if let Ok(mut first) = failed.lock() {
+                first.get_or_insert(error);
+            }
+        }
+    };
+    let wait = CANCEL_PROBE.as_secs_f64();
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&wait];
+    let statement = client.query("SELECT pg_sleep($1::float8)", &params);
+    let (ended, _sent) = within_deadline(
+        statement,
+        CANCEL_PROBE_FIRST,
+        ROW_CANCEL_EVERY,
+        CANCEL_SEND_LIMIT,
+        cancel,
+    )
+    .await;
+    settle(client).await?;
+    match ended {
+        Err(error) if error.code() == Some(&SqlState::QUERY_CANCELED) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => {
+            let first = failed.into_inner().ok().flatten();
+            match first {
+                Some(error) => Err(WorkerError::CancelNotSent(error)),
+                None => Err(WorkerError::CancelNotTaken),
+            }
         }
     }
 }
@@ -574,6 +662,8 @@ fn ends_the_round(error: &WorkerError, closed: bool) -> bool {
         WorkerError::TooManyStuck
         | WorkerError::WrongLogin { .. }
         | WorkerError::ClockAhead { .. }
+        | WorkerError::CancelNotSent(_)
+        | WorkerError::CancelNotTaken
         | WorkerError::UnknownZone { .. } => true,
         WorkerError::WrongPartition { .. } => false,
     }
@@ -599,6 +689,8 @@ fn failure_code(error: &WorkerError) -> String {
         WorkerError::TooManyStuck => "too_many_stuck",
         WorkerError::UnknownZone { .. } => "unknown_zone",
         WorkerError::ClockAhead { .. } => "clock_ahead",
+        WorkerError::CancelNotSent(_) => "cancel_not_sent",
+        WorkerError::CancelNotTaken => "cancel_not_taken",
     };
     code.to_owned()
 }
@@ -984,13 +1076,16 @@ async fn lease(
                  lease_id = $3::text::uuid,
                  due_at = now() + make_interval(secs => $4 * power(2, least(o.attempts, 30))),
                  state = CASE WHEN o.attempts >= $5 THEN 'dead' ELSE 'pending' END,
-                 reason = CASE WHEN o.attempts >= $5 THEN 'max_attempts' ELSE o.reason END,
+                 reason = CASE WHEN o.attempts >= $5
+                               THEN 'max_attempts' || coalesce(':' || o.reason, '')
+                               ELSE o.reason END,
                  finished_at = CASE WHEN o.attempts >= $5 THEN now() ELSE NULL END
              FROM next
              WHERE o.root = $1::text::uuid AND o.id = next.id
              RETURNING o.id::text, o.state, o.handler, o.event_seq, o.subject::text, o.depth,
                        o.authority_snapshot,
-                       (extract(epoch FROM o.tick_at) * 1000000)::bigint, next.waits",
+                       (extract(epoch FROM o.tick_at) * 1000000)::bigint, next.waits,
+                       coalesce(o.reason, '')",
             &[
                 &root_text,
                 &lease_secs,
@@ -1022,6 +1117,9 @@ async fn lease(
     let depth: i32 = row.try_get(5)?;
     let snapshot: Option<Json> = row.try_get(6)?;
     let tick_at: Option<i64> = row.try_get(7)?;
+    // Past its attempts: `max_attempts`, with the SQLSTATE of the last
+    // transient failure when there was one (`max_attempts:57014`).
+    let reason: String = row.try_get(9)?;
     let id = parse_uuid(&id).ok_or(Error::Malformed { seq: 0 })?;
     let at = match (event_seq.and_then(|s| u64::try_from(s).ok()), tick_at) {
         (Some(seq), None) => Some(EventAt::Seq(seq)),
@@ -1042,7 +1140,7 @@ async fn lease(
         .await?;
         // Past its attempts, the lease already marked it.
         let code = if state == "dead" {
-            "max_attempts"
+            reason.as_str()
         } else {
             "malformed_row"
         };
@@ -1070,7 +1168,7 @@ async fn lease(
         chain::append(
             &tx,
             root,
-            handler_draft(DEAD_EVENT, &handler, Some(at), "max_attempts"),
+            handler_draft(DEAD_EVENT, &handler, Some(at), &reason),
         )
         .await?;
         one_less_pending(&tx, root, id).await?;
@@ -1161,20 +1259,33 @@ async fn work(
     let token = client.cancel_token();
     let row = run_row(client, executor, root, leased);
     let cancel = || (settings.cancel.send)(token.clone());
-    let step = within_deadline(row, ROW_DEADLINE, ROW_CANCEL_EVERY, cancel).await;
+    let (step, sent) = within_deadline(
+        row,
+        ROW_DEADLINE,
+        ROW_CANCEL_EVERY,
+        CANCEL_SEND_LIMIT,
+        cancel,
+    )
+    .await;
+    // A cancel that reaches the server after the row's last statement
+    // must not cancel a statement of the next one (here or in another
+    // root): it lands now, on statements of no root.
+    if sent > 0 {
+        settle(client).await?;
+    }
     match step {
         Ok(Step::Ended(ended)) => Ok(ended),
         // All or nothing: what ran was rolled back with the transaction.
         Ok(Step::Dead(code)) => mark_dead(client, root, leased, code).await,
         Ok(Step::Release) => {
-            release(client, root, leased).await?;
+            release(client, root, leased, None).await?;
             Ok(Ended::Retried)
         }
         // Whatever failed, the row's transaction, its finish or its commit
         // included, counts the same way (RV-20).
         Err(error) => match classify(error) {
-            Failure::Transient => {
-                release(client, root, leased).await?;
+            Failure::Transient(code) => {
+                release(client, root, leased, Some(&code)).await?;
                 Ok(Ended::Retried)
             }
             Failure::Connection(error) => Err(WorkerError::Storage(error)),
@@ -1186,32 +1297,92 @@ async fn work(
 /// Runs a row's work transaction (`row`) under `deadline` ([`ROW_DEADLINE`]),
 /// counted from its start: past it, `cancel`s the statement running
 /// (`57014`, transient), again `every` ([`ROW_CANCEL_EVERY`]) until the
-/// work ends. The work always ends: at the latest, the server ends the
+/// work ends, and returns what the work gave with how many cancels it
+/// sent. The work always ends: at the latest, the server ends the
 /// transaction at its limit.
+///
+/// A cancel is never dropped on its way: the cancels run beside the work
+/// (one may still be on its way when the next is due), and every one is
+/// waited for to its end, up to `send_limit` ([`CANCEL_SEND_LIMIT`]),
+/// before this returns. Its result says nothing of the statement: the
+/// server does not answer whether it cancelled, and its signal may still
+/// reach the session after the cancel request ended. So a cancel that
+/// lands between statements (during the `do`) is followed by the next
+/// one, and one that lands after the work ended is absorbed by the
+/// caller ([`settle`]) before the session runs anything else.
 async fn within_deadline<F, C, S>(
     row: F,
     deadline: Duration,
     every: Duration,
+    send_limit: Duration,
     cancel: C,
-) -> F::Output
+) -> (F::Output, usize)
 where
     F: Future,
     C: Fn() -> S,
     S: Future,
 {
     let mut row = core::pin::pin!(row);
-    let mut wait = deadline;
-    loop {
-        if let Ok(ended) = tokio::time::timeout(wait, &mut row).await {
-            return ended;
+    let mut sending: Vec<Pin<Box<S>>> = Vec::new();
+    let mut sent = 0;
+    let mut next = tokio::time::Instant::now() + deadline;
+    let output = loop {
+        let tick = tokio::time::sleep_until(next);
+        let mut tick = core::pin::pin!(tick);
+        let woke = core::future::poll_fn(|cx| {
+            sending.retain_mut(|s| s.as_mut().poll(cx).is_pending());
+            if let Poll::Ready(output) = row.as_mut().poll(cx) {
+                return Poll::Ready(Some(output));
+            }
+            match tick.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        if let Some(output) = woke {
+            break output;
         }
-        wait = every;
-        // Waited for, so the server took it before the row's next
-        // statement. Its result says nothing of the statement (the server
-        // does not answer whether it cancelled): a cancel not taken in
-        // time, or that landed between statements (during the `do`), is
-        // sent again on the next turn.
-        let _sent = tokio::time::timeout(every, cancel()).await;
+        sending.push(Box::pin(cancel()));
+        sent += 1;
+        next += every;
+    };
+    // Every cancel sent ends before the session is used again; one past
+    // `send_limit` (a server that does not answer) is let go, and the
+    // caller's settle absorbs it if it still lands.
+    let _ended = tokio::time::timeout(
+        send_limit,
+        core::future::poll_fn(|cx| {
+            sending.retain_mut(|s| s.as_mut().poll(cx).is_pending());
+            if sending.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await;
+    (output, sent)
+}
+
+/// Absorbs a cancel that reaches the session after the work it was sent
+/// for ended: runs a statement of no root that waits [`CANCEL_SETTLE`],
+/// again while it is cancelled (`57014`), at most [`MAX_SETTLES`] times.
+/// A cancel still on its way lands in one of them, never in a statement
+/// of the next row or of another root (preparation of 0.3.0).
+async fn settle(client: &Client) -> Result<(), WorkerError> {
+    let wait = CANCEL_SETTLE.as_secs_f64();
+    let mut last = None;
+    for _ in 0..MAX_SETTLES {
+        match client.query("SELECT pg_sleep($1::float8)", &[&wait]).await {
+            Ok(_) => return Ok(()),
+            Err(error) if error.code() == Some(&SqlState::QUERY_CANCELED) => last = Some(error),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match last {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
@@ -1977,8 +2148,9 @@ async fn run_do(
 
 /// How a failure of storage or of an Operation counts.
 enum Failure {
-    /// A SQLSTATE of [`TRANSIENT_SQLSTATES`]: the row waits its due time.
-    Transient,
+    /// A SQLSTATE of [`TRANSIENT_SQLSTATES`] (this one): the row waits its
+    /// due time.
+    Transient(String),
     /// The connection itself failed: the lease will end by itself.
     Connection(Error),
     /// Anything else: `dead`, with this reason (a code, never a value).
@@ -1990,7 +2162,7 @@ fn classify(error: ExecError) -> Failure {
         ExecError::Storage(Error::Database { code, .. })
             if TRANSIENT_SQLSTATES.contains(&code.as_str()) =>
         {
-            return Failure::Transient;
+            return Failure::Transient(code);
         }
         ExecError::Storage(error @ Error::Client(_)) => return Failure::Connection(error),
         // The SQLSTATE says what failed (five characters, never a value).
@@ -2094,17 +2266,26 @@ async fn mark_dead(
 }
 
 /// Gives a row back after a transient failure: it waits for the due time
-/// its lease already set.
-async fn release(client: &mut Client, root: RootId, leased: &Lease) -> Result<(), WorkerError> {
+/// its lease already set. The row keeps the failure's SQLSTATE (`code`;
+/// none for a row given back for no fault of its own) as its reason while
+/// it waits: if its next lease finds it past its attempts, it dies
+/// `max_attempts:<code>`.
+async fn release(
+    client: &mut Client,
+    root: RootId,
+    leased: &Lease,
+    code: Option<&str>,
+) -> Result<(), WorkerError> {
     let tx = begin_short(client, root).await?;
     tx.execute(
-        "UPDATE aprumo.outbox SET leased_until = NULL
+        "UPDATE aprumo.outbox SET leased_until = NULL, reason = $4
          WHERE root = $1::text::uuid AND id = $2::text::uuid AND lease_id = $3::text::uuid
            AND state = 'pending'",
         &[
             &uuid_text(root.raw()),
             &uuid_text(leased.id),
             &uuid_text(leased.lease_id),
+            &code,
         ],
     )
     .await?;
@@ -2193,12 +2374,14 @@ mod tests {
             tokio::time::sleep(ms(150)).await;
             7
         };
-        assert_eq!(within_deadline(slow, ms(20), ms(25), cancel).await, 7);
+        let (ended, counted) = within_deadline(slow, ms(20), ms(25), ms(100), cancel).await;
+        assert_eq!(ended, 7);
         assert!(sent.load(Ordering::SeqCst) >= 3, "{sent:?}");
+        assert_eq!(counted, sent.load(Ordering::SeqCst));
         sent.store(0, Ordering::SeqCst);
         assert_eq!(
-            within_deadline(async { 8 }, ms(20), ms(25), cancel).await,
-            8
+            within_deadline(async { 8 }, ms(20), ms(25), ms(100), cancel).await,
+            (8, 0)
         );
         assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
@@ -2222,7 +2405,8 @@ mod tests {
             tokio::time::sleep(ms(100)).await;
             9
         };
-        assert_eq!(within_deadline(slow, ms(20), ms(25), cancel).await, 9);
+        let (output, _sent) = within_deadline(slow, ms(20), ms(25), ms(500), cancel).await;
+        assert_eq!(output, 9);
         let started = started.load(Ordering::SeqCst);
         assert!(started >= 1, "no cancel was sent");
         assert_eq!(ended.load(Ordering::SeqCst), started);
@@ -2263,7 +2447,7 @@ mod tests {
             })
         };
         for code in TRANSIENT_SQLSTATES {
-            assert!(matches!(classify(db(code)), Failure::Transient));
+            assert!(matches!(classify(db(code)), Failure::Transient(c) if c == code));
         }
         for code in ["23505", "42501", "AP001", "53300"] {
             assert!(matches!(classify(db(code)), Failure::Definitive(_)));
