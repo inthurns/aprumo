@@ -231,13 +231,16 @@ Mesmo formato do L5 da leitura:
   - A ordem entre binários é o relógio do processo (D-0067): um relógio adiantado faz um binário "mais novo" por mais tempo. Uma versão declarada pelo app (em vez do relógio) fica para quando houver registro de deploy.
   - O 429 `too_many_waiting` tem teste no executor e o mapeamento no HTTP é o mesmo `match` fixo do `too_many_pending`; um teste HTTP pede um handler com `after` no app de teste do `aprumo-axum` (R5).
   - Exemplo de ponta a ponta com `after` e `Tick` (`examples/`): fica para o R5.
-- **R4, o que ficou (D-0073 a D-0079):**
+- **R4, o que ficou (D-0073 a D-0087):**
   - A cadeia de Events continua com o ator como único autor de cada campo (formato v1): os autores por atributo moram só em `attr_meta`. Levar os autores ao compromisso pede formato v2 da cadeia.
   - `Tainted` só no primeiro passo: um caminho de handler com mais de um Link (`t.links(A).to.links(B).to`) não existe no R1b/R2; quando existir, decidir se a confiança é a do pior Link do caminho.
   - Um `Tick` continua sem ler Objects (pendência do R2): ler por consulta pede autoridade e `Tainted` próprios; fica para depois da 0.3.
   - Link estrutural com proveniência `direct` mas autores `many` (vindo de um handler que leu muito) continua limpo, porque estrutural é limpo pelo §5; só agente, importação e proveniência desconhecida o sujam.
   - O backfill de Link acha o autor procurando os 32 dígitos do `to` nos valores do input da Operation que o causou; um valor de texto que por acaso contenha esses dígitos daria o ator como autor (falso positivo no sentido de mais limpo). Na base de hoje um Link só nasce de `link(L)` sobre um alvo achado por input ou caminho; um formato de cadeia com o caminho da Operation tiraria a dúvida.
-  - A lista do read model mostra `provenance` como o `read`, mas o documento OpenAPI da lista não descreve a chave (só o `read`).
+  - Resíduo R7 (D-0085): com `if_*()?`, um membro da raiz que escreve um Link `ref` para um Object não confiável encerra a execução e adia o efeito nos demais Objects; quem não quer isso usa `trusted()`/`authored_by_causer()`.
+  - Resíduo R7 (D-0086): a contagem de autores de um valor derivado diz quantos autores distintos havia no que se leu; nunca quem. Texto colado num campo de input é de quem chama.
+  - Selar `WriteArg` e tornar `Authors`/`Source` opacos fora da base: hoje o código do próprio app pode implementar `WriteArg` para um tipo seu e devolver `Source::Authored` com os autores que quiser (forja pelo código do app, não por dado de cliente ou agente; o mesmo poder que um `.trust`, mas sem entrada no `trust.lock`). Selar pede que o `define_operation!` deixe de gerar o `impl WriteArg` no crate do app (o selo fecharia também a macro); fica para o R5, antes da release.
+  - Link escrito por handler `system` antes da revisão 1 (autor `System` da raiz) não vale para nenhum `owner` (D-0080); não há como regravar sem o Event, então fica assim (mais restritivo).
   - Receita `notify_mention` segue `#[ignore]`: falta o `deliver` (R3).
   - Desempenho: `backfill_batches_stay_short` (2 000 Objects, cada lote abaixo de `BATCH_CEILING`) roda no job `perf`; o preenchimento de uma raiz grande inteira não foi medido.
 - **Receita `abandon_invoice`** (S6): precisa de numeração no `apply` (`n.void`), que nenhuma release planeja, e de `call` (0.8). Fica `#[ignore]` citando esta pendência até um plano trazer a numeração.
