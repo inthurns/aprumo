@@ -494,6 +494,8 @@ async fn fire_ticks(
         )
         .await?;
     if due.is_empty() {
+        // The index may point at a schedule this binary does not fire.
+        refresh_index_tick(&tx, root, &set).await?;
         tx.commit().await?;
         return Ok(0);
     }

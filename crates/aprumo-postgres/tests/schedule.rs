@@ -1112,6 +1112,9 @@ fn a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it()
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.ticks, 0, "{report:?}");
         assert_eq!(s.schedules(ROOT_A).await?[1].1, due);
+        // Nor does its index point at it (its rounds would visit the root
+        // for nothing): only at `morning`.
+        assert_eq!(s.index(ROOT_A).await?.1, Some(morning));
         let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
         assert_eq!(report.ticks, 0, "{report:?}");
         // The newer one fires it, then 04:00 again.
@@ -1250,10 +1253,11 @@ fn rows_that_wait_count_apart_with_their_own_ceiling() -> TestResult {
         );
         assert_eq!(s.rows(ROOT_A, "remind_later").await?.len(), 2);
         assert_eq!(s.counters(ROOT_A).await?, (0, MAX_WAITING_PER_ROOT - 1));
-        // A waiting row that runs leaves the waiting count.
+        // A waiting row that runs leaves the waiting count. A round finds
+        // the root by its waiting rows alone (nothing is in the queue).
         s.set_waiting(ROOT_A, 4).await?;
         s.age_rows(ROOT_A, "remind_later", 31).await?;
-        let report = s.work(ROOT_A).await?;
+        let report = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await?;
         assert_eq!(report.done, 2, "{report:?}");
         assert_eq!(s.counters(ROOT_A).await?, (0, 2));
         s.db.drop().await
