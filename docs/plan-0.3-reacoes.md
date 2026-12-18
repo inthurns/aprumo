@@ -247,6 +247,8 @@ Mesmo formato do L5 da leitura:
   - ~~Receita `notify_mention` segue `#[ignore]`: falta o `deliver` (R3).~~ Feito no R3: a receita compila e roda no trybuild.
   - Desempenho: `backfill_batches_stay_short` (2 000 Objects, cada lote abaixo de `BATCH_CEILING`) roda no job `perf`; o preenchimento de uma raiz grande inteira não foi medido.
 - **R3, o que ficou (D-0088 a D-0092):**
+  - **Feed da 0.7:** nunca mostrar o `to` de um Event `aprumo.message.delivered` a quem não é o próprio destinatário ou admin; senão a falta do Event de um co-destinatário reabre o oráculo da D-0093 (revisão 2 de segurança do PR #33).
+  - Quando houver registro só para `role_admin`, um diagnóstico (`base explain` ou nota) de por que alguém não recebeu (revisão 2 de DX).
   - ~~Resíduo R7 (D-0089): tudo ou nada por execução.~~ Revisão 1 (D-0093): entrega por destinatário; quem não lê fica de fora sem Event nem motivo, e os `op!` não dependem disso. Um administrador não vê quem ficou de fora (não há registro sem nomear a pessoa); um registro só para `role_admin` fica para quando houver caso de uso.
   - Um handler de `<Link>.created` não alcança só o Link do seu Event: o `uses` lê todos os Links daquele tipo em `self` (N menções num comentário dariam N² mensagens). A receita escuta a Operation (`comment.post`). Dar ao handler o Link do Event (o `id` do Link no Event, um `uses` que o aponte) fica para o R5 ou a 0.4.
   - **Bloqueia a 0.4 (D-0096):** a caixa fica fora do Cedar (o envelope é decidido pela base; a D9 pedia `scope: owner(aprumo.MessageTo)`). Modelar `aprumo.Message` como entidade Cedar antes de agentes chegarem à caixa.

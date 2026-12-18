@@ -315,7 +315,10 @@ only, no new table, no backfill).
   reference it, with `fields: []`). Who can gets the message; who cannot
   is skipped without an Event or a reason on the row, so neither the
   causer nor anyone else learns who could read. The `op!` calls and the
-  other messages never depend on it. Also `dead`: `deliver_undeclared`,
+  other messages never depend on it. The `aprumo.message.delivered`
+  Event of each delivery names its recipient, so whoever reads the root's
+  Events (no route does today) can tell who got nothing by the Event that
+  is missing. Also `dead`: `deliver_undeclared`,
   `deliver_untrusted`, `deliver_not_a_person`, `deliver_without_self`.
 - **Listen to the Operation, not the Link:** a handler on
   `<Link>.created` reaches every Link of that kind on `self`, not only the

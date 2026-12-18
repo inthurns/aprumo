@@ -19,6 +19,13 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30), R2 (#31) e R4 (#32) feitos; R3 no PR #33, revisão 1 corrigida no branch `r3-deliver` (aguardando a rodada 2); depois o R5.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
+## 2026-12-18 — 0.3 R3, revisão (PR #33)
+- **Rodada 1:** segurança e DX não aprovaram (tudo ou nada da entrega era oráculo das permissões de terceiros, provado no banco; teste de raiz que passava por acaso; docs das macros; receita com N² mensagens; paginação sem teste). Corrigido em `814d610..e996ede` (D-0093 a D-0097).
+- **Rodada 2:** as duas aprovaram. Ajustes de texto aqui: o resíduo do Event `aprumo.message.delivered` (nomeia o destinatário) no desenho §5.1, D-0093 e CHANGELOG; pendência de o feed da 0.7 nunca mostrar o `to` a terceiros.
+- **Desempenho local:** os ~39 min do `perf` em release vinham de 295 bancos de teste deixados por mutações interrompidas; sem eles, ~30 min (D-0097).
+- **Pendências novas:** as da rodada 2, no plano.
+- **Dono precisa:** nada novo (segue a R27 do R2).
+
 ## 2026-12-18 — 0.3 R3, revisão 1 (PR #33)
 - **Rodada 1:** segurança e DX não aprovaram. O principal: o "tudo ou nada" por execução era oráculo sobre a permissão de terceiros (a caixa do causer e os `op!` dependiam de um co-destinatário ler). Corrigido: entrega por destinatário, sem sinal (D-0093).
 - **Também:** portão 403 antes de 400/404, paginação com 51 mensagens, cursores de outro read model ou chamador, raiz com SQLSTATE exato (D-0094); um teto só para `op!` e `deliver`, forma e imutabilidade da mensagem no banco, índice `message_to`, `shown()` com `StoredValue`, receita em `comment.post` (sem N²), docs das macros, CLI com `TrustCall` e `:` (D-0095); caixa fora do Cedar registrada como divergência que bloqueia a 0.4, RV-33 marcada como revista (D-0096).
@@ -26,7 +33,7 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 - **Prova por mutação e desempenho:** D-0097.
 
 ## 2026-12-18 — 0.3 R3, `deliver` e caixa de entrada (branch `r3-deliver`, sem PR)
-- **Feito:** `deliver(pessoa, fields: [...], channel: inbox)?` no `do` (destino só handle limpo de `Person`; `Tainted`, `Contact`, e-mail não compilam); o worker confere que cada destinatário lê tudo o que o handler leu, senão `skipped` (`recipient_unreadable`; revisto na revisão 1, D-0093: por destinatário, sem sinal); mensagem como Object da base `aprumo.Message` com `aprumo.MessageTo`/`aprumo.MessageAbout`, sem copiar valores; migração 0016 só com gatilhos (AP010/AP011); caixa `aprumo.inbox` e rotas `messages/<id>` (`read`, `archive`) para quem tem `aprumo.inbox_own`; `catalog!` exige o grupo; `trust.lock` com `deliver<i>.to`; receita `notify_mention` sem `#[ignore]`.
+- **Feito:** `deliver(pessoa, fields: [...], channel: inbox)?` no `do` (destino só handle limpo de `Person`; `Tainted`, `Contact`, e-mail não compilam); o worker confere cada destinatário por si (D-0093): quem lê tudo o que o handler leu recebe, quem não lê fica de fora sem sinal, e nada mais depende disso (a primeira versão, tudo ou nada com `skipped`, era oráculo e saiu na revisão 1); mensagem como Object da base `aprumo.Message` com `aprumo.MessageTo`/`aprumo.MessageAbout`, sem copiar valores; migração 0016 só com gatilhos (AP010/AP011); caixa `aprumo.inbox` e rotas `messages/<id>` (`read`, `archive`) para quem tem `aprumo.inbox_own`; `catalog!` exige o grupo; `trust.lock` com `deliver<i>.to`; receita `notify_mention` sem `#[ignore]`.
 - **Decisões:** D-0088 a D-0092 (o gestor `aprumo.inbox` do RV-33 não foi feito: mais restritivo, D-0090).
 - **Testes (antes):** commit próprio `52d3ca2` (trybuild, Postgres, CLI).
 - **Prova por mutação:** 36 mutações, 32 derrubam testes; 12 sobreviveram na primeira passada e ganharam teste em commits próprios (`338d182`, `95556c8`, `83a9afe`); as que ficam sem prova são defesas redundantes ou inalcançáveis por dado, listadas (D-0092).
