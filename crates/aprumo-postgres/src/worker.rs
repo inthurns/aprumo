@@ -2203,6 +2203,31 @@ mod tests {
         assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
 
+    /// A cancel slower than [`ROW_CANCEL_EVERY`] is waited for to its end,
+    /// never dropped half sent (preparation of 0.3.0): a cancel dropped
+    /// in flight may still reach the server later, on another statement.
+    #[tokio::test]
+    async fn a_cancel_on_its_way_is_never_dropped() {
+        let ms = Duration::from_millis;
+        let started = AtomicUsize::new(0);
+        let ended = AtomicUsize::new(0);
+        let cancel = || {
+            started.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(ms(60)).await;
+                ended.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let slow = async {
+            tokio::time::sleep(ms(100)).await;
+            9
+        };
+        assert_eq!(within_deadline(slow, ms(20), ms(25), cancel).await, 9);
+        let started = started.load(Ordering::SeqCst);
+        assert!(started >= 1, "no cancel was sent");
+        assert_eq!(ended.load(Ordering::SeqCst), started);
+    }
+
     /// A root's failure is named by a code, never by a value.
     #[test]
     fn a_failure_code_names_the_variant() {
