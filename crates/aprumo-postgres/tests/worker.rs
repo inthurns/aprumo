@@ -1853,7 +1853,7 @@ fn a_handlers_effect_names_its_handler_and_its_cause() -> TestResult {
 // process's): this test runs alone in its process under `cargo nextest`
 // (the verification of `CLAUDE.md`). Under `cargo test`, which runs the
 // tests of a file in one process, the other tests of this file could see
-// `TooManyStuck` while it runs (0.3 R5, D-0098).
+// `TooManyStuck` while it runs (0.3 R5, D-0099).
 #[test]
 fn too_many_stuck_runs_stop_the_worker_and_kill_no_other_row() -> TestResult {
     run(async {

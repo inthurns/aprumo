@@ -809,10 +809,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
     let given_values = fields.iter().map(|f| {
         let name = &f.name;
+        let field = name.to_string();
         if f.optional {
-            quote!(#name: #name.map(::aprumo::provenance::Input::__aprumo_given))
+            quote!(#name: #name.map(|v| ::aprumo::provenance::Input::__aprumo_given(#field, v)))
         } else {
-            quote!(#name: ::aprumo::provenance::Input::__aprumo_given(#name))
+            quote!(#name: ::aprumo::provenance::Input::__aprumo_given(#field, #name))
         }
     });
     let field_names: Vec<&Ident> = fields.iter().map(|f| &f.name).collect();

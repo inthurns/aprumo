@@ -37,8 +37,20 @@ mod app {
         attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false },
         actions: { upvote: votes += Qty+ },
         permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag],
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag, gauge],
     }}
+    // Units a desk member without `read` may only ask about (`reveals`).
+    define_type! { Stock {
+        attrs: { units: Qty },
+        invariants: [units >= 0],
+        actions: { reserve: units -= Qty+ reveals availability(max: 20), reservation_ttl: 30m },
+        permissions: { read: notes, reference: desk, create: desk, reserve: desk },
+        ops: [open],
+    }}
+    define_link! { Holds: Ticket -> Stock, ref }
+    define_operation! { open on Stock, group: desk, creates: true,
+        input: { units: Qty },
+    }
     // A Contact answers a ticket it was given.
     define_link! { Guest: Ticket -> Contact, grant(replying) }
     // Who cites what: written by whoever calls, so not clean (RV-29).
@@ -258,6 +270,17 @@ mod app {
             for src in src.iter() {
                 t.set_stamped(crate::as_typed_bool(!src.view().body().unwrap_or_default().is_empty()));
             }
+        },
+    }
+
+    // Stamps whether a stock it may not read could take `n`: the answer
+    // comes from `units`, so its authors count (R5 review).
+    define_operation! { gauge on Ticket, group: desk,
+        input: { stock: Id, n: Qty+ },
+        uses: { stock: input.stock => reference + stock.reserve + link(Holds) },
+        apply: |t, input, stock| {
+            stock.link_holds();
+            t.set_stamped(stock.available_reserve(&input.n));
         },
     }
 
@@ -520,13 +543,13 @@ mod app {
     define_role! { lead: [desk, notes] }
 
     catalog! {
-        types: [Ticket],
-        links: [Guest, Cites, Under, RelayA, RelayB],
+        types: [Ticket, Stock],
+        links: [Guest, Cites, Under, RelayA, RelayB, Holds],
         operations: [
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
             ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
-            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag,
+            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag, ticket.gauge, stock.open,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
@@ -591,17 +614,17 @@ pub fn made_up(
 pub fn as_typed_qty(
     delta: aprumo::money::QtyDelta,
 ) -> aprumo::provenance::Input<aprumo::money::QtyDelta> {
-    aprumo::provenance::Input::__aprumo_given(delta)
+    aprumo::provenance::Input::__aprumo_given("n", delta)
 }
 
 /// What a helper of the app can wrap as an input field (R5).
 pub fn as_typed(value: String) -> aprumo::provenance::Input<String> {
-    aprumo::provenance::Input::__aprumo_given(value)
+    aprumo::provenance::Input::__aprumo_given("from", value)
 }
 
 /// A flag a helper wraps as if it were the input's `quiet` (R5 review).
 pub fn as_typed_bool(value: bool) -> aprumo::provenance::Input<bool> {
-    aprumo::provenance::Input::__aprumo_given(value)
+    aprumo::provenance::Input::__aprumo_given("quiet", value)
 }
 
 const fn person(id: u128) -> Principal {
@@ -2488,6 +2511,28 @@ fn the_backfill_puts_back_a_run_once() -> TestResult {
             desk.rows_of("stamp_mine").await?,
             [("pending".into(), "".into())]
         );
+        // The batch's Event names the rows it put back (this one among
+        // those of the other handlers of `cite`).
+        let tx = begin_root(&mut desk.app, ROOT_A).await?;
+        let row: String = tx
+            .query_one(
+                "SELECT id::text FROM aprumo.outbox WHERE handler = 'stamp_mine'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        let named: String = tx
+            .query_one(
+                "SELECT convert_from(v.value, 'UTF8') FROM aprumo.event_values v
+                 JOIN aprumo.events e ON e.root = v.root AND e.seq = v.seq
+                 WHERE e.kind = 'aprumo.provenance.backfill' AND v.field = 'rows'
+                 ORDER BY e.seq DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        assert!(named.split(',').any(|id| id == row), "{named}");
         // It dies again for the same want (a writer from before 0.3 still
         // running, say): the backfill does not put it back a second time,
         // or a run that can never pass would come back forever.
@@ -2502,6 +2547,41 @@ fn the_backfill_puts_back_a_run_once() -> TestResult {
             desk.rows_of("stamp_mine").await?,
             [("dead".into(), "provenance_unknown".into())]
         );
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn what_a_reveals_answers_from_counts_among_the_authors() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let opened = desk
+            .executor
+            .execute::<app::StockOpen>(
+                &mut desk.app,
+                ROOT_A,
+                caller(ANA),
+                None,
+                &app::StockOpenInput {
+                    units: aprumo::money::Qty(3),
+                },
+            )
+            .await?;
+        let stock = opened.created.ok_or("no stock")?;
+        let mine = desk.open(caller(BRUNO), "mine").await?;
+        let input = app::TicketGaugeInput {
+            stock: Id(stock),
+            n: aprumo::money::QtyDelta::new(2)?,
+        };
+        desk.executor
+            .execute::<app::TicketGauge>(&mut desk.app, ROOT_A, caller(BRUNO), Some(mine), &input)
+            .await?;
+        // Bruno cannot read the stock, yet the answer is Ana's units.
+        assert_eq!(desk.attr(mine, "stamped").await?, true);
+        let Authors::Listed(authors) = desk.meta(mine, "stamped").await?.authors else {
+            return Err("many authors".into());
+        };
+        assert!(authors.contains(&ANA), "{authors:?}");
         desk.db.drop().await
     })
 }

@@ -27,8 +27,12 @@
 //! (`provenance_unknown`, a worker of 0.3 started before the backfill), up
 //! to [`BACKFILL_BATCH`] per call and only within
 //! `worker::MAX_PENDING_PER_ROOT`, as [`Executor::retry_handler`] would
-//! (attempts from zero, due now). What the ceiling leaves out stays `dead`,
-//! for an admin's retry. No other dead row is touched.
+//! (attempts from zero, due now), and each row once only: one that dies
+//! again for the same want stays `dead`, for an admin's retry, instead of
+//! coming back at every call. What the ceiling leaves out stays `dead`
+//! until a later call of the backfill finds room (or an admin retries it).
+//! The batch's Event names the rows it put back. No other dead row is
+//! touched.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,7 +62,11 @@ pub struct Backfill {
     /// Handler runs put back to `pending` (they had died as
     /// `provenance_unknown`).
     pub requeued: u64,
-    /// Nothing is left to fill in the root.
+    /// Nothing is left to fill in the root, and this call put back fewer
+    /// runs than [`BACKFILL_BATCH`]. It can be `true` with runs still dead
+    /// as `provenance_unknown`: those the ceiling of pending rows left out
+    /// (a later call puts them back once there is room) and those already
+    /// put back once (only an admin's retry brings them back).
     pub done: bool,
 }
 
@@ -80,18 +88,18 @@ impl Executor {
         // The runs that died for want of it come back once all is filled.
         let requeued = match filled {
             true => requeue_unknown(&tx, root).await?,
-            false => 0,
+            false => Vec::new(),
         };
         // A batch that did anything leaves its trace in the chain.
-        if objects > 0 || link_count > 0 || requeued > 0 {
-            chain::append(&tx, root, backfill_draft(objects, link_count, requeued)).await?;
+        if objects > 0 || link_count > 0 || !requeued.is_empty() {
+            chain::append(&tx, root, backfill_draft(objects, link_count, &requeued)).await?;
         }
         tx.commit().await?;
         Ok(Backfill {
             objects: objects as u64,
             links: link_count as u64,
-            requeued: requeued as u64,
-            done: filled && requeued < BACKFILL_BATCH,
+            requeued: requeued.len() as u64,
+            done: filled && requeued.len() < BACKFILL_BATCH,
         })
     }
 }
@@ -100,10 +108,11 @@ impl Executor {
 pub const BACKFILL_EVENT: &str = "aprumo.provenance.backfill";
 
 /// Puts back to `pending` up to [`BACKFILL_BATCH`] rows of `root` that
-/// died as [`PROVENANCE_UNKNOWN`], oldest first, within the room
-/// `MAX_PENDING_PER_ROOT` leaves (the root's counter row locked first, as
-/// every writer of the queue does). Returns how many.
-async fn requeue_unknown(tx: &Transaction<'_>, root: RootId) -> Result<usize, ExecError> {
+/// died as [`PROVENANCE_UNKNOWN`] and were never put back before, oldest
+/// first, within the room `MAX_PENDING_PER_ROOT` leaves (the root's
+/// counter row locked first, as every writer of the queue does). Returns
+/// their ids, in order.
+async fn requeue_unknown(tx: &Transaction<'_>, root: RootId) -> Result<Vec<String>, ExecError> {
     let root_text = uuid_text(root.raw());
     tx.execute(
         "INSERT INTO aprumo.work_index (root, pending) VALUES ($1::text::uuid, 0)
@@ -121,26 +130,33 @@ async fn requeue_unknown(tx: &Transaction<'_>, root: RootId) -> Result<usize, Ex
     let batch = i64::try_from(BACKFILL_BATCH).unwrap_or(i64::MAX);
     let room = MAX_PENDING_PER_ROOT.saturating_sub(pending).clamp(0, batch);
     if room == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    let requeued = tx
-        .execute(
+    let rows = tx
+        .query(
             "UPDATE aprumo.outbox
              SET state = 'pending', attempts = 0, due_at = statement_timestamp(),
                  leased_until = NULL, lease_id = NULL, reason = NULL, finished_at = NULL,
-                 waits = false
+                 waits = false, backfill_requeued = true
              WHERE root = $1::text::uuid AND id IN (
                  SELECT id FROM aprumo.outbox
                  WHERE root = $1::text::uuid AND state = 'dead' AND reason = $2
+                   AND NOT backfill_requeued
                  ORDER BY finished_at, id LIMIT $3
-                 FOR UPDATE)",
+                 FOR UPDATE)
+             RETURNING id::text",
             &[&root_text, &PROVENANCE_UNKNOWN, &room],
         )
         .await?;
-    if requeued == 0 {
-        return Ok(0);
+    let mut requeued = Vec::with_capacity(rows.len());
+    for row in &rows {
+        requeued.push(row.try_get::<_, String>(0)?);
     }
-    let n = i64::try_from(requeued).unwrap_or(i64::MAX);
+    requeued.sort_unstable();
+    if requeued.is_empty() {
+        return Ok(requeued);
+    }
+    let n = i64::try_from(requeued.len()).unwrap_or(i64::MAX);
     tx.execute(
         "UPDATE aprumo.work_index
          SET pending = pending + $2,
@@ -150,12 +166,13 @@ async fn requeue_unknown(tx: &Transaction<'_>, root: RootId) -> Result<usize, Ex
         &[&root_text, &n],
     )
     .await?;
-    Ok(usize::try_from(requeued).unwrap_or(usize::MAX))
+    Ok(requeued)
 }
 
 /// The Event of one batch: by the base, with how many Objects and Links it
-/// filled and how many runs it put back.
-fn backfill_draft(objects: usize, links: usize, requeued: usize) -> Draft {
+/// filled, how many runs it put back and which (`rows`, their ids joined
+/// by `,`, as `retry_handler`'s Event names its one row).
+fn backfill_draft(objects: usize, links: usize, requeued: &[String]) -> Draft {
     let actor = Actor {
         principal: roles::system_principal(),
         on_behalf_of: None,
@@ -173,7 +190,14 @@ fn backfill_draft(objects: usize, links: usize, requeued: usize) -> Draft {
         fields: BTreeMap::from([
             ("objects".to_owned(), field(objects)),
             ("links".to_owned(), field(links)),
-            ("requeued".to_owned(), field(requeued)),
+            ("requeued".to_owned(), field(requeued.len())),
+            (
+                "rows".to_owned(),
+                DraftField {
+                    value: requeued.join(",").into_bytes(),
+                    authors: authors.clone(),
+                },
+            ),
         ]),
     }
 }

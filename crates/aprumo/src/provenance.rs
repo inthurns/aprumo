@@ -221,14 +221,19 @@ pub fn parse_principal(text: &str) -> Option<Principal> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source(Claim);
 
-/// What a [`Source`] claims, as the executor reads it.
+/// What a [`Source`] claims, as the executor reads it. Non-exhaustive: a
+/// claim the executor does not know is derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Claim {
     /// A literal or a value computed in `apply`: never cleaner than the
     /// caller and everything the Operation read.
     Derived,
-    /// The value of a field of the Operation's input.
-    Input,
+    /// The value of input field `field` of the Operation.
+    Input {
+        /// The field, as declared.
+        field: &'static str,
+    },
     /// The value of attribute `attr` of Object `object`, as loaded.
     Read {
         /// The Object it was read from.
@@ -253,43 +258,46 @@ impl Source {
 /// A field of an Operation's input, as `apply` and `check` see it: authored
 /// by whoever called. Reads as `T` (`Deref`, comparisons with `T`); a
 /// setter given it records the caller as the author, and the executor
-/// holds that only when the value is one of the input's (a wrapper made
-/// up around another value counts as derived).
+/// holds that only when the value is the one the input has in the field
+/// it names (a wrapper made up around another value counts as derived).
 #[derive(Clone, Copy, Debug, Hash)]
-pub struct Input<T>(T);
+pub struct Input<T> {
+    value: T,
+    field: &'static str,
+}
 
 impl<T> Input<T> {
-    /// Built by the code `define_operation!` generates only (any other
-    /// wrapper counts as derived: see [`Input`]).
+    /// Built by the code `define_operation!` generates only, for input
+    /// field `field` (any other wrapper counts as derived: see [`Input`]).
     #[doc(hidden)]
-    pub fn __aprumo_given(value: T) -> Self {
-        Self(value)
+    pub fn __aprumo_given(field: &'static str, value: T) -> Self {
+        Self { value, field }
     }
 }
 
 impl<T> Deref for Input<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.0
+        &self.value
     }
 }
 
 impl<T: PartialEq> PartialEq<T> for Input<T> {
     fn eq(&self, other: &T) -> bool {
-        self.0 == *other
+        self.value == *other
     }
 }
 
 impl<T: std::fmt::Display> std::fmt::Display for Input<T> {
     /// As the value: what `format!` makes of it is derived (a plain `T`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.value.fmt(f)
     }
 }
 
 impl<T: PartialOrd> PartialOrd<T> for Input<T> {
     fn partial_cmp(&self, other: &T) -> Option<std::cmp::Ordering> {
-        self.0.partial_cmp(other)
+        self.value.partial_cmp(other)
     }
 }
 
@@ -377,6 +385,8 @@ impl<I: crate::run::Input> WriteArg<I> for I {
     }
 }
 
+// Each type a setter or an action takes, by itself (derived) and as an
+// input field.
 macro_rules! given {
     ($($ty:ty),*) => {$(
         impl sealed::Sealed for $ty {}
@@ -388,14 +398,7 @@ macro_rules! given {
         impl sealed::Sealed for Input<$ty> {}
         impl Given<$ty> for Input<$ty> {
             fn given(self) -> ($ty, Source) {
-                (self.0, Source(Claim::Input))
-            }
-        }
-        impl sealed::Sealed for Authored<$ty> {}
-        impl Given<$ty> for Authored<$ty> {
-            fn given(self) -> ($ty, Source) {
-                let claim = Claim::Read { object: self.object, attr: self.attr };
-                (self.value, Source(claim))
+                (self.value, Source(Claim::Input { field: self.field }))
             }
         }
         impl sealed::SealedArg<$ty> for $ty {}
@@ -410,6 +413,21 @@ macro_rules! given {
                 self.given()
             }
         }
+    )*};
+}
+given!(String, bool, i64, Money, Qty, MoneyDelta, QtyDelta);
+
+// Each type an attribute is stored as ([`Stored`]), also as read with its
+// authors. A delta is never stored: no `Authored<MoneyDelta>`.
+macro_rules! authored {
+    ($($ty:ty),*) => {$(
+        impl sealed::Sealed for Authored<$ty> {}
+        impl Given<$ty> for Authored<$ty> {
+            fn given(self) -> ($ty, Source) {
+                let claim = Claim::Read { object: self.object, attr: self.attr };
+                (self.value, Source(claim))
+            }
+        }
         impl sealed::SealedArg<$ty> for Authored<$ty> {}
         impl WriteArg<$ty> for Authored<$ty> {
             fn split(self) -> ($ty, Source) {
@@ -418,7 +436,7 @@ macro_rules! given {
         }
     )*};
 }
-given!(String, bool, i64, Money, Qty, MoneyDelta, QtyDelta);
+authored!(String, bool, i64, Money, Qty);
 
 impl sealed::Sealed for &str {}
 impl Given<String> for &str {

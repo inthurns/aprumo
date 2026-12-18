@@ -367,36 +367,52 @@ only, no new table, no backfill).
   e-mail (0.8).
 
 Hardening before the 0.3 review (0.3, milestone R5). Migration 0017 (one
-partial index, no backfill).
+partial index and one column with a default, no backfill).
 
 - **Who wrote a value can no longer be made up by the app's code.**
   `Source` is opaque: it only claims (`Source::claim()`: `Derived`,
-  `Input`, or `Read { object, attr }`), and the executor holds a claim to
-  the value it names before it believes it: an input field counts as the
-  caller's only when the value written is one of the input's, a read
+  `Input { field }`, or `Read { object, attr }`; `Claim` is
+  `#[non_exhaustive]`), and the executor holds a claim to the value it
+  names before it believes it: an input field counts as the caller's only
+  when the value written is the one the input has in that field, a read
   value has the authors the executor loaded for that attribute of that
   Object (with `read`), and only when the value is the one loaded.
   Anything else counts as derived (never cleaner than what was read). A
   delta of an action is an input field or derived; an Operation written
-  through writes derived values.
+  through writes derived values. `check` and `apply` are handed only what
+  the declaration lets them read, so an Operation written by hand (with
+  `Runnable` and `Write`, without `define_operation!`) gets no more than a
+  generated one: `self` with no attributes (reading it needs `self =>
+  read`), a target without `read` with only the attribute a `reveals`
+  answers from, an Operation written through with no attributes. A derived
+  value has the authors of every attribute handed over, the one a
+  `reveals` answers from included.
   **Breaking:** `Source` is a struct (was an enum): build the derived one
   with `Source::derived()`; `Source::Input` and `Source::Authored(..)` no
-  longer exist. `WriteArg` is sealed: an app can no longer implement it
+  longer exist. `Input::__aprumo_given` (hidden) takes the field name.
+  `Given`/`WriteArg` for `Authored<MoneyDelta>` and `Authored<QtyDelta>`
+  are gone (a delta is never stored). `WriteArg` is sealed: an app can no longer implement it
   (the input struct of every Operation has it from the base, so
   `define_operation!` no longer generates it). `Authored::__aprumo_read`
   is gone: `view().with_authors()` builds its values with
   `Loaded::authored::<T>(attr)` (`T: provenance::Stored`). A `Loaded` the
   app makes up can be read, but what it claims never reaches the store.
-- **`.trust` covers one call:** the worker counts a `.trust` per `op!`
-  call, so in a loop each turn trusts again (as the macro writes it); a
-  hand-written `HandlerRun` that trusts once and calls twice dies
-  `call_untrusted`.
+- **Each `.trust` recorded covers one call:** the worker spends a
+  recorded `.trust` per `op!` call and key field, so in a loop each turn
+  trusts again (as the macro writes it); a hand-written `HandlerRun` that
+  trusts once and calls twice dies `call_untrusted`. A hand-written
+  `HandlerRun` is otherwise outside what the macro guarantees (its `.trust`
+  entries in `trust.lock` are the macro's).
 - **The backfill brings back what died for want of it:** once a root is
   filled, `backfill_provenance` puts its `provenance_unknown` rows back to
   `pending` (attempts from zero, due now), up to `BACKFILL_BATCH` per call
-  and within `MAX_PENDING_PER_ROOT` (what the ceiling leaves out stays
-  `dead`, for `retry_handler`). `Backfill` gains `requeued`, and the
-  backfill Event a `requeued` count. No other dead row is touched.
+  and within `MAX_PENDING_PER_ROOT`, each row once only (one that dies
+  again for the same want stays `dead`, for `retry_handler`; column
+  `outbox.backfill_requeued`). What the ceiling leaves out stays `dead`
+  until a later call of the backfill finds room, or `retry_handler`.
+  `Backfill` gains `requeued`; `Backfill.done` can be `true` with such
+  rows still dead. The backfill Event gains a `requeued` count and `rows`
+  (the ids put back, joined by `,`). No other dead row is touched.
 - **Dead rows by page:** `DeadRow` gains `finished_at` (µs) and
   `cursor()`; `Executor::dead_handler_rows_after(client, root, caller,
   cursor)` reads the next `MAX_DEAD_ROWS`, so rows born dead never hide

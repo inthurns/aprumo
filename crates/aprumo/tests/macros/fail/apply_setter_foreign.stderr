@@ -14,11 +14,11 @@ help: the trait `provenance::sealed::Sealed` is not implemented for `Clean`
             &str
             Authored<String>
             Authored<aprumo::money::Money>
-            Authored<aprumo::money::MoneyDelta>
             Authored<aprumo::money::Qty>
-            Authored<aprumo::money::QtyDelta>
             Authored<bool>
             Authored<i64>
+            String
+            aprumo::money::Money
           and $N others
 note: required by a bound in `Given`
  --> src/provenance.rs

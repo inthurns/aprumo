@@ -99,7 +99,7 @@ fn the_base_writes_as_a_different_author_for_each_owner() {
 
 #[test]
 fn input_shows_and_compares_as_its_value() {
-    let given = Input::__aprumo_given(String::from("hi"));
+    let given = Input::__aprumo_given("greeting", String::from("hi"));
     assert_eq!(format!("{given}"), "hi");
     assert_eq!(given, String::from("hi"));
 }
