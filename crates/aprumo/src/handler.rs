@@ -9,8 +9,9 @@
 //!
 //! `deliver(person, fields: [...], channel: inbox)?` asks for a message to
 //! a person's inbox about `self` ([`Recipient`], [`Delivery`]). The worker
-//! writes it only if every person may read all the handler read (else the
-//! run is `skipped`, `recipient_unreadable`); nothing is copied, a read of
+//! writes it to each person who may read all the handler read, and skips
+//! the others without a trace; the `op!` calls never depend on who reads.
+//! `op!` and `deliver` share [`MAX_CALLS_PER_RUN`]. Nothing is copied, a read of
 //! the message reads `self` again with the reader's authorization. People
 //! read their own inbox through the group [`INBOX_OWN_GROUP`], which some
 //! role must include (plan 0.3, R3).

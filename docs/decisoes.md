@@ -801,10 +801,10 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1 (menos superfície: nada novo para isolar), localidade (a mensagem segue as regras de qualquer Object), e o resíduo do RV-33 (o corpo lido na hora) já é o desenho.
 - **Muda:** `migrations/0016_messages.sql`, `executor/inbox.rs`, desenho §5.1 e B1.
 
-## D-0089 — R3: o que o destinatário precisa ler (RV-33) (2026-12-18)
-- **Escolha:** antes de qualquer efeito, o worker confere cada destinatário com os grupos dele agora (cargos, grants, policies da raiz; nunca os do causer): `read` em todo Object de alvo com `read` no `uses` e, em `self`, `read` (ou `reference` quando `fields: []`). Um só que não lê: a execução inteira fica `skipped` (`recipient_unreadable`), nenhum `op!` roda e nada é entregue (tudo ou nada, RV-20). `fields` pede `self => read` (erro de compilação); `Tick` não entrega (não tem `self`). Destinatário só `Person`: o `Recipient` é selado e só existe para handle limpo de `Person` (`define_link!` com `-> Person` dá `PersonPrincipal`); `Contact` e `Tainted` não compilam; `channel: email` não compila até a 0.8.
-- **Resíduo R7 documentado:** um mencionado que não lê o comentário adia a entrega aos demais daquela execução (como o `if_*()?` da D-0085). A forma mais restritiva vence (R1); separar por destinatário fica como pendência.
-- **Por quê:** RV-33 ("só entrega se o destinatário tem `read` em todo valor que o handler leu"), R1.
+## D-0089 — R3: o que o destinatário precisa ler (RV-33) (2026-12-18; reescrita na revisão 1, D-0093)
+- **Escolha:** o worker confere cada destinatário com os grupos dele agora (cargos, grants, policies da raiz; nunca os do causer): `read` em todo Object de alvo com `read` no `uses` e, em `self`, `read` (ou `reference` quando `fields: []`). **Cada destinatário por si (D-0093):** quem lê recebe; quem não lê fica de fora sem rastro; os `op!`, as outras mensagens e o estado da linha não dependem disso. `fields` pede `self => read` (erro de compilação); `Tick` não entrega (não tem `self`). Destinatário só `Person`: o `Recipient` é selado e só existe para handle limpo de `Person` (`define_link!` com `-> Person` dá `PersonPrincipal`); `Contact` e `Tainted` não compilam; `channel: email` não compila até a 0.8.
+- **Antes (texto original, recusado na revisão 1):** "tudo ou nada": um destinatário sem leitura deixava a execução inteira `skipped` (`recipient_unreadable`). Era um oráculo sobre a permissão de terceiros (o causer via na própria caixa e no efeito do `op!` se o co-destinatário lia) e deixava qualquer membro suprimir um handler mencionando quem não lê; e `skipped` é final, não "adia".
+- **Por quê:** RV-33 ("só entrega se o destinatário tem `read` em todo valor que o handler leu"), R1, R7.
 - **Muda:** `worker.rs`, `executor/inbox.rs` (`recipient_reads`), `define_handler!`, `aprumo::handler`.
 
 ## D-0090 — R3: grupos da caixa (2026-12-18)
@@ -828,4 +828,35 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
   - **O "Links nunca mudam" desligado (`IF false`)** sobrevive porque as regras seguintes da mesma função recusam por acaso (`DELETE` cai em "sai de uma mensagem" com `NEW` nulo; `UPDATE` em "um por mensagem"); a mutação que aceita a mudança (`RETURN COALESCE(NEW, OLD)`) derruba os dois testes do banco.
   - **Não provadas, ficam como defesa (plano, pendências):** o lado "não carregado" de `deliver_untrusted` e a metade `on_behalf_of` do portão de pessoa (cada uma coberta pela outra metade: todo limpo foi carregado; só agente tem `on_behalf_of`); `deliver_not_a_person` (um Link `-> Person` não alcança agente: a Operation que o tentaria é recusada, 409); a chave de idempotência da entrega (a linha do outbox muda na mesma transação, então nenhuma execução repete uma entrega gravada); o teto `MAX_DELIVERIES_PER_RUN` (sem teste com 65 menções; a lista de menções tem teto 20 no exemplo).
 
-<!-- Próxima: D-0093 -->
+## D-0093 — Revisão 1 do R3: entrega por destinatário, sem sinal (2026-12-18)
+- **Achado (segurança, provado em Postgres):** com o "tudo ou nada" da D-0089 original, a caixa do causer e os efeitos dos `op!` dependiam de um co-destinatário ler ou não (oráculo sobre a permissão de terceiros, e supressão de um handler mencionando quem não lê).
+- **Escolha:** cada destinatário por si. Quem não lê é pulado sem Event e sem motivo na linha (nem para administradores: não há o que registrar sem nomear a pessoa; a linha fica `done`). Os `op!` nunca dependem da leitura dos destinatários. O código `recipient_unreadable` deixa de existir. Teste de ataque: `a_co_recipient_who_cannot_read_changes_nothing_for_the_others` (o que Ana vê, caixa com o assunto, carimbo do `op!` e linha, é igual com Bruno, que lê, e com Carla, que não lê; nenhum Event `skipped`).
+- **Resíduo:** quem pode ler a caixa do destinatário (só ele) vê que recebeu; quem não recebeu não sabe que havia mensagem. O causer não aprende nada sobre os outros.
+- **Por quê:** R1, R7, RV-33.
+- **Muda:** `worker.rs`, desenho §5.1, D-0089, plano (pendência reescrita), CHANGELOG.
+
+## D-0094 — Revisão 1 do R3: portão, paginação e raiz (2026-12-18)
+- **Portão antes de tudo:** nas quatro rotas da caixa, o 403 (sem `aprumo.inbox_own`, ou agente) vem antes de qualquer 400 ou 404: parâmetro que a rota não aceita vira o 400 que o executor dá depois do portão (`inbox` com `ListFrom::BadCursor`), e um id que não é id é procurado como `NO_MESSAGE` (o UUID nulo, que nenhuma mensagem tem: ids são UUIDv7), com o mesmo 404 de uma mensagem que não existe.
+- **Paginação:** testada com 51 mensagens (50 e `next`, depois a que falta, sem repetir nem pular); cursor de outro read model ou de outro chamador: 400 (HTTP).
+- **Raiz:** o teste de outra raiz passou a usar uma mensagem sem Links e conferir o SQLSTATE exato: `aprumo.MessageTo` para pessoa de outra raiz é recusado pelo gatilho da 0016 (AP011, antes da FK); `aprumo.MessageAbout` para um Object de outra raiz, pela FK composta `(root, to_id)` (23503). Pelo executor, um destinatário de outra raiz não existe: o destino é um handle carregado na transação da raiz (`app.root`), e um handle não se constrói fora do `Scope`; não há caminho a testar.
+- **OpenAPI:** `read`/`archive` com respostas próprias (200 com o Event, 400 de parâmetro, 403, 404, 409 "já lida/arquivada", 500; sem `Idempotency-Key`, 422 e 429); a lista e o GET documentam o 400; `subject` com esquema (`type`, `id`, `attrs`, `provenance`).
+- **Muda:** `aprumo-axum` (`routes.rs`, `openapi.rs`), testes `inbox.rs` e `http.rs`.
+
+## D-0095 — Revisão 1 do R3: tetos, forma da mensagem e menores (2026-12-18)
+- **Um teto só (RV-22):** `op!` e `deliver` contam juntos em `MAX_CALLS_PER_RUN` (64), no `Scope` e de novo no worker (`too_many_effects`). Somem `MAX_DELIVERIES_PER_RUN`, `HandlerStop::TooManyDeliveries` e o código `too_many_deliveries` (mais restritivo; nada publicado).
+- **Migração 0016 (ainda não publicada, editada neste PR):** ao nascer, `kind` texto e `fields` lista de textos; numa mudança, `id`, `parent` e `root` não mudam (AP010). Índice parcial `message_to (root, to_id, from_id) WHERE type = 'aprumo.MessageTo'`: a caixa lê em ordem pelo índice, sem ordenar todas as mensagens da pessoa. Resíduo escrito: as arquivadas mais novas que a página entram na varredura (custo só da própria caixa; um teto de varredura fica para quando houver arquivamento em massa).
+- **Ordem:** a do id da mensagem (UUIDv7: milissegundo, depois bits ao acaso); duas do mesmo milissegundo vêm numa ordem fixa qualquer. Documentado no `Executor::inbox` e no desenho.
+- **Valor gravado ilegível:** `shown()` devolve `StoredValue` (`kind`, `fields`, `read`, `archived`, `about`), nunca um padrão (R13).
+- **Macro:** o erro de mais de 16 `fields` diz o número escrito e o teto, no `[...]`. trybuild novos: 17 campos, campo repetido, `deliver` num `Tick`.
+- **CLI:** `TrustUse` guarda `call: TrustCall` (no lugar de `op` + `deliver: bool`, **quebra**); `deliver` depois de `.` ou `:` não conta, a mesma regra do `mark_deliver` da macro.
+- **Receita `notify_mention`:** escuta `comment.post` (uma execução por comentário). Em `Mention.created` cada execução alcançava todas as menções do comentário: N menções davam N² mensagens. Teste: duas menções num post, uma mensagem por pessoa. Pendência: um handler de `<Link>.created` não alcança só o Link do seu Event.
+- **Docs das macros:** `define_handler.md` (sintaxe do `deliver`, `?`, `fields` com `self => read`, sem `Tick`, tetos, `.trust` e `deliver<i>.to`, por destinatário), `define_role.md` (`aprumo.inbox_own`, o único nome com ponto), `catalog.md` (`inbox_unheld`, prefixos), `define_link.md` (`-> Person` dá `PersonPrincipal`); desenho §5 sem a contradição do `do`.
+
+## D-0096 — Revisão 1 do R3: caixa fora do Cedar; RV-33 revista (2026-12-18)
+- **Contexto:** a D9 pede o read model `inbox` com `scope: owner(aprumo.MessageTo)`, isto é, a caixa no Cedar (os `forbid` da raiz valeriam). A implementação decide o envelope na base: dono (o `MessageTo`) e o grupo `aprumo.inbox_own` por cargo.
+- **Escolha:** registrar a divergência e deixar como pendência (bloqueia a 0.4, quando agentes chegam à caixa). Modelar `aprumo.Message` como entidade Cedar pede tipo da base no esquema, actions novas e snapshots de autorização sob CODEOWNERS; é maior que esta rodada. O que fica fora do Cedar é só o envelope das próprias mensagens (existência, `kind`, nomes dos `fields`, `read`/`archived`); o assunto é sempre relido no Cedar (`<tipo>.read`/`reference`, com os `forbid` da base e da raiz). Um `forbid` da raiz não esconde de uma pessoa o envelope das suas mensagens; não mostra a ninguém mais nada.
+- **Rotas em todo app:** as rotas e o OpenAPI da caixa saem mesmo sem cargo com `aprumo.inbox_own` (respondem 403): o roteador é o mesmo para todo app, e um app sem `deliver` não tem mensagens. Mais simples que condicionar; nada a mais é exposto.
+- **RV-33 revista:** o plano marca a RV-33 como revista (sem o grupo de gestor `aprumo.inbox`, D-0090; por destinatário, D-0093).
+- **Muda:** desenho §5.1 e B1, plano.
+
+<!-- Próxima: D-0097 -->

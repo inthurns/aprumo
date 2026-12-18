@@ -247,7 +247,10 @@ Mesmo formato do L5 da leitura:
   - ~~Receita `notify_mention` segue `#[ignore]`: falta o `deliver` (R3).~~ Feito no R3: a receita compila e roda no trybuild.
   - Desempenho: `backfill_batches_stay_short` (2 000 Objects, cada lote abaixo de `BATCH_CEILING`) roda no job `perf`; o preenchimento de uma raiz grande inteira não foi medido.
 - **R3, o que ficou (D-0088 a D-0092):**
-  - Resíduo R7 (D-0089): um destinatário que não lê o que o handler leu deixa a execução inteira `skipped` (`recipient_unreadable`), então um mencionado sem leitura adia a entrega aos demais. Separar por destinatário (entregar a quem lê, registrar quem ficou de fora) pede um Event por destinatário pulado sem virar oráculo para o causer; decidir antes da 0.4.
+  - ~~Resíduo R7 (D-0089): tudo ou nada por execução.~~ Revisão 1 (D-0093): entrega por destinatário; quem não lê fica de fora sem Event nem motivo, e os `op!` não dependem disso. Um administrador não vê quem ficou de fora (não há registro sem nomear a pessoa); um registro só para `role_admin` fica para quando houver caso de uso.
+  - Um handler de `<Link>.created` não alcança só o Link do seu Event: o `uses` lê todos os Links daquele tipo em `self` (N menções num comentário dariam N² mensagens). A receita escuta a Operation (`comment.post`). Dar ao handler o Link do Event (o `id` do Link no Event, um `uses` que o aponte) fica para o R5 ou a 0.4.
+  - **Bloqueia a 0.4 (D-0096):** a caixa fica fora do Cedar (o envelope é decidido pela base; a D9 pedia `scope: owner(aprumo.MessageTo)`). Modelar `aprumo.Message` como entidade Cedar antes de agentes chegarem à caixa.
+  - Resíduo (D-0095): as mensagens arquivadas mais novas que a página entram na varredura da caixa (custo só da própria caixa, pelo índice `message_to`); um teto de varredura entra quando houver arquivamento em massa.
   - Resíduo documentado (RV-33): o corpo lido na hora pode ter sido editado depois do envio. Guardar a versão (o `seq` do último Event do Object na entrega) e mostrar "editado" fica para quando houver leitura por versão.
   - O grupo de gestor `aprumo.inbox` (ler a caixa de outros) não foi feito (D-0090): o RV-33 o cita; entra quando houver caso de uso, com o mesmo portão 403 e grant por subárvore.
   - Agentes na caixa: 403 até a 0.4 (RV-33).
@@ -255,7 +258,7 @@ Mesmo formato do L5 da leitura:
   - Na checagem `deliver_untrusted` do worker, a parte "destino não carregado" é redundante com "destino não limpo" (todo limpo foi carregado); fica como defesa e não tem mutação que a derrube sozinha.
   - O teste HTTP `messages_over_http_tell_nothing_of_anothers_inbox` foi escrito junto da implementação (as rotas não existiam no commit dos testes); os testes de ataque do plano estão no commit anterior.
   - Lista da caixa sem filtro (lidas/não lidas) nem contagem: fica para quando houver UI (R5).
-  - Sem prova por mutação (D-0092): `deliver_not_a_person` (inalcançável por dado: um Link `-> Person` não chega a agente), a chave de idempotência da entrega (nenhuma execução repete uma entrega gravada) e o teto `MAX_DELIVERIES_PER_RUN` (pede um teste com mais de 64 entregas numa execução, R5).
+  - Sem prova por mutação (D-0092): `deliver_not_a_person` (inalcançável por dado: um Link `-> Person` não chega a agente) e a chave de idempotência da entrega (nenhuma execução repete uma entrega gravada). O teto passou a ser o de `MAX_CALLS_PER_RUN` somando `op!` e `deliver` (D-0095), com teste de 65.
 - **Receita `abandon_invoice`** (S6): precisa de numeração no `apply` (`n.void`), que nenhuma release planeja, e de `call` (0.8). Fica `#[ignore]` citando esta pendência até um plano trazer a numeração.
 
 ---
@@ -374,7 +377,7 @@ Rodada final (o `docs/roadmap.md` limita a três). Os mesmos três papéis; acha
   - O CHANGELOG lista o que passa a chegar `Tainted` e o antes/depois de cada setter.
 - **RV-31. Proveniência de Links.** `links` ganha `created_by` e `origin` (migração nova, R10). Backfill em lotes por raiz, retomável, com teste de desempenho (R22): `origin` = `direct` ou `by_agent` (RV-6), pelo `act` do Event de criação; `authors` = quem chamou quando o valor veio do input daquele Event, senão `"many"`. A consulta que conta `many`/`by_agent` fica documentada.
 - **RV-32. `trust.lock` estável.** Chave = handler + ponto de uso (o `op!` ou `deliver` e a posição do argumento) + índice da ocorrência + hash da expressão + motivo (não arquivo/linha, que mudam com qualquer edição); copiar um `.trust` para outro alvo pede entrada nova, sob CODEOWNERS; arquivo e linha vão só como informação. `.trust` só existe dentro do `do` (token da macro).
-- **RV-33. `deliver` não é oráculo** (revê a D9). Só entrega se o destinatário tem `read` em todo valor que o handler leu antes (`guard!`, `uses`); senão `skipped`, com o mesmo Event de qualquer `skipped` (R2, R7).
+- **RV-33. `deliver` não é oráculo** (revê a D9). *Revista no R3: sem o grupo de gestor `aprumo.inbox` (D-0090) e por destinatário, sem sinal, no lugar do `skipped` da execução inteira (D-0093).* Só entrega se o destinatário tem `read` em todo valor que o handler leu antes (`guard!`, `uses`); senão `skipped`, com o mesmo Event de qualquer `skipped` (R2, R7).
   - Na 0.3, destinatário só `Person`; `Contact` não compila até a 0.8.
   - Grupos `aprumo.inbox_own` e `aprumo.inbox` em algum `define_role!` quando há `deliver` (o `catalog!` confere; a base não dá a toda Person em silêncio, R13). Agente: `never` até a 0.4.
   - `aprumo.MessageTo` é Link da base fora do §3.2 (desenho, dois revisores no R3). Rotas `views/aprumo.inbox` e a do `GET` da mensagem escritas, com trybuild; prefixos `messages` e `handlers` em `RESERVED_PREFIXES` (R17).
