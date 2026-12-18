@@ -16,8 +16,16 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30), R2 (#31) e R4 (#32) feitos; R3 no PR #33, revisão 1 corrigida no branch `r3-deliver` (aguardando a rodada 2); depois o R5.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30), R2 (#31), R4 (#32) e R3 (#33) feitos; R5 em andamento no branch `r5-final`: endurecimento antes da revisão final feito (D-0098 a D-0101); falta o preparo da release (versão, CHANGELOG, README com exemplo de handler e o exemplo com `after`/`Tick`) e a revisão de quatro revisores.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — 0.3 R5, endurecimento (branch `r5-final`, sem PR)
+- **Feito (bloqueia a tag):** autoria que o app não forja (D-0098): `WriteArg` selado por argumento (o `define_operation!` não gera mais `impl`), `Source` opaca, `Authored::__aprumo_read` removido, e o executor confere cada alegação (`Input`, `Read`) contra o valor que ele mesmo carregou; o que não confere vira `derived`, e os autores de um `Read` vêm do banco.
+- **Feito (pendências do R5, D-0099):** `.trust` por chamada; o backfill devolve as linhas `provenance_unknown` dentro do teto; linhas `dead` por página com cursor, `malformed_row` nascida morta, trava compartilhada e índice (migração 0017); `.id()` num `Tainted` com erro que diz as saídas; erro do `deliver` no argumento; teste HTTP do 429 `too_many_waiting`. `STUCK` fica por processo (nota no teste).
+- **Adiadas com motivo no plano (D-0100):** teto e retenção das nascidas mortas, recuo do `Tick` no teto, trava de `work_index`, revisita no reinício e filtro da caixa (0.7); aviso do calendário e handler de `<Link>.created` (0.4); agenda órfã (0.6); exemplo com `after`/`Tick` (preparo da 0.3); teto de desempenho em release (1.0).
+- **Testes (antes):** commit próprio `42db11f`; implementação em `bfbd35d` (os testes que vieram com ela estão na D-0101).
+- **Prova por mutação:** 15 mutações, todas derrubam (D-0101).
+- **Dono precisa:** nada novo (segue a R27).
 
 ## 2026-12-18 — 0.3 R3, revisão (PR #33)
 - **Rodada 1:** segurança e DX não aprovaram (tudo ou nada da entrega era oráculo das permissões de terceiros, provado no banco; teste de raiz que passava por acaso; docs das macros; receita com N² mensagens; paginação sem teste). Corrigido em `814d610..e996ede` (D-0093 a D-0097).
