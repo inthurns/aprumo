@@ -297,8 +297,8 @@ pub(crate) struct HandlerOrigin {
     pub(crate) depth: i32,
     /// The handler.
     pub(crate) handler: &'static str,
-    /// The seq of the Event that woke it.
-    pub(crate) event: u64,
+    /// What woke it: an Event's seq, or when a `Tick` was due.
+    pub(crate) event: aprumo::handler::EventAt,
 }
 
 /// The Cedar `context.via` of a request made for a handler run (plan 0.3,
@@ -446,7 +446,8 @@ impl Executor {
     }
 
     /// Creates a root with its policies, its default roles, and `first`
-    /// holding `first_role`, signing in as `first_identity` (a system step).
+    /// holding `first_role`, signing in as `first_identity` (a system step),
+    /// and each `Tick` handler scheduled from its first firing after now.
     pub async fn create_root(
         &self,
         client: &mut Client,
@@ -457,14 +458,14 @@ impl Executor {
         first_identity: Identity<'_>,
     ) -> Result<(), StartError> {
         self.authorizer.root_policies(root, policies)?;
+        let firings = handler::first_firings(&*client, self.declarations.handlers).await?;
         roles::create_root(
             client,
             root,
             policies,
             &self.catalog.roles,
-            first,
-            first_role,
-            first_identity,
+            (first, first_role, first_identity),
+            &firings,
         )
         .await?;
         Ok(())
@@ -2004,10 +2005,13 @@ impl Executor {
                 HANDLER_FIELD.to_owned(),
                 field(origin.handler.as_bytes().to_vec()),
             );
-            operation_fields.insert(
-                CAUSE_FIELD.to_owned(),
-                field(origin.event.to_string().into_bytes()),
-            );
+            // An Event by its seq; a `Tick` (no Event) by `tick:` and when
+            // it was due, in µs.
+            let cause = match origin.event {
+                aprumo::handler::EventAt::Seq(seq) => seq.to_string(),
+                aprumo::handler::EventAt::Tick(micros) => format!("tick:{micros}"),
+            };
+            operation_fields.insert(CAUSE_FIELD.to_owned(), field(cause.into_bytes()));
         }
         let operation = chain::append(
             tx,

@@ -12,8 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use aprumo::decl::Declarations;
 use aprumo::handler::{
-    Authority, Calls, Handler, HandlerContext, HandlerMeta, HandlerRun, HandlerStop, KindSource,
-    On,
+    Authority, Calls, Handler, HandlerContext, HandlerMeta, HandlerRun, HandlerStop, KindSource, On,
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Principal, PrincipalKind};
@@ -27,7 +26,7 @@ use aprumo_postgres::worker::{
     WorkerSettings,
 };
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, uuid};
-use proptest::prelude::*;
+use proptest::strategy::{Strategy, ValueTree};
 use tokio_postgres::Client;
 
 mod app {
@@ -72,10 +71,15 @@ mod app {
         uses: { a: self => reference },
         do: |_ev, a| op!(approval.escalate, a),
     }
+    /// Outside the `do`, which calls no macro but `guard!` and `op!`.
+    fn is_tick(at: EventAt) -> bool {
+        matches!(at, EventAt::Tick(_))
+    }
+
     // Runs only when what woke it is a Tick at a time: skipped otherwise.
     define_handler! { nightly, on: Tick("0 3 * * *"), as: system(owner: boss, ops: []),
         do: |ev| {
-            let at_tick = if let EventAt::Tick(_) = ev.at { true } else { false };
+            let at_tick = is_tick(ev.at);
             guard!(at_tick && ev.kind.event().is_none())?;
             Ok(())
         },
@@ -111,6 +115,8 @@ const BRUNO: Principal = Principal {
 };
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
+/// Cases of the business-day glue drawn against the pure model.
+const CASES: usize = 256;
 
 fn caller(root: RootId, principal: Principal) -> Caller {
     Caller {
@@ -159,7 +165,10 @@ struct Office {
     admin: Client,
 }
 
-async fn office_with(declarations: Declarations, roots: &[RootId]) -> Result<Office, Box<dyn Error>> {
+async fn office_with(
+    declarations: Declarations,
+    roots: &[RootId],
+) -> Result<Office, Box<dyn Error>> {
     let db = TestDb::fresh().await?;
     let executor = Executor::new(declarations, app::catalog())?;
     let mut app = db.connect_as(Role::App).await?;
@@ -223,7 +232,13 @@ impl Office {
     }
 
     async fn work(&mut self, root: RootId) -> Result<Report, Box<dyn Error>> {
-        Ok(worker::run_pending(&mut self.worker, &self.executor, &settings(PARTITION)?, root).await?)
+        Ok(worker::run_pending(
+            &mut self.worker,
+            &self.executor,
+            &settings(PARTITION)?,
+            root,
+        )
+        .await?)
     }
 
     /// Runs `sql` (the root as `$1`) as the superuser, with `app.root` for
@@ -275,7 +290,12 @@ impl Office {
         tx.commit().await?;
         let mut out = Vec::new();
         for row in rows {
-            out.push((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?));
+            out.push((
+                row.try_get(0)?,
+                row.try_get(1)?,
+                row.try_get(2)?,
+                row.try_get(3)?,
+            ));
         }
         Ok(out)
     }
@@ -345,11 +365,15 @@ fn business_days_in_postgres_match_the_pure_model() -> TestResult {
         let client = db.connect_as(Role::App).await?;
         let days = holidays(MWF.holidays);
         // Fixed offsets (`Etc/GMT+3` is UTC-3) and weekends of every shape.
-        let zones = [("UTC", 0i64), ("Etc/GMT+3", -3), ("Etc/GMT-14", 14), ("Etc/GMT+12", -12)];
-        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
-            cases: 64,
-            ..ProptestConfig::default()
-        });
+        let zones = [
+            ("UTC", 0i64),
+            ("Etc/GMT+3", -3),
+            ("Etc/GMT-14", 14),
+            ("Etc/GMT+12", -12),
+        ];
+        // Cases drawn by proptest; each one checked here, against the
+        // database (a proptest closure cannot await).
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
         // 2025-06-01 to 2031-06-01: across the turns of the years, inside
         // and past the holidays.
         let strategy = (
@@ -359,10 +383,14 @@ fn business_days_in_postgres_match_the_pure_model() -> TestResult {
             0u8..0x7f,
         );
         let mut cases = Vec::new();
-        runner.run(&strategy, |case| {
-            cases.push(case);
-            Ok(())
-        })?;
+        for _ in 0..CASES {
+            cases.push(
+                strategy
+                    .new_tree(&mut runner)
+                    .map_err(|e| e.to_string())?
+                    .current(),
+            );
+        }
         for (base, n, zone, weekend) in cases {
             let (name, hours) = zones[zone];
             let calendar = fixed(name, weekend);
@@ -592,7 +620,10 @@ fn business_days_past_the_ceiling_are_born_dead() -> TestResult {
             .executor
             .dead_handler_rows(&mut s.app, ROOT_A, caller(ROOT_A, BOSS))
             .await?;
-        let row = dead.iter().find(|r| r.handler == "far_away").ok_or("listed")?;
+        let row = dead
+            .iter()
+            .find(|r| r.handler == "far_away")
+            .ok_or("listed")?;
         assert!(row.born_dead, "{row:?}");
         // The two others count; the dead one does not.
         assert_eq!(s.index(ROOT_A).await?.0, 2);
@@ -618,22 +649,28 @@ fn create_root_schedules_each_tick_and_indexes_the_first() -> TestResult {
         }
         // `nightly` fires at 03:00 UTC.
         let nightly = schedules[1].1;
-        assert_eq!(nightly.rem_euclid(MICROS_PER_DAY), 3 * 3_600 * MICROS_PER_SECOND);
+        assert_eq!(
+            nightly.rem_euclid(MICROS_PER_DAY),
+            3 * 3_600 * MICROS_PER_SECOND
+        );
         // `morning` at 09:30 UTC-3 (12:30 UTC), Monday to Friday.
         let morning = schedules[0].1;
-        assert_eq!(morning.rem_euclid(MICROS_PER_DAY), (12 * 60 + 30) * 60 * MICROS_PER_SECOND);
+        assert_eq!(
+            morning.rem_euclid(MICROS_PER_DAY),
+            (12 * 60 + 30) * 60 * MICROS_PER_SECOND
+        );
         let first = schedules.iter().map(|(_, n)| *n).min();
         assert_eq!(s.index(ROOT_A).await?, (0, first));
         s.db.drop().await
     })
 }
 
-/// Dates `handler`'s next firing in `root` back by `hours`, and the index.
+/// Dates `handler`'s next firing in `root` to `hours` ago, and the index.
 async fn age_tick(s: &mut Office, root: RootId, handler: &str, hours: i32) -> TestResult {
     s.as_owner(
         root,
         &format!(
-            "UPDATE aprumo.schedules SET next_at = next_at - make_interval(hours => {hours})
+            "UPDATE aprumo.schedules SET next_at = now() - make_interval(hours => {hours})
              WHERE root = $1::text::uuid AND handler = '{handler}'"
         ),
     )
@@ -667,7 +704,10 @@ fn missed_firings_fire_once() -> TestResult {
         let now = db_now(&s.admin).await?;
         let next = s.schedules(ROOT_A).await?[1].1;
         assert!(next > now && next <= now + MICROS_PER_DAY, "{now} {next}");
-        assert_eq!(next.rem_euclid(MICROS_PER_DAY), 3 * 3_600 * MICROS_PER_SECOND);
+        assert_eq!(
+            next.rem_euclid(MICROS_PER_DAY),
+            3 * 3_600 * MICROS_PER_SECOND
+        );
         // Nothing more until then.
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.ticks, 0, "{report:?}");

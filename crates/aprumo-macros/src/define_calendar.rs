@@ -28,7 +28,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         input.parse::<Token![,]>()?;
         Ok((name, entries(input)?))
     })?;
-    if name.to_string().to_ascii_lowercase().starts_with("__aprumo") {
+    if name
+        .to_string()
+        .to_ascii_lowercase()
+        .starts_with("__aprumo")
+    {
         return Err(syn::Error::new(
             name.span(),
             "names starting with `__aprumo` are reserved",
@@ -43,9 +47,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             other => {
                 return Err(syn::Error::new(
                     key.span(),
-                    format!(
-                        "`{other}` is not a field of define_calendar! (weekend, holidays, tz)"
-                    ),
+                    format!("`{other}` is not a field of define_calendar! (weekend, holidays, tz)"),
                 ));
             }
         }

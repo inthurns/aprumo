@@ -13,8 +13,12 @@ use proptest::prelude::*;
 /// Every Tuesday and Thursday of 2026 and 2027, and the two New Years.
 fn holiday_text() -> String {
     let mut out = String::new();
-    let mut day = Date::parse("2026-01-01").map(Date::days_since_epoch).unwrap_or(0);
-    let last = Date::parse("2028-01-01").map(Date::days_since_epoch).unwrap_or(0);
+    let mut day = Date::parse("2026-01-01")
+        .map(Date::days_since_epoch)
+        .unwrap_or(0);
+    let last = Date::parse("2028-01-01")
+        .map(Date::days_since_epoch)
+        .unwrap_or(0);
     while day <= last {
         let Some(date) = Date::from_days_since_epoch(day) else {
             break;
@@ -139,7 +143,10 @@ fn the_turn_of_the_year_skips_new_year() -> Result<(), &'static str> {
     // Wednesday 2026-12-30 + 1: Thursday 31 is a holiday (every Thursday),
     // Friday 2027-01-01 too (New Year): Monday 2027-01-04.
     let wednesday = Date::parse("2026-12-30").ok_or("a date")?;
-    assert_eq!(cal.add_business_days(wednesday, 1), Date::parse("2027-01-04"));
+    assert_eq!(
+        cal.add_business_days(wednesday, 1),
+        Date::parse("2027-01-04")
+    );
     // Two years of Tuesdays and Thursdays, and 2028-01-01 (a Saturday).
     assert_eq!(cal.last_holiday(), Date::parse("2028-01-01"));
     Ok(())

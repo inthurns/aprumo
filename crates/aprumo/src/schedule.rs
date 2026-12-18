@@ -186,7 +186,11 @@ impl Date {
         let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
         let shifted = (5 * day_of_year + 2) / 153;
         let day = day_of_year - (153 * shifted + 2) / 5 + 1;
-        let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+        let month = if shifted < 10 {
+            shifted + 3
+        } else {
+            shifted - 9
+        };
         let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
         if year < MIN_YEAR as i64 || year > MAX_YEAR as i64 {
             return None;
@@ -460,12 +464,9 @@ const fn zone_problem(zone: &str) -> Option<Message> {
         let b = bytes[i];
         let fits = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+');
         if !fits {
-            return Some(
-                Message::new()
-                    .push("`tz: \"")
-                    .push(zone)
-                    .push("\"` has a character no time zone name has (letters, digits, `/`, `_`, `-`, `+`)"),
-            );
+            return Some(Message::new().push("`tz: \"").push(zone).push(
+                "\"` has a character no time zone name has (letters, digits, `/`, `_`, `-`, `+`)",
+            ));
         }
         i += 1;
     }
@@ -548,7 +549,13 @@ pub enum After {
 // --- Cron ---------------------------------------------------------------------
 
 /// The names of the five fields, in order.
-pub const CRON_FIELDS: [&str; 5] = ["minute", "hour", "day of the month", "month", "day of the week"];
+pub const CRON_FIELDS: [&str; 5] = [
+    "minute",
+    "hour",
+    "day of the month",
+    "month",
+    "day of the week",
+];
 /// The range of each field.
 const CRON_RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 6)];
 
@@ -619,7 +626,10 @@ impl Cron {
     /// once, and never closer than [`MIN_TICK`].
     pub const fn parse(text: &str) -> Result<Self, CronError> {
         let bytes = text.as_bytes();
-        let mut fields = [Field { bits: 0, any: false }; 5];
+        let mut fields = [Field {
+            bits: 0,
+            any: false,
+        }; 5];
         let mut count = 0usize;
         let mut at = 0usize;
         loop {
@@ -725,9 +735,7 @@ impl Cron {
     /// Whether the cron fires at `at`.
     pub const fn fires_at(&self, at: LocalMinute) -> bool {
         let (hour, minute) = (at.minute / 60, at.minute % 60);
-        self.fires_on(at.date)
-            && self.hours & (1 << hour) != 0
-            && self.minutes & (1 << minute) != 0
+        self.fires_on(at.date) && self.hours & (1 << hour) != 0 && self.minutes & (1 << minute) != 0
     }
 
     /// The first minute strictly after `after` when it fires, within
@@ -754,7 +762,12 @@ impl Cron {
 }
 
 /// Field `index` of a cron: items separated by `,`.
-const fn parse_field(bytes: &[u8], start: usize, end: usize, index: usize) -> Result<Field, CronError> {
+const fn parse_field(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    index: usize,
+) -> Result<Field, CronError> {
     let (low, high) = CRON_RANGES[index];
     let any = end == start + 1 && bytes[start] == b'*';
     let mut bits: u64 = 0;
@@ -774,7 +787,13 @@ const fn parse_field(bytes: &[u8], start: usize, end: usize, index: usize) -> Re
 }
 
 /// One item: `*`, `a`, `a-b`, each with an optional `/step`.
-const fn parse_item(bytes: &[u8], start: usize, end: usize, low: u32, high: u32) -> Result<u64, CronProblem> {
+const fn parse_item(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    low: u32,
+    high: u32,
+) -> Result<u64, CronProblem> {
     if start >= end {
         return Err(CronProblem::Malformed);
     }

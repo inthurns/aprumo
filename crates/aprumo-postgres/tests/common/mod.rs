@@ -282,6 +282,12 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         &[&seed.root],
     )
     .await?;
+    tx.execute(
+        "INSERT INTO aprumo.schedules (root, handler, next_at)
+         VALUES ($1::text::uuid, 'nightly', now())",
+        &[&seed.root],
+    )
+    .await?;
     tx.commit().await?;
 
     let mut shredder = db.connect_as(Role::Shredder).await?;
@@ -295,7 +301,7 @@ pub fn seed_signer() -> SigningKey {
 }
 
 /// Every table that holds root data.
-pub const ROOT_TABLES: [&str; 13] = [
+pub const ROOT_TABLES: [&str; 14] = [
     "roots",
     "objects",
     "links",
@@ -309,6 +315,7 @@ pub const ROOT_TABLES: [&str; 13] = [
     "aggregate_queries",
     "outbox",
     "work_index",
+    "schedules",
 ];
 
 /// The SQLSTATE of a database error, if it is one.

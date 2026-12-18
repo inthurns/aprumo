@@ -26,6 +26,7 @@ use tokio_postgres::{Client, Transaction};
 pub mod chain;
 pub mod executor;
 pub mod roles;
+pub mod schedule;
 pub mod worker;
 
 /// Role that owns every table of the base. Cannot log in.
@@ -87,6 +88,9 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
     (APP_ROLE, "outbox", "UPDATE"),
     (APP_ROLE, "roots", "INSERT"),
     (APP_ROLE, "roots", "SELECT"),
+    (APP_ROLE, "schedules", "INSERT"),
+    (APP_ROLE, "schedules", "SELECT"),
+    (APP_ROLE, "schedules", "UPDATE"),
     (APP_ROLE, "schema", "USAGE"),
     (APP_ROLE, "work_index", "INSERT"),
     (APP_ROLE, "work_index", "SELECT"),
@@ -107,7 +111,7 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
 pub const MAX_REPORTED_CULPRITS: i64 = 10;
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 12] = [
+const MIGRATIONS: [(i32, &str); 13] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
@@ -123,6 +127,7 @@ const MIGRATIONS: [(i32, &str); 12] = [
     (10, include_str!("../migrations/0010_owner_slot.sql")),
     (11, include_str!("../migrations/0011_aggregate.sql")),
     (12, include_str!("../migrations/0012_outbox_workers.sql")),
+    (13, include_str!("../migrations/0013_schedules.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.

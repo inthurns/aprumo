@@ -1906,8 +1906,8 @@ fn a_malformed_row_dies_alone() -> TestResult {
     run(async {
         let mut s = shop().await?;
         let order = s.place(ROOT_A, &[]).await?;
-        // A row with no Event (a `Tick` row, which this release never
-        // writes), due first.
+        // A `Tick`'s row (no Event) for `mark_big`, which listens to an
+        // Event, due first.
         s.as_app(
             ROOT_A,
             &format!(

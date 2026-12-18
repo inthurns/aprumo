@@ -23,6 +23,12 @@
 //!    to wait for its due time; anything else rolls everything back and
 //!    marks the row `dead`, with its Event, in a transaction of its own.
 //!
+//! Before its rows, [`run_pending`] fires the root's due `Tick`s
+//! ([`fire_ticks`], plan 0.3 D5): one outbox row per firing, in the
+//! transaction that moves the schedule to its next firing after now, so
+//! firings missed while no worker ran are one firing. A row of a handler
+//! with `after` is due when its `after` says; the lease waits for it.
+//!
 //! Workers are partitioned by root (B1, RV-21): `aprumo_worker_<n>` logs
 //! in for partition `n`, reads only its roots and, even with `app.root` of
 //! another root, sees and writes nothing there.
@@ -36,6 +42,7 @@ use std::time::Duration;
 use aprumo::decl::same_name;
 use aprumo::handler::{
     Authority as Acts, Call, Calls, EventAt, HandlerContext, HandlerEvent, HandlerRun, HandlerStop,
+    On,
 };
 use aprumo::id::RootId;
 use aprumo::run::{InputValue, InputValues, Loaded, Runnable, check_field};
@@ -43,8 +50,11 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, Transaction};
 
-use crate::executor::handler::{DEAD_EVENT, SKIPPED_EVENT, Snapshot, TargetsRead, handler_draft};
+use crate::executor::handler::{
+    DEAD_EVENT, SKIPPED_EVENT, Snapshot, TargetsRead, handler_draft, next_tick, system_snapshot,
+};
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
+use crate::schedule::{self, ZoneError};
 use crate::{Error, TRANSACTION_LIMIT_MS, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
 
 /// How many partitions the roots are spread over (B1, RV-21): the worker
@@ -225,9 +235,27 @@ pub enum WorkerError {
     /// restart the process.
     #[error("too many handler runs stuck past their time limit")]
     TooManyStuck,
+    /// A calendar of the catalog names a time zone the database does not
+    /// know: its `after` and `Tick`s could not be computed.
+    #[error("calendar `{calendar}`: the database does not know the time zone `{zone}`")]
+    UnknownZone {
+        /// The calendar.
+        calendar: String,
+        /// Its zone, as written.
+        zone: String,
+    },
     /// Storage failed outside a row (the connection, the lease).
     #[error(transparent)]
     Storage(#[from] Error),
+}
+
+impl From<ZoneError> for WorkerError {
+    fn from(error: ZoneError) -> Self {
+        match error {
+            ZoneError::Unknown { calendar, zone } => Self::UnknownZone { calendar, zone },
+            ZoneError::Storage(error) => Self::Storage(error),
+        }
+    }
 }
 
 impl From<tokio_postgres::Error> for WorkerError {
@@ -250,12 +278,15 @@ pub struct Report {
     /// Rows whose lease ended before their work did (another worker may
     /// have them).
     pub lost: u32,
+    /// `Tick` firings written to the outbox (their rows count above when
+    /// they run).
+    pub ticks: u32,
 }
 
 impl Report {
     /// Rows visited.
     pub fn rows(&self) -> u32 {
-        self.done + self.skipped + self.dead + self.retried + self.lost
+        self.done + self.skipped + self.dead + self.retried + self.lost + self.ticks
     }
 
     fn add(&mut self, other: Report) {
@@ -264,20 +295,24 @@ impl Report {
         self.dead += other.dead;
         self.retried += other.retried;
         self.lost += other.lost;
+        self.ticks += other.ticks;
     }
 }
 
 /// Runs the worker of `settings.partition()` until it fails: a round over
 /// the due roots of its partition ([`run_round`]), then, when it had
 /// nothing to do, a pause of the settings' interval. The login must be
-/// `aprumo_worker_<partition>`. A lost connection ends it: restart it (the
-/// leases it held end by themselves).
+/// `aprumo_worker_<partition>`, and the database must know the zone of
+/// each calendar of the catalog (else [`WorkerError::UnknownZone`], before
+/// any row). A lost connection ends it: restart it (the leases it held end
+/// by themselves).
 pub async fn run(
     client: &mut Client,
     executor: &Executor,
     settings: &WorkerSettings,
 ) -> Result<Infallible, WorkerError> {
     check_login(client, settings).await?;
+    schedule::check_zones(&*client, executor.calendars()).await?;
     loop {
         let report = run_round(client, executor, settings).await?;
         if report.rows() == 0 {
@@ -286,8 +321,9 @@ pub async fn run(
     }
 }
 
-/// One round: the roots of the partition with rows due (oldest first, up
-/// to [`MAX_ROOTS_PER_ROUND`]), each for one batch ([`run_pending`]). A
+/// One round: the roots of the partition with rows or `Tick`s due (oldest
+/// first, up to [`MAX_ROOTS_PER_ROUND`]), each for one batch
+/// ([`run_pending`]). A
 /// root with many rows waits for the next round after its batch, so it
 /// never delays the others by more than a round (D4).
 pub async fn run_round(
@@ -301,8 +337,10 @@ pub async fn run_round(
     let rows = client
         .query(
             "SELECT root::text FROM aprumo.work_index
-             WHERE partition = $1 AND pending > 0 AND next_due <= now()
-             ORDER BY next_due, root LIMIT $2",
+             WHERE partition = $1
+               AND ((pending > 0 AND next_due <= now()) OR next_tick <= now())
+             ORDER BY least(CASE WHEN pending > 0 THEN next_due END, next_tick), root
+             LIMIT $2",
             &[
                 &i32::try_from(settings.partition).unwrap_or(-1),
                 &MAX_ROOTS_PER_ROUND,
@@ -336,7 +374,10 @@ pub async fn run_pending(
             partition: settings.partition,
         });
     }
-    let mut report = Report::default();
+    let mut report = Report {
+        ticks: fire_ticks(client, executor, root).await?,
+        ..Report::default()
+    };
     for _ in 0..settings.batch {
         // Too many `do` left running: lease nothing, so no row pays for
         // them (they wait for a restarted worker).
@@ -397,6 +438,103 @@ pub async fn sweep_outbox(shredder: &mut Client, root: RootId) -> Result<u64, Er
     Ok(deleted)
 }
 
+/// Fires the due `Tick`s of `root` this binary knows (plan 0.3, D5, RV-4),
+/// in one transaction: for each, an outbox row for the firing it was due
+/// at (`tick_at`), due now, as the root's `System`; and its `next_at`
+/// moved to its first firing after now. Firings missed while no worker ran
+/// are one firing. Past [`MAX_PENDING_PER_ROOT`] a firing waits (its
+/// `next_at` stays). The schedule row is locked (`SKIP LOCKED`) and the
+/// outbox takes one row per (handler, `tick_at`): two workers never fire
+/// one firing twice. A schedule of a handler this binary does not know
+/// waits for a worker that knows it (a deploy rolling out). Returns how
+/// many it fired.
+async fn fire_ticks(
+    client: &mut Client,
+    executor: &Executor,
+    root: RootId,
+) -> Result<u32, WorkerError> {
+    let known = executor.tick_names();
+    if known.is_empty() {
+        return Ok(0);
+    }
+    let root_text = uuid_text(root.raw());
+    let tx = begin_root(client, root).await?;
+    let due = tx
+        .query(
+            "SELECT handler, (extract(epoch FROM next_at) * 1000000)::bigint,
+                    (extract(epoch FROM now()) * 1000000)::bigint
+             FROM aprumo.schedules
+             WHERE root = $1::text::uuid AND handler = ANY($2::text[]) AND next_at <= now()
+             ORDER BY next_at, handler
+             FOR UPDATE SKIP LOCKED",
+            &[&root_text, &known],
+        )
+        .await?;
+    if due.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    // The counter (RV-22), locked: firings go up to the ceiling.
+    let row = tx
+        .query_one(
+            "SELECT pending FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&root_text],
+        )
+        .await?;
+    let mut pending: i64 = row.try_get(0)?;
+    let snapshot = system_snapshot();
+    let mut fired = 0u32;
+    for row in &due {
+        if pending >= MAX_PENDING_PER_ROOT {
+            break;
+        }
+        let handler: String = row.try_get(0)?;
+        let tick_at: i64 = row.try_get(1)?;
+        let now: i64 = row.try_get(2)?;
+        let Some(tick) = executor.tick(&handler) else {
+            continue;
+        };
+        let inserted = tx
+            .execute(
+                "INSERT INTO aprumo.outbox
+                     (root, id, tick_at, kind, handler, state, due_at, depth, authority_snapshot)
+                 VALUES ($1::text::uuid, $2::text::uuid,
+                         timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
+                         'Tick', $4, 'pending', now(), 1, $5)
+                 ON CONFLICT (root, handler, tick_at) WHERE tick_at IS NOT NULL DO NOTHING",
+                &[
+                    &root_text,
+                    &uuid_text(new_id()?),
+                    &tick_at,
+                    &handler,
+                    &snapshot,
+                ],
+            )
+            .await?;
+        pending += i64::try_from(inserted).unwrap_or(0);
+        fired += u32::try_from(inserted).unwrap_or(0);
+        // A cron with no firing left stops (`infinity`).
+        let next = schedule::next_tick(&tx, now, tick).await?;
+        tx.execute(
+            "UPDATE aprumo.schedules
+             SET next_at = coalesce(timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
+                                    'infinity')
+             WHERE root = $1::text::uuid AND handler = $2",
+            &[&root_text, &handler, &next],
+        )
+        .await?;
+    }
+    tx.execute(
+        "UPDATE aprumo.work_index SET pending = $2 WHERE root = $1::text::uuid",
+        &[&root_text, &pending],
+    )
+    .await?;
+    next_due(&tx, root).await?;
+    next_tick(&tx, root, &known).await?;
+    tx.commit().await?;
+    Ok(fired)
+}
+
 /// The login is the worker of the settings' partition.
 async fn check_login(client: &Client, settings: &WorkerSettings) -> Result<(), WorkerError> {
     let row = client.query_one("SELECT current_user::text", &[]).await?;
@@ -424,7 +562,8 @@ struct Lease {
     id: u128,
     lease_id: u128,
     handler: String,
-    event_seq: u64,
+    /// What woke it: the Event's seq, or when the `Tick` was due.
+    at: EventAt,
     subject: Option<u128>,
     depth: i32,
     snapshot: Option<Json>,
@@ -471,7 +610,8 @@ async fn lease(
              FROM next
              WHERE o.root = $1::text::uuid AND o.id = next.id
              RETURNING o.id::text, o.state, o.handler, o.event_seq, o.subject::text, o.depth,
-                       o.authority_snapshot",
+                       o.authority_snapshot,
+                       (extract(epoch FROM o.tick_at) * 1000000)::bigint",
             &[
                 &root_text,
                 &lease_secs,
@@ -492,10 +632,17 @@ async fn lease(
     let subject: Option<String> = row.try_get(4)?;
     let depth: i32 = row.try_get(5)?;
     let snapshot: Option<Json> = row.try_get(6)?;
+    let tick_at: Option<i64> = row.try_get(7)?;
     let id = parse_uuid(&id).ok_or(Error::Malformed { seq: 0 })?;
-    let Some(event_seq) = event_seq.and_then(|s| u64::try_from(s).ok()) else {
-        // A row this worker cannot run (no Event: a `Tick` row before R2)
-        // dies alone, with a precise reason; the others go on.
+    let at = match (event_seq.and_then(|s| u64::try_from(s).ok()), tick_at) {
+        (Some(seq), None) => Some(EventAt::Seq(seq)),
+        (None, Some(micros)) => Some(EventAt::Tick(micros)),
+        _ => None,
+    };
+    let Some(at) = at else {
+        // A row this worker cannot read (neither an Event nor a `Tick`,
+        // which the table's CHECK forbids) dies alone, with a precise
+        // reason; the others go on.
         tx.execute(
             "UPDATE aprumo.outbox
              SET state = 'dead', reason = 'malformed_row', finished_at = now(),
@@ -518,7 +665,7 @@ async fn lease(
             id,
             lease_id,
             handler,
-            event_seq: 0,
+            at: EventAt::Seq(0),
             subject: None,
             depth,
             snapshot: None,
@@ -534,7 +681,7 @@ async fn lease(
         chain::append(
             &tx,
             root,
-            handler_draft(DEAD_EVENT, &handler, Some(event_seq), "max_attempts"),
+            handler_draft(DEAD_EVENT, &handler, Some(at), "max_attempts"),
         )
         .await?;
         one_less_pending(&tx, root).await?;
@@ -547,7 +694,7 @@ async fn lease(
         id,
         lease_id,
         handler,
-        event_seq,
+        at,
         subject: subject.as_deref().and_then(parse_uuid),
         depth,
         snapshot,
@@ -555,7 +702,7 @@ async fn lease(
 }
 
 /// The index's next due time for `root`, after its pending rows changed.
-async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), Error> {
+pub(crate) async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index
          SET next_due = (SELECT min(due_at) FROM aprumo.outbox
@@ -667,7 +814,7 @@ async fn run_row(
             chain::append(
                 &tx,
                 root,
-                handler_draft(SKIPPED_EVENT, &leased.handler, Some(leased.event_seq), code),
+                handler_draft(SKIPPED_EVENT, &leased.handler, Some(leased.at), code),
             )
             .await?;
             tx.commit().await?;
@@ -697,6 +844,21 @@ async fn attempt(
     let Some(handler) = handler else {
         return Ok(Verdict::Release);
     };
+    // An Event's row for an Event's handler, a `Tick`'s row for a `Tick`'s
+    // (D5): anything else was not written by the base.
+    let tick = match (&handler.meta.on, leased.at) {
+        (On::Event(_), EventAt::Seq(_)) => false,
+        (On::Tick(_), EventAt::Tick(_)) => true,
+        _ => return Ok(Verdict::Dead("malformed_row")),
+    };
+    // A `Tick` has no causer and no `self` (RV-25): a `HandlerRun` written
+    // by hand with either dies, with its reason.
+    if tick && matches!(handler.meta.authority, Acts::Causer) {
+        return Ok(Verdict::Dead("tick_causer"));
+    }
+    if tick && !handler.targets.is_empty() {
+        return Ok(Verdict::Dead("tick_targets"));
+    }
     let Some(snapshot) = leased.snapshot.as_ref().and_then(Snapshot::parse) else {
         return Ok(Verdict::Dead("snapshot_illegible"));
     };
@@ -708,21 +870,25 @@ async fn attempt(
         Ok(acting) => acting,
         Err(code) => return Ok(Verdict::Dead(code)),
     };
-    let Some(subject) = leased.subject else {
-        return Ok(Verdict::Skipped("target_missing"));
-    };
-    let targets = match executor
-        .handler_targets(tx, root, &acting, handler.targets, subject)
-        .await?
-    {
-        TargetsRead::Loaded(targets) => targets,
-        TargetsRead::Skipped(code) => return Ok(Verdict::Skipped(code)),
-        TargetsRead::Refused(code) => return Ok(Verdict::Dead(code)),
+    let targets = if tick {
+        Vec::new()
+    } else {
+        let Some(subject) = leased.subject else {
+            return Ok(Verdict::Skipped("target_missing"));
+        };
+        match executor
+            .handler_targets(tx, root, &acting, handler.targets, subject)
+            .await?
+        {
+            TargetsRead::Loaded(targets) => targets,
+            TargetsRead::Skipped(code) => return Ok(Verdict::Skipped(code)),
+            TargetsRead::Refused(code) => return Ok(Verdict::Dead(code)),
+        }
     };
     let loaded: BTreeSet<u128> = targets.iter().flatten().map(|o| o.id).collect();
     let event = HandlerEvent {
         root,
-        at: EventAt::Seq(leased.event_seq),
+        at: leased.at,
         kind: handler.meta.on,
         causer: snapshot.actor.principal,
     };
@@ -763,7 +929,7 @@ async fn attempt(
     let origin = HandlerOrigin {
         depth: leased.depth,
         handler: handler.meta.name,
-        event: leased.event_seq,
+        event: leased.at,
     };
     let mut seen: Vec<usize> = Vec::with_capacity(checked.len());
     for (call, run) in checked {
@@ -771,7 +937,7 @@ async fn attempt(
         // index came before it in this run.
         let iteration = seen.iter().filter(|i| **i == call.index).count();
         seen.push(call.index);
-        let key = call_key(root, leased.event_seq, handler.meta.name, &call, iteration);
+        let key = call_key(root, leased.at, handler.meta.name, &call, iteration);
         let once = Once {
             key: &key,
             body_hash: input_hash(&call.input),
@@ -867,14 +1033,22 @@ fn part(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 /// The idempotency key of a call (RV-4, S4): `aprumo/handler/v1:` and the
-/// hex SHA-256 of the root, the Event, the handler, the `op!`'s static
-/// index, its iteration in this run and its target, each length-prefixed.
-/// 82 characters.
-fn call_key(root: RootId, seq: u64, handler: &str, call: &Call, iteration: usize) -> String {
+/// hex SHA-256 of the root, the Event (`seq`) or the `Tick` (`tick`, when
+/// it was due), the handler, the `op!`'s static index, its iteration in
+/// this run and its target, each length-prefixed. 82 characters.
+fn call_key(root: RootId, at: EventAt, handler: &str, call: &Call, iteration: usize) -> String {
     let mut hasher = Sha256::new();
     part(&mut hasher, &root.raw().to_be_bytes());
-    part(&mut hasher, b"seq");
-    part(&mut hasher, &seq.to_be_bytes());
+    match at {
+        EventAt::Seq(seq) => {
+            part(&mut hasher, b"seq");
+            part(&mut hasher, &seq.to_be_bytes());
+        }
+        EventAt::Tick(micros) => {
+            part(&mut hasher, b"tick");
+            part(&mut hasher, &micros.to_be_bytes());
+        }
+    }
     part(&mut hasher, handler.as_bytes());
     part(&mut hasher, &(call.index as u64).to_be_bytes());
     part(&mut hasher, &(iteration as u64).to_be_bytes());
@@ -1074,7 +1248,7 @@ async fn mark_dead(
     chain::append(
         &tx,
         root,
-        handler_draft(DEAD_EVENT, &leased.handler, Some(leased.event_seq), code),
+        handler_draft(DEAD_EVENT, &leased.handler, Some(leased.at), code),
     )
     .await?;
     one_less_pending(&tx, root).await?;

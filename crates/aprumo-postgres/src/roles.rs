@@ -200,16 +200,17 @@ pub(crate) async fn ensure_principal(
 /// Creates a root: its row with its policies (already checked by the
 /// caller), one role Object per default role, and the first principal
 /// holding `first_role`. A system step: the base runs it when an app signs
-/// a new tenant up.
+/// a new tenant up. `first` is (principal, role, identity); `firings` the
+/// first firing of each `Tick` handler, scheduled in the same transaction.
 pub(crate) async fn create_root(
     client: &mut Client,
     root: RootId,
     policies: &str,
     roles: &[RoleDecl],
-    first: Principal,
-    first_role: &str,
-    first_identity: Identity<'_>,
+    first: (Principal, &str, Identity<'_>),
+    firings: &[(&'static str, i64)],
 ) -> Result<(), Error> {
+    let (first, first_role, first_identity) = first;
     if !roles.iter().any(|r| r.name == first_role) {
         return Err(Error::NoSuchRole);
     }
@@ -250,6 +251,9 @@ pub(crate) async fn create_root(
     .await?;
     link_member(&tx, root, system, created.header.seq, first_role, first).await?;
     add_identity(&tx, root, system, created.header.seq, first_identity, first).await?;
+    // The `Tick`s of the catalog, from their first firing after now (D5).
+    let ticks: Vec<&str> = firings.iter().map(|(name, _)| *name).collect();
+    crate::executor::handler::seed_schedules(&tx, root, firings, &ticks).await?;
 
     tx.commit().await?;
     Ok(())
