@@ -40,7 +40,7 @@ use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
 use aprumo::money::{Currency, Money, MoneyError, Qty};
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
-use aprumo::provenance::{Authors, Provenance, Source};
+use aprumo::provenance::{Authors, Claim, Provenance, Source};
 use aprumo::run::{
     ApplyContext, ApplyError, Delta, Effect, Input, InputError, InputValue, InputValues, Loaded,
     Mode, Operation, Origin, PathStep, Recorder, Runnable, Target, Value,
@@ -55,7 +55,7 @@ mod backfill;
 pub(crate) mod handler;
 pub(crate) mod inbox;
 pub use backfill::{BACKFILL_BATCH, Backfill};
-pub use handler::{DeadRow, MAX_DEAD_ROWS};
+pub use handler::{DeadCursor, DeadRow, MAX_DEAD_ROWS};
 pub use inbox::{
     ARCHIVE_EVENT, DELIVERED_EVENT, INBOX, INBOX_MAX_PAGE, InboxPage, MESSAGE_ABOUT, MESSAGE_TO,
     MESSAGE_TYPE, Message, MessageSubject, READ_EVENT,
@@ -1235,13 +1235,38 @@ impl Executor {
         root: RootId,
         caller: Caller,
     ) -> Result<Transaction<'c>, ExecError> {
+        self.admin_gate(client, root, caller, true).await
+    }
+
+    /// Opens what only an admin reads (the `dead` rows): the gate of a
+    /// structural step, with the membership lock taken shared, as an
+    /// Operation takes it (0.3 R5: reading never holds up the root).
+    async fn admin_read<'c>(
+        &self,
+        client: &'c mut Client,
+        root: RootId,
+        caller: Caller,
+    ) -> Result<Transaction<'c>, ExecError> {
+        self.admin_gate(client, root, caller, false).await
+    }
+
+    /// A person acting for itself, in the `role_admin` group, stepped up,
+    /// in a transaction of `root` holding the membership lock (exclusive
+    /// or shared).
+    async fn admin_gate<'c>(
+        &self,
+        client: &'c mut Client,
+        root: RootId,
+        caller: Caller,
+        exclusive: bool,
+    ) -> Result<Transaction<'c>, ExecError> {
         if caller.actor.principal.kind != PrincipalKind::Person
             || caller.actor.on_behalf_of.is_some()
         {
             return Err(ExecError::Denied);
         }
         let tx = begin_root(client, root).await?;
-        roles::lock_memberships(&tx, root, true).await?;
+        roles::lock_memberships(&tx, root, exclusive).await?;
         let roles = roles::load(&tx, root, caller.actor.principal).await?;
         let role_admin = self.declarations.role_admin;
         let is_admin = roles
@@ -1729,7 +1754,11 @@ impl Executor {
 
         // 6. Run check. 7. Run apply, then each Operation written through.
         //    Both are pure and synchronous (no await while they run).
-        let effects = check_and_apply(run, &this_loaded, &input, &targets, &rows)?;
+        //    They are handed only what the declaration lets them read
+        //    (0.3 R5 review): an Operation written by hand gets no more.
+        let shown_this = Loaded::new(this_loaded.id, BTreeMap::new());
+        let shown_targets = self.handed(run, &targets);
+        let effects = check_and_apply(run, &shown_this, &input, &shown_targets, &rows)?;
         // Every effect must be one the declarations allow, whatever the
         // code that recorded it: an action, Operation or Link mode declared
         // on the target it hits, or a declared attribute of the `self` it
@@ -1752,21 +1781,22 @@ impl Executor {
             Some(origin) => origin.input_authors.clone(),
             None => Authors::one(caller.actor.principal),
         };
+        // Every attribute `check` and `apply` were handed counts: those of
+        // the targets read, and the one a `reveals` answers from.
         let mut derived = input_authors.clone();
-        for (target, objects) in run.targets.iter().zip(&targets) {
-            if !target.has_read() {
-                continue;
-            }
-            for object in objects {
-                for name in object.attrs.keys() {
-                    derived.extend(&object.authors_of(name));
-                }
+        for object in shown_targets.iter().flatten() {
+            for name in object.attrs.keys() {
+                derived.extend(&object.authors_of(name));
             }
         }
-        let authors_from = |source: &Source| match source {
-            Source::Input => input_authors.clone(),
-            Source::Derived => derived.clone(),
-            Source::Authored(authors) => authors.clone(),
+        // Each claim was held to the value it names in `check_and_apply`:
+        // a read value has the authors this Operation loaded for it.
+        let authors_from = |source: &Source| match source.claim() {
+            Claim::Input { .. } => input_authors.clone(),
+            Claim::Read { object, attr } => readable(run, &shown_targets)
+                .find(|loaded| loaded.id == object)
+                .map_or_else(|| derived.clone(), |loaded| loaded.authors_of(attr)),
+            _ => derived.clone(),
         };
         // The new authors of each attribute written, by Object.
         let mut written_by: BTreeMap<u128, BTreeMap<&'static str, Authors>> = BTreeMap::new();
@@ -2381,6 +2411,54 @@ impl Executor {
                 root: root.raw(),
                 error,
             })
+    }
+
+    /// What `check` and `apply` of `run` are handed of each target (0.3 R5
+    /// review): all of an Object loaded with `read`; of one without, its
+    /// id and only the attribute a declared action with `reveals` answers
+    /// from (`available`), never the rest. `self` is handed with no
+    /// attributes: reading it needs a target `self => read`.
+    fn handed(&self, run: &Runnable, targets: &[Vec<Loaded>]) -> Vec<Vec<Loaded>> {
+        run.targets
+            .iter()
+            .zip(targets)
+            .map(|(target, objects)| {
+                if target.has_read() {
+                    return objects.clone();
+                }
+                let revealed: BTreeSet<&str> = target
+                    .modes
+                    .iter()
+                    .filter_map(|mode| match mode {
+                        Mode::Action { type_name, action } => self
+                            .type_meta(type_name)?
+                            .actions
+                            .iter()
+                            .find(|a| a.name == *action && a.reveals_max.is_some())
+                            .map(|a| a.attr),
+                        _ => None,
+                    })
+                    .collect();
+                objects
+                    .iter()
+                    .map(|object| Loaded {
+                        id: object.id,
+                        attrs: object
+                            .attrs
+                            .iter()
+                            .filter(|(name, _)| revealed.contains(name.as_str()))
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect(),
+                        provenance: object
+                            .provenance
+                            .iter()
+                            .filter(|(name, _)| revealed.contains(name.as_str()))
+                            .map(|(name, p)| (name.clone(), p.clone()))
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     fn type_meta(&self, name: &str) -> Option<&'static TypeMeta> {
@@ -3632,7 +3710,7 @@ fn check_and_apply(
     let mut effects: Vec<(u128, Effect)> = recorder
         .finish()?
         .into_iter()
-        .map(|e| (this.id, e))
+        .map(|e| (this.id, held_to_its_value(e, run, input, targets)))
         .collect();
     let mut nested_effects = Vec::new();
     for (_, effect) in &effects {
@@ -3644,12 +3722,12 @@ fn check_and_apply(
         else {
             continue;
         };
-        let row = rows.get(object).ok_or(ExecError::Conflict)?;
-        let nested_this = Loaded {
-            id: *object,
-            attrs: row.attrs.clone(),
-            provenance: row.provenance.clone(),
-        };
+        // Written through, an Operation has no targets: it reads nothing,
+        // not even its own `self`.
+        if !rows.contains_key(object) {
+            return Err(ExecError::Conflict);
+        }
+        let nested_this = Loaded::new(*object, BTreeMap::new());
         decide(nested.check, &nested_this, nested_input, &[])?;
         let nested_recorder = Recorder::default();
         (nested.apply)(&ApplyContext {
@@ -3659,12 +3737,11 @@ fn check_and_apply(
             recorder: &nested_recorder,
         });
         // The nested input is what the outer `apply` passed: its values
-        // are derived there, never the caller's own (design §4).
+        // are derived there, never the caller's own (design §4); and an
+        // Operation written through reads nothing.
         let written = nested_recorder.finish()?.into_iter().map(|mut e| {
-            if let Effect::Set { source, .. } | Effect::Action { source, .. } = &mut e
-                && *source == Source::Input
-            {
-                *source = Source::Derived;
+            if let Effect::Set { source, .. } | Effect::Action { source, .. } = &mut e {
+                *source = Source::derived();
             }
             (*object, e)
         });
@@ -3672,6 +3749,76 @@ fn check_and_apply(
     }
     effects.extend(nested_effects);
     Ok(effects)
+}
+
+/// The Objects `run` loaded with `read`: what its `apply` may have read.
+fn readable<'a>(run: &'a Runnable, targets: &'a [Vec<Loaded>]) -> impl Iterator<Item = &'a Loaded> {
+    run.targets
+        .iter()
+        .zip(targets)
+        .filter(|(target, _)| target.has_read())
+        .flat_map(|(_, objects)| objects)
+}
+
+/// `effect` with its claim held to the value it names (0.3 R5): an input
+/// field only when the value is the one the input has in that field (a
+/// derived claim, held or not, stays derived), a read value only
+/// when it is the attribute it names of an Object loaded with `read`, as
+/// loaded. Anything else (a wrapper the app made up, around another value
+/// or another Object) is derived: never cleaner than what was read.
+fn held_to_its_value(
+    effect: Effect,
+    run: &Runnable,
+    input: &InputValues,
+    targets: &[Vec<Loaded>],
+) -> Effect {
+    match effect {
+        Effect::Set {
+            attr,
+            value,
+            source,
+        } => {
+            let holds = match source.claim() {
+                Claim::Input { field } => {
+                    matches!(input.get(field), Some(InputValue::Value(v)) if *v == value)
+                }
+                Claim::Read { object, attr: read } => readable(run, targets)
+                    .any(|loaded| loaded.id == object && loaded.attrs.get(read) == Some(&value)),
+                _ => false,
+            };
+            let source = if holds { source } else { Source::derived() };
+            Effect::Set {
+                attr,
+                value,
+                source,
+            }
+        }
+        Effect::Action {
+            object,
+            action,
+            delta,
+            source,
+        } => {
+            // A delta is never an attribute as stored: only an input field
+            // or derived.
+            let holds = match source.claim() {
+                Claim::Input { field } => match (input.get(field), delta) {
+                    (Some(InputValue::MoneyDelta(d)), Delta::Money(m)) => *d == m,
+                    (Some(InputValue::QtyDelta(d)), Delta::Qty(q)) => *d == q,
+                    _ => false,
+                },
+                _ => false,
+            };
+            let source = if holds { source } else { Source::derived() };
+            Effect::Action {
+                object,
+                action,
+                delta,
+                source,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Runs a `check`: refused if it fails, or if it tries to write.

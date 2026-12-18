@@ -58,21 +58,46 @@ pub struct DeadRow {
     pub reason: String,
     /// Its attempts.
     pub attempts: i32,
-    /// Born dead (too deep, caused by the base, snapshot too large): a
-    /// retry is refused.
+    /// Born dead (too deep, caused by the base, snapshot too large,
+    /// malformed): a retry is refused.
     pub born_dead: bool,
+    /// When it died, in µs since 1970 (with `id`, where the next page
+    /// starts: [`DeadRow::cursor`]).
+    pub finished_at: i64,
+}
+
+impl DeadRow {
+    /// Where the page after this row starts
+    /// ([`Executor::dead_handler_rows_after`]).
+    pub fn cursor(&self) -> DeadCursor {
+        DeadCursor {
+            finished_at: self.finished_at,
+            id: self.id,
+        }
+    }
+}
+
+/// A place in the `dead` rows of a root, newest first: the rows after it
+/// died before it (or at the same µs, with a greater id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadCursor {
+    /// When the last row read died, in µs since 1970.
+    pub finished_at: i64,
+    /// Its id.
+    pub id: u128,
 }
 
 /// The Event of [`Executor::retry_handler`].
 pub(crate) const RETRY_EVENT: &str = "aprumo.handler.retry";
 /// Why a row was born `dead`: retrying it changes nothing, so it is
 /// refused.
-const BORN_DEAD: [&str; 5] = [
+const BORN_DEAD: [&str; 6] = [
     "too_deep",
     "system_causer",
     "snapshot_too_large",
     "snapshot_missing",
     "after_too_far",
+    "malformed_row",
 ];
 
 /// Whom a handler's targets are trusted by (plan 0.3, RV-7): the
@@ -1250,23 +1275,59 @@ impl Executor {
     /// The `dead` rows of `root`, newest first, up to [`MAX_DEAD_ROWS`]:
     /// what an admin reads to decide a [`Executor::retry_handler`]. The
     /// same gate as the retry (a person in `role_admin`, stepped up): the
-    /// rows tell which handlers of whom failed.
+    /// rows tell which handlers of whom failed. Only reads: the membership
+    /// lock is taken shared, as an Operation takes it, so reading never
+    /// holds up the root. The next page: [`Executor::dead_handler_rows_after`].
     pub async fn dead_handler_rows(
         &self,
         client: &mut tokio_postgres::Client,
         root: RootId,
         caller: Caller,
     ) -> Result<Vec<DeadRow>, ExecError> {
+        self.dead_page(client, root, caller, None).await
+    }
+
+    /// The `dead` rows of `root` after `after` (a row of the page before,
+    /// [`DeadRow::cursor`]), newest first, up to [`MAX_DEAD_ROWS`]: rows
+    /// born dead, however many, never hide older ones that a retry could
+    /// run. The same gate as [`Executor::dead_handler_rows`].
+    pub async fn dead_handler_rows_after(
+        &self,
+        client: &mut tokio_postgres::Client,
+        root: RootId,
+        caller: Caller,
+        after: DeadCursor,
+    ) -> Result<Vec<DeadRow>, ExecError> {
+        self.dead_page(client, root, caller, Some(after)).await
+    }
+
+    async fn dead_page(
+        &self,
+        client: &mut tokio_postgres::Client,
+        root: RootId,
+        caller: Caller,
+        after: Option<DeadCursor>,
+    ) -> Result<Vec<DeadRow>, ExecError> {
         super::same_root(root, caller)?;
-        let tx = self.structural(client, root, caller).await?;
+        let tx = self.admin_read(client, root, caller).await?;
+        // The cursor carries `finished_at` in µs, exactly as stored.
+        let (before_at, before_id) = match after {
+            Some(cursor) => (Some(cursor.finished_at), Some(uuid_text(cursor.id))),
+            None => (None, None),
+        };
         let rows = tx
             .query(
                 "SELECT id::text, handler, event_seq, coalesce(reason, ''), attempts,
-                        (extract(epoch FROM tick_at) * 1000000)::bigint
+                        (extract(epoch FROM tick_at) * 1000000)::bigint,
+                        (extract(epoch FROM finished_at) * 1000000)::bigint
                  FROM aprumo.outbox
                  WHERE root = $1::text::uuid AND state = 'dead'
+                   AND ($3::bigint IS NULL
+                        OR finished_at < 'epoch'::timestamptz + $3::bigint * interval '1 microsecond'
+                        OR (finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 microsecond'
+                            AND id > $4::text::uuid))
                  ORDER BY finished_at DESC, id LIMIT $2",
-                &[&uuid_text(root.raw()), &MAX_DEAD_ROWS],
+                &[&uuid_text(root.raw()), &MAX_DEAD_ROWS, &before_at, &before_id],
             )
             .await?;
         tx.commit().await?;
@@ -1283,6 +1344,7 @@ impl Executor {
                 born_dead: BORN_DEAD.contains(&reason.as_str()),
                 reason,
                 attempts: row.try_get(4)?,
+                finished_at: row.try_get(6)?,
             });
         }
         Ok(out)

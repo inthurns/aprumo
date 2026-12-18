@@ -77,9 +77,12 @@ fn a_stored_entry_that_does_not_read_is_refused() {
 
 #[test]
 fn a_plain_value_is_derived() {
-    assert_eq!(Given::<String>::given("literal").1, Source::Derived);
-    assert_eq!(Given::<bool>::given(true).1, Source::Derived);
-    assert_eq!(Given::<String>::given(format!("{}", 1)).1, Source::Derived);
+    assert_eq!(Given::<String>::given("literal").1, Source::derived());
+    assert_eq!(Given::<bool>::given(true).1, Source::derived());
+    assert_eq!(
+        Given::<String>::given(format!("{}", 1)).1,
+        Source::derived()
+    );
 }
 
 #[test]
@@ -96,7 +99,7 @@ fn the_base_writes_as_a_different_author_for_each_owner() {
 
 #[test]
 fn input_shows_and_compares_as_its_value() {
-    let given = Input::__aprumo_given(String::from("hi"));
+    let given = Input::__aprumo_given("greeting", String::from("hi"));
     assert_eq!(format!("{given}"), "hi");
     assert_eq!(given, String::from("hi"));
 }

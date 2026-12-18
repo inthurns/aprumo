@@ -415,6 +415,24 @@ impl Loaded {
             .get(attr)
             .map_or(Authors::Many, |p| p.authors.clone())
     }
+
+    /// `attr` with its authors, if stored as a `T` (what the getters of
+    /// `view().with_authors()` return). A setter given it claims this
+    /// Object's `attr`: the executor records the authors it loaded for
+    /// it, and only when the value written is the one it loaded (a
+    /// `Loaded` made up by the app claims nothing it can use).
+    pub fn authored<T: crate::provenance::Stored>(
+        &self,
+        attr: &'static str,
+    ) -> Option<crate::provenance::Authored<T>> {
+        let value = T::from_stored(self.attrs.get(attr)?)?;
+        Some(crate::provenance::Authored::read(
+            value,
+            self.authors_of(attr),
+            self.id,
+            attr,
+        ))
+    }
 }
 
 /// A positive delta an action applies.

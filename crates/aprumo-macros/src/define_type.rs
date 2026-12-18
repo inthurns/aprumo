@@ -420,45 +420,23 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
     });
 
-    // The same getters, each value with its authors (`Authored<T>`).
+    // The same getters, each value with its authors (`Authored<T>`), built
+    // by the base from the Object as loaded.
     let authored_view = format_ident!("{}Authored", name);
     let authored_getters = attrs.iter().map(|a| {
         let getter = &a.name;
         let attr = a.name.to_string();
-        let (ty, pattern, value) = match a.ty {
-            AttrType::Text => (
-                quote!(::std::string::String),
-                quote!(::aprumo::run::Value::Text(v)),
-                quote!(v.clone()),
-            ),
-            AttrType::Bool => (
-                quote!(bool),
-                quote!(::aprumo::run::Value::Bool(v)),
-                quote!(*v),
-            ),
-            AttrType::Int => (
-                quote!(i64),
-                quote!(::aprumo::run::Value::Int(v)),
-                quote!(*v),
-            ),
-            AttrType::Money(_) => (
-                quote!(::aprumo::money::Money),
-                quote!(::aprumo::run::Value::Money(v)),
-                quote!(*v),
-            ),
-            AttrType::Qty => (
-                quote!(::aprumo::money::Qty),
-                quote!(::aprumo::run::Value::Qty(v)),
-                quote!(*v),
-            ),
+        let ty = match a.ty {
+            AttrType::Text => quote!(::std::string::String),
+            AttrType::Bool => quote!(bool),
+            AttrType::Int => quote!(i64),
+            AttrType::Money(_) => quote!(::aprumo::money::Money),
+            AttrType::Qty => quote!(::aprumo::money::Qty),
         };
         quote! {
             #[doc = concat!("`", #attr, "`, if stored, with its authors: a setter given it records them.")]
             pub fn #getter(&self) -> ::core::option::Option<::aprumo::provenance::Authored<#ty>> {
-                match self.0.attrs.get(#attr) {
-                    Some(#pattern) => Some(::aprumo::provenance::Authored::__aprumo_read(#value, self.0.authors_of(#attr))),
-                    _ => None,
-                }
+                self.0.authored::<#ty>(#attr)
             }
         }
     });

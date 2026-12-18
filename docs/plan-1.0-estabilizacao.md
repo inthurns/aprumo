@@ -164,6 +164,11 @@ As regras:
 
 ---
 
+## Pendências
+- Da 0.3 (D-0051, D-0100): tetos de desempenho em release próprios por teste, mais apertados que os 1,5 s (R22), a partir de uma linha de base do hardware do CI (job `perf`).
+
+---
+
 ## Depois da 1.0 (sem plano detalhado ainda)
 - Ruído opcional no aggregate (§10).
 - Transmissor de Shared Signals.

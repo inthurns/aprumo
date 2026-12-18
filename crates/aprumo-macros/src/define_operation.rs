@@ -809,10 +809,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     });
     let given_values = fields.iter().map(|f| {
         let name = &f.name;
+        let field = name.to_string();
         if f.optional {
-            quote!(#name: #name.map(::aprumo::provenance::Input::__aprumo_given))
+            quote!(#name: #name.map(|v| ::aprumo::provenance::Input::__aprumo_given(#field, v)))
         } else {
-            quote!(#name: ::aprumo::provenance::Input::__aprumo_given(#name))
+            quote!(#name: ::aprumo::provenance::Input::__aprumo_given(#field, #name))
         }
     });
     let field_names: Vec<&Ident> = fields.iter().map(|f| &f.name).collect();
@@ -856,12 +857,6 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             /// `op!` passes them clean or `.trust`ed).
             #[doc(hidden)]
             pub const __APRUMO_KEYS: &'static [&'static str] = &[#(#keys),*];
-        }
-
-        impl ::aprumo::provenance::WriteArg<#input_struct> for #input_struct {
-            fn split(self) -> (Self, ::aprumo::provenance::Source) {
-                (self, ::aprumo::provenance::Source::Derived)
-            }
         }
 
         #[doc = #given_doc]
@@ -1446,8 +1441,8 @@ fn check_route(path: &str, creates: bool, short: &Ident) -> syn::Result<()> {
 }
 
 /// `apply` and `check` as written, refusing any name that starts with
-/// `__aprumo`: those are the base's (`Authored::__aprumo_read` gives a
-/// value its authors), never the app's (review R4).
+/// `__aprumo`: those are the base's (`Input::__aprumo_given` wraps an
+/// input field), never the app's (review R4).
 fn no_reserved(tokens: TokenStream) -> syn::Result<TokenStream> {
     for token in tokens.clone() {
         match token {

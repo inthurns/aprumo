@@ -137,6 +137,15 @@ Formato do L5. Depois:
 
 ---
 
+## Pendências
+- Da 0.3 (D-0100): teto próprio e retenção para as linhas do outbox que nascem `dead` (o teto de pendentes não as conta; `sweep_outbox` só apaga `done`/`skipped`); o admin as vê pelo feed e decide.
+- Da 0.3 (D-0100): recuo do disparo de um `Tick` bloqueado pelo teto de pendentes (a raiz volta à rodada a cada volta enquanto o teto durar).
+- Da 0.3 (D-0100): medir a disputa da trava de `work_index` (`FOR UPDATE` a cada arrendamento, D-0068) com Operations concorrentes na mesma raiz, num teste de carga; travar só quando a candidata é `waits = true` se pesar. Não medida no R5.
+- Da 0.3 (D-0100): guardar no banco a identidade do conjunto de `Tick`s para pular a revisita das raízes a cada reinício do worker (D-0067).
+- Da 0.3 (D-0100): filtro (lidas/não lidas) e contagem na lista da caixa de entrada.
+
+---
+
 ## Decisões da revisão (rodada 1)
 
 - **RV-1. Sem `base.toml`** (a R18 proíbe a base de ler arquivo de configuração).

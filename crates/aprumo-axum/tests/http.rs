@@ -58,6 +58,7 @@ mod app {
     define_operation! { copy on Folder, group: editing,
         input: { from: Id },
         uses: { from: input.from => read },
+        triggers: [reminded],
     }
     define_operation! { purge on Folder, group: admin, sensitive: true }
     define_role! { owner: [editing, admin, aprumo.inbox_own] }
@@ -67,12 +68,19 @@ mod app {
         do: |_ev, f| { guard!(f.id() == f.id())?; Ok(()) },
     }
 
+    // Each copy leaves one row waiting an hour (the waiting ceiling's
+    // test).
+    define_handler! { reminded, on: folder.copy, after: 1h, as: causer,
+        uses: { f: self => reference },
+        do: |_ev, f| { guard!(f.id() == f.id())?; Ok(()) },
+    }
+
     catalog! {
         types: [Folder],
         links: [Share],
         operations: [folder.nest, folder.write, folder.share, folder.copy, folder.purge],
         roles: [owner],
-        handlers: [noted],
+        handlers: [noted, reminded],
         role_admin: admin,
     }
 }
@@ -577,6 +585,35 @@ fn the_bases_keys_and_the_pending_ceiling_are_answered_fixed() -> TestResult {
         )
         .await?;
         assert_eq!((again.status, again.body), (full.status, full.body));
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn the_waiting_ceiling_is_answered_fixed() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let ana = token("ana", ROOT_A.raw(), json!({}));
+        let path = root_path(&format!("/folder/{}/copy", uuid_text(s.top)));
+        let body = json!({ "from": uuid_text(s.top) }).to_string();
+        let copied = post(&s.router, &path, Some(&ana), Some(&fresh_key()), &body).await?;
+        assert_eq!(copied.status, StatusCode::OK);
+        // The root at its ceiling of rows waiting their `after`: a fixed
+        // 429, its own code.
+        let mut app = s.db.connect_as(Role::App).await?;
+        let tx = begin_root(&mut app, ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.work_index SET waiting = $2 WHERE root = $1::text::uuid",
+            &[
+                &uuid_text(ROOT_A.raw()),
+                &aprumo_postgres::worker::MAX_WAITING_PER_ROOT,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let full = post(&s.router, &path, Some(&ana), Some(&fresh_key()), &body).await?;
+        assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(full.body, br#"{"error":"too_many_waiting"}"#);
         s.db.drop().await
     })
 }

@@ -166,6 +166,9 @@ Formato do L5:
 ## Pendências
 - Etiquetas de leitores e autores, `define_agent!`, `processor: llm`, `classify`, `agent_confirm: off`, e "grant que amplia audiência de algo escrito por agente pede confirmação": 0.9.
 - `deliver` externo e `call` passam a pedir confirmação quando existirem (0.8), pela mesma D2.
+- Da 0.3 (D-0096, **bloqueia a 0.4**): a caixa de entrada decide o envelope fora do Cedar (dono + grupo `aprumo.inbox_own`); antes de agentes chegarem à caixa, modelar `aprumo.Message` no Cedar (`scope: owner(aprumo.MessageTo)`), como a D9 pede.
+- Da 0.3 (D-0100): aviso do `base check` quando a última data de feriado de um calendário está a menos de N dias (escolher o N; aviso, não brecha).
+- Da 0.3 (D-0100): handler de `<Link>.created` que alcance só o Link do seu Event (o `id` do Link no Event, um `uses` que o aponte); a receita escuta a Operation enquanto isso.
 
 ---
 
