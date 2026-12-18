@@ -36,13 +36,12 @@ const MIGRATION: &str = "crates/aprumo-postgres/migrations/0001_root_isolation.s
 const MIGRATION_9: &str = "crates/aprumo-postgres/migrations/0009_object_path.sql";
 const LIB: &str = "crates/aprumo-postgres/src/lib.rs";
 const AGGREGATES_TEST: &str = "crates/aprumo-postgres/tests/aggregates.rs";
-const SCHEDULE_TEST: &str = "crates/aprumo-postgres/tests/schedule.rs";
 const MIGRATION_12: &str = "crates/aprumo-postgres/migrations/0012_outbox_workers.sql";
 
 /// The only statements allowed to touch protected settings: each one in one
 /// file, exactly that many times. They are removed from that file's text
 /// before the rules run.
-const SANCTIONED: [(&str, &str, usize); 11] = [
+const SANCTIONED: [(&str, &str, usize); 10] = [
     // The 0009 backfill writes `path` with the root checks off, in the
     // migration's one transaction (a failure rolls the switch back too);
     // nowhere else turns a trigger off.
@@ -56,10 +55,6 @@ const SANCTIONED: [(&str, &str, usize); 11] = [
     // test the bound of the grace. Only there, only once; CODEOWNERS covers
     // the file.
     (AGGREGATES_TEST, r"set_config\('app\.root', \$1, true\)", 1),
-    // R2 (plan 0.3: "age `due_at` and `next_at` by the database owner",
-    // R27): the same form, once, in the schedule tests; CODEOWNERS covers
-    // the file.
-    (SCHEDULE_TEST, r"set_config\('app\.root', \$1, true\)", 1),
     // begin_root: app.root for one transaction.
     (LIB, r"set_config\('app\.root', \$1, true\)", 1),
     // one_root_per_transaction: first root written by the transaction.

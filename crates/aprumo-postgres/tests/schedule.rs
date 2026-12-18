@@ -1,8 +1,8 @@
 //! `after`, calendars and `Tick` on Postgres 17 (plan 0.3, R2: D5, RV-4,
-//! RV-25). Due times and next firings are aged by the database owner's
-//! side (R27): the superuser fixes `app.root` for one transaction (the one
-//! `set_config` the lint sanctions in this file, under CODEOWNERS), so the
-//! root checks still hold. The app role never moves a time.
+//! RV-25). Due times, next firings and the pending counter are moved by
+//! the app role, in a transaction of the root (`begin_root`), as R1b does
+//! (D-0056): no superuser, no root set by hand, and every root check holds
+//! (D-0066).
 
 mod common;
 
@@ -163,7 +163,6 @@ struct Office {
     executor: Executor,
     app: Client,
     worker: Client,
-    admin: Client,
 }
 
 async fn office_with(
@@ -192,13 +191,11 @@ async fn office_with(
             .await?;
     }
     let worker = db.connect_as(Role::Worker(PARTITION)).await?;
-    let admin = db.connect_as(Role::Admin).await?;
     Ok(Office {
         db,
         executor,
         app,
         worker,
-        admin,
     })
 }
 
@@ -242,16 +239,33 @@ impl Office {
         .await?)
     }
 
-    /// Runs `sql` (the root as `$1`) as the superuser, with `app.root` for
-    /// this transaction only: the root checks hold (R27, D-0039).
-    async fn as_owner(&mut self, root: RootId, sql: &str) -> Result<u64, Box<dyn Error>> {
-        let root = uuid(root.raw());
-        let tx = self.admin.transaction().await?;
-        tx.execute("SELECT set_config('app.root', $1, true)", &[&root])
-            .await?;
-        let n = tx.execute(sql, &[&root]).await?;
+    /// Makes `handler`'s rows in `root` due `minutes` earlier, and the
+    /// index's next due time with them, as the app (D-0066).
+    async fn age_rows(&mut self, root: RootId, handler: &str, minutes: i32) -> TestResult {
+        let tx = begin_root(&mut self.app, root).await?;
+        tx.execute(
+            "UPDATE aprumo.outbox SET due_at = due_at - make_interval(mins => $2)
+             WHERE handler = $1 AND state = 'pending'",
+            &[&handler, &minutes],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE aprumo.work_index
+             SET next_due = (SELECT min(due_at) FROM aprumo.outbox WHERE state = 'pending')",
+            &[],
+        )
+        .await?;
         tx.commit().await?;
-        Ok(n)
+        Ok(())
+    }
+
+    /// Sets the index's pending counter of `root`, as the app (D-0066).
+    async fn set_pending(&mut self, root: RootId, pending: i64) -> TestResult {
+        let tx = begin_root(&mut self.app, root).await?;
+        tx.execute("UPDATE aprumo.work_index SET pending = $1", &[&pending])
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// `(handler, next_at in µs)` of `root`'s schedules, by handler.
@@ -545,9 +559,9 @@ fn an_unknown_zone_is_named_before_the_worker_starts() -> TestResult {
 fn after_a_duration_the_row_waits_its_due_time() -> TestResult {
     run(async {
         let mut s = office().await?;
-        let before = db_now(&s.admin).await?;
+        let before = db_now(&s.app).await?;
         s.request(ROOT_A).await?;
-        let after = db_now(&s.admin).await?;
+        let after = db_now(&s.app).await?;
         let rows = s.rows(ROOT_A, "remind_later").await?;
         let [(state, _, None, due)] = rows.as_slice() else {
             return Err(format!("{rows:?}").into());
@@ -562,19 +576,8 @@ fn after_a_duration_the_row_waits_its_due_time() -> TestResult {
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.done, 0, "{report:?}");
         assert_eq!(s.rows(ROOT_A, "remind_later").await?[0].0, "pending");
-        // 31 minutes later (by the owner): it runs.
-        s.as_owner(
-            ROOT_A,
-            "UPDATE aprumo.outbox SET due_at = due_at - interval '31 minutes'
-             WHERE root = $1::text::uuid AND handler = 'remind_later'",
-        )
-        .await?;
-        s.as_owner(
-            ROOT_A,
-            "UPDATE aprumo.work_index SET next_due = next_due - interval '31 minutes'
-             WHERE root = $1::text::uuid",
-        )
-        .await?;
+        // 31 minutes later: it runs.
+        s.age_rows(ROOT_A, "remind_later", 31).await?;
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.done, 1, "{report:?}");
         assert_eq!(s.rows(ROOT_A, "remind_later").await?[0].0, "done");
@@ -586,9 +589,9 @@ fn after_a_duration_the_row_waits_its_due_time() -> TestResult {
 fn after_business_days_skips_the_weekend_and_the_holidays() -> TestResult {
     run(async {
         let mut s = office().await?;
-        let before = db_now(&s.admin).await?;
+        let before = db_now(&s.app).await?;
         s.request(ROOT_A).await?;
-        let after = db_now(&s.admin).await?;
+        let after = db_now(&s.app).await?;
         let rows = s.rows(ROOT_A, "escalate_sla").await?;
         let [(state, _, None, due)] = rows.as_slice() else {
             return Err(format!("{rows:?}").into());
@@ -603,18 +606,7 @@ fn after_business_days_skips_the_weekend_and_the_holidays() -> TestResult {
         let weekday = ((due + offset).div_euclid(MICROS_PER_DAY) + 3).rem_euclid(7);
         assert!([0, 2, 4].contains(&weekday), "{weekday}");
         // Due: the worker escalates.
-        s.as_owner(
-            ROOT_A,
-            "UPDATE aprumo.outbox SET due_at = now() - interval '1 second'
-             WHERE root = $1::text::uuid AND handler = 'escalate_sla'",
-        )
-        .await?;
-        s.as_owner(
-            ROOT_A,
-            "UPDATE aprumo.work_index SET next_due = now() - interval '1 second'
-             WHERE root = $1::text::uuid",
-        )
-        .await?;
+        s.age_rows(ROOT_A, "escalate_sla", 8 * 24 * 60).await?;
         s.work(ROOT_A).await?;
         assert_eq!(s.rows(ROOT_A, "escalate_sla").await?[0].0, "done");
         s.db.drop().await
@@ -654,7 +646,7 @@ fn business_days_past_the_ceiling_are_born_dead() -> TestResult {
 fn create_root_schedules_each_tick_and_indexes_the_first() -> TestResult {
     run(async {
         let mut s = office().await?;
-        let now = db_now(&s.admin).await?;
+        let now = db_now(&s.app).await?;
         let schedules = s.schedules(ROOT_A).await?;
         let names: Vec<&str> = schedules.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(names, ["morning", "nightly"]);
@@ -682,22 +674,21 @@ fn create_root_schedules_each_tick_and_indexes_the_first() -> TestResult {
 }
 
 /// Dates `handler`'s next firing in `root` to `hours` ago, and the index.
+/// As the app (D-0066).
 async fn age_tick(s: &mut Office, root: RootId, handler: &str, hours: i32) -> TestResult {
-    s.as_owner(
-        root,
-        &format!(
-            "UPDATE aprumo.schedules SET next_at = now() - make_interval(hours => {hours})
-             WHERE root = $1::text::uuid AND handler = '{handler}'"
-        ),
+    let tx = begin_root(&mut s.app, root).await?;
+    tx.execute(
+        "UPDATE aprumo.schedules SET next_at = now() - make_interval(hours => $2)
+         WHERE handler = $1",
+        &[&handler, &hours],
     )
     .await?;
-    s.as_owner(
-        root,
-        "UPDATE aprumo.work_index
-         SET next_tick = (SELECT min(next_at) FROM aprumo.schedules WHERE root = $1::text::uuid)
-         WHERE root = $1::text::uuid",
+    tx.execute(
+        "UPDATE aprumo.work_index SET next_tick = (SELECT min(next_at) FROM aprumo.schedules)",
+        &[],
     )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -717,7 +708,7 @@ fn missed_firings_fire_once() -> TestResult {
         // Ran as a Tick (its guard held), for the firing it missed.
         assert_eq!((state.as_str(), *tick_at), ("done", missed));
         // The next firing is after now, at 03:00 UTC again.
-        let now = db_now(&s.admin).await?;
+        let now = db_now(&s.app).await?;
         let next = s.schedules(ROOT_A).await?[1].1;
         assert!(next > now && next <= now + MICROS_PER_DAY, "{now} {next}");
         assert_eq!(
@@ -859,24 +850,13 @@ fn a_full_root_fires_nothing_until_it_has_room() -> TestResult {
         let mut s = office().await?;
         age_tick(&mut s, ROOT_A, "nightly", 1).await?;
         let due = s.schedules(ROOT_A).await?[1].1;
-        s.as_owner(
-            ROOT_A,
-            &format!(
-                "UPDATE aprumo.work_index SET pending = {MAX_PENDING_PER_ROOT}
-                 WHERE root = $1::text::uuid"
-            ),
-        )
-        .await?;
+        s.set_pending(ROOT_A, MAX_PENDING_PER_ROOT).await?;
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.ticks, 0, "{report:?}");
         assert!(s.rows(ROOT_A, "nightly").await?.is_empty());
         // The firing is not lost: it waits.
         assert_eq!(s.schedules(ROOT_A).await?[1].1, due);
-        s.as_owner(
-            ROOT_A,
-            "UPDATE aprumo.work_index SET pending = 0 WHERE root = $1::text::uuid",
-        )
-        .await?;
+        s.set_pending(ROOT_A, 0).await?;
         let report = s.work(ROOT_A).await?;
         assert_eq!(report.ticks, 1, "{report:?}");
         s.db.drop().await
