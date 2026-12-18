@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: define_calendar!: calendar `br`: holidays line 2 is `2026-01-01`, not after the line before: list each date once, in increasing order
+ --> tests/macros/fail/calendar_unsorted.rs:4:1
+  |
+4 | define_calendar! { br, weekend: [sat, sun], holidays: "calendars/unsorted.txt", tz: "America/Sao_Paulo" }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

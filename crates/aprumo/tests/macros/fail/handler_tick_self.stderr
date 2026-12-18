@@ -1,0 +1,5 @@
+error: handler `nightly`: a `Tick` has no `self` (no Event, no Object); it reads nothing in 0.3, so it takes no `uses`
+  --> tests/macros/fail/handler_tick_self.rs:17:5
+   |
+17 |     uses: { a: self => reference },
+   |     ^^^^

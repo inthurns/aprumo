@@ -877,6 +877,27 @@ impl Message {
         self
     }
 
+    /// Appends `number` in decimal.
+    pub const fn push_number(mut self, number: u64) -> Self {
+        let mut digits = [0u8; 20];
+        let mut len = 0;
+        let mut rest = number;
+        loop {
+            digits[len] = b'0' + (rest % 10) as u8;
+            len += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        while len > 0 && self.len < MESSAGE_BYTES {
+            len -= 1;
+            self.buf[self.len] = digits[len];
+            self.len += 1;
+        }
+        self
+    }
+
     /// The text (whole UTF-8 characters only).
     pub const fn as_str(&self) -> &str {
         let mut len = self.len;
@@ -961,6 +982,8 @@ pub struct Declarations {
     pub read_models: &'static [ReadModelMeta],
     /// Listed handlers (`define_handler!`).
     pub handlers: &'static [crate::handler::HandlerRun],
+    /// Listed calendars (`define_calendar!`).
+    pub calendars: &'static [crate::schedule::CalendarMeta],
 }
 
 /// A read model declared with `define_read_model!`, at
@@ -1702,6 +1725,13 @@ pub const fn base_name_taken(
     while i < handlers.len() {
         if base_name(handlers[i].name) {
             return Some(handlers[i].name);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < declarations.calendars.len() {
+        if base_name(declarations.calendars[i].name) {
+            return Some(declarations.calendars[i].name);
         }
         i += 1;
     }

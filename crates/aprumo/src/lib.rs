@@ -21,12 +21,14 @@
 //! - [`decl`]: what the macros declare (types, Links, Operations, roles and
 //!   read models: lists by `read` or by owner, and aggregate reports).
 //! - [`handler`]: what `define_handler!` declares (reactions to Events).
+//! - [`schedule`]: time for handlers: `define_calendar!`, business days and
+//!   the cron of a `Tick`.
 //!
 //! The design document lives in the repository under `docs/`.
 
 pub use aprumo_macros::{
-    catalog, define_handler, define_link, define_operation, define_read_model, define_role,
-    define_type,
+    catalog, define_calendar, define_handler, define_link, define_operation, define_read_model,
+    define_role, define_type,
 };
 
 pub mod authz;
@@ -39,4 +41,5 @@ pub mod id;
 pub mod money;
 pub mod principal;
 pub mod run;
+pub mod schedule;
 pub mod wire;

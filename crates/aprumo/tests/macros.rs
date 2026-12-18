@@ -9,15 +9,17 @@ fn declarations() {
     // two runs at once (nextest runs tests in parallel) share trybuild's
     // project and overwrite each other's binaries.
     cases.pass("tests/macros/recipes/approval_escalation.rs");
+    cases.pass("tests/macros/recipes/escalate_sla.rs");
     cases.compile_fail("tests/macros/fail/*.rs");
 }
 
 // The recipes of the design (§5 and §14) that concern handlers (plan 0.3,
-// RV-14). `approval_escalation` runs in `declarations`; those that need a
+// RV-14). `approval_escalation` and `escalate_sla` run in `declarations`
+// (each stays here, ignored, to be run alone); those that need a
 // later release are ignored, with the release (run them one at a time).
 
 #[test]
-#[ignore = "needs `after` and `define_calendar!` (0.3, milestone R2)"]
+#[ignore = "runs in `declarations` since 0.3 milestone R2 (two trybuild runs at once collide)"]
 fn recipe_escalate_sla() {
     trybuild::TestCases::new().pass("tests/macros/recipes/escalate_sla.rs");
 }

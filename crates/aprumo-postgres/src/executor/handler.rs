@@ -9,9 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aprumo::decl::{EventKind, same_name};
+use aprumo::decl::same_name;
 use aprumo::event::{Draft, DraftField, Origin as EventOrigin};
-use aprumo::handler::{Authority as Acts, HandlerRun};
+use aprumo::handler::{Authority as Acts, HandlerRun, On};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::{InputValues, Loaded, Origin, PathStep, Runnable, Target};
@@ -172,8 +172,11 @@ fn actor_from(json: &Json) -> Option<Actor> {
 }
 
 /// Whether an Event of `kind` wakes a handler listening to `on`
-/// (case-sensitive, design §5).
-fn wakes(kind: &str, on: &EventKind) -> bool {
+/// (case-sensitive, design §5). A `Tick` is woken by its schedule only.
+fn wakes(kind: &str, on: &On) -> bool {
+    let Some(on) = on.event() else {
+        return false;
+    };
     kind.split_once('.')
         .is_some_and(|(subject, change)| subject == on.subject && change == on.change)
 }

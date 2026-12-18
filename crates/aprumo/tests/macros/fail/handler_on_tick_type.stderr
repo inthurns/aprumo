@@ -1,0 +1,5 @@
+error: `Tick` names a schedule: write `on: Tick("<cron>")`; a type named `Tick` cannot be listened to, rename it
+  --> tests/macros/fail/handler_on_tick_type.rs:16:32
+   |
+16 | define_handler! { nightly, on: Tick.created, as: system(owner: manager, ops: []),
+   |                                ^^^^

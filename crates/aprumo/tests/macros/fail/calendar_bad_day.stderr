@@ -1,0 +1,5 @@
+error: calendar `br`: `sunday` is not a day of the week; write mon, tue, wed, thu, fri, sat or sun
+ --> tests/macros/fail/calendar_bad_day.rs:4:39
+  |
+4 | define_calendar! { br, weekend: [sat, sunday], holidays: "calendars/br.txt", tz: "UTC" }
+  |                                       ^^^^^^

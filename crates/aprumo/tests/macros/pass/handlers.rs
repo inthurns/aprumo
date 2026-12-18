@@ -46,7 +46,7 @@ define_operation! { recount on Order, group: review, callers: [Person, System],
 define_handler! { flag_large, on: Order.created, as: causer,
     uses: { o: self => read, stores: o.links(Desk).to => reference },
     do: |ev, o, stores| {
-        guard!(ev.kind.change == "created")?;
+        guard!(ev.kind.event().is_some_and(|kind| kind.change == "created"))?;
         guard!(o.view().total().is_some_and(|t| t > 1_000))?;
         guard!(!stores.is_empty())?;
         op!(order.flag, o)?;

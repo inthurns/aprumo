@@ -281,7 +281,7 @@ fn reactions(out: &mut String, name: &str, declarations: &Declarations) {
     let woken: Vec<String> = declarations
         .handlers
         .iter()
-        .filter(|h| handler::generates(ops, index, &h.meta.on))
+        .filter(|h| handler::wakes(ops, index, &h.meta.on))
         .map(|h| {
             format!(
                 "{} (on {}, {})",
@@ -390,7 +390,7 @@ fn explain_handler(name: &str, declarations: &Declarations) -> Option<String> {
     let calls: Vec<String> = meta.calls.iter().map(|op| op_name(*op)).collect();
     out.push_str(&format!("  calls (op!, in order): {}\n", list(&calls)));
     let woken_by: Vec<&str> = (0..ops.len())
-        .filter(|i| handler::generates(ops, *i, &meta.on))
+        .filter(|i| handler::wakes(ops, *i, &meta.on))
         .map(|i| ops[i].name)
         .collect();
     out.push_str(&format!("  woken by: {}\n", list(&woken_by)));

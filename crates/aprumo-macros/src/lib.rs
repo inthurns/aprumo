@@ -7,7 +7,10 @@
 //! - `define_role!`: a default role, made of permission groups.
 //! - `define_read_model!`: a read model of one type: a list (`scope: read`
 //!   or `owner(<Link>)`) or an aggregate report (`scope: aggregate(...)`).
-//! - `define_handler!`: a reaction to an Event, which asks for Operations.
+//! - `define_handler!`: a reaction to an Event (or to a schedule, `Tick`),
+//!   which asks for Operations.
+//! - `define_calendar!`: a business-day calendar (weekend, holidays, zone),
+//!   read by `after: N business_days(<calendar>)` and `Tick(..., tz: ...)`.
 //! - `catalog!`: the explicit list of all of the above.
 //!
 //! Rules that cross declarations are checked when the app compiles; see each
@@ -26,6 +29,7 @@
 
 mod catalog;
 mod common;
+mod define_calendar;
 mod define_handler;
 mod define_link;
 mod define_operation;
@@ -76,6 +80,12 @@ pub fn define_role(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn define_read_model(input: TokenStream) -> TokenStream {
     output(define_read_model::expand(input.into()))
+}
+
+#[doc = include_str!("../docs/define_calendar.md")]
+#[proc_macro]
+pub fn define_calendar(input: TokenStream) -> TokenStream {
+    output(define_calendar::expand(input.into()))
 }
 
 #[doc = include_str!("../docs/catalog.md")]

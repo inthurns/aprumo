@@ -1,0 +1,5 @@
+error: handler `escalate_sla`: `after: 0m` waits nothing; leave `after` out to run as soon as the worker gets to it
+  --> tests/macros/fail/handler_after_zero.rs:16:62
+   |
+16 | define_handler! { escalate_sla, on: Approval.created, after: 0m,
+   |                                                              ^^

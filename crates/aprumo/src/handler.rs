@@ -30,6 +30,7 @@ use crate::decl::{EventKind, Message, OperationMeta, RoleMeta, Write, same_name}
 use crate::id::RootId;
 use crate::principal::Principal;
 use crate::run::{ApplyError, Effect, Id, InputValues, Loaded, Runnable, Target};
+use crate::schedule::{After, CalendarMeta, TickMeta};
 
 /// Who a handler acts as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +57,8 @@ pub enum KindSource {
     Object,
     /// A Link's Event (`Seller.created`, `Seller.removed`).
     Link,
+    /// A schedule (`Tick(<cron>)`), not an Event.
+    Tick,
 }
 
 impl KindSource {
@@ -65,6 +68,36 @@ impl KindSource {
             Self::Operation => "an Operation's Event",
             Self::Object => "an Object's Event",
             Self::Link => "a Link's Event",
+            Self::Tick => "a schedule, not an Event",
+        }
+    }
+}
+
+/// What wakes a handler (`on:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum On {
+    /// A kind of Event (`Order.created`, `order.place`, ...).
+    Event(EventKind),
+    /// A schedule: `Tick("<cron>")` (plan 0.3, D5). No Event, no causer,
+    /// no `self`.
+    Tick(TickMeta),
+}
+
+impl On {
+    /// The kind of Event, if it is one.
+    pub const fn event(&self) -> Option<&EventKind> {
+        match self {
+            Self::Event(kind) => Some(kind),
+            Self::Tick(_) => None,
+        }
+    }
+}
+
+impl core::fmt::Display for On {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Event(kind) => write!(f, "{kind}"),
+            Self::Tick(tick) => write!(f, "Tick(\"{}\", tz: {})", tick.text, tick.zone_name()),
         }
     }
 }
@@ -76,10 +109,13 @@ pub struct HandlerMeta {
     pub name: &'static str,
     /// Identity: module path and name.
     pub path: &'static str,
-    /// The kind of Event it listens to.
-    pub on: EventKind,
-    /// Where that kind comes from.
+    /// What wakes it: a kind of Event or a schedule.
+    pub on: On,
+    /// Where that comes from.
     pub source: KindSource,
+    /// How long after its Event it runs (`after:`); `None`: as soon as the
+    /// worker gets to it. A `Tick` has none.
+    pub after: Option<After>,
     /// Who it acts as.
     pub authority: Authority,
     /// Each `op!` of its `do`, in order: (type path, short name).
@@ -109,13 +145,14 @@ pub trait Handler {
     const RUN: HandlerRun;
 }
 
-/// Where the Event a handler runs for sits.
+/// Where what woke a handler sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum EventAt {
-    /// Its position in the root's chain. (A `Tick(cron)` handler, in 0.3
-    /// milestone R2, runs at a time instead: a variant of its own.)
+    /// The Event's position in the root's chain.
     Seq(u64),
+    /// A `Tick`: the instant it was due, in microseconds since
+    /// 1970-01-01 UTC (the schedule's `next_at` when it fired).
+    Tick(i64),
 }
 
 /// The Event a handler runs for: a reference, never the Object's values
@@ -124,11 +161,11 @@ pub enum EventAt {
 pub struct HandlerEvent {
     /// The root.
     pub root: RootId,
-    /// Where the Event sits.
+    /// Where the Event sits (or when the `Tick` was due).
     pub at: EventAt,
-    /// Its kind.
-    pub kind: EventKind,
-    /// Who caused it.
+    /// What woke the handler: the Event's kind, or its schedule.
+    pub kind: On,
+    /// Who caused it (the root's `System` for a `Tick`).
     pub causer: Principal,
 }
 
@@ -744,6 +781,15 @@ pub const fn generates(ops: &[OperationMeta], index: usize, kind: &EventKind) ->
     same_kind(&ops[index].event, kind) || writes_generate(ops, index, kind, MAX_NESTING_DEPTH)
 }
 
+/// Whether Operation `index`, called on its own, wakes a handler on `on`
+/// (a `Tick` is woken by no Operation).
+pub const fn wakes(ops: &[OperationMeta], index: usize, on: &On) -> bool {
+    match on {
+        On::Event(kind) => generates(ops, index, kind),
+        On::Tick(_) => false,
+    }
+}
+
 /// Whether some listed Operation can generate `kind`.
 pub const fn generated_by_any(ops: &[OperationMeta], kind: &EventKind) -> bool {
     let mut i = 0;
@@ -855,6 +901,13 @@ const fn push_kind(message: Message, kind: &EventKind) -> Message {
     message.push(kind.subject).push(".").push(kind.change)
 }
 
+const fn push_on(message: Message, on: &On) -> Message {
+    match on {
+        On::Event(kind) => push_kind(message, kind),
+        On::Tick(tick) => message.push("Tick(\"").push(tick.text).push("\")"),
+    }
+}
+
 /// When handler `index` listens to a kind no listed Operation generates:
 /// the message, with the closest kind that exists.
 pub const fn unknown_kind(
@@ -863,16 +916,20 @@ pub const fn unknown_kind(
     index: usize,
 ) -> Option<Message> {
     let handler = &handlers[index];
-    if generated_by_any(ops, &handler.on) {
+    // A `Tick` is woken by its schedule, not by an Operation.
+    let Some(on) = handler.on.event() else {
+        return None;
+    };
+    if generated_by_any(ops, on) {
         return None;
     }
     let message = Message::new()
         .push("catalog!: handler `")
         .push(handler.name)
         .push("` listens to `");
-    let message = push_kind(message, &handler.on)
+    let message = push_kind(message, on)
         .push("`, which no listed Operation generates (kinds are case-sensitive)");
-    let Some(closest) = closest_kind(ops, &handler.on) else {
+    let Some(closest) = closest_kind(ops, on) else {
         return Some(message);
     };
     Some(push_kind(message.push("; the closest is `"), &closest).push("`"))
@@ -961,7 +1018,7 @@ pub const fn system_wakes_causer(
         let mut h = 0;
         while h < handlers.len() {
             let woken = &handlers[h];
-            if matches!(woken.authority, Authority::Causer) && generates(ops, op, &woken.on) {
+            if matches!(woken.authority, Authority::Causer) && wakes(ops, op, &woken.on) {
                 let message = Message::new()
                     .push("catalog!: handler `")
                     .push(handler.name)
@@ -971,7 +1028,7 @@ pub const fn system_wakes_causer(
                     .push(woken.name)
                     .push("` (on `");
                 return Some(
-                    push_kind(message, &woken.on)
+                    push_on(message, &woken.on)
                         .push("`), which acts as `causer`: its causer would be the base itself, which has no authority of its own; make `")
                         .push(woken.name)
                         .push("` act as `system`, or call another Operation"),
@@ -1083,6 +1140,50 @@ pub const fn owner_unlisted(
     )
 }
 
+/// The calendar handler `index` counts business days in (`after`) or reads
+/// its cron in (`Tick(.., tz: ..)`), if any.
+pub const fn calendar_of(handler: &HandlerMeta) -> Option<&'static CalendarMeta> {
+    if let Some(After::BusinessDays { calendar, .. }) = handler.after {
+        return Some(calendar);
+    }
+    match handler.on {
+        On::Tick(TickMeta {
+            zone: Some(calendar),
+            ..
+        }) => Some(calendar),
+        _ => None,
+    }
+}
+
+/// When handler `index` uses a calendar `calendars` does not list: the
+/// message, naming both.
+pub const fn calendar_unlisted(
+    calendars: &[CalendarMeta],
+    handlers: &[HandlerMeta],
+    index: usize,
+) -> Option<Message> {
+    let Some(calendar) = calendar_of(&handlers[index]) else {
+        return None;
+    };
+    let mut c = 0;
+    while c < calendars.len() {
+        if same_name(calendars[c].path, calendar.path) {
+            return None;
+        }
+        c += 1;
+    }
+    Some(
+        Message::new()
+            .push("catalog!: handler `")
+            .push(handlers[index].name)
+            .push("` uses calendar `")
+            .push(calendar.name)
+            .push("`, which `calendars` does not list; add it: `calendars: [")
+            .push(calendar.name)
+            .push(", ...]`"),
+    )
+}
+
 /// Whether handler `handler` is named in `names`.
 const fn named(names: &[&str], handler: &HandlerMeta) -> bool {
     let mut i = 0;
@@ -1119,7 +1220,7 @@ const fn expected_triggers(
     let mut first = true;
     let mut h = 0;
     while h < handlers.len() {
-        if generates(ops, index, &handlers[h].on) {
+        if wakes(ops, index, &handlers[h].on) {
             if !first {
                 message = message.push(", ");
             }
@@ -1155,15 +1256,15 @@ pub const fn triggers_mismatch(
     }
     let mut h = 0;
     while h < handlers.len() {
-        let wakes = generates(ops, index, &handlers[h].on);
+        let woken = wakes(ops, index, &handlers[h].on);
         let listed = named(op.triggers, &handlers[h]);
-        if wakes != listed {
-            let what = if wakes {
+        if woken != listed {
+            let what = if woken {
                 "` misses handler `"
             } else {
                 "` lists handler `"
             };
-            let why = if wakes {
+            let why = if woken {
                 "`, which listens to `"
             } else {
                 "`, which listens to a kind it does not generate, `"
@@ -1174,7 +1275,7 @@ pub const fn triggers_mismatch(
                 .push(what)
                 .push(handlers[h].name)
                 .push(why);
-            let message = push_kind(message, &handlers[h].on).push("`; write ");
+            let message = push_on(message, &handlers[h].on).push("`; write ");
             return Some(expected_triggers(message, ops, index, handlers));
         }
         h += 1;
@@ -1218,7 +1319,7 @@ const fn cycle_from<const N: usize>(
         head += 1;
         let mut h = 0;
         while h < handlers.len() {
-            if !generates(ops, at, &handlers[h].on) {
+            if !wakes(ops, at, &handlers[h].on) {
                 h += 1;
                 continue;
             }
@@ -1286,7 +1387,7 @@ const fn step(message: Message, handler: &HandlerMeta) -> Message {
         .push(" → handler `")
         .push(handler.name)
         .push("` (on `");
-    push_kind(message, &handler.on).push("`) → `")
+    push_on(message, &handler.on).push("`) → `")
 }
 
 #[cfg(test)]

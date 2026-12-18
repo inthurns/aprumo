@@ -360,8 +360,9 @@ fn meta(
     HandlerMeta {
         name,
         path: name,
-        on,
+        on: aprumo::handler::On::Event(on),
         source: KindSource::Operation,
+        after: None,
         authority,
         calls,
     }
@@ -519,7 +520,7 @@ fn fake_event() -> aprumo::handler::HandlerEvent {
     aprumo::handler::HandlerEvent {
         root: ROOT_A,
         at: aprumo::handler::EventAt::Seq(1),
-        kind: PROBE,
+        kind: aprumo::handler::On::Event(PROBE),
         causer: BRUNO,
     }
 }

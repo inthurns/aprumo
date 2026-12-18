@@ -12,7 +12,11 @@
 //! [`Calls`]. Checked here, at compile time:
 //! - `on` is `<Type>.<change>`, `<Link>.<change>` or `<type>.<op>`, never
 //!   the base's (`aprumo.*`); whether a listed Operation generates it is
-//!   for `catalog!`;
+//!   for `catalog!`. Or `Tick("<cron>"[, tz: <calendar>])`: five fields,
+//!   checked by `Cron::parse` when the app compiles; a `Tick` acts as
+//!   `system`, has no `self` (`uses` is empty) and no `after`;
+//! - `after` is a duration (1s to `MAX_AFTER`) or `N business_days(<cal>)`
+//!   (1 to `MAX_BUSINESS_DAYS`);
 //! - `as: causer` calls no sensitive Operation; `as: system(owner, ops)`
 //!   calls only what `ops` lists, every entry of `ops` is called, and none
 //!   is sensitive, structural, or without `System` among its callers;
@@ -76,6 +80,34 @@ fn hidden_local(name: &str) -> Ident {
     Ident::new(name, Span::mixed_site())
 }
 
+/// What `on:` names.
+enum OnSpec {
+    /// `<Subject>.<change>`; whether it is an Operation's own (`order.place`).
+    Event {
+        subject: Ident,
+        change: Ident,
+        operation: bool,
+    },
+    /// `Tick("<cron>"[, tz: <calendar>])`.
+    Tick {
+        word: Ident,
+        cron: syn::LitStr,
+        zone: Option<Ident>,
+    },
+}
+
+/// What `after:` says.
+enum AfterSpec {
+    /// Seconds.
+    Duration { secs: u64, lit: syn::LitInt },
+    /// `N business_days(<calendar>)`.
+    BusinessDays {
+        days: u32,
+        lit: syn::LitInt,
+        calendar: Ident,
+    },
+}
+
 enum As {
     Causer,
     System { owner: Ident, ops: Vec<OpName> },
@@ -95,17 +127,23 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         ));
     }
     let (mut on, mut authority, mut uses, mut body_fn) = (None, None, Vec::new(), None);
+    let mut after = None;
+    let mut uses_key = None;
     for (key, value) in body {
         match key.to_string().as_str() {
             "on" => on = Some(parse_on(value)?),
             "as" => authority = Some(parse_as(value)?),
-            "uses" => uses = parse_uses(&value, &name)?,
+            "after" => after = Some((key.clone(), parse_after(value, &name)?)),
+            "uses" => {
+                uses = parse_uses(&value, &name)?;
+                uses_key = Some(key.clone());
+            }
             "do" => body_fn = Some(value),
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_handler! yet (on, as, uses, do); `after`, `deliver` and `call` arrive later"
+                        "`{other}` is not supported in define_handler! yet (on, as, after, uses, do); `deliver` and `call` arrive later"
                     ),
                 ));
             }
@@ -113,8 +151,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     }
     let missing =
         |what: &str| syn::Error::new(name.span(), format!("handler `{name}` needs `{what}`"));
-    let Some((subject, change, operation_kind)) = on else {
-        return Err(missing("on: <Type>.<change> | <type>.<op>"));
+    let Some(on) = on else {
+        return Err(missing(
+            "on: <Type>.<change> | <type>.<op> | Tick(\"<cron>\")",
+        ));
     };
     let Some(authority) = authority else {
         return Err(missing("as: causer | system(owner: <role>, ops: [...])"));
@@ -129,27 +169,76 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         calls: Vec::new(),
         inside: None,
     };
+    if let OnSpec::Tick { word, .. } = &on {
+        check_tick(&name, word, &authority, uses_key.as_ref(), after.as_ref())?;
+    }
     let body_fn = rewrite(body_fn, true, &mut walk)?;
     let calls = walk.calls;
     if let As::System { ops, .. } = &authority {
         check_ceiling(&name, ops, &calls)?;
     }
 
-    // `self`: the Object of the Event (for a Link, its `from`).
-    let subject_ty = if operation_kind {
-        Ident::new(&camel(&subject.to_string()), subject.span())
-    } else {
-        subject.clone()
-    };
-    let self_ty = quote!(<#subject_ty as ::aprumo::handler::Subject>::Object);
-    let source = if operation_kind {
-        quote!(::aprumo::handler::KindSource::Operation)
-    } else {
-        quote!(<#subject_ty as ::aprumo::handler::Subject>::SOURCE)
-    };
-    let (subject_text, change_text) = (subject.to_string(), change.to_string());
-
     let mut checks = Vec::new();
+    // `self`: the Object of the Event (for a Link, its `from`). A `Tick`
+    // has none (`uses` is empty, checked above).
+    let (self_ty, source, on_meta) = match &on {
+        OnSpec::Event {
+            subject,
+            change,
+            operation,
+        } => {
+            let subject_ty = if *operation {
+                Ident::new(&camel(&subject.to_string()), subject.span())
+            } else {
+                subject.clone()
+            };
+            let source = if *operation {
+                quote!(::aprumo::handler::KindSource::Operation)
+            } else {
+                quote!(<#subject_ty as ::aprumo::handler::Subject>::SOURCE)
+            };
+            let (subject_text, change_text) = (subject.to_string(), change.to_string());
+            (
+                quote!(<#subject_ty as ::aprumo::handler::Subject>::Object),
+                source,
+                quote!(::aprumo::handler::On::Event(::aprumo::decl::EventKind {
+                    subject: #subject_text,
+                    change: #change_text,
+                })),
+            )
+        }
+        OnSpec::Tick { cron, zone, .. } => {
+            let zone = match zone {
+                Some(calendar) => quote!(Some(&<#calendar as ::aprumo::schedule::Calendar>::META)),
+                None => quote!(None),
+            };
+            // Read when the app compiles: a cron that does not parse stops
+            // the build here, naming the handler, the cron and the field.
+            let parsed = quote_spanned! {cron.span()=>
+                match ::aprumo::schedule::Cron::parse(#cron) {
+                    Ok(cron) => cron,
+                    Err(error) => panic!("{}", error.message(#name_text, #cron).as_str()),
+                }
+            };
+            (
+                quote!(()),
+                quote!(::aprumo::handler::KindSource::Tick),
+                quote!(::aprumo::handler::On::Tick(::aprumo::schedule::TickMeta {
+                    text: #cron,
+                    cron: #parsed,
+                    zone: #zone,
+                })),
+            )
+        }
+    };
+    let after_meta = match &after {
+        None => quote!(None),
+        Some((_, spec)) => {
+            let (meta, check) = after_tokens(&name_text, spec);
+            checks.push(check);
+            meta
+        }
+    };
     // Each Operation it calls, once.
     let mut called: Vec<OpName> = Vec::new();
     for call in &calls {
@@ -303,8 +392,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const META: ::aprumo::handler::HandlerMeta = ::aprumo::handler::HandlerMeta {
                 name: #name_text,
                 path: concat!(module_path!(), "::", #name_text),
-                on: ::aprumo::decl::EventKind { subject: #subject_text, change: #change_text },
+                on: #on_meta,
                 source: #source,
+                after: #after_meta,
                 authority: #authority_meta,
                 calls: &[#(#calls_meta),*],
             };
@@ -315,7 +405,170 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             };
         }
 
+        // Evaluated here, so a cron or an `after` that does not hold stops
+        // the build even if the handler is never listed.
+        const _: ::aprumo::handler::HandlerMeta = <#name as ::aprumo::handler::Handler>::META;
+
         #(#checks)*
+    })
+}
+
+/// A `Tick` has no causer, no `self` and no `after` (plan 0.3, RV-25).
+fn check_tick(
+    name: &Ident,
+    word: &Ident,
+    authority: &As,
+    uses: Option<&Ident>,
+    after: Option<&(Ident, AfterSpec)>,
+) -> syn::Result<()> {
+    if matches!(authority, As::Causer) {
+        return Err(syn::Error::new(
+            word.span(),
+            format!(
+                "handler `{name}`: a `Tick` has no causer (no one caused it); write `as: system(owner: <role>, ops: [...])`"
+            ),
+        ));
+    }
+    if let Some(key) = uses {
+        return Err(syn::Error::new(
+            key.span(),
+            format!(
+                "handler `{name}`: a `Tick` has no `self` (no Event, no Object); it reads nothing in 0.3, so it takes no `uses`"
+            ),
+        ));
+    }
+    if let Some((key, _)) = after {
+        return Err(syn::Error::new(
+            key.span(),
+            format!(
+                "handler `{name}`: a `Tick` runs when its cron says; `after` delays an Event's handler, so write the delay into the cron"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `after`'s metadata, and the compile-time check of its ceiling (which
+/// names the value written and the ceiling).
+fn after_tokens(handler: &str, spec: &AfterSpec) -> (TokenStream, TokenStream) {
+    match spec {
+        AfterSpec::Duration { secs, lit } => {
+            let head = format!("handler `{handler}`: `after: {lit}` is ");
+            let check = quote_spanned! {lit.span()=>
+                const _: () = if #secs > ::aprumo::schedule::MAX_AFTER.as_secs() {
+                    panic!("{}", ::aprumo::decl::Message::new()
+                        .push(#head)
+                        .push_number(#secs)
+                        .push(" seconds, more than MAX_AFTER (")
+                        .push_number(::aprumo::schedule::MAX_AFTER.as_secs())
+                        .push(" seconds); a longer wait is a `Tick` or a date on the Object")
+                        .as_str());
+                };
+            };
+            (
+                quote!(Some(::aprumo::schedule::After::Duration { secs: #secs })),
+                check,
+            )
+        }
+        AfterSpec::BusinessDays {
+            days,
+            lit,
+            calendar,
+        } => {
+            let head = format!("handler `{handler}`: `after: {lit} business_days(...)` counts ");
+            let check = quote_spanned! {lit.span()=>
+                const _: () = if #days > ::aprumo::schedule::MAX_BUSINESS_DAYS {
+                    panic!("{}", ::aprumo::decl::Message::new()
+                        .push(#head)
+                        .push_number(#days as u64)
+                        .push(" business days, more than MAX_BUSINESS_DAYS (")
+                        .push_number(::aprumo::schedule::MAX_BUSINESS_DAYS as u64)
+                        .push(")")
+                        .as_str());
+                };
+            };
+            (
+                quote!(Some(::aprumo::schedule::After::BusinessDays {
+                    days: #days,
+                    calendar: &<#calendar as ::aprumo::schedule::Calendar>::META,
+                })),
+                check,
+            )
+        }
+    }
+}
+
+/// `30m` (a duration) or `2 business_days(br)`.
+fn parse_after(value: TokenStream, handler: &Ident) -> syn::Result<AfterSpec> {
+    let mut tokens = value.clone().into_iter();
+    let first = tokens.next();
+    let second = tokens.next();
+    let Some(TokenTree::Ident(unit)) = second else {
+        let secs = crate::common::duration_secs(&value)?;
+        let lit: syn::LitInt = syn::parse2(value)?;
+        if secs == 0 {
+            return Err(syn::Error::new(
+                lit.span(),
+                format!(
+                    "handler `{handler}`: `after: {lit}` waits nothing; leave `after` out to run as soon as the worker gets to it"
+                ),
+            ));
+        }
+        return Ok(AfterSpec::Duration { secs, lit });
+    };
+    if unit != "business_days" {
+        return Err(syn::Error::new(
+            unit.span(),
+            format!(
+                "handler `{handler}`: write `after: 30m` (s, m, h or d) or `after: N business_days(<calendar>)`, not `{unit}`"
+            ),
+        ));
+    }
+    let Some(TokenTree::Literal(literal)) = first else {
+        return Err(syn::Error::new(
+            unit.span(),
+            "write `after: N business_days(<calendar>)` with a number N",
+        ));
+    };
+    let lit: syn::LitInt = syn::parse2(TokenTree::Literal(literal).into())?;
+    if !lit.suffix().is_empty() {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("handler `{handler}`: business days are a plain number, not `{lit}`"),
+        ));
+    }
+    let days: u32 = lit.base10_parse()?;
+    if days == 0 {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!(
+                "handler `{handler}`: `after: 0 business_days(...)` waits nothing; leave `after` out"
+            ),
+        ));
+    }
+    let Some(TokenTree::Group(args)) = tokens.next() else {
+        return Err(syn::Error::new(
+            unit.span(),
+            "write `business_days(<calendar>)`: the calendar is required",
+        ));
+    };
+    if args.delimiter() != Delimiter::Parenthesis {
+        return Err(syn::Error::new(
+            args.span(),
+            "write `business_days(<calendar>)`",
+        ));
+    }
+    let calendar: Ident = syn::parse2(args.stream())?;
+    if let Some(extra) = tokens.next() {
+        return Err(syn::Error::new(
+            extra.span(),
+            "nothing follows `business_days(<calendar>)`",
+        ));
+    }
+    Ok(AfterSpec::BusinessDays {
+        days,
+        lit,
+        calendar,
     })
 }
 
@@ -353,9 +606,9 @@ fn handler_entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStrea
     Ok(out)
 }
 
-/// `Order.created`, `Seller.removed`, `order.place`: (subject, change,
-/// whether it is an Operation's own Event).
-fn parse_on(value: TokenStream) -> syn::Result<(Ident, Ident, bool)> {
+/// `Order.created`, `Seller.removed`, `order.place`, or
+/// `Tick("<cron>"[, tz: <calendar>])`.
+fn parse_on(value: TokenStream) -> syn::Result<OnSpec> {
     parse_with(value, |input| {
         let subject: Ident = input.parse()?;
         if subject
@@ -371,10 +624,7 @@ fn parse_on(value: TokenStream) -> syn::Result<(Ident, Ident, bool)> {
             ));
         }
         if subject == "Tick" {
-            return Err(syn::Error::new(
-                subject.span(),
-                "`Tick(<cron>)` arrives later in 0.3 (milestone R2)",
-            ));
+            return parse_tick(input, subject);
         }
         input.parse::<Token![.]>()?;
         let change: Ident = syn::ext::IdentExt::parse_any(input)?;
@@ -386,8 +636,45 @@ fn parse_on(value: TokenStream) -> syn::Result<(Ident, Ident, bool)> {
             .chars()
             .next()
             .is_some_and(char::is_lowercase);
-        Ok((subject, change, operation))
+        Ok(OnSpec::Event {
+            subject,
+            change,
+            operation,
+        })
     })
+}
+
+/// After `Tick`: `("<cron>")` or `("<cron>", tz: <calendar>)`.
+fn parse_tick(input: ParseStream<'_>, word: Ident) -> syn::Result<OnSpec> {
+    if !input.peek(syn::token::Paren) {
+        return Err(syn::Error::new(
+            word.span(),
+            "`Tick` names a schedule: write `on: Tick(\"<cron>\")`; a type named `Tick` cannot be listened to, rename it",
+        ));
+    }
+    let args;
+    syn::parenthesized!(args in input);
+    let cron: syn::LitStr = args.parse()?;
+    let mut zone = None;
+    if !args.is_empty() {
+        args.parse::<Token![,]>()?;
+        let key: Ident = args.parse()?;
+        if key != "tz" {
+            return Err(syn::Error::new(
+                key.span(),
+                "`Tick(\"<cron>\", tz: <calendar>)` takes only `tz`",
+            ));
+        }
+        args.parse::<Token![:]>()?;
+        zone = Some(args.parse::<Ident>()?);
+        if !args.is_empty() {
+            return Err(args.error("nothing follows `tz: <calendar>`"));
+        }
+    }
+    if !input.is_empty() {
+        return Err(input.error("nothing follows `Tick(...)`"));
+    }
+    Ok(OnSpec::Tick { word, cron, zone })
 }
 
 /// `causer` or `system(owner: <role>, ops: [type.op, ...])`.

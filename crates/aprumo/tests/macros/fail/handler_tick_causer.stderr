@@ -1,0 +1,5 @@
+error: handler `nightly`: a `Tick` has no causer (no one caused it); write `as: system(owner: <role>, ops: [...])`
+  --> tests/macros/fail/handler_tick_causer.rs:16:32
+   |
+16 | define_handler! { nightly, on: Tick("0 3 * * *"), as: causer,
+   |                                ^^^^

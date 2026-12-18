@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: handler `escalate_sla`: `after: 366d` is 31622400 seconds, more than MAX_AFTER (31536000 seconds); a longer wait is a `Tick` or a date on the Object
+  --> tests/macros/fail/handler_after_too_long.rs:16:62
+   |
+16 | define_handler! { escalate_sla, on: Approval.created, after: 366d,
+   |                                                              ^^^^ evaluation of `_` failed here

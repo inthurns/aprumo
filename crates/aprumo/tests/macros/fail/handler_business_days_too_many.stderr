@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: handler `escalate_sla`: `after: 201 business_days(...)` counts 201 business days, more than MAX_BUSINESS_DAYS (200)
+  --> tests/macros/fail/handler_business_days_too_many.rs:17:62
+   |
+17 | define_handler! { escalate_sla, on: Approval.created, after: 201 business_days(br),
+   |                                                              ^^^ evaluation of `_` failed here

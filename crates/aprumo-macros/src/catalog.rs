@@ -16,7 +16,8 @@
 //! groups, and an Operation that gives a grant of a group with a sensitive
 //! Operation is itself `sensitive: true`. `role_admin` names the group
 //! whose members may give and take roles (`role.give`, `role.take`), and is
-//! required.
+//! required. `calendars` lists the `define_calendar!`s handlers use (each
+//! one a handler uses is listed).
 
 use proc_macro2::{Delimiter, TokenStream};
 use quote::{quote, quote_spanned};
@@ -31,6 +32,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut read_models: Vec<Ident> = Vec::new();
     let mut handlers: Vec<Ident> = Vec::new();
+    let mut calendars: Vec<Ident> = Vec::new();
     let mut role_admin: Option<Ident> = None;
     for (key, value) in body {
         match key.to_string().as_str() {
@@ -40,12 +42,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "roles" => roles = ident_list(&value, "`roles: [role, ...]`")?,
             "read_models" => read_models = ident_list(&value, "`read_models: [name, ...]`")?,
             "handlers" => handlers = ident_list(&value, "`handlers: [name, ...]`")?,
+            "calendars" => calendars = ident_list(&value, "`calendars: [name, ...]`")?,
             "role_admin" => role_admin = Some(syn::parse2(value)?),
             other => {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not a catalog! list (types, links, operations, roles, read_models, handlers, role_admin)"
+                        "`{other}` is not a catalog! list (types, links, operations, roles, read_models, handlers, calendars, role_admin)"
                     ),
                 ));
             }
@@ -67,6 +70,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .chain(&roles)
         .chain(&read_models)
         .chain(&handlers)
+        .chain(&calendars)
         .map(ToString::to_string);
     for name in items.chain(operations.iter().map(|(m, s)| format!("{m}.{s}"))) {
         if seen.contains(&name) {
@@ -148,7 +152,20 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 if let Some(message) = ::aprumo::handler::system_wakes_causer(OPERATIONS, HANDLERS, #i) {
                     panic!("{}", message.as_str());
                 }
+                if let Some(message) = ::aprumo::handler::calendar_unlisted(CALENDARS, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
             };
+        });
+    }
+    for calendar in &calendars {
+        let alias =
+            format!("catalog!: list calendar `{calendar}` by its declared name, not an alias");
+        checks.push(quote! {
+            assert!(
+                ::aprumo::decl::same_name(<#calendar as ::aprumo::schedule::Calendar>::META.name, stringify!(#calendar)),
+                #alias
+            );
         });
     }
     for (i, link) in links.iter().enumerate() {
@@ -322,6 +339,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             runnables: &[#(#op_paths::RUNNABLE),*],
             read_models: &[#(<#read_models as ::aprumo::decl::ReadModel>::META),*],
             handlers: &[#(<#handlers as ::aprumo::handler::Handler>::RUN),*],
+            calendars: &[#(<#calendars as ::aprumo::schedule::Calendar>::META),*],
         };
 
         const _: () = {
@@ -335,6 +353,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             const HANDLERS: &[::aprumo::handler::HandlerMeta] =
                 &[#(<#handlers as ::aprumo::handler::Handler>::META),*];
             const ROLES: &[::aprumo::decl::RoleMeta] = &[#(<#roles as ::aprumo::decl::Role>::META),*];
+            const CALENDARS: &[::aprumo::schedule::CalendarMeta] =
+                &[#(<#calendars as ::aprumo::schedule::Calendar>::META),*];
+            assert!(
+                ::aprumo::decl::names_unique(&[#(<#calendars as ::aprumo::schedule::Calendar>::META.name),*]),
+                "catalog!: two listed calendars share a name"
+            );
             if let Some(message) = ::aprumo::handler::duplicate_handler(HANDLERS) {
                 panic!("{}", message.as_str());
             }
