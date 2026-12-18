@@ -846,3 +846,82 @@ fn messages_over_http_tell_nothing_of_anothers_inbox() -> TestResult {
         s.db.drop().await
     })
 }
+
+/// A cursor of another read model, or sealed for another caller: 400,
+/// like any cursor that does not open; one of the caller's own opens.
+#[test]
+fn an_inbox_cursor_opens_only_for_its_caller_and_list() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let own = plant_message(&s, ANA, s.top).await?;
+        let ana = token("ana", ROOT_A.raw(), json!({}));
+        let key = aprumo_axum::cursor::CursorKey::new([7; 32]);
+        let sealed = |actor: Actor, read_model: &str| {
+            let context = aprumo_axum::cursor::Context {
+                root: ROOT_A,
+                actor,
+                read_model,
+                order: "id_desc",
+                filters: &[],
+            };
+            aprumo_axum::cursor::seal(&key, &context, own, SystemTime::now()).map_err(|_| "seal")
+        };
+        let as_ana = Actor {
+            principal: ANA,
+            on_behalf_of: None,
+        };
+        let as_bruno = Actor {
+            principal: s.bruno,
+            on_behalf_of: None,
+        };
+        let page = |cursor: String| {
+            let router = s.router.clone();
+            let ana = ana.clone();
+            async move {
+                get(
+                    &router,
+                    &root_path(&format!("/views/aprumo.inbox?cursor={cursor}")),
+                    Some(&ana),
+                )
+                .await
+            }
+        };
+        let fine = page(sealed(as_ana, "aprumo.inbox")?).await?;
+        assert_eq!(fine.status, StatusCode::OK, "{:?}", fine.json());
+        for cursor in [sealed(as_ana, "notes")?, sealed(as_bruno, "aprumo.inbox")?] {
+            assert_eq!(page(cursor).await?.status, StatusCode::BAD_REQUEST);
+        }
+        s.db.drop().await
+    })
+}
+
+/// Without `aprumo.inbox_own`, the 403 comes before anything about the
+/// request itself: a query the routes refuse, an id that is not one.
+#[test]
+fn the_inbox_gate_comes_before_any_400_or_404() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let others = plant_message(&s, s.bruno, s.top).await?;
+        let bruno = token("bruno", ROOT_A.raw(), json!({}));
+        let id = uuid_text(others);
+        for path in [
+            "/views/aprumo.inbox?kind=noted".to_owned(),
+            "/views/aprumo.inbox?cursor=nonsense".to_owned(),
+            "/messages/not-an-id".to_owned(),
+            format!("/messages/{id}?cursor=x"),
+        ] {
+            let answer = get(&s.router, &root_path(&path), Some(&bruno)).await?;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
+        }
+        for what in ["read", "archive"] {
+            for path in [
+                format!("/messages/not-an-id/{what}"),
+                format!("/messages/{id}/{what}?x=1"),
+            ] {
+                let answer = post(&s.router, &root_path(&path), Some(&bruno), None, "").await?;
+                assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
+            }
+        }
+        s.db.drop().await
+    })
+}

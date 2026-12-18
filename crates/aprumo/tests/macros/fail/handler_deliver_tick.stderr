@@ -1,0 +1,5 @@
+error: handler `nightly` runs on a `Tick`, which has no `self`: a `deliver` is about the Object of an Event
+ --> tests/macros/fail/handler_deliver_tick.rs:7:9
+  |
+7 |         deliver(nobody, fields: [], channel: inbox)?;
+  |         ^^^^^^^

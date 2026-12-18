@@ -18,9 +18,13 @@ use aprumo::handler::{
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::provenance::{Authors, Provenance};
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, ListFrom};
+use aprumo_postgres::executor::{
+    Caller, ExecError, Executor, INBOX_MAX_PAGE, IdentityOf, ListFrom,
+};
 use aprumo_postgres::roles::Identity;
-use aprumo_postgres::worker::{self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MIN_LEASE, WorkerSettings};
+use aprumo_postgres::worker::{
+    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_EFFECTS_PER_RUN, MIN_LEASE, WorkerSettings,
+};
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, sqlstate, uuid};
 use serde_json::Value as Json;
 use tokio_postgres::Client;
@@ -153,6 +157,64 @@ mod relay {
         operations: [memo.open, memo.mention, memo.rewrite],
         roles: [boss, writer, reader, plain],
         handlers: [notify, relay],
+        role_admin: admin,
+    }
+}
+
+/// Posts that mention people, several in one Operation, with the
+/// handler on the Operation's own Event (one run per post, not one per
+/// Link): it stamps the post and delivers to each person mentioned.
+mod posts {
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_role, define_type,
+    };
+
+    define_type! { Post {
+        attrs: { body: Text init "", stamp: Text init "" },
+        permissions: { read: posts, reference: posts, create: posts },
+        ops: [write, stamp],
+    }}
+    define_link! { Mention: Post -> Person, ref }
+
+    define_operation! { write on Post, group: posts, creates: true,
+        input: { body: Text max 50, mentions: [Id] max 20 },
+        uses: { who: input.mentions[] in root.Person max 20 => reference + link(Mention) },
+        triggers: [notify],
+        apply: |p, input, who| {
+            p.set_body(input.body.clone());
+            for person in who.iter() {
+                person.link_mention();
+            }
+        },
+    }
+    define_operation! { stamp on Post, group: posts,
+        input: {},
+        apply: |p, _input| p.set_stamp("seen".to_owned()),
+    }
+
+    define_handler! { notify, on: post.write, as: causer,
+        uses: { p: self => read, to: p.links(Mention).to => reference },
+        do: |_ev, p, to| {
+            op!(post.stamp, p, PostStampInput {})?;
+            for person in to.iter() {
+                deliver(person.if_authored_by_causer()?, fields: [body], channel: inbox)?;
+            }
+            Ok(())
+        },
+    }
+
+    define_role! { boss: [posts, admin, aprumo.inbox_own] }
+    define_role! { writer: [posts, aprumo.inbox_own] }
+    // Reads the inbox, but no post.
+    define_role! { reader: [aprumo.inbox_own] }
+    define_role! { plain: [posts] }
+
+    catalog! {
+        types: [Post],
+        links: [Mention],
+        operations: [post.write, post.stamp],
+        roles: [boss, writer, reader, plain],
+        handlers: [notify],
         role_admin: admin,
     }
 }
@@ -402,12 +464,14 @@ fn a_recipient_who_cannot_read_what_the_handler_read_gets_nothing() -> TestResul
         let mut office = office().await?;
         let note = office.open("hello", "s3cret").await?;
         // Carla reads her inbox but no Note: the handler read the note, so
-        // nothing reaches her, whatever `fields` asks (RV-33).
+        // nothing reaches her, whatever `fields` asks (RV-33). The run
+        // itself is done: whether she reads is nobody else's business
+        // (review R3-1).
         office.mention(note, CARLA).await?;
         office.work().await?;
         assert_eq!(
             office.rows_of("notify").await?,
-            [("skipped".into(), "recipient_unreadable".into())]
+            [("done".into(), String::new())]
         );
         assert_eq!(office.inbox(CARLA).await?, Vec::<u128>::new());
         assert_eq!(
@@ -615,19 +679,35 @@ fn a_message_stays_in_its_root() -> TestResult {
         office.mention(note, BRUNO).await?;
         office.work().await?;
         let id = office.only_message(BRUNO).await?;
-        // A Link from a message of root A to a person of root B: the
-        // database refuses it, whoever writes it.
-        let mut worker = office.db.connect_as(Role::Worker(PARTITION)).await?;
-        let tx = begin_root(&mut worker, ROOT_A).await?;
-        let crossed = tx
-            .execute(
-                "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
-                 VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.MessageTo', $3::text::uuid, $4::text::uuid)",
-                &[&uuid(ROOT_A.raw()), &uuid(0xdead), &uuid(id), &uuid(ELISA.id)],
-            )
-            .await;
-        assert!(crossed.is_err(), "a message reached another root");
-        drop(tx);
+        // A bare message of root A (no Link yet), as the worker writes one;
+        // its Links cannot reach root B. `aprumo.MessageTo` to Elisa: the
+        // gate of migration 0016 (a person of its root), before the
+        // foreign key; `aprumo.MessageAbout` to Elisa's principal, which
+        // no gate checks: the composite foreign key `(root, to_id)`.
+        let bare = uuid(0xb0b0);
+        office
+            .as_worker(&format!(
+                "INSERT INTO aprumo.objects (root, id, type, attrs)
+                 VALUES ($1::text::uuid, '{bare}', 'aprumo.Message',
+                         '{{\"kind\": \"notify\", \"fields\": [], \"read\": false, \"archived\": false}}')"
+            ))
+            .await??;
+        let elisa_id = uuid(ELISA.id);
+        for (link, code) in [
+            ("aprumo.MessageTo", "AP011"),
+            ("aprumo.MessageAbout", "23503"),
+        ] {
+            let error = office
+                .as_worker(&format!(
+                    "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                     VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000dead', '{link}',
+                             '{bare}', '{elisa_id}')"
+                ))
+                .await?
+                .err()
+                .ok_or_else(|| format!("{link} reached another root"))?;
+            assert_eq!(sqlstate(&error).as_deref(), Some(code), "{link}: {error}");
+        }
         // Bruno signed in to root A asks root B's inbox: refused.
         assert!(matches!(
             office
@@ -1044,9 +1124,233 @@ fn a_recipient_who_only_references_what_the_handler_read_gets_nothing() -> TestR
         office.work().await?;
         assert_eq!(
             office.rows_of("notify").await?,
-            [("skipped".into(), "recipient_unreadable".into())]
+            [("done".into(), String::new())]
         );
         assert_eq!(office.inbox(CARLA).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
+
+impl Office {
+    /// Ana writes a post mentioning `who`, and the worker runs.
+    async fn post(&mut self, who: &[Principal]) -> Result<u128, Box<dyn Error>> {
+        let input = posts::PostWriteInput {
+            body: "hello".into(),
+            mentions: who.iter().map(|p| aprumo::run::Id(p.id)).collect(),
+        };
+        let written = self
+            .executor
+            .execute::<posts::PostWrite>(&mut self.app, ROOT_A, caller(ANA), None, &input)
+            .await?;
+        self.work().await?;
+        Ok(written.created.ok_or("no post")?)
+    }
+
+    /// What the causer (Ana) can see of a run: her inbox (each message as
+    /// shown to her, ids aside), the post's stamp, the row.
+    async fn seen_by_ana(&mut self, post: u128) -> Result<Json, Box<dyn Error>> {
+        let mut shown = Vec::new();
+        for id in self.inbox(ANA).await? {
+            let mut message = self.message(ANA, id).await?;
+            message["id"] = Json::Null;
+            shown.push(message);
+        }
+        let stamp = self
+            .count(&format!(
+                "SELECT count(*) FROM aprumo.objects
+                 WHERE root = $1::text::uuid AND id = '{}' AND attrs ->> 'stamp' = 'seen'",
+                uuid(post)
+            ))
+            .await?;
+        Ok(serde_json::json!({
+            "inbox": shown,
+            "stamped": stamp,
+            "rows": format!("{:?}", self.rows_of("notify").await?),
+        }))
+    }
+}
+
+/// Ana mentions herself and someone else in one post. Whether that
+/// someone reads posts (Bruno) or not (Carla) changes nothing Ana can
+/// see: not her inbox, not the handler's `op!`, not the row (review R3-1:
+/// no oracle on a third party's permissions, no way to suppress a
+/// handler by mentioning someone).
+#[test]
+fn a_co_recipient_who_cannot_read_changes_nothing_for_the_others() -> TestResult {
+    run(async {
+        let mut seen = Vec::new();
+        for other in [BRUNO, CARLA] {
+            let mut office = office_of(posts::DECLARATIONS, posts::catalog()).await?;
+            let post = office.post(&[ANA, other]).await?;
+            seen.push(office.seen_by_ana(post).await?);
+            // Bruno gets his message; Carla nothing.
+            let theirs = office.inbox(other).await?;
+            assert_eq!(theirs.len(), usize::from(other == BRUNO), "{theirs:?}");
+            // No Event names who was left out.
+            let skipped = office
+                .count("SELECT count(*) FROM aprumo.events WHERE root = $1::text::uuid AND kind = 'aprumo.handler.skipped'")
+                .await?;
+            assert_eq!(skipped, 0);
+            office.db.drop().await?;
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0]["stamped"], 1);
+        assert_eq!(seen[0]["inbox"].as_array().map(Vec::len), Some(1));
+        Ok(())
+    })
+}
+
+/// Two people mentioned in one post: one message each, never one per
+/// mention per Link (the recipe listens on the Operation's Event).
+#[test]
+fn two_mentions_in_one_post_give_one_message_each() -> TestResult {
+    run(async {
+        let mut office = office_of(posts::DECLARATIONS, posts::catalog()).await?;
+        office.post(&[ANA, BRUNO]).await?;
+        assert_eq!(office.inbox(ANA).await?.len(), 1);
+        assert_eq!(office.inbox(BRUNO).await?.len(), 1);
+        let messages = office
+            .count("SELECT count(*) FROM aprumo.objects WHERE root = $1::text::uuid AND type = 'aprumo.Message'")
+            .await?;
+        assert_eq!(messages, 2);
+        office.db.drop().await
+    })
+}
+
+/// 51 messages: a page of `INBOX_MAX_PAGE` (50) with `next`, then the one
+/// left, newest first, nothing repeated or skipped.
+#[test]
+fn the_inbox_pages_without_repeating_or_skipping() -> TestResult {
+    run(async {
+        let mut office = office().await?;
+        let note = office.open("hello", "s3cret").await?;
+        let mut planted = Vec::new();
+        for _ in 0..=INBOX_MAX_PAGE {
+            let id = aprumo_postgres::new_id()?;
+            let message = uuid(id);
+            office
+                .as_worker(&format!(
+                    "WITH m AS (
+                         INSERT INTO aprumo.objects (root, id, type, attrs)
+                         VALUES ($1::text::uuid, '{message}', 'aprumo.Message',
+                                 '{{\"kind\": \"notify\", \"fields\": [\"body\"], \"read\": false, \"archived\": false}}')
+                         RETURNING root, id)
+                     INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+                     SELECT root, x.link, x.type, id, x.target FROM m,
+                         (VALUES ('{}'::uuid, 'aprumo.MessageTo', '{}'::uuid),
+                                 ('{}'::uuid, 'aprumo.MessageAbout', '{}'::uuid)) AS x(link, type, target)",
+                    uuid(aprumo_postgres::new_id()?),
+                    uuid(BRUNO.id),
+                    uuid(aprumo_postgres::new_id()?),
+                    uuid(note),
+                ))
+                .await??;
+            planted.push(id);
+        }
+        let first = office
+            .executor
+            .inbox(&mut office.app, ROOT_A, caller(BRUNO), ListFrom::Start)
+            .await?;
+        assert_eq!(first.rows.len(), INBOX_MAX_PAGE);
+        let next = first.next.ok_or("no next page")?;
+        let second = office
+            .executor
+            .inbox(
+                &mut office.app,
+                ROOT_A,
+                caller(BRUNO),
+                ListFrom::After(next),
+            )
+            .await?;
+        assert_eq!(second.next, None);
+        let seen: Vec<u128> = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|m| m.id)
+            .collect();
+        planted.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(seen, planted);
+        office.db.drop().await
+    })
+}
+
+/// `notify` written by hand: one more `deliver` than a run may ask for
+/// (`op!` and `deliver` count together, RV-22).
+fn run_too_many(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
+    let targets = <app::notify as Handler>::RUN.targets;
+    cx.enter(calls, targets, |scope| {
+        let to = scope.all_along::<PersonPrincipal, Reference, false>(1, "to")?;
+        for person in to.iter() {
+            let person = person.if_authored_by_causer()?;
+            for _ in 0..=MAX_EFFECTS_PER_RUN {
+                scope.deliver(0, &person)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_run_past_the_effects_ceiling_dies_with_no_message() -> TestResult {
+    run(async {
+        let mut office = office_with(with_run(run_too_many)).await?;
+        let note = office.open("hello", "s3cret").await?;
+        office.mention(note, BRUNO).await?;
+        office.work().await?;
+        assert_eq!(
+            office.rows_of("notify").await?,
+            [("dead".into(), "too_many_effects".into())]
+        );
+        assert_eq!(office.inbox(BRUNO).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
+
+/// What the worker writes is checked for its shape too: `kind` text,
+/// `fields` a list of texts; nobody moves a message or changes its id.
+#[test]
+fn the_database_checks_what_a_message_is_made_of() -> TestResult {
+    run(async {
+        let mut office = office().await?;
+        let note = office.open("hello", "s3cret").await?;
+        office.mention(note, BRUNO).await?;
+        office.work().await?;
+        let message = uuid(office.only_message(BRUNO).await?);
+        let note_id = uuid(note);
+        for attrs in [
+            r#"{"kind": 5, "fields": [], "read": false, "archived": false}"#,
+            r#"{"fields": [], "read": false, "archived": false}"#,
+            r#"{"kind": "notify", "fields": "body", "read": false, "archived": false}"#,
+            r#"{"kind": "notify", "fields": [5], "read": false, "archived": false}"#,
+        ] {
+            let sql = format!(
+                "INSERT INTO aprumo.objects (root, id, type, attrs)
+                 VALUES ($1::text::uuid, '00000000-0000-0000-0000-00000000b0b3', 'aprumo.Message', '{attrs}')"
+            );
+            let error = office
+                .as_worker(&sql)
+                .await?
+                .err()
+                .ok_or_else(|| format!("the worker ran: {sql}"))?;
+            assert_eq!(sqlstate(&error), Some("AP010"), "{sql}: {error}");
+        }
+        for sql in [
+            format!(
+                "UPDATE aprumo.objects SET parent = '{note_id}' WHERE root = $1::text::uuid AND id = '{message}'"
+            ),
+            format!(
+                "UPDATE aprumo.objects SET id = '00000000-0000-0000-0000-00000000b0b4'
+                 WHERE root = $1::text::uuid AND id = '{message}'"
+            ),
+        ] {
+            let error = office
+                .as_app(&sql)
+                .await?
+                .err()
+                .ok_or_else(|| format!("the app ran: {sql}"))?;
+            assert_eq!(sqlstate(&error), Some("AP010"), "{sql}: {error}");
+        }
         office.db.drop().await
     })
 }

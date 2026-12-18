@@ -312,3 +312,32 @@ fn the_catalog_tells_a_deliver_from_an_op() -> Result<(), String> {
     assert_eq!(uses[0].line, scanned[0].line);
     Ok(())
 }
+
+/// A path call named `deliver` (`helpers::deliver(...)`) is not a
+/// `deliver` for the macro, so not for the lock either: the numbering is
+/// the same rule (nothing after `.` or `:`).
+const PATH_DELIVER_SOURCE: &str = r#"
+use aprumo::define_handler;
+
+define_handler! { notify, on: note.mention, as: causer,
+    uses: { n: self => read, to: n.links(Mention).to => reference },
+    do: |_ev, _n, to| {
+        helpers::deliver(1);
+        for person in to.iter() {
+            deliver(person.trust("every mention is reviewed"), fields: [body], channel: inbox)?;
+        }
+        Ok(())
+    },
+}
+"#;
+
+#[test]
+fn a_path_named_deliver_is_not_counted() {
+    let uses = trust_uses(&sources(PATH_DELIVER_SOURCE));
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert!(
+        uses[0].entry().starts_with("notify deliver0.to #0 "),
+        "{}",
+        uses[0].entry()
+    );
+}
