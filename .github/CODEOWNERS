@@ -22,6 +22,7 @@
 /crates/aprumo-postgres/tests/provenance.rs        @inthurns/maintainers
 /crates/aprumo-postgres/tests/inbox.rs             @inthurns/maintainers
 /crates/aprumo-cli/tests/trust.rs                  @inthurns/maintainers
+/crates/aprumo-cli/tests/trust_deliver_app/        @inthurns/maintainers
 /crates/aprumo-cli/src/trust.rs                    @inthurns/maintainers
 **/trust.lock                                      @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

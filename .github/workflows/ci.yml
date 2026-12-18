@@ -148,7 +148,7 @@ jobs:
             /crates/aprumo-postgres/tests/schema.rs /crates/aprumo-postgres/tests/worker.rs \
             /crates/aprumo-postgres/tests/schedule.rs /crates/aprumo-postgres/tests/calendars/ \
             /crates/aprumo-postgres/tests/provenance.rs /crates/aprumo-postgres/tests/inbox.rs \
-            /crates/aprumo-cli/tests/trust.rs \
+            /crates/aprumo-cli/tests/trust.rs /crates/aprumo-cli/tests/trust_deliver_app/ \
             /crates/aprumo-cli/src/trust.rs '**/trust.lock' \
             /.config/ /.cargo/ /Cargo.toml /.github/CODEOWNERS; do
             grep -qE "^$(printf '%s' "$path" | sed 's/[.*]/\\&/g')[[:space:]]+@inthurns/maintainers\$" .github/CODEOWNERS \

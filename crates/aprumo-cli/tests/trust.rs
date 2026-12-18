@@ -285,3 +285,30 @@ fn a_trusted_recipient_of_deliver_needs_its_entry() -> Result<(), String> {
     assert!(crate::errors(&findings).is_empty(), "{findings:?}");
     Ok(())
 }
+
+#[path = "trust_deliver_app/mod.rs"]
+mod deliver_app;
+
+const DELIVER_APP: &str = include_str!("trust_deliver_app/mod.rs");
+const DELIVER_APP_FILE: &str = "tests/trust_deliver_app/mod.rs";
+
+/// From the catalog (what `base check` reads), a `.trust` on a
+/// `deliver`'s recipient is that `deliver`'s, with the entry the source
+/// gives.
+#[test]
+fn the_catalog_tells_a_deliver_from_an_op() -> Result<(), String> {
+    let sources = vec![(DELIVER_APP_FILE.to_owned(), DELIVER_APP.to_owned())];
+    let scanned = trust_uses(&sources);
+    let uses = from_handlers(deliver_app::DECLARATIONS.handlers, &scanned);
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert!(uses[0].deliver, "{uses:?}");
+    assert!(
+        uses[0].entry().starts_with("notify deliver0.to #0 "),
+        "{}",
+        uses[0].entry()
+    );
+    assert_eq!(scanned.len(), 1, "{scanned:?}");
+    assert_eq!(uses[0].entry(), scanned[0].entry());
+    assert_eq!(uses[0].line, scanned[0].line);
+    Ok(())
+}
