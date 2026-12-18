@@ -15,7 +15,7 @@ exclude = ["tests/", "testdata/"]
 
 [dependencies]
 # Exact: the macros emit paths into this crate, the two move together.
-aprumo-macros = { path = "../aprumo-macros", version = "=0.2.0" }
+aprumo-macros = { path = "../aprumo-macros", version = "=0.3.0" }
 cedar-policy = "4"
 ed25519-dalek = "3"
 getrandom = "0.4"
