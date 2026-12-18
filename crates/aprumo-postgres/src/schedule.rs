@@ -1,5 +1,5 @@
 //! Time zones for `after: N business_days(<calendar>)` and
-//! `Tick("<cron>", tz: <calendar>)` (plan 0.3, D5), from Postgres.
+//! `Tick("<cron>", tz: <calendar>)`, from Postgres.
 //!
 //! The calendar arithmetic is `aprumo::schedule`'s, in pure Rust; what a
 //! local date and time is in a zone comes from the database's own time zone
@@ -10,6 +10,7 @@
 //! Daylight saving: a local time that does not exist (the hour skipped in
 //! spring) is read forward (02:30 becomes 03:30); one that happens twice
 //! (the hour repeated in autumn) is the later one, as Postgres reads them.
+// Refs: plan 0.3; D5.
 
 use aprumo::schedule::{CalendarMeta, Date, LocalMinute, MINUTES_PER_DAY, TickMeta};
 use tokio_postgres::GenericClient;

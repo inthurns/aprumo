@@ -1442,7 +1442,8 @@ fn check_route(path: &str, creates: bool, short: &Ident) -> syn::Result<()> {
 
 /// `apply` and `check` as written, refusing any name that starts with
 /// `__aprumo`: those are the base's (`Input::__aprumo_given` wraps an
-/// input field), never the app's (review R4).
+/// input field), never the app's.
+// Refs: review R4.
 fn no_reserved(tokens: TokenStream) -> syn::Result<TokenStream> {
     for token in tokens.clone() {
         match token {

@@ -1173,7 +1173,8 @@ pub const MAX_GROUPS_CEILING: u32 = 1_000;
 /// The most rows an aggregate's `max_rows` may aggregate per scope, and
 /// the most rows one aggregate query reads across all its scopes. Measured
 /// in the perf job: this many rows, each through a root forbid, answer
-/// under 1.5 s on a CI runner (D-0036).
+/// under 1.5 s on a CI runner.
+// Refs: D-0036.
 pub const MAX_AGG_ROWS_CEILING: u32 = 50_000;
 /// The most scopes (the root, or one per grant) one aggregate query
 /// answers: past it, the same 422 as `max_rows`.
@@ -1181,12 +1182,13 @@ pub const MAX_AGG_SCOPES_PER_QUERY: usize = 50;
 /// The most distinct Cedar evaluations an aggregate query makes for a root
 /// `forbid` on `<type>.read` (rows Cedar sees alike share one; a forbid
 /// naming an Object of the type makes each row its own): past it, the same
-/// 422 as `max_rows`. Measured in the perf job like `MAX_AGG_ROWS_CEILING`
-/// (D-0036).
+/// 422 as `max_rows`. Measured in the perf job like `MAX_AGG_ROWS_CEILING`.
+// Refs: D-0036.
 pub const MAX_AGG_FORBID_EVALUATIONS: usize = 5_000;
 /// The most recorded changes of `cedar_attr` Links an aggregate query reads
-/// to rebuild its rows as they were `grace` ago (D-0040): past it, the same
+/// to rebuild its rows as they were `grace` ago: past it, the same
 /// 422 as `max_rows`.
+// Refs: D-0040.
 pub const MAX_AGG_LINK_CHANGES: usize = 5_000;
 /// Aggregate queries per person per hour, in a root (with its agents).
 pub const MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR: u32 = 60;
@@ -1632,7 +1634,8 @@ pub const fn read_model_ceilings_ok(max_page: u32, max_scan: u32) -> bool {
 }
 
 /// Operations of the base whose names (and Event kinds) the app may not
-/// take (plan 0.3, RV-24); every new name of the base starts with `aprumo`.
+/// take; every new name of the base starts with `aprumo`.
+// Refs: plan 0.3; RV-24.
 pub const BASE_OPERATIONS: [&str; 7] = [
     "role.give",
     "role.take",
@@ -1837,9 +1840,10 @@ impl Declarations {
     }
 }
 
-/// A calendar the executor refuses to start with (plan 0.3, D-0069): one
+/// A calendar the executor refuses to start with: one
 /// that `define_calendar!` would refuse (written by hand), or one a handler
 /// uses that is not exactly the listed calendar of its identity.
+// Refs: plan 0.3; D-0069.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct CalendarRefused {

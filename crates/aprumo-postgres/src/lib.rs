@@ -113,7 +113,8 @@ pub const MAX_REPORTED_CULPRITS: i64 = 10;
 /// Indexes on tables a 0.2 base already holds, built by [`migrate`] after
 /// the migrations commit, `CONCURRENTLY`: `CREATE INDEX` inside the
 /// migrations' transaction would read the whole table while holding its
-/// writes (I4 of the final review of 0.3). (name, statement).
+/// writes. (name, statement).
+// Refs: I4 of the final review of 0.3.
 const CONCURRENT_INDEXES: [(&str, &str); 1] = [(
     "message_to",
     "CREATE INDEX CONCURRENTLY IF NOT EXISTS message_to ON aprumo.links (root, to_id, from_id)

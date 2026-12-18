@@ -53,8 +53,9 @@ const NEVER_SENSITIVE: [PrincipalKind; 3] = [
 ];
 
 /// The context attribute every request has: how it came, [`VIA_DIRECT`]
-/// or `"handler"` (a handler run, plan 0.3 RV-26). An Operation cannot
+/// or `"handler"` (a handler run). An Operation cannot
 /// declare a context attribute so named.
+// Refs: plan 0.3 RV-26.
 pub const VIA: &str = "via";
 /// `context.via` of a request that is not a handler run.
 pub const VIA_DIRECT: &str = "direct";
@@ -727,9 +728,10 @@ impl Authorizer {
 
     /// Like [`Authorizer::forbidden`], leaving out the base owner forbids
     /// (`base:owner:*`): only for an agent acting for a person, weighed as
-    /// itself (design §12.1, D-0037), whose person was weighed apart (the
+    /// itself (design §12.1), whose person was weighed apart (the
     /// owner of a row is the person). Any other principal is forbidden
     /// here: use [`Authorizer::forbidden`]. An error counts as forbidden.
+    // Refs: D-0037.
     pub fn forbidden_for_agent(&self, request: &Request, policies: &RootPolicies) -> bool {
         if request.caller.principal.kind != PrincipalKind::Agent {
             return true;

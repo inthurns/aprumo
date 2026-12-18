@@ -104,72 +104,86 @@ use tokio_postgres::{CancelToken, Client, Socket, Transaction};
 
 use std::collections::BTreeMap;
 
+pub use crate::executor::BORN_DEAD;
 use crate::executor::handler::{
     DEAD_EVENT, Found, SKIPPED_EVENT, Snapshot, TargetsRead, TrustBy, acts_as_agent, handler_draft,
     refresh_index_tick, sync_schedules, system_snapshot,
 };
 use crate::executor::inbox::{Delivered, MessageDraft, Recipient};
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
-pub use crate::executor::BORN_DEAD;
 use crate::schedule::{self, ZoneError};
 use crate::{Error, TRANSACTION_LIMIT_MS, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
 
-/// How many partitions the roots are spread over (B1, RV-21): the worker
+/// How many partitions the roots are spread over: the worker
 /// roles are `aprumo_worker_0` to `aprumo_worker_3`. Migration 0012 writes
 /// the same number in `aprumo.partition_of`; both change together, in a new
 /// migration.
+// Refs: B1; RV-21.
 pub const PARTITION_COUNT: u32 = 4;
-/// Most rows of one root a worker runs per round (plan 0.3, D4): the
+/// Most rows of one root a worker runs per round: the
 /// fairness between roots.
+// Refs: plan 0.3; D4.
 pub const MAX_BATCH_PER_ROOT: u32 = 50;
-/// Most attempts of a row (D4): the lease that would pass it marks the row
+/// Most attempts of a row: the lease that would pass it marks the row
 /// `dead`.
+// Refs: D4.
 pub const MAX_ATTEMPTS: u32 = 10;
-/// The wait after the first attempt; it doubles with each (D4).
+/// The wait after the first attempt; it doubles with each.
+// Refs: D4.
 pub const RETRY_BASE: Duration = Duration::from_secs(10);
-/// The shortest lease: twice the 5 s a transaction may last (RV-19), so a
+/// The shortest lease: twice the 5 s a transaction may last, so a
 /// lease never ends while its work may still commit.
+// Refs: RV-19.
 pub const MIN_LEASE: Duration = Duration::from_millis(2 * TRANSACTION_LIMIT_MS as u64);
 /// The longest lease a worker may ask for.
 pub const MAX_LEASE: Duration = Duration::from_secs(10 * 60);
 /// How far ahead of the database's clock a process's start may be and
-/// still order it among the writers of schedules (D-0070). A start further
+/// still order it among the writers of schedules. A start further
 /// ahead aligns nothing, and a `ticks_since` written that far ahead stops
 /// no one.
+// Refs: D-0070.
 pub const MAX_CLOCK_AHEAD: Duration = Duration::from_secs(60);
 /// How far back a round puts a root for a schedule this binary reads
-/// differently (D-0072): its index's next firing is never before this
+/// differently: its index's next firing is never before this
 /// long from now, so such roots come after every root with work due and
-/// never starve them (D4); each visit still reports the skip.
+/// never starve them; each visit still reports the skip.
+// Refs: D-0072; D4.
 pub const SKIPPED_TICK_BACKOFF: Duration = Duration::from_secs(10 * 60);
 /// The longest pause between rounds with nothing to do.
 pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
-/// Deepest chain of handler runs (RV-22): a row deeper than this is born
+/// Deepest chain of handler runs: a row deeper than this is born
 /// `dead`. The `catalog!` refuses cycles; this contains what escapes it.
+// Refs: RV-22.
 pub const MAX_HANDLER_DEPTH: i32 = 8;
-/// Most Operations one run asks for (RV-22): the `do` stops at the next
+/// Most Operations one run asks for: the `do` stops at the next
 /// `op!` ([`aprumo::handler::MAX_CALLS_PER_RUN`]) and the row is `dead`.
+// Refs: RV-22.
 pub const MAX_EFFECTS_PER_RUN: usize = aprumo::handler::MAX_CALLS_PER_RUN;
-/// Most rows a root may have in its queue (RV-22): every row that can be
+/// Most rows a root may have in its queue: every row that can be
 /// leased counts, a row of an `after` too once it enters the queue (when
-/// it is due and there is room, D-0068). An Operation that would add more
+/// it is due and there is room). An Operation that would add more
 /// is refused with a fixed 429 (`too_many_pending`).
+// Refs: RV-22.
 pub const MAX_PENDING_PER_ROOT: i64 = 10_000;
 /// Most rows of a handler with `after` a root may have outside the queue,
-/// not yet in it (D-0068): an Operation that would add more is refused
+/// not yet in it: an Operation that would add more is refused
 /// with a fixed 429 (`too_many_waiting`). Due, such a row enters the queue
 /// only while [`MAX_PENDING_PER_ROOT`] leaves room; otherwise it waits.
 /// Each one waits up to `aprumo::schedule::MAX_AFTER`: a root writing one
 /// a minute for 30 days holds about 43 000.
+// Refs: D-0068.
 pub const MAX_WAITING_PER_ROOT: i64 = 100_000;
-/// Most grant Links an `as: causer` snapshot holds (RV-26): past it, the
+/// Most grant Links an `as: causer` snapshot holds: past it, the
 /// row is born `dead`.
+// Refs: RV-26.
 pub const MAX_SNAPSHOT_GRANTS: usize = 1_000;
-/// How long `done` and `skipped` rows are kept ([`sweep_outbox`], RV-20).
-/// The base's idempotency keys of a handler live as long (RV-28).
+/// How long `done` and `skipped` rows are kept ([`sweep_outbox`]).
+/// The base's idempotency keys of a handler live as long.
+// Refs: RV-20; RV-28.
 pub const OUTBOX_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The longest a handler's `do` may run (it only records calls; the
-/// Operations run after it). Past it the row is `dead` (S4).
+/// Operations run after it). Past it the row is `dead`.
+// Refs: S4.
 pub const DO_TIME_LIMIT: Duration = Duration::from_secs(1);
 /// Most `do` runs left behind past [`DO_TIME_LIMIT`] (a thread cannot be
 /// stopped from outside): at it the worker leases nothing more and stops
@@ -186,7 +200,7 @@ pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
 /// (`lock_timeout`): past it the root is passed over for this round
 /// ([`Report::failed_roots`]) and the round goes on to the next root, so
 /// a root whose row its own Operations (or anything else) hold never
-/// stops its partition (final review of 0.3, isolation 1).
+/// stops its partition.
 pub const WORK_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// The longest the work transaction of a row waits for one lock (the
 /// memberships, an Object's row, the index; `lock_timeout`): past it, the
@@ -201,9 +215,10 @@ pub const ROW_LOCK_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// so the row is given back and the root's batch ends for this round.
 /// Well under [`TRANSACTION_LIMIT_MS`], whose end closes the session
 /// (FATAL in Postgres 17): a root never closes the worker's session by
-/// what its row waits for or runs (round 2 of the review of PR #35). Its
+/// what its row waits for or runs. Its
 /// `do` (at most [`DO_TIME_LIMIT`]) runs no statement: the cancel is sent
 /// again every [`ROW_CANCEL_EVERY`] until the work ends.
+// Refs: round 2 of the review of PR #35.
 pub const ROW_DEADLINE: Duration = Duration::from_millis(3_000);
 /// How often, past [`ROW_DEADLINE`], the worker cancels again the
 /// statement a row runs (the first cancel may land between statements).
@@ -229,17 +244,21 @@ pub const CANCEL_PROBE: Duration = Duration::from_millis(2_000);
 /// When, after that statement starts, [`run`] sends its first cancel
 /// (then one every [`ROW_CANCEL_EVERY`]).
 pub const CANCEL_PROBE_FIRST: Duration = Duration::from_millis(50);
-/// The SQLSTATEs of a transient failure (RV-20): serialization, deadlock,
+/// The SQLSTATEs of a transient failure: serialization, deadlock,
 /// cancel, `transaction_timeout`, a lock not
 /// had in time (`lock_timeout`). Everything else is definitive.
+// Refs: RV-20.
 pub const TRANSIENT_SQLSTATES: [&str; 5] = ["40001", "40P01", "57014", "25P04", "55P03"];
 
-/// Domain of the hash of a handler call's input (RV-28).
+/// Domain of the hash of a handler call's input.
+// Refs: RV-28.
 const INPUT_DOMAIN: &[u8] = b"aprumo/handler-input/v1";
-/// Prefix of the idempotency key of a handler call (RV-4), and of a
+/// Prefix of the idempotency key of a handler call, and of a
 /// delivery (D3: the same scheme, in the domain [`DELIVER_DOMAIN`]).
+// Refs: RV-4.
 const KEY_PREFIX: &str = "aprumo/handler/v1:";
-/// Domain of the key and body hash of a delivery (plan 0.3, R3).
+/// Domain of the key and body hash of a delivery.
+// Refs: plan 0.3; R3.
 const DELIVER_DOMAIN: &[u8] = b"aprumo/deliver/v1";
 
 /// The reason of a run skipped because an Object it needed is not trusted.
@@ -424,8 +443,9 @@ pub enum WorkerError {
         zone: String,
     },
     /// The process started more than [`MAX_CLOCK_AHEAD`] ahead of the
-    /// database's clock: it would align no schedule (D-0072). Fix the
+    /// database's clock: it would align no schedule. Fix the
     /// clock.
+    // Refs: D-0072.
     #[error("the process clock is {micros} µs ahead of the database's")]
     ClockAhead {
         /// How far ahead, in µs.
@@ -487,8 +507,9 @@ pub struct Report {
     pub ticks: u32,
     /// Due schedules of a `Tick` this binary knows but reads differently
     /// (another cron or zone, aligned by a process that started later):
-    /// not fired, not rewritten (D-0070). Not counted in [`Report::rows`]:
+    /// not fired, not rewritten. Not counted in [`Report::rows`]:
     /// it is a signal to restart this process, not work done.
+    // Refs: D-0070.
     pub skipped_ticks: u32,
     /// Roots of the round passed over after a failure of their own (a
     /// lock not had in [`WORK_INDEX_LOCK_TIMEOUT`], any other error the
@@ -627,9 +648,13 @@ async fn check_cancel(client: &mut Client, settings: &WorkerSettings) -> Result<
 /// ([`run_pending`]). A root that still has a row in work under a lease
 /// (the connection was lost during its row) comes after the others, until
 /// that lease ends: a restarted worker serves the rest of the partition
-/// first (round 2 of the review of PR #35). A
-/// root with many rows waits for the next round after its batch, so it
-/// never delays the others by more than a round (D4). A root that fails
+/// first. So does a root whose row was given back (a transient failure,
+/// or the row's deadline): `busy_until` is cleared only when a row ends
+/// (`done`, `skipped`, `dead`), so such a root waits behind the others
+/// until the lease would have ended, a residue of ordering, never of
+/// correctness: its rows run in a later round as due. A root with many
+/// rows waits for the next round after its batch, so it
+/// never delays the others by more than a round. A root that fails
 /// on its own (a lock it waited for past [`WORK_INDEX_LOCK_TIMEOUT`], any
 /// error the database gives about it alone) is counted in
 /// [`Report::failed_roots`] and [`Report::failed`], and the round goes on.
@@ -637,8 +662,8 @@ async fn check_cancel(client: &mut Client, settings: &WorkerSettings) -> Result<
 /// root when they can be seen first: the session ([`crate::begin_root`]'s
 /// checks, once at the start), the login, a privilege (`42501`) or an
 /// authentication (class `28`) refused, a calendar's zone, the clock,
-/// [`WorkerError::TooManyStuck`], a lost connection (final review of 0.3,
-/// isolation 1; round 1 of the review of PR #35).
+/// [`WorkerError::TooManyStuck`], a lost connection.
+// Refs: final review of 0.3, isolation 1; rounds 1 and 2 of the review of PR #35; D4.
 pub async fn run_round(
     client: &mut Client,
     executor: &Executor,
@@ -875,7 +900,7 @@ pub async fn lag(client: &mut Client, root: RootId) -> Result<Option<Duration>, 
 
 /// The due schedules of `root` this binary does not fire because it reads
 /// them differently (another cron or zone, aligned by a process that
-/// started later, D-0070): the names of their handlers. For the operator
+/// started later): the names of their handlers. For the operator
 /// to poll, as [`lag`]: a non-empty answer means this process should be
 /// restarted after the last process of the other version exits. `run`
 /// keeps running either way (a process that stopped would be restarted
@@ -921,10 +946,10 @@ pub async fn sweep_outbox(shredder: &mut Client, root: RootId) -> Result<u64, Er
     Ok(deleted)
 }
 
-/// Fires the due `Tick`s of `root` this binary fires (plan 0.3, D5, RV-4),
+/// Fires the due `Tick`s of `root` this binary fires,
 /// in one transaction. First the root's schedules are brought in line
 /// with this binary's `Tick`s, if its process started after the one that
-/// last did ([`sync_schedules`], D-0067): a new `Tick` is scheduled, a
+/// last did ([`sync_schedules`]): a new `Tick` is scheduled, a
 /// changed cron or zone rescheduled from now. Then, for each due schedule
 /// of one of its handlers, read the same way (the same identity): an
 /// outbox row for the firing it was due at (`tick_at`), due now, as the
@@ -936,6 +961,7 @@ pub async fn sweep_outbox(shredder: &mut Client, root: RootId) -> Result<u64, Er
 /// schedule of a handler this binary does not know, or reads differently,
 /// waits for a worker that fires it (a deploy rolling out). Returns how
 /// many it fired.
+// Refs: plan 0.3; D5; RV-4; D-0067.
 async fn fire_ticks(
     client: &mut Client,
     executor: &Executor,
@@ -1257,10 +1283,11 @@ pub(crate) async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), E
     Ok(())
 }
 
-/// Row `id` of `root` stopped being `pending` (RV-22: its counter goes
+/// Row `id` of `root` stopped being `pending` (its counter goes
 /// down in the transaction that marks it): `pending` for a row in the
-/// queue, `waiting` for a row of an `after` that never entered it (D-0068),
+/// queue, `waiting` for a row of an `after` that never entered it,
 /// as the row says. The root has no row in work any more (`busy_until`).
+// Refs: D-0068.
 async fn one_less_pending(tx: &Transaction<'_>, root: RootId, id: u128) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index w
@@ -1280,7 +1307,8 @@ enum Verdict {
     Done,
     Skipped(&'static str),
     /// Skipped, `untrusted`: an Object of this target is not trusted. Its
-    /// Event names the target (review R4-4).
+    /// Event names the target.
+    // Refs: review R4-4.
     Untrusted(&'static str),
     Dead(&'static str),
     /// Not this row's fault (an unknown handler during a rolling deploy, no
@@ -1843,11 +1871,10 @@ async fn attempt(
     Ok(Verdict::Done)
 }
 
-/// The base's idempotency key of a delivery (D3: as a call's, in its own
+/// The base's idempotency key of a delivery (as a call's, in its own
 /// domain), and the hash of what it shows: the root, the Event, the
 /// handler, the `deliver`'s index, its iteration and the person.
-/// The key of a run's one `aprumo.message.delivered` (round 1 of the
-/// review of PR #35): the run (root, what woke it, handler), nothing of
+/// The key of a run's one `aprumo.message.delivered`: the run (root, what woke it, handler), nothing of
 /// its recipients.
 fn delivered_key(root: RootId, at: EventAt, handler: &str) -> (String, [u8; 32]) {
     let mut hasher = Sha256::new();
@@ -1917,12 +1944,13 @@ fn deliver_key(
 }
 
 /// Checks a call the `do` recorded against the handler's declaration, as
-/// the worker is what runs (S1): the `op!` at its index names this very
+/// the worker is what runs: the `op!` at its index names this very
 /// Operation (`calls[index]`), it is listed, a `system` handler has it in
 /// `ops`, it is not `sensitive` (nor structural, for `system`), it does
 /// not create, it acts on a target the handler read, and its input is
 /// exactly its declared fields, with only ids of those targets. Returns
 /// the catalog's Runnable (never the call's own).
+// Refs: S1.
 fn check_call(
     executor: &Executor,
     handler: &HandlerRun,
@@ -1965,7 +1993,8 @@ fn check_call(
 }
 
 /// Whether a call acts only on clean Objects: its `self` and every id of
-/// its input are in `held_clean` (S1, again where the calls are run).
+/// its input are in `held_clean` (again where the calls are run).
+// Refs: S1.
 fn clean_call(call: &Call, held_clean: &BTreeSet<u128>) -> bool {
     let ids_clean = call.input.values().all(|value| match value {
         InputValue::Id(id) => held_clean.contains(id),
@@ -1978,9 +2007,10 @@ fn clean_call(call: &Call, held_clean: &BTreeSet<u128>) -> bool {
 /// Whether every key field of the call (the input a `Lookup` target finds
 /// its Object by) that holds a value, not an id, was trusted by name at
 /// this `op!` (`.trust`): the `do` cannot find an Object by a value it
-/// read from an Object it was not told to trust (review R4-2). Each key
+/// read from an Object it was not told to trust. Each key
 /// takes one of the `.trust`s left at its place, so a `.trust` covers one
-/// call only (0.3 R5).
+/// call only.
+// Refs: review R4-2; 0.3 R5.
 fn keys_trusted(
     call: &Call,
     run: &Runnable,
@@ -2059,10 +2089,11 @@ fn part(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// The idempotency key of a call (RV-4, S4): `aprumo/handler/v1:` and the
+/// The idempotency key of a call: `aprumo/handler/v1:` and the
 /// hex SHA-256 of the root, the Event (`seq`) or the `Tick` (`tick`, when
 /// it was due), the handler, the `op!`'s static index, its iteration in
 /// this run and its target, each length-prefixed. 82 characters.
+// Refs: RV-4; S4.
 fn call_key(root: RootId, at: EventAt, handler: &str, call: &Call, iteration: usize) -> String {
     let mut hasher = Sha256::new();
     part(&mut hasher, &root.raw().to_be_bytes());
@@ -2089,8 +2120,9 @@ fn call_key(root: RootId, at: EventAt, handler: &str, call: &Call, iteration: us
     key
 }
 
-/// SHA-256 of the canonical input, in the domain `aprumo/handler-input/v1`
-/// (RV-28): each field, in name order, length-prefixed name and value.
+/// SHA-256 of the canonical input, in the domain `aprumo/handler-input/v1`:
+/// each field, in name order, length-prefixed name and value.
+// Refs: RV-28.
 fn input_hash(input: &InputValues) -> [u8; 32] {
     let mut hasher = Sha256::new();
     part(&mut hasher, INPUT_DOMAIN);

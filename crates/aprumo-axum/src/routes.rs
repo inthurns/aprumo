@@ -2,8 +2,8 @@
 //! `/r/{root}`, one `GET /r/{root}/<type>/{id}` per type with
 //! `expose: http(read)`, one `GET /r/{root}/views/<name>` per read model
 //! (a list or an aggregate), and the base's
-//! `POST /r/{root}/grants/{id}/renounce` and one's own messages (plan 0.3,
-//! R3): `GET /r/{root}/views/aprumo.inbox`, `GET /r/{root}/messages/{id}`,
+//! `POST /r/{root}/grants/{id}/renounce` and one's own messages:
+//! `GET /r/{root}/views/aprumo.inbox`, `GET /r/{root}/messages/{id}`,
 //! `POST /r/{root}/messages/{id}/read` and `.../archive`.
 //!
 //! Read `call` top to bottom: root, token, identity, `Idempotency-Key`,

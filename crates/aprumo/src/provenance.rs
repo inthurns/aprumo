@@ -1,4 +1,4 @@
-//! Who wrote each value (design §4, §5; plan 0.3, R4).
+//! Who wrote each value (design §4, §5).
 //!
 //! Every attribute of an Object keeps, next to its value, the provenance of
 //! its last write: its [`Origin`], its authors (the principals the value
@@ -20,6 +20,7 @@
 //! ([`Source`]), opaque and sealed: the executor holds an input field as
 //! the caller's, and a read value as its authors', only when the value
 //! written is the one the claim names; anything else counts as derived.
+// Refs: plan 0.3; R4.
 
 use std::collections::BTreeSet;
 use std::ops::Deref;
@@ -173,11 +174,12 @@ impl Provenance {
 const SYSTEM_AUTHOR_DOMAIN: &[u8] = b"aprumo/system-author/v1";
 
 /// Who the base writes as, for the provenance of what a `system` handler
-/// with this `owner` writes (review R4-1): one author per owner role, so
+/// with this `owner` writes: one author per owner role, so
 /// that what the base wrote for one role is never trusted by a handler of
 /// another. Never the base's own principal, which no handler is an author
 /// as. Derived from the role's name (SHA-256, domain
 /// `aprumo/system-author/v1`).
+// Refs: review R4-1.
 pub fn system_author(owner: &str) -> Principal {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -216,8 +218,8 @@ pub fn parse_principal(text: &str) -> Option<Principal> {
 /// claim names (the input field, or the attribute it loaded with
 /// `read`); otherwise the value counts as derived. Sealed with
 /// [`WriteArg`] and [`Given`], so no code of the app can pair a value
-/// with a claim of its choosing (0.3 R5, the condition of review R4 for
-/// the 0.3 tag).
+/// with a claim of its choosing.
+// Refs: 0.3 R5, the condition of review R4 for the 0.3 tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source(Claim);
 

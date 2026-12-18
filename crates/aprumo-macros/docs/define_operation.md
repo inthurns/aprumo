@@ -41,6 +41,14 @@ define_operation! { make on Transfer, group: payments, creates: true,
   attributes (reading them takes a target `self => read`, e.g.
   `uses { me: self => read }`), and a target without `read` comes with only
   the attribute a `reveals` of its action answers for (`available(n)`).
+  Each input field arrives as an `Input<T>` (it reads as `T`): a setter
+  or action given it records the caller as the value's author (design
+  §4). Setters and actions take any sealed `Given<T>` (a plain `T`, an
+  `Input<T>`, an attribute as read); a value computed in `apply` is
+  recorded as derived, with the authors of everything the Operation
+  read. The executor holds a claim only when the value is the one it
+  names (the input's field, or the attribute as loaded): the app cannot
+  make up a cleaner one.
 - **`triggers: [handler, ...]`** (since 0.3): every listed handler whose
   `on` this Operation can generate, and no other; `catalog!` names what is
   missing or extra, and `base fix` rewrites the list. It counts the kinds

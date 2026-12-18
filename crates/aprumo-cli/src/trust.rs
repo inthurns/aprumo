@@ -1,4 +1,4 @@
-//! `.trust` in handlers and `trust.lock` (plan 0.3, D12, RV-32).
+//! `.trust` in handlers and `trust.lock`.
 //!
 //! Every `x.trust("reason")` in the `do` of a `define_handler!` is listed
 //! by `base check`, with its file, line and reason. Each must have its
@@ -19,7 +19,7 @@
 //!   in the order written, each kind on its own (as `define_handler!`
 //!   numbers them);
 //! - `<argument>`: `target`, or the input field (`op!`); `to`, the
-//!   recipient (`deliver`, plan 0.3 R3);
+//!   recipient (`deliver`);
 //! - `<occurrence>`: the `.trust` in the handler, counted from 0;
 //! - `<hash>`: the first 16 hex digits of the SHA-256 of the trusted
 //!   expression's tokens (domain [`EXPR_DOMAIN`]);
@@ -33,6 +33,7 @@
 //! written by a `macro_rules!` included ([`from_handlers`]). The source is
 //! read only to show where each one is; one the source does not show (a
 //! macro wrote it) is shown at [`GENERATED`].
+// Refs: plan 0.3; D12; RV-32; plan 0.3 R3.
 
 use aprumo::handler::{HandlerRun, TrustCall};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};

@@ -342,8 +342,8 @@ fn generated_kinds(ops: &[OperationMeta], index: usize) -> Vec<EventKind> {
     kinds
 }
 
-/// Whether `kind` is an Operation's own Event, a Link's or an Object's
-/// (plan 0.3, RV-2).
+/// Whether `kind` is an Operation's own Event, a Link's or an Object's.
+// Refs: plan 0.3; RV-2.
 fn kind_source(
     kind: &EventKind,
     ops: &[OperationMeta],
@@ -448,8 +448,9 @@ fn explain_handler(name: &str, declarations: &Declarations, now: i64) -> Option<
 }
 
 /// The next firing of `tick` after `now` (seconds since 1970), as the
-/// worker would count it (D5, RV-35). In a calendar's zone, only the local
+/// worker would count it. In a calendar's zone, only the local
 /// time: the instant is the database's to tell.
+// Refs: D5; RV-35.
 fn next_firing(tick: &TickMeta, now: i64) -> String {
     let day = now.div_euclid(86_400);
     let minute = u16::try_from(now.rem_euclid(86_400) / 60).unwrap_or(0);
@@ -482,7 +483,8 @@ fn last_holiday(calendar: &CalendarMeta) -> String {
     }
 }
 
-/// `base explain <calendar>`: its weekend, zone and holidays (D5).
+/// `base explain <calendar>`: its weekend, zone and holidays.
+// Refs: D5.
 fn explain_calendar(name: &str, declarations: &Declarations) -> Option<String> {
     let calendar = declarations.calendars.iter().find(|c| c.name == name)?;
     let weekend: Vec<String> = (0..7u8)

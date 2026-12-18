@@ -1,4 +1,4 @@
-//! What the executor does for handlers (plan 0.3, R1b): the outbox rows an
+//! What the executor does for handlers: the outbox rows an
 //! Operation writes (step 10 of [`Executor::run`]), and, for the worker,
 //! whose authority a handler runs with, what it reads again (`uses`) and
 //! the Operations it asks for, in the worker's open transaction.
@@ -6,6 +6,7 @@
 //! The worker (`crate::worker`) reads top to bottom one outbox row at a
 //! time; it calls what is here for the parts that need the executor's
 //! authorization.
+// Refs: plan 0.3; R1b.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,12 +31,15 @@ use crate::worker::{
 };
 use crate::{Error, begin_root, chain, new_id, parse_uuid, roles, schedule, uuid_text};
 
-/// Version of the `authority_snapshot` format (plan 0.3, RV-17).
+/// Version of the `authority_snapshot` format.
+// Refs: plan 0.3; RV-17.
 const SNAPSHOT_VERSION: i64 = 1;
 
-/// Kind of the Event of a row that died (plan 0.3, D4).
+/// Kind of the Event of a row that died.
+// Refs: plan 0.3; D4.
 pub(crate) const DEAD_EVENT: &str = "aprumo.handler.dead";
-/// Kind of the Event of a row that ended with no effect (D6, RV-27).
+/// Kind of the Event of a row that ended with no effect.
+// Refs: D6; RV-27.
 pub(crate) const SKIPPED_EVENT: &str = "aprumo.handler.skipped";
 /// Most `dead` rows [`Executor::dead_handler_rows`] returns at once.
 pub const MAX_DEAD_ROWS: i64 = 100;
@@ -112,9 +116,10 @@ pub const BORN_DEAD: [&str; 6] = [
     "malformed_row",
 ];
 
-/// Whom a handler's targets are trusted by (plan 0.3, RV-7): the
+/// Whom a handler's targets are trusted by: the
 /// principal that caused the Event, and the owner role of a `system`
 /// handler (`None` for `causer`).
+// Refs: plan 0.3; RV-7.
 #[derive(Clone, Copy)]
 pub(crate) struct TrustBy<'a> {
     pub(crate) causer: Principal,
@@ -142,7 +147,8 @@ pub(crate) enum TargetsRead {
     /// Every target, in `uses` order.
     Loaded(Found),
     /// A target is missing, changed under the read, or the handler may
-    /// not read it: `skipped` (plan 0.3, RV-3, RV-27), with this reason.
+    /// not read it: `skipped`, with this reason.
+    // Refs: plan 0.3; RV-3; RV-27.
     Skipped(&'static str),
     /// The `uses` is not one a handler may declare (a `HandlerRun` written
     /// by hand): `dead`, with this reason.
@@ -168,11 +174,13 @@ pub(crate) struct Found {
     pub(crate) clean: BTreeSet<u128>,
     /// The authors of everything the `do` reads (every attribute of every
     /// target it reads): with the acting principal, the authors of what its
-    /// `op!` inputs carry (plan 0.3, D12).
+    /// `op!` inputs carry.
+    // Refs: plan 0.3; D12.
     pub(crate) read_authors: Authors,
     /// The authors of the Link each Object along a Link was reached by
     /// (`many` when not known): they go with its id into what an `op!`
-    /// does with it (review R4-1).
+    /// does with it.
+    // Refs: review R4-1.
     pub(crate) link_authors: BTreeMap<u128, Authors>,
 }
 
@@ -291,7 +299,8 @@ fn wakes(kind: &str, on: &On) -> bool {
 
 /// An Event of the base about a handler run: its name, the Event it ran
 /// for (`event`, its seq) or the `Tick` (`tick`, when it was due, in µs)
-/// and a reason code, never a value (D4).
+/// and a reason code, never a value.
+// Refs: D4.
 pub(crate) fn handler_draft(kind: &str, handler: &str, at: Option<EventAt>, code: &str) -> Draft {
     let actor = Actor {
         principal: roles::system_principal(),
@@ -340,12 +349,13 @@ async fn statement_micros(tx: &Transaction<'_>, base: &mut Option<i64>) -> Resul
     Ok(now)
 }
 
-/// When the row of a handler with `after` is due, in µs (D5): the
+/// When the row of a handler with `after` is due, in µs: the
 /// statement's time plus the duration, or that many business days later
 /// at the same local time. `None` past the ceilings (`MAX_AFTER`,
 /// `MAX_BUSINESS_DAYS`, `MAX_AFTER_DAYS`): the row is born `dead`
 /// (`after_too_far`). The macros refuse those values; a `HandlerMeta`
 /// written by hand meets this.
+// Refs: D5.
 async fn after_due(
     tx: &Transaction<'_>,
     base: &mut Option<i64>,
@@ -382,8 +392,8 @@ pub(crate) struct Chain {
     pub(crate) by_agent: bool,
 }
 
-/// The snapshot of a `Tick` row: the root's `System`, which no one is
-/// (RV-25).
+/// The snapshot of a `Tick` row: the root's `System`, which no one is.
+// Refs: RV-25.
 pub(crate) fn system_snapshot() -> Json {
     let actor = Actor {
         principal: roles::system_principal(),
@@ -403,15 +413,18 @@ pub(crate) fn ticks(
 }
 
 /// How far ahead of the database's clock a process may have started and
-/// still be believed as a writer of schedules (D-0070), in µs.
+/// still be believed as a writer of schedules, in µs.
+// Refs: D-0070.
 const MAX_CLOCK_AHEAD_MICROS: i64 = crate::worker::MAX_CLOCK_AHEAD.as_micros() as i64;
 
-/// Domain of a schedule's identity (D-0067).
+/// Domain of a schedule's identity.
+// Refs: D-0067.
 const SPEC_DOMAIN: &[u8] = b"aprumo/tick-spec/v1";
 
-/// The identity of a `Tick`'s schedule (D-0067): SHA-256, in hex, of its
+/// The identity of a `Tick`'s schedule: SHA-256, in hex, of its
 /// cron as written and the zone it is read in, each with its length. Two
 /// binaries that read a schedule the same way give it the same identity.
+// Refs: D-0067.
 pub(crate) fn tick_spec(tick: &TickMeta) -> String {
     let mut hasher = Sha256::new();
     hasher.update(SPEC_DOMAIN);
@@ -428,7 +441,8 @@ pub(crate) fn tick_spec(tick: &TickMeta) -> String {
 
 /// This binary's `Tick`s as the writer of schedules: each one's name,
 /// identity and schedule, and when its process started (µs since 1970),
-/// which orders binaries (D-0067).
+/// which orders binaries.
+// Refs: D-0067.
 pub(crate) struct TickSet {
     pub(crate) names: Vec<&'static str>,
     pub(crate) specs: Vec<String>,
@@ -447,7 +461,7 @@ impl TickSet {
 }
 
 /// Brings `root`'s schedules in line with `set` when `set`'s process
-/// started after the one that last did (D-0067): a missing schedule is
+/// started after the one that last did: a missing schedule is
 /// written, one of another identity is moved to its first firing after now
 /// (for this binary's cron), and the root remembers `set.since`. A process
 /// that started earlier (an old binary still running in a deploy) changes
@@ -455,6 +469,7 @@ impl TickSet {
 /// one started last wins. A cron with no firing left is scheduled at
 /// `infinity`. A schedule of a handler `set` does not know is left alone.
 /// Returns how many schedules it wrote.
+// Refs: D-0067.
 pub(crate) async fn sync_schedules(
     tx: &Transaction<'_>,
     root: RootId,
@@ -518,11 +533,12 @@ pub(crate) async fn sync_schedules(
 
 /// The index's next firing for `root`: the earliest `next_at` among the
 /// schedules of the handlers this binary knows. One it reads differently
-/// counts too, but never before `SKIPPED_TICK_BACKOFF` from now (D-0072):
+/// counts too, but never before `SKIPPED_TICK_BACKOFF` from now:
 /// the root is still found, and the skip reported
-/// (`Report::skipped_ticks`, `worker::skipped_ticks`, D-0070), at the back
-/// of the round, so such roots never starve the partition's rows (D4). A
+/// (`Report::skipped_ticks`, `worker::skipped_ticks`), at the back
+/// of the round, so such roots never starve the partition's rows. A
 /// handler it does not know waits for a binary that knows it.
+// Refs: D-0072; D-0070; D4.
 pub(crate) async fn refresh_index_tick(
     tx: &Transaction<'_>,
     root: RootId,
@@ -583,7 +599,8 @@ impl Executor {
         self.declarations.calendars
     }
 
-    /// The catalog's `Tick`s as the writer of schedules (D-0067).
+    /// The catalog's `Tick`s as the writer of schedules.
+    // Refs: D-0067.
     pub(crate) fn tick_set(&self) -> TickSet {
         let mut set = TickSet {
             names: Vec::new(),
@@ -600,15 +617,16 @@ impl Executor {
     }
 
     /// Brings `root`'s schedules in line with the catalog's `Tick`s now,
-    /// as the worker does when it visits a root (D-0067): writes the root's
+    /// as the worker does when it visits a root: writes the root's
     /// row of the worker's index if it has none, each missing schedule
     /// starts at its first firing after now, one of another identity (a
     /// changed cron or zone) is moved to it. Nothing changes when a process
     /// started later already did it. `create_root` does this for a new
-    /// root. **Call it once per root created before 0.3 milestone R2**
-    /// (D-0071): a root with no row in the worker's index (one that never
+    /// root. **Call it once per root created before 0.3.0**:
+    /// a root with no row in the worker's index (one that never
     /// woke a handler) is invisible to the worker, which cannot schedule
     /// its `Tick`s by itself. Returns how many schedules it wrote.
+    // Refs: D-0067; D-0071.
     pub async fn schedule(&self, client: &mut Client, root: RootId) -> Result<u64, ExecError> {
         let set = self.tick_set();
         let tx = begin_root(client, root).await?;
@@ -629,14 +647,15 @@ impl Executor {
     }
 
     /// Step 10 of [`Executor::run`]: one outbox row per (Event, handler)
-    /// whose `on` matches (plan 0.3, RV-23), `depth` deep, with the snapshot
-    /// of the causer's authority (RV-26). A row is born `dead`, with its
+    /// whose `on` matches, `depth` deep, with the snapshot
+    /// of the causer's authority. A row is born `dead`, with its
     /// Event, past [`MAX_HANDLER_DEPTH`], for a `causer` handler whose
-    /// causer is the base itself (it has no authority of its own, S7), or
+    /// causer is the base itself (it has no authority of its own), or
     /// past [`MAX_SNAPSHOT_GRANTS`]. Past [`MAX_PENDING_PER_ROOT`] rows due
     /// in the root, the whole Operation is refused (`TooManyPending`); past
     /// [`MAX_WAITING_PER_ROOT`] rows of an `after` waiting, too
-    /// (`TooManyWaiting`, D-0068).
+    /// (`TooManyWaiting`).
+    // Refs: plan 0.3; RV-23; RV-26; S7; D-0068.
     pub(super) async fn write_outbox(
         &self,
         tx: &Transaction<'_>,
@@ -890,13 +909,14 @@ impl Executor {
         })))
     }
 
-    /// `as: causer` (plan 0.3, D7 and RV-26): the causer's authority now,
+    /// `as: causer`: the causer's authority now,
     /// within its snapshot. A role counts only if all its groups were the
     /// causer's then; a grant only if it is one of the snapshot's. Refused
-    /// (`dead`, with the reason): the base itself as causer (S7), a causer
+    /// (`dead`, with the reason): the base itself as causer, a causer
     /// who no longer authenticates (`causer_unauthenticated`: no identity
     /// linked, or an agent whose person has none or whose delegation
     /// ended), a delegation that changed.
+    // Refs: plan 0.3; D7; RV-26; S7.
     pub(crate) async fn causer_as(
         &self,
         tx: &Transaction<'_>,
@@ -940,9 +960,10 @@ impl Executor {
         Ok(Ok(HandlerAs { caller, authority }))
     }
 
-    /// `as: system(owner: ...)` (plan 0.3, D7 and RV-25): the root's
+    /// `as: system(owner: ...)`: the root's
     /// `System` principal with the groups of `owner`, no grant. The ceiling
     /// `ops` is the worker's to check, call by call.
+    // Refs: plan 0.3; D7; RV-25.
     pub(crate) async fn system_as(
         &self,
         tx: &Transaction<'_>,
@@ -972,7 +993,7 @@ impl Executor {
         Ok(Ok(HandlerAs { caller, authority }))
     }
 
-    /// Reads a handler's `uses` again, as it runs (plan 0.3, D6): `self`
+    /// Reads a handler's `uses` again, as it runs: `self`
     /// (the Event's Object) and the Objects of the Links from it, each
     /// locked in canonical order and authorized for its mode (`read` or
     /// `reference`) with the handler's authority. `self` must at least be
@@ -980,12 +1001,13 @@ impl Executor {
     /// (design §12). Missing or unreadable: [`TargetsRead::Skipped`]; a
     /// shape or type the base does not run: [`TargetsRead::Refused`].
     ///
-    /// Each Object along a Link gets its trust from the Link's provenance
-    /// (plan 0.3, RV-7, RV-29): `by_causer` when the causer alone wrote it,
+    /// Each Object along a Link gets its trust from the Link's provenance:
+    /// `by_causer` when the causer alone wrote it,
     /// `trusted` by the handler's authority (the owner role, for `system`). A
     /// structural Link an agent wrote, one imported, or one whose
-    /// provenance is not known (written before 0.3 R4 and not backfilled)
-    /// is not clean: [`TargetsRead::Skipped`], `untrusted` (RV-16).
+    /// provenance is not known (written before 0.3.0 and not backfilled)
+    /// is not clean: [`TargetsRead::Skipped`], `untrusted`.
+    // Refs: plan 0.3; D6; RV-7; RV-29; RV-16.
     pub(crate) async fn handler_targets(
         &self,
         tx: &Transaction<'_>,
@@ -1231,8 +1253,8 @@ impl Executor {
 
     /// Runs one Operation a handler asked for, in the worker's transaction
     /// (bound to `root`, membership lock taken), with the handler's
-    /// authority. Its key is the base's own (`aprumo/handler/v1:...`,
-    /// RV-4): a second run of the same call answers the first outcome.
+    /// authority. Its key is the base's own (`aprumo/handler/v1:...`):
+    /// a second run of the same call answers the first outcome.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_handler_call(
         &self,
@@ -1412,7 +1434,7 @@ impl Executor {
 }
 
 /// The provenance of Link `link` from `from` to `to`, when kept (written
-/// since 0.3 R4, or backfilled).
+/// since 0.3.0, or backfilled).
 async fn link_provenance(
     tx: &Transaction<'_>,
     root: RootId,
@@ -1445,15 +1467,17 @@ async fn link_provenance(
 }
 
 /// Whether a write of this origin can be clean: never one by an agent
-/// (RV-16) nor one imported.
+/// nor one imported.
+// Refs: RV-16.
 fn human_or_base(origin: EventOrigin) -> bool {
     matches!(origin, EventOrigin::Direct | EventOrigin::System)
 }
 
 /// Whether every author is a person who holds role `owner` now, or the
-/// base writing for `owner` (RV-7, review R4-1); never with authors not
+/// base writing for `owner`; never with authors not
 /// known. The base writing for another owner, or the base before authors
 /// were kept per owner, is not `owner`.
+// Refs: RV-7; review R4-1.
 async fn owner_wrote(
     tx: &Transaction<'_>,
     root: RootId,

@@ -432,12 +432,13 @@ mod tests {
 /// `serde_json` keeps; JSON object order carries no meaning). An `Int`
 /// beyond [`MAX_JSON_INT`] is an error, never a rounded number.
 ///
-/// Next to `attrs`, `provenance` (design §4, plan 0.3 D11): for each
+/// Next to `attrs`, `provenance` (design §4): for each
 /// attribute shown whose last write was not `direct`, or whose authors are
 /// not exactly who wrote it (a copy, a value derived from what others
 /// wrote, a value from before provenance existed), its origin and the
 /// count of its authors (`"2"`, `"many"`), never who they are. Left out
 /// when no attribute needs it.
+// Refs: plan 0.3 D11.
 pub fn encode_object(
     object: &crate::run::Loaded,
     declared: &[crate::decl::AttrMeta],

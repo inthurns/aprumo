@@ -1,4 +1,4 @@
-//! Time for handlers (design §5, plan 0.3 D5, milestone R2): `after`
+//! Time for handlers (design §5): `after`
 //! (a duration or business days of a calendar) and `Tick(<cron>)`.
 //!
 //! Everything here is pure: civil dates, calendars declared with
@@ -19,16 +19,19 @@
 //!   or a list of those (`a/step` is refused); it restricts the day of the month or the day of
 //!   the week, never both. It is read in UTC, or in the zone of a calendar
 //!   (`Tick("<cron>", tz: <calendar>)`).
+// Refs: plan 0.3 D5; milestone R2.
 
 use core::time::Duration;
 
 use crate::decl::{Message, same_name};
 
-/// The longest `after` (D5): a duration up to it; business days whose end
+/// The longest `after`: a duration up to it; business days whose end
 /// lands past it make the row be born `dead` (`after_too_far`).
+// Refs: D5.
 pub const MAX_AFTER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// [`MAX_AFTER`] in days: the most days `add_business_days` looks ahead.
-/// Derived from it (D-0067), so the two never disagree.
+/// Derived from it, so the two never disagree.
+// Refs: D-0067.
 pub const MAX_AFTER_DAYS: u32 = (MAX_AFTER.as_secs() / SECONDS_PER_DAY) as u32;
 /// Seconds in a day (of UTC; a local day across daylight saving is not).
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
@@ -43,9 +46,10 @@ pub const MAX_BUSINESS_DAYS: u32 = 200;
 pub const MAX_HOLIDAYS: usize = 4_096;
 /// Longest time zone name of a calendar (IANA names are far shorter).
 pub const MAX_ZONE_BYTES: usize = 64;
-/// The shortest interval between two firings of a `Tick` (D5). A cron of
+/// The shortest interval between two firings of a `Tick`. A cron of
 /// five fields never fires more often than once a minute; a sixth field
 /// (seconds) is refused.
+// Refs: D5.
 pub const MIN_TICK: Duration = Duration::from_secs(60);
 /// Most days `Cron::next_after` looks ahead: a cron that fires only on
 /// February 29 waits up to eight years (2096 to 2104).

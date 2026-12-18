@@ -53,8 +53,8 @@ define_read_model! { accounts on Account,
   without `read`: a filter on another attribute would tell its value).
 - Rows and answers may gain keys in later versions (`provenance` is
   reserved): clients ignore keys they do not know.
-- Until `Tainted` exists, a list does not mark values an agent wrote:
-  whoever shows them must treat them as untrusted.
+- A list row does not carry provenance yet (the key is reserved): whoever
+  shows a list's values must treat them as untrusted.
 
 ## Scopes
 

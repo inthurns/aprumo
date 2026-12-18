@@ -1,5 +1,5 @@
 //! `base fix`: rewrites the `triggers` of each `define_operation!` from
-//! the sources alone (plan 0.3, D8 and RV-34).
+//! the sources alone.
 //!
 //! The app need not compile: a stale `triggers` is exactly what stops it.
 //! So this reads the sources with `syn` and works out, by the same rules as
@@ -18,6 +18,7 @@
 //! `check`/`apply`); comments and code elsewhere stay as they are. It runs
 //! from the app's `base` command (`base fix`), or, when the app does not
 //! compile, from the `base-fix` binary of this crate.
+// Refs: plan 0.3; D8; RV-34.
 
 use std::fmt;
 

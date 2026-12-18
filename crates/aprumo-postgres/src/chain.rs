@@ -1,8 +1,9 @@
-//! The Event chain in Postgres: append, verify and erase (design §1.4, B4).
+//! The Event chain in Postgres: append, verify and erase (design §1.4).
 //!
 //! Each function reads top to bottom as the steps it takes. The chain logic
 //! itself (hashing, signatures, verification) lives in [`aprumo::event`];
 //! this module only moves rows.
+// Refs: B4.
 
 use std::collections::{BTreeMap, BTreeSet};
 
