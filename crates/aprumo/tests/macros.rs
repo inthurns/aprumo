@@ -10,11 +10,12 @@ fn declarations() {
     // project and overwrite each other's binaries.
     cases.pass("tests/macros/recipes/approval_escalation.rs");
     cases.pass("tests/macros/recipes/escalate_sla.rs");
+    cases.pass("tests/macros/recipes/notify_mention.rs");
     cases.compile_fail("tests/macros/fail/*.rs");
 }
 
 // The recipes of the design (§5 and §14) that concern handlers (plan 0.3,
-// RV-14). `approval_escalation` and `escalate_sla` run in `declarations`
+// RV-14). `approval_escalation`, `escalate_sla` and `notify_mention` run in `declarations`
 // (each stays here, ignored, to be run alone); those that need a
 // later release are ignored, with the release (run them one at a time).
 
@@ -25,7 +26,7 @@ fn recipe_escalate_sla() {
 }
 
 #[test]
-#[ignore = "needs `deliver` (0.3, milestone R3); `Tainted` targets came in milestone R4"]
+#[ignore = "runs in `declarations` since 0.3 milestone R3 (two trybuild runs at once collide)"]
 fn recipe_notify_mention() {
     trybuild::TestCases::new().pass("tests/macros/recipes/notify_mention.rs");
 }

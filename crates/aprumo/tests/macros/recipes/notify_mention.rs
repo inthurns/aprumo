@@ -1,6 +1,8 @@
 // Design §14, the comment with mentions: each person mentioned gets the
-// comment in the inbox. Needs `deliver` (0.3, milestone R3) and a target
-// along a `ref` Link, which `Tainted` opens (0.3, milestone R4).
+// comment in the inbox (`deliver`, 0.3 milestone R3). The mentions are a
+// `ref` Link, so each one arrives `Tainted` (milestone R4): the handler
+// delivers only to whom the causer itself mentioned, and the members read
+// their inbox through `aprumo.inbox_own`.
 use aprumo::{catalog, define_handler, define_link, define_operation, define_role, define_type};
 
 define_type! { Post { attrs: { title: Text }, permissions: { read: commenting, reference: commenting } } }
@@ -27,9 +29,14 @@ define_operation! { post on Comment, group: commenting, creates: true,
 }
 define_handler! { notify_mention, on: Mention.created, as: causer,
     uses: { c: self => read, to: c.links(Mention).to => reference },
-    do: |_ev, _c, to| deliver(to, fields: [body], channel: inbox),
+    do: |_ev, _c, to| {
+        for person in to.iter() {
+            deliver(person.if_authored_by_causer()?, fields: [body], channel: inbox)?;
+        }
+        Ok(())
+    },
 }
-define_role! { member: [commenting, staff] }
+define_role! { member: [commenting, staff, aprumo.inbox_own] }
 catalog! {
     types: [Post, Comment],
     links: [Mention],

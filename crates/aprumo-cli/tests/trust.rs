@@ -231,3 +231,57 @@ fn base_check_reads_the_lock_end_to_end() -> Result<(), Box<dyn std::error::Erro
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+/// A handler that trusts a recipient of `deliver` (plan 0.3, R3), after
+/// an `op!`: the `deliver` has its own place, never an `op!`'s.
+const DELIVER_SOURCE: &str = r#"
+use aprumo::define_handler;
+
+define_handler! { notify, on: note.mention, as: causer,
+    uses: { n: self => read, to: n.links(Mention).to => reference },
+    do: |_ev, n, to| {
+        op!(note.stamp, n, NoteStampInput {})?;
+        for person in to.iter() {
+            deliver(person.trust("every mention is reviewed"), fields: [body], channel: inbox)?;
+        }
+        Ok(())
+    },
+}
+"#;
+
+#[test]
+fn a_trusted_recipient_of_deliver_needs_its_entry() -> Result<(), String> {
+    let uses = trust_uses(&sources(DELIVER_SOURCE));
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    let found = &uses[0];
+    assert!(found.deliver, "{found:?}");
+    assert_eq!((found.op, found.argument.as_str()), (0, "to"));
+    assert_eq!(found.line, 10);
+    assert_eq!(found.reason, "every mention is reviewed");
+    assert!(
+        found.entry().starts_with("notify deliver0.to #0 "),
+        "{}",
+        found.entry()
+    );
+    // Not locked: the check fails, and names the line to add.
+    let findings = check_lock(&uses, Some("# reviewed\n"));
+    let errors = errors(&findings);
+    assert_eq!(errors.len(), 1, "{findings:?}");
+    let Finding::TrustUnlocked { entry, .. } = errors[0] else {
+        return Err(format!("{errors:?}"));
+    };
+    assert_eq!(entry, &found.entry());
+    // An entry for an `op!` at the same index is another place.
+    let as_op = found.entry().replace("deliver0.to", "op0.to");
+    let findings = check_lock(&uses, Some(&format!("{as_op}\n")));
+    assert!(
+        crate::errors(&findings)
+            .iter()
+            .any(|f| matches!(f, Finding::TrustUnlocked { .. })),
+        "{findings:?}"
+    );
+    // Locked: it passes.
+    let findings = check_lock(&uses, Some(&lock_of(&uses)));
+    assert!(crate::errors(&findings).is_empty(), "{findings:?}");
+    Ok(())
+}
