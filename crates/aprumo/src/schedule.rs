@@ -15,8 +15,8 @@
 //!   is neither in the weekend nor a holiday); never more than
 //!   [`MAX_AFTER`] ahead.
 //! - A cron has five fields (minute, hour, day of the month, month, day of
-//!   the week, Sunday = 0), each `*`, `a`, `a-b`, with an optional `/step`,
-//!   or a list of those; it restricts the day of the month or the day of
+//!   the week, Sunday = 0), each `*`, `a`, `a-b`, `*/step` or `a-b/step`,
+//!   or a list of those (`a/step` is refused); it restricts the day of the month or the day of
 //!   the week, never both. It is read in UTC, or in the zone of a calendar
 //!   (`Tick("<cron>", tz: <calendar>)`).
 
@@ -28,7 +28,13 @@ use crate::decl::{Message, same_name};
 /// lands past it make the row be born `dead` (`after_too_far`).
 pub const MAX_AFTER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// [`MAX_AFTER`] in days: the most days `add_business_days` looks ahead.
-pub const MAX_AFTER_DAYS: u32 = 365;
+/// Derived from it (D-0067), so the two never disagree.
+pub const MAX_AFTER_DAYS: u32 = (MAX_AFTER.as_secs() / SECONDS_PER_DAY) as u32;
+/// Seconds in a day (of UTC; a local day across daylight saving is not).
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+// A whole number of days, and the cast above loses nothing.
+const _: () = assert!(MAX_AFTER.as_secs() % SECONDS_PER_DAY == 0);
+const _: () = assert!(MAX_AFTER.as_secs() / SECONDS_PER_DAY <= u32::MAX as u64);
 /// Most business days an `after` may count (checked when the app
 /// compiles): with a weekend of two days and a few holidays, they end
 /// well within [`MAX_AFTER`].
@@ -786,7 +792,7 @@ const fn parse_field(
     Ok(Field { bits, any })
 }
 
-/// One item: `*`, `a`, `a-b`, each with an optional `/step`.
+/// One item: `*`, `a`, `a-b`, `*/step` or `a-b/step` (never `a/step`).
 const fn parse_item(
     bytes: &[u8],
     start: usize,
@@ -897,7 +903,7 @@ impl CronError {
                 "has six fields: a field of seconds would fire more often than MIN_TICK (one minute); write five: minute hour day-of-month month day-of-week",
             ),
             CronProblem::Malformed => head.push(
-                "is not `*`, `a` or `a-b`, with an optional `/step` (numbers only; lists with `,`)",
+                "is not `*`, `a`, `a-b`, `*/step` or `a-b/step` (numbers only; lists with `,`)",
             ),
             CronProblem::OutOfRange => head.push("is out of the field's range"),
             CronProblem::BadRange => head.push(

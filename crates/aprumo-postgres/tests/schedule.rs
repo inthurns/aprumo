@@ -18,12 +18,12 @@ use aprumo::id::RootId;
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::schedule::{After, CalendarMeta, Cron, Date, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, Executor};
+use aprumo_postgres::executor::{Caller, ExecError, Executor};
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::schedule;
 use aprumo_postgres::worker::{
-    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_PENDING_PER_ROOT, MIN_LEASE, Report, WorkerError,
-    WorkerSettings,
+    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_PENDING_PER_ROOT, MAX_WAITING_PER_ROOT, MIN_LEASE,
+    Report, WorkerError, WorkerSettings,
 };
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, uuid};
 use proptest::strategy::{Strategy, ValueTree};
@@ -362,6 +362,7 @@ fn model_due(base: i64, n: u32, weekend: u8, holidays: &BTreeSet<i64>, offset: i
 }
 
 const MWF: CalendarMeta = <app::mwf as aprumo::schedule::Calendar>::META;
+const SUNDAYS: CalendarMeta = <app::sundays as aprumo::schedule::Calendar>::META;
 /// Every day a business day: past MAX_BUSINESS_DAYS, still within
 /// MAX_AFTER_DAYS (only the first ceiling refuses it).
 const EVERY_DAY: CalendarMeta = CalendarMeta {
@@ -633,8 +634,8 @@ fn business_days_past_the_ceiling_are_born_dead() -> TestResult {
             .find(|r| r.handler == "far_away")
             .ok_or("listed")?;
         assert!(row.born_dead, "{row:?}");
-        // The two others count; the dead one does not.
-        assert_eq!(s.index(ROOT_A).await?.0, 2);
+        // The two others wait (D-0068); the dead one does not count.
+        assert_eq!(s.counters(ROOT_A).await?, (0, 2));
         s.db.drop().await
     })
 }
@@ -651,7 +652,8 @@ fn create_root_schedules_each_tick_and_indexes_the_first() -> TestResult {
         let names: Vec<&str> = schedules.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(names, ["morning", "nightly"]);
         for (handler, next) in &schedules {
-            // Strictly later, within a week (`morning` skips the weekend).
+            // After the root was created (`now` is read after it, hence the
+            // second of margin), within a week (`morning` skips the weekend).
             assert!(*next > now - MICROS_PER_SECOND, "{handler}");
             assert!(*next <= now + 7 * MICROS_PER_DAY, "{handler}");
         }
@@ -979,6 +981,8 @@ fn hand_written_afters_past_their_ceilings_are_born_dead() -> TestResult {
         handlers.extend([too_long, too_many]);
         let declarations = Declarations {
             handlers: leak(handlers),
+            // The executor refuses a calendar the declarations do not list.
+            calendars: leak(vec![MWF, SUNDAYS, EVERY_DAY]),
             ..app::DECLARATIONS
         };
         let mut s = office_with(declarations, &[ROOT_A]).await?;
@@ -992,4 +996,377 @@ fn hand_written_afters_past_their_ceilings_are_born_dead() -> TestResult {
         }
         s.db.drop().await
     })
+}
+
+// ---------------------------------------------------------------------
+// Review 1 of R2: a changed or new `Tick` in roots that exist, rows that
+// wait apart from the queue, calendars the executor checks (D-0067 to
+// D-0069).
+
+/// The app's declarations with `nightly` firing at `cron` (a binary that
+/// changed it).
+fn nightly_at(cron: &'static str) -> Result<Declarations, Box<dyn Error>> {
+    let tick = TickMeta {
+        text: cron,
+        cron: Cron::parse(cron).map_err(|e| format!("{e:?}"))?,
+        zone: None,
+    };
+    let handlers: Vec<HandlerRun> = app::DECLARATIONS
+        .handlers
+        .iter()
+        .map(|h| match h.meta.name {
+            "nightly" => HandlerRun {
+                meta: HandlerMeta {
+                    on: On::Tick(tick),
+                    ..h.meta
+                },
+                ..*h
+            },
+            _ => *h,
+        })
+        .collect();
+    Ok(Declarations {
+        handlers: leak(handlers),
+        ..app::DECLARATIONS
+    })
+}
+
+/// A process started after the ones before it: the start instant of an
+/// executor orders binaries (D-0067).
+async fn later(declarations: Declarations) -> Result<Executor, Box<dyn Error>> {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    Ok(Executor::new(declarations, app::catalog())?)
+}
+
+/// Stops `handler`'s schedule in `root` (`next_at` = `infinity`), as the
+/// app (D-0066).
+async fn stop_tick(s: &mut Office, root: RootId, handler: &str) -> TestResult {
+    let tx = begin_root(&mut s.app, root).await?;
+    tx.execute(
+        "UPDATE aprumo.schedules SET next_at = 'infinity' WHERE handler = $1",
+        &[&handler],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE aprumo.work_index SET next_tick = (SELECT min(next_at) FROM aprumo.schedules)",
+        &[],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+impl Office {
+    /// `(pending, waiting)` of `root`'s index row.
+    async fn counters(&mut self, root: RootId) -> Result<(i64, i64), Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, root).await?;
+        let row = tx
+            .query_one("SELECT pending, waiting FROM aprumo.work_index", &[])
+            .await?;
+        tx.commit().await?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+
+    /// Sets the index's waiting counter of `root`, as the app (D-0066).
+    async fn set_waiting(&mut self, root: RootId, waiting: i64) -> TestResult {
+        let tx = begin_root(&mut self.app, root).await?;
+        tx.execute("UPDATE aprumo.work_index SET waiting = $1", &[&waiting])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let settings = settings(PARTITION)?;
+        // Stopped (`infinity`): by itself it would never fire again.
+        stop_tick(&mut s, ROOT_A, "nightly").await?;
+        // A later binary moved `nightly` to 04:00 UTC: its first round
+        // finds the root (nothing is due in it) and reschedules from now.
+        let new = later(nightly_at("0 4 * * *")?).await?;
+        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        let now = db_now(&s.app).await?;
+        let schedules = s.schedules(ROOT_A).await?;
+        let (morning, nightly) = (schedules[0].1, schedules[1].1);
+        assert!(
+            nightly > now && nightly <= now + MICROS_PER_DAY,
+            "{now} {nightly}"
+        );
+        assert_eq!(
+            nightly.rem_euclid(MICROS_PER_DAY),
+            4 * 3_600 * MICROS_PER_SECOND
+        );
+        assert_eq!(s.index(ROOT_A).await?.1, Some(morning.min(nightly)));
+        // Once is enough: the next round has nothing to do there.
+        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
+        assert_eq!(report, Report::default());
+        assert_eq!(s.schedules(ROOT_A).await?[1].1, nightly);
+        // The older worker, still running (a deploy rolling out), neither
+        // fires a schedule it reads differently nor rewrites it, even due.
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let due = s.schedules(ROOT_A).await?[1].1;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        assert_eq!(s.schedules(ROOT_A).await?[1].1, due);
+        let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        // The newer one fires it, then 04:00 again.
+        let report = worker::run_pending(&mut s.worker, &new, &settings, ROOT_A).await?;
+        assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
+        let next = s.schedules(ROOT_A).await?[1].1;
+        assert_eq!(
+            next.rem_euclid(MICROS_PER_DAY),
+            4 * 3_600 * MICROS_PER_SECOND
+        );
+        // A rollback: the old binary, started again (later), wins back.
+        let back = later(app::DECLARATIONS).await?;
+        worker::run_round(&mut s.worker, &back, &settings).await?;
+        let next = s.schedules(ROOT_A).await?[1].1;
+        assert_eq!(
+            next.rem_euclid(MICROS_PER_DAY),
+            3 * 3_600 * MICROS_PER_SECOND
+        );
+        // And the 04:00 binary, older now, leaves it.
+        worker::run_round(&mut s.worker, &new, &settings).await?;
+        worker::run_pending(&mut s.worker, &new, &settings, ROOT_A).await?;
+        assert_eq!(s.schedules(ROOT_A).await?[1].1, next);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_changed_calendar_zone_reschedules_too() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let settings = settings(PARTITION)?;
+        // `morning` read in UTC-5 instead of UTC-3.
+        let shifted: &'static CalendarMeta = Box::leak(Box::new(CalendarMeta {
+            name: "mwf_west",
+            path: "tests::mwf_west",
+            zone: "Etc/GMT+5",
+            ..MWF
+        }));
+        let handlers: Vec<HandlerRun> = app::DECLARATIONS
+            .handlers
+            .iter()
+            .map(|h| match h.meta.on {
+                On::Tick(tick) if h.meta.name == "morning" => HandlerRun {
+                    meta: HandlerMeta {
+                        on: On::Tick(TickMeta {
+                            zone: Some(shifted),
+                            ..tick
+                        }),
+                        ..h.meta
+                    },
+                    ..*h
+                },
+                _ => *h,
+            })
+            .collect();
+        let new = later(Declarations {
+            handlers: leak(handlers),
+            calendars: leak(vec![MWF, SUNDAYS, *shifted]),
+            ..app::DECLARATIONS
+        })
+        .await?;
+        worker::run_round(&mut s.worker, &new, &settings).await?;
+        let morning = s.schedules(ROOT_A).await?[0].1;
+        // 09:30 at UTC-5 is 14:30 UTC.
+        assert_eq!(
+            morning.rem_euclid(MICROS_PER_DAY),
+            (14 * 60 + 30) * 60 * MICROS_PER_SECOND
+        );
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_new_tick_is_scheduled_in_an_existing_root_by_one_round() -> TestResult {
+    run(async {
+        // An older binary created the root: only `morning`.
+        let mut s = office_with(without_nightly(), &[ROOT_A]).await?;
+        assert_eq!(s.schedules(ROOT_A).await?.len(), 1);
+        // The binary with `nightly`: one round, nothing called by hand.
+        let new = later(app::DECLARATIONS).await?;
+        let settings = settings(PARTITION)?;
+        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        let now = db_now(&s.app).await?;
+        let schedules = s.schedules(ROOT_A).await?;
+        let names: Vec<&str> = schedules.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(names, ["morning", "nightly"]);
+        let nightly = schedules[1].1;
+        assert!(
+            nightly > now && nightly <= now + MICROS_PER_DAY,
+            "{now} {nightly}"
+        );
+        assert_eq!(
+            nightly.rem_euclid(MICROS_PER_DAY),
+            3 * 3_600 * MICROS_PER_SECOND
+        );
+        // The index points at the earliest of the two.
+        let first = schedules.iter().map(|(_, n)| *n).min();
+        assert_eq!(s.index(ROOT_A).await?.1, first);
+        // And it fires when due.
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let report = worker::run_round(&mut s.worker, &new, &settings).await?;
+        assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn rows_that_wait_count_apart_with_their_own_ceiling() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        s.request(ROOT_A).await?;
+        // `escalate_sla` and `remind_later` wait (`far_away` is born dead):
+        // they are not in the queue.
+        assert_eq!(s.counters(ROOT_A).await?, (0, 2));
+        // A full queue does not refuse an Operation whose handlers wait.
+        s.set_pending(ROOT_A, MAX_PENDING_PER_ROOT).await?;
+        s.request(ROOT_A).await?;
+        assert_eq!(s.counters(ROOT_A).await?, (MAX_PENDING_PER_ROOT, 4));
+        s.set_pending(ROOT_A, 0).await?;
+        // At the waiting ceiling the Operation is refused, nothing written.
+        s.set_waiting(ROOT_A, MAX_WAITING_PER_ROOT - 1).await?;
+        let refused = s
+            .executor
+            .execute::<app::ApprovalRequest>(
+                &mut s.app,
+                ROOT_A,
+                caller(ROOT_A, BRUNO),
+                None,
+                &app::ApprovalRequestInput {},
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ExecError::TooManyWaiting)),
+            "{refused:?}"
+        );
+        assert_eq!(s.rows(ROOT_A, "remind_later").await?.len(), 2);
+        assert_eq!(s.counters(ROOT_A).await?, (0, MAX_WAITING_PER_ROOT - 1));
+        // A waiting row that runs leaves the waiting count.
+        s.set_waiting(ROOT_A, 4).await?;
+        s.age_rows(ROOT_A, "remind_later", 31).await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.done, 2, "{report:?}");
+        assert_eq!(s.counters(ROOT_A).await?, (0, 2));
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn an_unknown_zone_is_named_when_a_root_is_created() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mars: &'static CalendarMeta = Box::leak(Box::new(CalendarMeta {
+            name: "mars",
+            path: "tests::mars",
+            weekend: 0,
+            holidays: "",
+            zone: "Mars/Olympus",
+        }));
+        let cron = "0 3 * * *";
+        let on_mars = HandlerRun {
+            meta: HandlerMeta {
+                name: "on_mars",
+                path: "on_mars",
+                on: On::Tick(TickMeta {
+                    text: cron,
+                    cron: Cron::parse(cron).map_err(|e| format!("{e:?}"))?,
+                    zone: Some(mars),
+                }),
+                ..tick_meta(
+                    "on_mars",
+                    Authority::System {
+                        owner: "boss",
+                        ops: &[],
+                    },
+                )?
+            },
+            targets: &[],
+            run: run_nothing,
+        };
+        let mut handlers = app::DECLARATIONS.handlers.to_vec();
+        handlers.push(on_mars);
+        let executor = Executor::new(
+            Declarations {
+                handlers: leak(handlers),
+                calendars: leak(vec![MWF, SUNDAYS, *mars]),
+                ..app::DECLARATIONS
+            },
+            app::catalog(),
+        )?;
+        let mut app = db.connect_as(Role::App).await?;
+        let created = executor
+            .create_root(
+                &mut app,
+                ROOT_A,
+                "",
+                BOSS,
+                "boss",
+                Identity {
+                    iss: ISSUER,
+                    sub: "boss",
+                },
+            )
+            .await;
+        let message = format!("{}", created.as_ref().err().ok_or("created")?);
+        assert!(
+            message.contains("mars") && message.contains("Mars/Olympus"),
+            "{message}"
+        );
+        db.drop().await
+    })
+}
+
+#[test]
+fn the_executor_refuses_a_calendar_it_cannot_trust() -> TestResult {
+    // Every day in the weekend, written by hand.
+    let no_day = CalendarMeta {
+        name: "no_day",
+        weekend: 0x7f,
+        ..EVERY_DAY
+    };
+    let refused = Executor::new(
+        Declarations {
+            calendars: leak(vec![MWF, SUNDAYS, no_day]),
+            ..app::DECLARATIONS
+        },
+        app::catalog(),
+    );
+    let message = format!("{}", refused.as_ref().err().ok_or("accepted")?);
+    assert!(message.contains("no_day"), "{message}");
+    // A calendar a handler uses but the declarations do not list.
+    let refused = Executor::new(
+        Declarations {
+            calendars: leak(vec![MWF]),
+            ..app::DECLARATIONS
+        },
+        app::catalog(),
+    );
+    let message = format!("{}", refused.as_ref().err().ok_or("accepted")?);
+    assert!(
+        message.contains("far_away") && message.contains("sundays"),
+        "{message}"
+    );
+    // Listed under its name, but not the same calendar (a shadow).
+    let shadow = CalendarMeta {
+        zone: "Etc/GMT+1",
+        ..SUNDAYS
+    };
+    let refused = Executor::new(
+        Declarations {
+            calendars: leak(vec![MWF, shadow]),
+            ..app::DECLARATIONS
+        },
+        app::catalog(),
+    );
+    assert!(refused.is_err(), "a shadow calendar was accepted");
+    Ok(())
 }

@@ -97,7 +97,12 @@ impl core::fmt::Display for On {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Event(kind) => write!(f, "{kind}"),
-            Self::Tick(tick) => write!(f, "Tick(\"{}\", tz: {})", tick.text, tick.zone_name()),
+            // As it is written in `on:` (D-0067): UTC has no `tz:`; a zone is
+            // its calendar's name.
+            Self::Tick(tick) => match tick.zone {
+                None => write!(f, "Tick(\"{}\")", tick.text),
+                Some(calendar) => write!(f, "Tick(\"{}\", tz: {})", tick.text, calendar.name),
+            },
         }
     }
 }

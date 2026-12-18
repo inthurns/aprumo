@@ -30,7 +30,7 @@ define_handler! { review_reassigned, on: order.reassign,
   - `Tick("<cron>")` or `Tick("<cron>", tz: <calendar>)` (since 0.3): a
     schedule, no Event. Five fields (minute, hour, day of the month,
     month, day of the week 0-6 with Sunday 0), numbers only (`*`, `a`,
-    `a-b`, `/step`, lists with `,`), in UTC or in the zone of a
+    `a-b`, `*/step`, `a-b/step`, lists with `,`; never `a/step`), in UTC or in the zone of a
     [`define_calendar!`](macro.define_calendar.html). Refused when it
     compiles: six fields (seconds: below `MIN_TICK`, one minute), both
     day fields restricted, a cron that never fires. A `Tick` acts as

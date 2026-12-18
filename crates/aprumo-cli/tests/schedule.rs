@@ -58,13 +58,16 @@ fn explain(name: &str) -> String {
 fn explain_shows_the_next_firing_of_a_tick() {
     let text = explain("nightly");
     assert!(
-        text.contains("on: Tick(\"0 3 * * *\", tz: UTC) (a schedule, not an Event)"),
+        text.contains("on: Tick(\"0 3 * * *\") (a schedule, not an Event)"),
         "{text}"
     );
     assert!(text.contains("next firing: 2026-12-19 03:00 UTC"), "{text}");
     // In a calendar's zone the instant is the database's to tell.
     let text = explain("morning");
-    assert!(text.contains("tz: America/Sao_Paulo"), "{text}");
+    assert!(
+        text.contains("on: Tick(\"30 9 * * 1-5\", tz: br)"),
+        "{text}"
+    );
     assert!(text.contains("in America/Sao_Paulo (local time"), "{text}");
     assert!(text.contains("its holidays end at 2027-01-01"), "{text}");
 }

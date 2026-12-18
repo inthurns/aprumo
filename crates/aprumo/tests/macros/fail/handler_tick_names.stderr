@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: handler `nightly`: cron `0 9 * * mon`: field 5 (day of the week, 0-6): `mon` is not `*`, `a` or `a-b`, with an optional `/step` (numbers only; lists with `,`)
+error[E0080]: evaluation panicked: handler `nightly`: cron `0 9 * * mon`: field 5 (day of the week, 0-6): `mon` is not `*`, `a`, `a-b`, `*/step` or `a-b/step` (numbers only; lists with `,`)
   --> tests/macros/fail/handler_tick_names.rs:16:37
    |
 16 | define_handler! { nightly, on: Tick("0 9 * * mon"), as: system(owner: manager, ops: []),
