@@ -245,7 +245,8 @@ pub const CANCEL_SETTLE: Duration = Duration::from_millis(50);
 /// `dead` mark or its return to `pending`; a row that ended is already
 /// committed), then the root fails with the `57014`; a recording that is
 /// itself cancelled leaves the row leased until its lease ends, and it
-/// comes back then.
+/// comes back then. A row that ended before such a failure is not
+/// counted in that round's [`Report`].
 pub const MAX_SETTLES: u32 = 8;
 /// How long the statement [`run`] cancels when it starts may run (a
 /// `pg_sleep`): the cancel it sends must stop it before this, or the

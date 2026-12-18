@@ -329,8 +329,8 @@ is a whole `main`, compiled in CI. In order:
    people read their inbox (`define_role! { seller: [selling,
    aprumo.inbox_own] }`). Each run that delivers writes one Event
    `aprumo.message.delivered`, whose `to` lists who got a message;
-   `aprumo_app` reads `aprumo.events`, so never show the `to` of these
-   Events to anyone but that recipient or an admin.
+   `aprumo_app` reads `aprumo.events`, so show a recipient only their
+   own entry of `to`, and the whole list only to an admin.
 9. **In CI**, run `base check --trust-lock trust.lock` when a handler uses
    `.trust("reason")`, and keep `trust.lock` under CODEOWNERS: each
    trusted value is then reviewed where it is written.

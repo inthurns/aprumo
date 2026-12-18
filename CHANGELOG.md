@@ -333,9 +333,9 @@ messages to a person's inbox (`deliver`), and who wrote each value
   `aprumo.message.delivered` per run that asked for deliveries, whoever
   got a message (fields `handler`, `subject`, `messages`, `to`), so the
   count of Events never tells who could read. The Event lists in `to`
-  who got a message: `aprumo_app` reads `aprumo.events`, so **never show
-  the `to` of these Events to anyone but that recipient or an admin**
-  (the missing name of a co-recipient tells who could not read). A run that comes back
+  who got a message: `aprumo_app` reads `aprumo.events`, so **show a
+  recipient only their own entry of `to`, and the whole list only to an
+  admin** (the missing name of a co-recipient tells who could not read). A run that comes back
   after its messages were written files the new ones under the same
   Event.
 - **An agent's run delivers nothing in 0.3:** a run an agent set off,
@@ -396,7 +396,8 @@ Code that builds the base's structs by hand adds the new fields.
 - **`Loaded`** gains `provenance` (build it with `Loaded::new`);
   `Effect::Action` and `Effect::Set` gain `source`;
   `decl::Write::effect` takes a `Source`; `wire::encode_object` takes the
-  `&Loaded` (was its id and attributes); `ApplyContext` hands `apply`
+  `&Loaded` (was its id and attributes); `run::set`, which generated
+  code calls, takes a `Source`; `ApplyContext` hands `apply`
   only what the declaration lets it read (`self` with no attributes
   without a `self => read` target; a target without `read` with only the
   attribute a `reveals` answers from).
@@ -426,6 +427,9 @@ Code that builds the base's structs by hand adds the new fields.
 - **`create_root` signs as the root's own `System` principal** (the one
   `system` handlers act as), not `System` id 0: the root's first Events
   name another actor.
+- **`aprumo-cli` as a library:** `check::Finding` gains `TrustListed`,
+  `TrustUnlocked`, `TrustStale` and `TrustLockMissing`, so a `match` on
+  it adds arms.
 
 ### Known limits of 0.3
 
