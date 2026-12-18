@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use aprumo::event::Origin;
 use aprumo::principal::{Principal, PrincipalKind};
-use aprumo::provenance::{Authors, Given, MAX_AUTHORS, Provenance, Source};
+use aprumo::provenance::{Authors, Given, Input, MAX_AUTHORS, Provenance, Source};
 use proptest::prelude::*;
 
 fn person(id: u128) -> Principal {
@@ -80,4 +80,23 @@ fn a_plain_value_is_derived() {
     assert_eq!(Given::<String>::given("literal").1, Source::Derived);
     assert_eq!(Given::<bool>::given(true).1, Source::Derived);
     assert_eq!(Given::<String>::given(format!("{}", 1)).1, Source::Derived);
+}
+
+#[test]
+fn the_base_writes_as_a_different_author_for_each_owner() {
+    use aprumo::provenance::system_author;
+    let lead = system_author("lead");
+    let clerk = system_author("clerk");
+    assert_eq!(lead.kind, PrincipalKind::System);
+    assert_ne!(lead, clerk);
+    assert_eq!(lead, system_author("lead"));
+    // Never the base's own principal (id 0), which no handler writes as.
+    assert_ne!(lead.id, 0);
+}
+
+#[test]
+fn input_shows_and_compares_as_its_value() {
+    let given = Input::__aprumo_given(String::from("hi"));
+    assert_eq!(format!("{given}"), "hi");
+    assert_eq!(given, String::from("hi"));
 }

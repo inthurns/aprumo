@@ -34,10 +34,10 @@ mod app {
     };
 
     define_type! { Ticket {
-        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0 },
+        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false },
         actions: { upvote: votes += Qty+ },
         permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file],
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag],
     }}
     // A Contact answers a ticket it was given.
     define_link! { Guest: Ticket -> Contact, grant(replying) }
@@ -45,6 +45,10 @@ mod app {
     define_link! { Cites: Ticket -> Ticket, ref }
     // Where a ticket is filed: structural, so clean when a person wrote it.
     define_link! { Under: Ticket -> Ticket, member_of, requires: [] }
+    // Written back by a handler toward what it was told to act on: its
+    // authors are those of the Link it came through (review R4-1).
+    define_link! { RelayA: Ticket -> Ticket, ref }
+    define_link! { RelayB: Ticket -> Ticket, ref }
 
     define_operation! { open on Ticket, group: desk, creates: true, agents: allow,
         input: { title: Text max 50 },
@@ -123,7 +127,7 @@ mod app {
     define_operation! { cite on Ticket, group: desk,
         input: { other: Id },
         uses: { other: input.other => reference + link(Cites) },
-        triggers: [stamp_mine, stamp_trusted, stamp_vouched],
+        triggers: [stamp_mine, stamp_trusted, stamp_vouched, relay_vouched, relay_clerk, tag_mine, point_title],
         apply: |_t, _input, other| other.link_cites(),
     }
     define_operation! { stamp on Ticket, group: desk, callers: [Person, System],
@@ -160,6 +164,31 @@ mod app {
         uses: { hub: input.hub => reference + link(Under) },
         triggers: [stamp_hubs],
         apply: |_t, _input, hub| hub.link_under(),
+    }
+    define_operation! { relay_a on Ticket, group: desk, callers: [Person, System],
+        input: { back: Id },
+        uses: { back: input.back => reference + link(RelayA) },
+        triggers: [check_a],
+        apply: |_t, _input, back| back.link_relay_a(),
+    }
+    define_operation! { relay_b on Ticket, group: desk, callers: [Person, System],
+        input: { back: Id },
+        uses: { back: input.back => reference + link(RelayB) },
+        triggers: [check_b],
+        apply: |_t, _input, back| back.link_relay_b(),
+    }
+    // Links what `self` cites, reached by a path: who chose each is not
+    // the caller (RV-31: `many`).
+    define_operation! { forward on Ticket, group: desk,
+        uses: { cited: self.links(Cites).to => reference + link(RelayA) },
+        apply: |_t, _input, cited| {
+            for c in cited.iter() {
+                c.link_relay_a();
+            }
+        },
+    }
+    define_operation! { tag on Ticket, group: desk, callers: [Person, System],
+        apply: |t, _input| t.set_tagged(true),
     }
     define_operation! { vouch on Ticket, group: notes, callers: [Person, System],
         apply: |t, _input| t.set_vouched(true),
@@ -211,6 +240,75 @@ mod app {
             Ok(())
         },
     }
+    // Told to trust every citation, writes a Link back from each: the
+    // Link keeps the citer as an author (review R4-1).
+    define_handler! { relay_vouched, on: ticket.cite,
+        as: system(owner: lead, ops: [ticket.relay_a]),
+        uses: { t: self => reference, cited: t.links(Cites).to => reference },
+        do: |_ev, t, cited| {
+            for other in cited.iter() {
+                op!(ticket.relay_a, other.trust("a lead reviews every citation"), TicketRelayAInput { back: t.id() })?;
+            }
+            Ok(())
+        },
+    }
+    // The same, for the clerks: its Links are the clerks' base, not the
+    // leads'.
+    define_handler! { relay_clerk, on: ticket.cite,
+        as: system(owner: clerk, ops: [ticket.relay_b]),
+        uses: { t: self => reference, cited: t.links(Cites).to => reference },
+        do: |_ev, t, cited| {
+            for other in cited.iter() {
+                let other = other.if_trusted()?;
+                op!(ticket.relay_b, other, TicketRelayBInput { back: t.id() })?;
+            }
+            Ok(())
+        },
+    }
+    // The leads act on a relayed Link only when they trust it.
+    define_handler! { check_a, on: ticket.relay_a,
+        as: system(owner: lead, ops: [ticket.vouch]),
+        uses: { c: self => reference, back: c.links(RelayA).to => reference },
+        do: |_ev, _c, back| {
+            for b in back.iter() {
+                let b = b.if_trusted()?;
+                op!(ticket.vouch, b)?;
+            }
+            Ok(())
+        },
+    }
+    define_handler! { check_b, on: ticket.relay_b,
+        as: system(owner: lead, ops: [ticket.vouch]),
+        uses: { c: self => reference, back: c.links(RelayB).to => reference },
+        do: |_ev, _c, back| {
+            for b in back.iter() {
+                let b = b.if_trusted()?;
+                op!(ticket.vouch, b)?;
+            }
+            Ok(())
+        },
+    }
+    // Tags what the causer cited and passes over the rest, without
+    // stopping (review R4-7).
+    define_handler! { tag_mine, on: ticket.cite, as: causer,
+        uses: { t: self => reference, cited: t.links(Cites).to => reference },
+        do: |_ev, _t, cited| {
+            for other in cited.iter() {
+                if let Some(other) = other.authored_by_causer() {
+                    op!(ticket.tag, other)?;
+                }
+            }
+            Ok(())
+        },
+    }
+    // Points at a ticket by a title read from `self`: a key, trusted.
+    define_handler! { point_title, on: ticket.cite,
+        as: system(owner: lead, ops: [ticket.point]),
+        uses: { t: self => read },
+        do: |_ev, t| op!(ticket.point, t, TicketPointInput {
+            title: t.view().title().unwrap_or_default().to_owned().trust("titles are set by leads"),
+        }),
+    }
     // Copies what a Contact replied into a note: the Contact stays an
     // author of the note (RV-30, "levando os autores junto").
     define_handler! { copy_up, on: ticket.reply,
@@ -230,15 +328,19 @@ mod app {
 
     catalog! {
         types: [Ticket],
-        links: [Guest, Cites, Under],
+        links: [Guest, Cites, Under, RelayA, RelayB],
         operations: [
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
             ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
+            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
-        handlers: [stamp_mine, stamp_trusted, stamp_vouched, stamp_hubs, copy_up],
+        handlers: [
+            stamp_mine, stamp_trusted, stamp_vouched, stamp_hubs, copy_up, relay_vouched, relay_clerk,
+            check_a, check_b, tag_mine, point_title,
+        ],
         role_admin: admin,
     }
 }
@@ -968,14 +1070,17 @@ fn a_link_from_before_the_backfill_is_not_trusted() -> TestResult {
             .await?;
         desk.work().await?;
         let rows = desk.rows().await?;
-        for handler in ["stamp_mine", "stamp_trusted"] {
+        // Not trusted, and not judged either: dead until the backfill, to
+        // be retried (review R4-4).
+        for handler in ["stamp_mine", "stamp_trusted", "tag_mine"] {
             let row = rows.iter().find(|r| r.0 == handler).ok_or("no row")?;
             assert_eq!(
                 (row.1.as_str(), row.2.as_str()),
-                ("skipped", "untrusted"),
+                ("dead", "provenance_unknown"),
                 "{handler}"
             );
         }
+        assert_eq!(desk.attr(other, "stamped").await?, false);
         desk.db.drop().await
     })
 }
@@ -1277,7 +1382,8 @@ fn a_structural_link_of_unknown_provenance_is_not_clean() -> TestResult {
                 )
                 .await?;
         }
-        // The second Link as before 0.3 R4 (not backfilled).
+        // The second Link as before 0.3 R4 (not backfilled): dead until
+        // the backfill (review R4-4).
         let sql = format!(
             "UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Under' AND to_id = '{}'",
             uuid(unknown)
@@ -1290,7 +1396,7 @@ fn a_structural_link_of_unknown_provenance_is_not_clean() -> TestResult {
             .filter(|r| r.0 == "stamp_hubs")
             .map(|r| (r.1.as_str(), r.2.as_str()))
             .collect();
-        assert_eq!(states, [("done", ""), ("skipped", "untrusted")]);
+        assert_eq!(states, [("done", ""), ("dead", "provenance_unknown")]);
         assert_eq!(desk.attr(known, "stamped").await?, true);
         assert_eq!(desk.attr(unknown, "stamped").await?, false);
         desk.db.drop().await
@@ -1338,6 +1444,383 @@ fn a_hand_written_call_on_a_tainted_target_dies_with_no_effect() -> TestResult {
         let row = rows.iter().find(|r| r.0 == "stamp_mine").ok_or("no row")?;
         assert_eq!((row.1.as_str(), row.2.as_str()), ("dead", "call_untrusted"));
         assert_eq!(desk.attr(other, "stamped").await?, false);
+        desk.db.drop().await
+    })
+}
+
+impl Desk {
+    /// The (state, reason) of each outbox row of `handler`, oldest first.
+    async fn rows_of(
+        &mut self,
+        handler: &str,
+    ) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+        Ok(self
+            .rows()
+            .await?
+            .into_iter()
+            .filter(|r| r.0 == handler)
+            .map(|r| (r.1, r.2))
+            .collect())
+    }
+
+    /// How many Events of `kind` the root holds.
+    async fn events_of(&mut self, kind: &str) -> Result<i64, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.events WHERE root = $1::text::uuid AND kind = $2",
+                &[&uuid(ROOT_A.raw()), &kind],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.try_get(0)?)
+    }
+
+    /// The stored provenance of the one Link of `kind` from `from`.
+    async fn link_meta(&mut self, kind: &str, from: u128) -> Result<Provenance, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT provenance FROM aprumo.links
+                 WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
+                &[&uuid(ROOT_A.raw()), &kind, &uuid(from)],
+            )
+            .await?;
+        tx.commit().await?;
+        let json: serde_json::Value = row.try_get(0)?;
+        Ok(Provenance::from_json(&json).ok_or("link provenance does not read")?)
+    }
+
+    /// Runs the worker until no row is left pending.
+    async fn work_all(&mut self) -> Result<(), Box<dyn Error>> {
+        for _ in 0..4 {
+            self.work().await?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_system_handler_cannot_launder_what_it_was_told_to_trust() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        // Bruno (not a lead) cites; `relay_vouched` trusts the citation and
+        // writes a Link back, as the leads' base.
+        desk.cite(BRUNO, hub, other).await?;
+        desk.work_all().await?;
+        assert_eq!(desk.rows_of("relay_vouched").await?, [("done".into(), "".into())]);
+        // The Link back carries Bruno, who chose `other`.
+        let back = desk.link_meta("RelayA", other).await?;
+        let Authors::Listed(authors) = &back.authors else {
+            return Err("many".into());
+        };
+        assert!(authors.contains(&BRUNO), "{authors:?}");
+        // So the leads do not trust it: the base did not launder it.
+        assert_eq!(
+            desk.rows_of("check_a").await?,
+            [("skipped".into(), "untrusted".into())]
+        );
+        assert_eq!(desk.attr(hub, "vouched").await?, false);
+        // The Event of the skip names the target.
+        let tx = begin_root(&mut desk.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT convert_from(v.value, 'UTF8') FROM aprumo.event_values v
+                 JOIN aprumo.events e USING (root, seq)
+                 WHERE v.root = $1::text::uuid AND e.kind = 'aprumo.handler.skipped'
+                   AND v.field = 'target'
+                   AND EXISTS (SELECT 1 FROM aprumo.event_values h WHERE h.root = v.root
+                               AND h.seq = v.seq AND h.field = 'handler'
+                               AND h.value = convert_to('check_a', 'UTF8'))",
+                &[&uuid(ROOT_A.raw())],
+            )
+            .await?;
+        tx.commit().await?;
+        let target: String = row.try_get(0)?;
+        assert_eq!(target, "back");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_link_written_for_one_owner_is_not_trusted_by_another() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        // Carla is a lead and a clerk.
+        desk.executor
+            .give_role(&mut desk.app, ROOT_A, caller(ANA), "clerk", CARLA)
+            .await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(CARLA, hub, other).await?;
+        desk.work_all().await?;
+        // The clerks' base trusts Carla's citation and writes a Link back.
+        assert_eq!(desk.rows_of("relay_clerk").await?, [("done".into(), "".into())]);
+        let back = desk.link_meta("RelayB", other).await?;
+        let Authors::Listed(authors) = &back.authors else {
+            return Err("many".into());
+        };
+        assert!(authors.contains(&aprumo::provenance::system_author("clerk")), "{authors:?}");
+        assert!(!authors.contains(&aprumo_postgres::roles::system_principal()));
+        // Written by the clerks' base: never the leads'.
+        assert_eq!(
+            desk.rows_of("check_b").await?,
+            [("skipped".into(), "untrusted".into())]
+        );
+        // The leads' own Link (Carla is a lead, the base is theirs): trusted.
+        assert_eq!(desk.rows_of("check_a").await?, [("done".into(), "".into())]);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_link_made_along_a_path_has_many_authors() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(BRUNO, hub, other).await?;
+        // Ana links what `hub` cites: Bruno chose it, not her.
+        desk.executor
+            .execute::<app::TicketForward>(
+                &mut desk.app,
+                ROOT_A,
+                caller(ANA),
+                Some(hub),
+                &app::TicketForwardInput {},
+            )
+            .await?;
+        let forwarded = desk.link_meta("RelayA", hub).await?;
+        assert_eq!(forwarded.authors, Authors::Many);
+        assert_eq!(forwarded.by, Some(ANA));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_handler_can_pass_over_what_it_cannot_trust() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let ana_cited = desk.open(caller(ANA), "ana's").await?;
+        let bruno_cited = desk.open(caller(ANA), "bruno's").await?;
+        desk.cite(BRUNO, hub, bruno_cited).await?;
+        desk.work_all().await?;
+        desk.cite(ANA, hub, ana_cited).await?;
+        desk.work_all().await?;
+        // Ana's run sees Bruno's Link too and passes over it: done, not
+        // skipped, and only what she cited is tagged by it.
+        assert_eq!(
+            desk.rows_of("tag_mine").await?,
+            [("done".into(), "".into()), ("done".into(), "".into())]
+        );
+        assert_eq!(desk.attr(ana_cited, "tagged").await?, true);
+        assert_eq!(desk.events_of("ticket.tag").await?, 2);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_run_before_the_backfill_dies_and_comes_back_after_it() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(ANA, hub, other).await?;
+        desk.as_app("UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Cites'")
+            .await?;
+        desk.work().await?;
+        // Not a judgment of the Link: its provenance is not there yet. Dead,
+        // so it can be retried, never skipped for good.
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("dead".into(), "provenance_unknown".into())]
+        );
+        assert!(desk.backfill_all().await?.done);
+        let id: String = {
+            let tx = begin_root(&mut desk.app, ROOT_A).await?;
+            let row = tx
+                .query_one(
+                    "SELECT id::text FROM aprumo.outbox WHERE handler = 'stamp_mine'",
+                    &[],
+                )
+                .await?;
+            tx.commit().await?;
+            row.try_get(0)?
+        };
+        let id = u128::from_str_radix(&id.replace('-', ""), 16)?;
+        desk.executor
+            .retry_handler(&mut desk.app, ROOT_A, caller(ANA), id)
+            .await?;
+        desk.work().await?;
+        assert_eq!(desk.rows_of("stamp_mine").await?, [("done".into(), "".into())]);
+        assert_eq!(desk.attr(other, "stamped").await?, true);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_backfilled_structural_link_without_its_event_is_not_clean() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let ticket = desk.open(caller(ANA), "filed").await?;
+        desk.executor
+            .execute::<app::TicketFile>(
+                &mut desk.app,
+                ROOT_A,
+                caller(ANA),
+                Some(ticket),
+                &app::TicketFileInput { hub: Id(hub) },
+            )
+            .await?;
+        desk.as_app("UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Under'")
+            .await?;
+        // The `to` of its Event is erased: who wrote it cannot be known.
+        let seq: i64 = {
+            let tx = begin_root(&mut desk.app, ROOT_A).await?;
+            let row = tx
+                .query_one(
+                    "SELECT seq FROM aprumo.events WHERE root = $1::text::uuid AND kind = 'Under.created'",
+                    &[&uuid(ROOT_A.raw())],
+                )
+                .await?;
+            tx.commit().await?;
+            row.try_get(0)?
+        };
+        let mut shredder = desk.db.connect_as(Role::Shredder).await?;
+        aprumo_postgres::chain::erase(
+            &mut shredder,
+            ROOT_A,
+            u64::try_from(seq)?,
+            "to",
+            &common::seed_signer(),
+        )
+        .await?;
+        assert!(desk.backfill_all().await?.done);
+        let filed = desk.link_meta("Under", ticket).await?;
+        assert_eq!((filed.authors.clone(), filed.by), (Authors::Many, None));
+        desk.work().await?;
+        assert_eq!(
+            desk.rows_of("stamp_hubs").await?,
+            [("skipped".into(), "untrusted".into())]
+        );
+        assert_eq!(desk.attr(hub, "stamped").await?, false);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn the_backfill_leaves_an_event_with_its_counts() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        desk.open(caller(ANA), "old").await?;
+        desk.as_app("UPDATE aprumo.objects SET attr_meta = NULL WHERE root = $1::text::uuid AND type = 'Ticket'")
+            .await?;
+        assert!(desk.backfill_all().await?.done);
+        assert_eq!(desk.events_of("aprumo.provenance.backfill").await?, 1);
+        // Nothing left: no Event.
+        desk.backfill_all().await?;
+        assert_eq!(desk.events_of("aprumo.provenance.backfill").await?, 1);
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_stored_provenance_that_does_not_read_is_an_error() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let ticket = desk.open(caller(ANA), "odd").await?;
+        desk.as_app(r#"UPDATE aprumo.objects SET attr_meta = '{"title": {"origin": "nowhere"}}' WHERE root = $1::text::uuid"#)
+            .await?;
+        let read = desk
+            .executor
+            .read(&mut desk.app, ROOT_A, caller(ANA), "Ticket", ticket)
+            .await;
+        assert!(
+            matches!(read, Err(ExecError::StoredProvenance { object, .. }) if object == ticket),
+            "{read:?}"
+        );
+        desk.db.drop().await
+    })
+}
+
+/// `point_title` written by hand: passes a literal as the key `title`,
+/// with no `.trust` (what the macro refuses).
+fn run_untrusted_key(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
+    let targets = <app::point_title as Handler>::RUN.targets;
+    cx.enter(calls, targets, |scope| {
+        let t = scope.one::<app::Ticket, aprumo::handler::Read>(0, "t")?;
+        scope.call::<app::Ticket, { name_key("point") }, _>(
+            0,
+            &t,
+            app::TicketPointInput {
+                title: scope.field::<_, _, false>("hub".to_owned()),
+            },
+        )
+    })
+}
+
+/// `point_title` written by hand: trusts at a place its declaration does
+/// not list.
+fn run_undeclared_trust(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
+    let targets = <app::point_title as Handler>::RUN.targets;
+    cx.enter(calls, targets, |scope| {
+        let t = scope.one::<app::Ticket, aprumo::handler::Read>(0, "t")?;
+        scope.call::<app::Ticket, { name_key("point") }, _>(
+            0,
+            &t,
+            app::TicketPointInput {
+                title: scope.field::<_, _, true>(scope.trust("hub".to_owned(), 0, "title", 7)),
+            },
+        )
+    })
+}
+
+fn with_point_run(
+    run: fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>,
+) -> Declarations {
+    let handlers: Vec<HandlerRun> = app::DECLARATIONS
+        .handlers
+        .iter()
+        .map(|h| match h.meta.name {
+            "point_title" => HandlerRun { run, ..*h },
+            _ => *h,
+        })
+        .collect();
+    Declarations {
+        handlers: Box::leak(handlers.into_boxed_slice()),
+        ..app::DECLARATIONS
+    }
+}
+
+#[test]
+fn a_hand_written_key_that_was_never_trusted_dies() -> TestResult {
+    run(async {
+        for (run, reason) in [
+            (run_untrusted_key as fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>, "call_untrusted"),
+            (run_undeclared_trust, "trust_undeclared"),
+        ] {
+            let mut desk = desk_with(with_point_run(run)).await?;
+            let hub = desk.open(caller(ANA), "hub").await?;
+            let other = desk.open(caller(ANA), "other").await?;
+            desk.cite(ANA, hub, other).await?;
+            desk.work().await?;
+            assert_eq!(
+                desk.rows_of("point_title").await?,
+                [("dead".into(), reason.into())]
+            );
+            desk.db.drop().await?;
+        }
+        // The macro's own run, trusted and declared: done.
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(ANA, hub, other).await?;
+        desk.work().await?;
+        assert_eq!(desk.rows_of("point_title").await?, [("done".into(), "".into())]);
         desk.db.drop().await
     })
 }

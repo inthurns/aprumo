@@ -3,7 +3,7 @@
 //! `.trust`, fails the check.
 
 use aprumo_cli::check::Finding;
-use aprumo_cli::trust::{TrustUse, check_lock, trust_uses};
+use aprumo_cli::trust::{TrustUse, check_lock, from_handlers, trust_uses};
 
 /// A handler with two `.trust`: on an `op!` target and on a field.
 const SOURCE: &str = r#"
@@ -147,4 +147,73 @@ fn moving_or_changing_a_trust_needs_a_new_entry() {
     let shifted = format!("\n\n\n{SOURCE}");
     let findings = check_lock(&trust_uses(&sources(&shifted)), Some(&lock));
     assert!(errors(&findings).is_empty(), "{findings:?}");
+}
+
+#[path = "trust_app/mod.rs"]
+mod app;
+
+const APP: &str = include_str!("trust_app/mod.rs");
+const APP_FILE: &str = "tests/trust_app/mod.rs";
+
+fn app_uses() -> Vec<TrustUse> {
+    let sources = vec![(APP_FILE.to_owned(), APP.to_owned())];
+    from_handlers(app::DECLARATIONS.handlers, &trust_uses(&sources))
+}
+
+#[test]
+fn a_trust_a_macro_writes_is_read_from_the_catalog() -> Result<(), String> {
+    let uses = app_uses();
+    let names: Vec<&str> = uses.iter().map(|u| u.handler.as_str()).collect();
+    assert_eq!(names, ["vouched", "relayed"], "{uses:?}");
+    // The one written in the source is shown where it is, and its entry is
+    // the one the source gives.
+    let sources = vec![(APP_FILE.to_owned(), APP.to_owned())];
+    let scanned = trust_uses(&sources);
+    assert_eq!(scanned.len(), 1, "{scanned:?}");
+    assert_eq!(uses[0].entry(), scanned[0].entry());
+    assert_eq!((uses[0].file.as_str(), uses[0].line), (APP_FILE, scanned[0].line));
+    // Without its entry, the macro's `.trust` fails the check.
+    let lock = lock_of(&uses[..1]);
+    let findings = check_lock(&uses, Some(&lock));
+    let errors = errors(&findings);
+    assert_eq!(errors.len(), 1, "{findings:?}");
+    let Finding::TrustUnlocked { entry, .. } = errors[0] else {
+        return Err(format!("{errors:?}"));
+    };
+    assert!(entry.starts_with("relayed op0.target #0 "), "{entry}");
+    assert!(entry.ends_with(" relayed by a lead"), "{entry}");
+    Ok(())
+}
+
+#[test]
+fn base_check_reads_the_lock_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("aprumo-trust-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("lib.rs"), APP)?;
+    let lock = dir.join("trust.lock");
+    let check = |with_lock: bool| {
+        let mut args: Vec<String> = vec!["check".into(), "--src".into(), src.display().to_string()];
+        if with_lock {
+            args.push("--trust-lock".into());
+            args.push(lock.display().to_string());
+        }
+        aprumo_cli::run(&args, app::DECLARATIONS, app::catalog())
+    };
+    let uses = app_uses();
+    // Only the source's `.trust` locked: the macro's fails the check.
+    std::fs::write(&lock, lock_of(&uses[..1]))?;
+    let (code, _, err) = check(true);
+    assert_eq!(code, std::process::ExitCode::FAILURE, "{err}");
+    assert!(err.contains("relayed op0.target #0"), "{err}");
+    // Both locked: ok.
+    std::fs::write(&lock, lock_of(&uses))?;
+    let (code, out, err) = check(true);
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{err}");
+    assert_eq!(out, "base check: ok\n");
+    // No lock given, and the app trusts: fails.
+    let (code, _, err) = check(false);
+    assert_eq!(code, std::process::ExitCode::FAILURE, "{err}");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
 }
