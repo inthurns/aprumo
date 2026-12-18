@@ -858,12 +858,6 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             pub const __APRUMO_KEYS: &'static [&'static str] = &[#(#keys),*];
         }
 
-        impl ::aprumo::provenance::WriteArg<#input_struct> for #input_struct {
-            fn split(self) -> (Self, ::aprumo::provenance::Source) {
-                (self, ::aprumo::provenance::Source::Derived)
-            }
-        }
-
         #[doc = #given_doc]
         #[derive(Clone, Debug)]
         pub struct #given_struct {
@@ -1446,8 +1440,8 @@ fn check_route(path: &str, creates: bool, short: &Ident) -> syn::Result<()> {
 }
 
 /// `apply` and `check` as written, refusing any name that starts with
-/// `__aprumo`: those are the base's (`Authored::__aprumo_read` gives a
-/// value its authors), never the app's (review R4).
+/// `__aprumo`: those are the base's (`Input::__aprumo_given` wraps an
+/// input field), never the app's (review R4).
 fn no_reserved(tokens: TokenStream) -> syn::Result<TokenStream> {
     for token in tokens.clone() {
         match token {

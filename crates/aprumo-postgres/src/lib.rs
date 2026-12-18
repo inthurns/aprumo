@@ -111,7 +111,7 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
 pub const MAX_REPORTED_CULPRITS: i64 = 10;
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 16] = [
+const MIGRATIONS: [(i32, &str); 17] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
@@ -131,6 +131,7 @@ const MIGRATIONS: [(i32, &str); 16] = [
     (14, include_str!("../migrations/0014_schedule_identity.sql")),
     (15, include_str!("../migrations/0015_provenance.sql")),
     (16, include_str!("../migrations/0016_messages.sql")),
+    (17, include_str!("../migrations/0017_outbox_dead.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.

@@ -77,9 +77,12 @@ fn a_stored_entry_that_does_not_read_is_refused() {
 
 #[test]
 fn a_plain_value_is_derived() {
-    assert_eq!(Given::<String>::given("literal").1, Source::Derived);
-    assert_eq!(Given::<bool>::given(true).1, Source::Derived);
-    assert_eq!(Given::<String>::given(format!("{}", 1)).1, Source::Derived);
+    assert_eq!(Given::<String>::given("literal").1, Source::derived());
+    assert_eq!(Given::<bool>::given(true).1, Source::derived());
+    assert_eq!(
+        Given::<String>::given(format!("{}", 1)).1,
+        Source::derived()
+    );
 }
 
 #[test]

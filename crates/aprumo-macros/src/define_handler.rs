@@ -1403,6 +1403,8 @@ fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<
             ));
         }
     }
+    // An error about the recipient points at it, not at `deliver`.
+    let to_span = syn::spanned::Spanned::span(&to);
     walk.inside = Some(DELIVER_MARK);
     let to = argument(&to, "to", At::Deliver, &scope, walk);
     walk.inside = None;
@@ -1413,7 +1415,8 @@ fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<
         fields_span,
         span,
     });
-    Ok(quote_spanned! {span=> #scope.deliver(#index, &(#to)) })
+    let to = quote_spanned! {to_span=> ::aprumo::handler::recipient(&(#to)) };
+    Ok(quote_spanned! {span=> #scope.deliver(#index, #to) })
 }
 
 /// A reason as `trust.lock` holds it: not empty, one line, no space at

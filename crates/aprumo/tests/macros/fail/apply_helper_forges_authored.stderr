@@ -1,0 +1,5 @@
+error[E0599]: no associated function or constant named `__aprumo_read` found for struct `Authored<_>` in the current scope
+ --> tests/macros/fail/apply_helper_forges_authored.rs:9:15
+  |
+9 |     Authored::__aprumo_read(body, Authors::Listed(std::collections::BTreeSet::new()))
+  |               ^^^^^^^^^^^^^ associated function or constant not found in `Authored<_>`

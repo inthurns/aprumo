@@ -1,0 +1,42 @@
+error[E0277]: the trait bound `Laundered: provenance::sealed::SealedArg<aprumo::money::MoneyDelta>` is not satisfied
+  --> tests/macros/fail/apply_write_arg_forged.rs:11:31
+   |
+11 | impl WriteArg<MoneyDelta> for Laundered {
+   |                               ^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `provenance::sealed::SealedArg<aprumo::money::MoneyDelta>` is not implemented for `Laundered`
+  --> tests/macros/fail/apply_write_arg_forged.rs:9:1
+   |
+ 9 | struct Laundered(MoneyDelta, Input<MoneyDelta>);
+   | ^^^^^^^^^^^^^^^^
+help: the following other types implement trait `provenance::sealed::SealedArg<A>`
+  --> src/provenance.rs
+   |
+   |         impl sealed::SealedArg<$ty> for $ty {}
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `aprumo::money::MoneyDelta`
+...
+   |         impl sealed::SealedArg<$ty> for Input<$ty> {}
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `aprumo::provenance::Input<aprumo::money::MoneyDelta>`
+...
+   |         impl sealed::SealedArg<$ty> for Authored<$ty> {}
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Authored<aprumo::money::MoneyDelta>`
+...
+   | given!(String, bool, i64, Money, Qty, MoneyDelta, QtyDelta);
+   | ----------------------------------------------------------- in this macro invocation
+note: required by a bound in `WriteArg`
+  --> src/provenance.rs
+   |
+   | pub trait WriteArg<A>: sealed::SealedArg<A> {
+   |                        ^^^^^^^^^^^^^^^^^^^^ required by this bound in `WriteArg`
+   = note: `WriteArg` is a "sealed trait", because to implement it you also need to implement `aprumo::provenance::sealed::SealedArg`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             I
+             std::string::String
+             aprumo::provenance::Input<std::string::String>
+             aprumo::provenance::Input<bool>
+             aprumo::provenance::Input<i64>
+             aprumo::provenance::Input<aprumo::money::Money>
+             aprumo::provenance::Input<aprumo::money::Qty>
+             aprumo::provenance::Input<aprumo::money::MoneyDelta>
+           and $N others
+   = note: this error originates in the macro `given` (in Nightly builds, run with -Z macro-backtrace for more info)

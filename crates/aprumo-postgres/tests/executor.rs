@@ -506,12 +506,12 @@ macro_rules! forged {
 forged!(SetsUndeclared, |cx| cx.recorder.push(Effect::Set {
     attr: "bogus",
     value: Value::Bool(true),
-    source: aprumo::provenance::Source::Derived,
+    source: aprumo::provenance::Source::derived(),
 }));
 forged!(SetsWrongType, |cx| cx.recorder.push(Effect::Set {
     attr: "closed",
     value: Value::Text("yes".into()),
-    source: aprumo::provenance::Source::Derived,
+    source: aprumo::provenance::Source::derived(),
 }));
 forged!(WritesAnother, |cx| {
     if let Ok(one) = QtyDelta::new(1) {
@@ -519,7 +519,7 @@ forged!(WritesAnother, |cx| {
             object: cx.this.id ^ 1,
             action: "restock",
             delta: Delta::Qty(one),
-            source: aprumo::provenance::Source::Derived,
+            source: aprumo::provenance::Source::derived(),
         });
     }
 });

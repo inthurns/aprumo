@@ -1,5 +1,18 @@
-error[E0599]: no method named `id` found for struct `Tainted<'b, H>` in the current scope
+error[E0277]: a `Tainted` target has no `id()`: its id cannot reach an `op!` or `deliver` as is
   --> tests/macros/fail/handler_tainted_id_input.rs:38:66
    |
 38 |             op!(ticket.about, t, TicketAboutInput { about: other.id() })?;
-   |                                                                  ^^ method not found in `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>`
+   |                                                                  ^^ the trait `ClearedFirst` is not implemented for `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>`
+   |
+   = note: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), and take the id of the handle it returns
+   = note: or pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`)
+   = note: or write `x.trust("reason")` as the whole `op!` argument, with its entry in `trust.lock`
+note: required by a bound in `Tainted::<'b, Handle<'b, T, M>>::id`
+  --> src/handler.rs
+   |
+   | impl<'b, T, M> Tainted<'b, Handle<'b, T, M>> {
+...
+   |     pub fn id(&self) -> HandleId<'b>
+   |     where
+   |         Self: ClearedFirst,
+   |               ^^^^^^^^^^^^ required by this bound in `Tainted::<'b, Handle<'b, T, M>>::id`

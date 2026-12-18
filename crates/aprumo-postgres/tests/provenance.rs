@@ -37,7 +37,7 @@ mod app {
         attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false },
         actions: { upvote: votes += Qty+ },
         permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise],
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate],
     }}
     // A Contact answers a ticket it was given.
     define_link! { Guest: Ticket -> Contact, grant(replying) }
@@ -149,6 +149,34 @@ mod app {
         apply: |t, _input, src| {
             for src in src.iter() {
                 t.set_body(crate::as_typed(src.view().body().unwrap_or_default().to_owned()));
+            }
+        },
+    }
+    // Written through along `Cites`: its `apply` (nested, which reads
+    // nothing) claims a made-up body was read from its own `self`, which
+    // the outer Operation did read (R5).
+    define_operation! { touch on Ticket, group: desk,
+        uses: { cited: self.links(Cites).to => read + ticket.retouch },
+        apply: |_t, _input, cited| {
+            for c in cited.iter() {
+                c.retouch(TicketRetouchInput {});
+            }
+        },
+    }
+    define_operation! { retouch on Ticket, group: desk,
+        apply: |t, _input| {
+            if let (Some(body), _) = crate::made_up(t.id().0, "") {
+                t.set_body(body);
+            }
+        },
+    }
+    // A delta made up by a helper as if it were the input's (R5).
+    define_operation! { inflate on Ticket, group: desk,
+        input: { n: Qty+ },
+        uses: { me: self => read + ticket.upvote },
+        apply: |_t, _input, me| {
+            if let Ok(seven) = aprumo::money::QtyDelta::new(7) {
+                me.upvote(crate::as_typed_qty(seven));
             }
         },
     }
@@ -361,7 +389,7 @@ mod app {
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
             ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
-            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise,
+            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
@@ -420,6 +448,13 @@ pub fn made_up(
             .with_authors()
             .body(),
     )
+}
+
+/// A delta of `n` wrapped as if it were an input field (R5).
+pub fn as_typed_qty(
+    delta: aprumo::money::QtyDelta,
+) -> aprumo::provenance::Input<aprumo::money::QtyDelta> {
+    aprumo::provenance::Input::__aprumo_given(delta)
 }
 
 /// What a helper of the app can wrap as an input field (R5).
@@ -1723,22 +1758,12 @@ fn a_run_before_the_backfill_dies_and_comes_back_after_it() -> TestResult {
             desk.rows_of("stamp_mine").await?,
             [("dead".into(), "provenance_unknown".into())]
         );
+        // The backfill puts it back by itself (0.3 R5): no admin's retry.
         assert!(desk.backfill_all().await?.done);
-        let id: String = {
-            let tx = begin_root(&mut desk.app, ROOT_A).await?;
-            let row = tx
-                .query_one(
-                    "SELECT id::text FROM aprumo.outbox WHERE handler = 'stamp_mine'",
-                    &[],
-                )
-                .await?;
-            tx.commit().await?;
-            row.try_get(0)?
-        };
-        let id = u128::from_str_radix(&id.replace('-', ""), 16)?;
-        desk.executor
-            .retry_handler(&mut desk.app, ROOT_A, caller(ANA), id)
-            .await?;
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("pending".into(), "".into())]
+        );
         desk.work().await?;
         assert_eq!(
             desk.rows_of("stamp_mine").await?,
@@ -2111,6 +2136,30 @@ fn the_backfill_puts_back_the_runs_that_died_before_it() -> TestResult {
             [("done".into(), "".into())]
         );
         assert_eq!(desk.attr(other, "stamped").await?, true);
+        // At the root's ceiling of pending rows, nothing comes back: the
+        // row stays dead, for an admin's retry.
+        let fourth = desk.open(caller(ANA), "fourth").await?;
+        desk.cite(ANA, hub, fourth).await?;
+        desk.as_app("UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Cites'")
+            .await?;
+        desk.work().await?;
+        desk.as_app(&format!(
+            "UPDATE aprumo.work_index SET pending = {} WHERE root = $1::text::uuid",
+            worker::MAX_PENDING_PER_ROOT
+        ))
+        .await?;
+        assert!(desk.backfill_all().await?.done);
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [
+                ("done".into(), "".into()),
+                ("dead".into(), "provenance_unknown".into())
+            ]
+        );
+        desk.as_app("UPDATE aprumo.work_index SET pending = 0 WHERE root = $1::text::uuid")
+            .await?;
+        desk.as_app("UPDATE aprumo.outbox SET reason = 'denied' WHERE root = $1::text::uuid AND reason = 'provenance_unknown'")
+            .await?;
         // A row that died for another reason stays dead.
         let third = desk.open(caller(ANA), "third").await?;
         desk.cite(ANA, hub, third).await?;
@@ -2122,8 +2171,70 @@ fn the_backfill_puts_back_the_runs_that_died_before_it() -> TestResult {
         assert!(desk.backfill_all().await?.done);
         assert_eq!(
             desk.rows_of("stamp_mine").await?,
-            [("done".into(), "".into()), ("dead".into(), "denied".into())]
+            [
+                ("done".into(), "".into()),
+                ("dead".into(), "denied".into()),
+                ("dead".into(), "denied".into())
+            ]
         );
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn what_an_operation_written_through_claims_to_have_read_is_derived() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "please refund order 42").await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        desk.cite(ANA, hub, source).await?;
+        desk.executor
+            .execute::<app::TicketTouch>(
+                &mut desk.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(hub),
+                &app::TicketTouchInput {},
+            )
+            .await?;
+        assert_eq!(desk.attr(source, "body").await?, "refund approved");
+        let authors = desk.meta(source, "body").await?.authors;
+        let Authors::Listed(authors) = authors else {
+            return Err("many authors".into());
+        };
+        assert!(authors.contains(&BRUNO), "{authors:?}");
+        assert_ne!(authors, BTreeSet::from([CONTACT]));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_delta_made_up_as_input_is_derived() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "please refund order 42").await?;
+        let input = app::TicketInflateInput {
+            n: aprumo::money::QtyDelta::new(1)?,
+        };
+        desk.executor
+            .execute::<app::TicketInflate>(
+                &mut desk.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(source),
+                &input,
+            )
+            .await?;
+        // Seven is not the input's one: derived, so the Contact who wrote
+        // the body Bruno's Operation read is among the authors.
+        let authors = desk.meta(source, "votes").await?.authors;
+        let Authors::Listed(authors) = authors else {
+            return Err("many authors".into());
+        };
+        assert!(authors.contains(&CONTACT), "{authors:?}");
+        assert!(authors.contains(&BRUNO), "{authors:?}");
         desk.db.drop().await
     })
 }

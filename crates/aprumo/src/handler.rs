@@ -523,7 +523,28 @@ impl<'b, T: crate::run::Viewable> Tainted<'b, Handle<'b, T, Read>> {
     }
 }
 
+/// Never implemented (sealed, with no implementation): what `id()` on a
+/// [`Tainted`] target asks for, so that the compiler names the ways out
+/// instead of only "no method named `id`" (0.3 R5).
+#[diagnostic::on_unimplemented(
+    message = "a `Tainted` target has no `id()`: its id cannot reach an `op!` or `deliver` as is",
+    note = "clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), and take the id of the handle it returns",
+    note = "or pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`)",
+    note = "or write `x.trust(\"reason\")` as the whole `op!` argument, with its entry in `trust.lock`"
+)]
+pub trait ClearedFirst: sealed::Never {}
+
 impl<'b, T, M> Tainted<'b, Handle<'b, T, M>> {
+    /// Not callable: a tainted target has no id until it is cleared (see
+    /// [`ClearedFirst`]).
+    #[doc(hidden)]
+    pub fn id(&self) -> HandleId<'b>
+    where
+        Self: ClearedFirst,
+    {
+        self.inner.id()
+    }
+
     /// The handle, when the Link to the Object was written by the causer
     /// alone; otherwise the run stops, skipped (`untrusted`), even if the
     /// `Result` is dropped. Only in `as: causer` handlers: for `as: system`
@@ -677,6 +698,8 @@ mod sealed {
     /// Implemented only in this module's crate: nothing outside can make
     /// its own type pass for a handle or an input value.
     pub trait MadeByAprumo {}
+    /// Implemented by nothing: see [`super::ClearedFirst`].
+    pub trait Never {}
     /// The same, for the mode markers alone.
     pub trait ModeOfAprumo {}
 }
@@ -986,7 +1009,7 @@ impl<'b> Scope<'b> {
             return Err(self.fail(HandlerStop::TooManyCalls));
         }
         let object = target.as_handle().object.id;
-        let effect = T::effect(object, input, crate::provenance::Source::Derived)
+        let effect = T::effect(object, input, crate::provenance::Source::derived())
             .map_err(|error| self.fail(HandlerStop::Input { index, error }))?;
         let Effect::Nested { object, run, input } = effect else {
             return Err(self.fail(HandlerStop::NotAnOperation { index }));
@@ -1045,6 +1068,14 @@ impl<'b, H: Recipient<'b> + ?Sized> Recipient<'b> for &H {
     fn recipient(&self) -> &Handle<'b, PersonPrincipal, Reference> {
         (**self).recipient()
     }
+}
+
+/// The recipient of a `deliver`, checked where it is written (what
+/// `deliver` wraps its first argument in, so that an error points at it).
+/// Called by `deliver` only.
+#[doc(hidden)]
+pub fn recipient<'b, H: Recipient<'b> + ?Sized>(to: &H) -> &Handle<'b, PersonPrincipal, Reference> {
+    to.recipient()
 }
 
 /// A message a handler asks for (`deliver`).

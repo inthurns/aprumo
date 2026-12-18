@@ -1849,6 +1849,11 @@ fn a_handlers_effect_names_its_handler_and_its_cause() -> TestResult {
     })
 }
 
+// `worker::MAX_STUCK_RUNS` counts per process (the stuck threads are the
+// process's): this test runs alone in its process under `cargo nextest`
+// (the verification of `CLAUDE.md`). Under `cargo test`, which runs the
+// tests of a file in one process, the other tests of this file could see
+// `TooManyStuck` while it runs (0.3 R5, D-0098).
 #[test]
 fn too_many_stuck_runs_stop_the_worker_and_kill_no_other_row() -> TestResult {
     run(async {
@@ -2141,6 +2146,47 @@ fn reading_the_dead_rows_does_not_stop_the_roots_operations() -> TestResult {
             "{read:?}"
         );
         tx.commit().await?;
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_malformed_row_is_born_dead_for_the_admin() -> TestResult {
+    run(async {
+        let mut s = shop().await?;
+        let order = s.place(ROOT_A, &[]).await?;
+        s.as_app(
+            ROOT_A,
+            &format!(
+                "INSERT INTO aprumo.outbox (root, id, tick_at, kind, subject, handler, state,
+                                            due_at, depth)
+                 VALUES ($1::text::uuid, gen_random_uuid(), now(), 'tick', '{}'::uuid,
+                         'mark_big', 'pending', now() - interval '1 hour', 1)",
+                uuid(order)
+            ),
+        )
+        .await?;
+        s.as_app(
+            ROOT_A,
+            "UPDATE aprumo.work_index SET pending = pending + 1 WHERE root = $1::text::uuid",
+        )
+        .await?;
+        s.work(ROOT_A).await?;
+        let read = s
+            .executor
+            .dead_handler_rows(&mut s.app, ROOT_A, caller(ROOT_A, BOSS))
+            .await?;
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!(
+            (read[0].reason.as_str(), read[0].born_dead),
+            ("malformed_row", true)
+        );
+        // A retry would run it as malformed again: refused.
+        let retried = s
+            .executor
+            .retry_handler(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), read[0].id)
+            .await;
+        assert!(matches!(retried, Err(ExecError::Conflict)), "{retried:?}");
         s.db.drop().await
     })
 }

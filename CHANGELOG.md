@@ -187,12 +187,12 @@ Provenance and `Tainted` (0.3, milestone R4).
   `BACKFILL_BATCH` (200) Objects and as many Links, and it can stop and
   start again anywhere; each batch that fills anything leaves an Event
   `aprumo.provenance.backfill` with its counts. Until then, a value from
-  before reads as `many` authors, and **a handler that judges a Link
-  without provenance dies `provenance_unknown`: after the backfill,
-  retry those rows** (`Executor::retry_handler`, one row per call;
-  `dead_handler_rows` lists only the newest 100). **Backfill every root
-  before you start the 0.3 worker**: 0.2 had no worker, so until then the
-  rows stay `pending` and none dies `provenance_unknown`. A Link whose Event was
+  before reads as `many` authors, and a handler that judges a Link
+  without provenance dies `provenance_unknown`; once everything is
+  filled, the backfill puts those rows back to `pending` by itself (see
+  R5 below). **Backfill every root before you start the 0.3 worker**
+  anyway: 0.2 had no worker, so until then the rows stay `pending` and
+  none dies `provenance_unknown`. A Link whose Event was
   erased is backfilled `many` with no writer (`by: null`), and is never
   clean. A stored provenance that does not read is an error
   (`ExecError::StoredProvenance`, naming the Object or Link and the
@@ -365,6 +365,50 @@ only, no new table, no backfill).
   again through Cedar.
 - Not yet: the manager group `aprumo.inbox` (reading others' inboxes),
   e-mail (0.8).
+
+Hardening before the 0.3 review (0.3, milestone R5). Migration 0017 (one
+partial index, no backfill).
+
+- **Who wrote a value can no longer be made up by the app's code.**
+  `Source` is opaque: it only claims (`Source::claim()`: `Derived`,
+  `Input`, or `Read { object, attr }`), and the executor holds a claim to
+  the value it names before it believes it: an input field counts as the
+  caller's only when the value written is one of the input's, a read
+  value has the authors the executor loaded for that attribute of that
+  Object (with `read`), and only when the value is the one loaded.
+  Anything else counts as derived (never cleaner than what was read). A
+  delta of an action is an input field or derived; an Operation written
+  through writes derived values.
+  **Breaking:** `Source` is a struct (was an enum): build the derived one
+  with `Source::derived()`; `Source::Input` and `Source::Authored(..)` no
+  longer exist. `WriteArg` is sealed: an app can no longer implement it
+  (the input struct of every Operation has it from the base, so
+  `define_operation!` no longer generates it). `Authored::__aprumo_read`
+  is gone: `view().with_authors()` builds its values with
+  `Loaded::authored::<T>(attr)` (`T: provenance::Stored`). A `Loaded` the
+  app makes up can be read, but what it claims never reaches the store.
+- **`.trust` covers one call:** the worker counts a `.trust` per `op!`
+  call, so in a loop each turn trusts again (as the macro writes it); a
+  hand-written `HandlerRun` that trusts once and calls twice dies
+  `call_untrusted`.
+- **The backfill brings back what died for want of it:** once a root is
+  filled, `backfill_provenance` puts its `provenance_unknown` rows back to
+  `pending` (attempts from zero, due now), up to `BACKFILL_BATCH` per call
+  and within `MAX_PENDING_PER_ROOT` (what the ceiling leaves out stays
+  `dead`, for `retry_handler`). `Backfill` gains `requeued`, and the
+  backfill Event a `requeued` count. No other dead row is touched.
+- **Dead rows by page:** `DeadRow` gains `finished_at` (µs) and
+  `cursor()`; `Executor::dead_handler_rows_after(client, root, caller,
+  cursor)` reads the next `MAX_DEAD_ROWS`, so rows born dead never hide
+  older ones a retry could run. Both read with the membership lock taken
+  shared (they no longer hold up the root's Operations). A
+  `malformed_row` is born dead (a retry is refused). Migration 0017 adds
+  the partial index `outbox_dead`.
+- **Clearer compile errors:** `.id()` on a `Tainted` target names the
+  three ways out (was "no method named `id`"); an unfit `deliver`
+  recipient points at the recipient, not at `deliver`.
+- `worker::MAX_STUCK_RUNS` counts per process, on purpose; its test runs
+  alone under `cargo nextest`.
 
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a

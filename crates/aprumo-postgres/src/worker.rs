@@ -124,8 +124,9 @@ pub const DO_TIME_LIMIT: Duration = Duration::from_secs(1);
 /// stopped from outside): at it the worker leases nothing more and stops
 /// with [`WorkerError::TooManyStuck`], for its process to be restarted. No
 /// row is marked for it: the rows wait for a healthy worker. The count is
-/// per process: run one worker process per partition, so the stuck runs of
-/// one partition never stop another.
+/// per process, on purpose (the stuck threads are the process's: two
+/// workers in one process share them): run one worker process per
+/// partition, so the stuck runs of one partition never stop another.
 pub const MAX_STUCK_RUNS: usize = 4;
 /// Most roots one round visits.
 pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
@@ -146,7 +147,7 @@ const UNTRUSTED: &str = "untrusted";
 
 /// The reason of a run that died because a Link it judged has no stored
 /// provenance yet: retriable once `Executor::backfill_provenance` ran.
-const PROVENANCE_UNKNOWN: &str = "provenance_unknown";
+pub(crate) const PROVENANCE_UNKNOWN: &str = "provenance_unknown";
 
 /// `do` runs past [`DO_TIME_LIMIT`] still running in this process.
 static STUCK: AtomicUsize = AtomicUsize::new(0);
@@ -1166,12 +1167,19 @@ async fn attempt(
     // What an `op!` may act on or pass as an id: `self`, the Objects along
     // structural Links, and the tainted ones the `do` cleared.
     let held_clean: BTreeSet<u128> = clean.union(&cleared).copied().collect();
+    // Each `.trust` covers one call: a loop trusts again at each turn
+    // (the macro puts the `.trust` in the `op!`'s argument), so one turn's
+    // `.trust` never covers another's.
+    let mut trusts_left: BTreeMap<(TrustCall, &'static str), usize> = BTreeMap::new();
+    for at in &trusted {
+        *trusts_left.entry((at.call, at.argument)).or_default() += 1;
+    }
     for call in calls {
         let run = match check_call(executor, handler, &call, &loaded) {
             Ok(run) => run,
             Err(code) => return Ok(Verdict::Dead(code)),
         };
-        if !clean_call(&call, &held_clean) || !keys_trusted(&call, run, &trusted) {
+        if !clean_call(&call, &held_clean) || !keys_trusted(&call, run, &mut trusts_left) {
             return Ok(Verdict::Dead("call_untrusted"));
         }
         checked.push((call, run));
@@ -1396,20 +1404,38 @@ fn clean_call(call: &Call, held_clean: &BTreeSet<u128>) -> bool {
 /// Whether every key field of the call (the input a `Lookup` target finds
 /// its Object by) that holds a value, not an id, was trusted by name at
 /// this `op!` (`.trust`): the `do` cannot find an Object by a value it
-/// read from an Object it was not told to trust (review R4-2).
-fn keys_trusted(call: &Call, run: &Runnable, trusted: &[TrustAt]) -> bool {
-    run.targets.iter().all(|target| {
-        let Origin::Lookup { input: field, .. } = target.origin else {
-            return true;
+/// read from an Object it was not told to trust (review R4-2). Each key
+/// takes one of the `.trust`s left at its place, so a `.trust` covers one
+/// call only (0.3 R5).
+fn keys_trusted(
+    call: &Call,
+    run: &Runnable,
+    trusts_left: &mut BTreeMap<(TrustCall, &'static str), usize>,
+) -> bool {
+    // Each key field once, however many targets find their Object by it.
+    let keys: BTreeSet<&'static str> = run
+        .targets
+        .iter()
+        .filter_map(|target| match target.origin {
+            Origin::Lookup { input: field, .. } => Some(field),
+            _ => None,
+        })
+        .filter(|field| {
+            !matches!(
+                call.input.get(field),
+                None | Some(InputValue::Id(_) | InputValue::Ids(_) | InputValue::Absent)
+            )
+        })
+        .collect();
+    keys.into_iter().all(|field| {
+        let Some(left) = trusts_left.get_mut(&(TrustCall::Op(call.index), field)) else {
+            return false;
         };
-        let needs = !matches!(
-            call.input.get(field),
-            None | Some(InputValue::Id(_) | InputValue::Ids(_) | InputValue::Absent)
-        );
-        !needs
-            || trusted
-                .iter()
-                .any(|at| at.call == TrustCall::Op(call.index) && at.argument == field)
+        let Some(after) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = after;
+        true
     })
 }
 

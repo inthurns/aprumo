@@ -15,8 +15,11 @@
 //!   the Operation read. A derived value is never cleaner than what was
 //!   read.
 //!
-//! Only the base builds an [`Input<T>`] or an [`Authored<T>`]: neither has
-//! a public constructor, and `clone` keeps the wrapper.
+//! Only the base builds an [`Authored<T>`] (from the Object as loaded), and
+//! `clone` keeps the wrapper. What a setter records is a claim
+//! ([`Source`]), opaque and sealed: the executor holds an input field as
+//! the caller's, and a read value as its authors', only when the value
+//! written is the one the claim names; anything else counts as derived.
 
 use std::collections::BTreeSet;
 use std::ops::Deref;
@@ -206,26 +209,58 @@ pub fn parse_principal(text: &str) -> Option<Principal> {
     })
 }
 
-/// Where a value `apply` sets came from (see the module docs).
+/// Where a value `apply` sets says it came from (see the module docs):
+/// what the setter or named write recorded. Opaque: only the base's own
+/// wrappers ([`Input<T>`], [`Authored<T>`]) say anything but "derived",
+/// and the executor believes them only when the value is the one the
+/// claim names (the input field, or the attribute it loaded with
+/// `read`); otherwise the value counts as derived. Sealed with
+/// [`WriteArg`] and [`Given`], so no code of the app can pair a value
+/// with a claim of its choosing (0.3 R5, the condition of review R4 for
+/// the 0.3 tag).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Source {
-    /// A literal or a value computed in `apply`.
+pub struct Source(Claim);
+
+/// What a [`Source`] claims, as the executor reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// A literal or a value computed in `apply`: never cleaner than the
+    /// caller and everything the Operation read.
     Derived,
-    /// A field of the Operation's input.
+    /// The value of a field of the Operation's input.
     Input,
-    /// A value read with its authors.
-    Authored(Authors),
+    /// The value of attribute `attr` of Object `object`, as loaded.
+    Read {
+        /// The Object it was read from.
+        object: u128,
+        /// The attribute.
+        attr: &'static str,
+    },
+}
+
+impl Source {
+    /// A derived value: the only claim anyone may make.
+    pub const fn derived() -> Self {
+        Self(Claim::Derived)
+    }
+
+    /// What it claims.
+    pub fn claim(&self) -> Claim {
+        self.0
+    }
 }
 
 /// A field of an Operation's input, as `apply` and `check` see it: authored
 /// by whoever called. Reads as `T` (`Deref`, comparisons with `T`); a
-/// setter given it records the caller as the author. Only the base builds
-/// one.
+/// setter given it records the caller as the author, and the executor
+/// holds that only when the value is one of the input's (a wrapper made
+/// up around another value counts as derived).
 #[derive(Clone, Copy, Debug, Hash)]
 pub struct Input<T>(T);
 
 impl<T> Input<T> {
-    /// Built by the code `define_operation!` generates only.
+    /// Built by the code `define_operation!` generates only (any other
+    /// wrapper counts as derived: see [`Input`]).
     #[doc(hidden)]
     pub fn __aprumo_given(value: T) -> Self {
         Self(value)
@@ -261,18 +296,26 @@ impl<T: PartialOrd> PartialOrd<T> for Input<T> {
 /// A value read from an Object together with its authors (from
 /// `view().with_authors()`). Reads as `T`; `clone` keeps the authors, and a
 /// setter given it records them. Anything made from it (`to_string`,
-/// `format!`) is a plain, derived value. Only the base builds one.
+/// `format!`) is a plain, derived value. Only the base builds one
+/// ([`crate::run::Loaded::authored`]), and the executor records its
+/// authors only for the value of the attribute it names, as loaded.
 #[derive(Clone, Debug)]
 pub struct Authored<T> {
     value: T,
     authors: Authors,
+    object: u128,
+    attr: &'static str,
 }
 
 impl<T> Authored<T> {
-    /// Built by the code `define_type!` generates only.
-    #[doc(hidden)]
-    pub fn __aprumo_read(value: T, authors: Authors) -> Self {
-        Self { value, authors }
+    /// Attribute `attr` of Object `object`, with `authors`.
+    pub(crate) fn read(value: T, authors: Authors, object: u128, attr: &'static str) -> Self {
+        Self {
+            value,
+            authors,
+            object,
+            attr,
+        }
     }
 
     /// How many authors it has: `"2"` or `"many"`, never who.
@@ -298,6 +341,9 @@ mod sealed {
     /// Implemented only in this crate: nothing else passes for a value
     /// with a source.
     pub trait Sealed {}
+    /// Implemented only in this crate, per argument type: nothing else
+    /// passes for the argument of a named write.
+    pub trait SealedArg<A> {}
 }
 
 /// What a setter (and an action) of `apply` takes for a value of type `T`:
@@ -311,48 +357,127 @@ pub trait Given<T>: sealed::Sealed {
     fn given(self) -> (T, Source);
 }
 
+/// What a named write of `apply` takes (`src.debit(...)`): for an action,
+/// its delta (itself, an input field or a value read with its authors);
+/// for an Operation written through, its input struct (whose values count
+/// as derived). Sealed: the app cannot add a type of its own.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the argument of this write",
+    note = "an action takes its delta (a value, an input field such as `input.amount`), an Operation written through takes its input struct"
+)]
+pub trait WriteArg<A>: sealed::SealedArg<A> {
+    /// The argument and where it came from.
+    fn split(self) -> (A, Source);
+}
+
+impl<I: crate::run::Input> sealed::SealedArg<I> for I {}
+impl<I: crate::run::Input> WriteArg<I> for I {
+    fn split(self) -> (I, Source) {
+        (self, Source::derived())
+    }
+}
+
 macro_rules! given {
     ($($ty:ty),*) => {$(
         impl sealed::Sealed for $ty {}
         impl Given<$ty> for $ty {
             fn given(self) -> ($ty, Source) {
-                (self, Source::Derived)
+                (self, Source::derived())
             }
         }
         impl sealed::Sealed for Input<$ty> {}
         impl Given<$ty> for Input<$ty> {
             fn given(self) -> ($ty, Source) {
-                (self.0, Source::Input)
+                (self.0, Source(Claim::Input))
             }
         }
         impl sealed::Sealed for Authored<$ty> {}
         impl Given<$ty> for Authored<$ty> {
             fn given(self) -> ($ty, Source) {
-                (self.value, Source::Authored(self.authors))
+                let claim = Claim::Read { object: self.object, attr: self.attr };
+                (self.value, Source(claim))
+            }
+        }
+        impl sealed::SealedArg<$ty> for $ty {}
+        impl WriteArg<$ty> for $ty {
+            fn split(self) -> ($ty, Source) {
+                self.given()
+            }
+        }
+        impl sealed::SealedArg<$ty> for Input<$ty> {}
+        impl WriteArg<$ty> for Input<$ty> {
+            fn split(self) -> ($ty, Source) {
+                self.given()
+            }
+        }
+        impl sealed::SealedArg<$ty> for Authored<$ty> {}
+        impl WriteArg<$ty> for Authored<$ty> {
+            fn split(self) -> ($ty, Source) {
+                self.given()
             }
         }
     )*};
 }
 given!(String, bool, i64, Money, Qty, MoneyDelta, QtyDelta);
 
-/// What a named write of `apply` takes (`src.debit(...)`): for an action,
-/// anything [`Given`] its delta; for an Operation written through, its
-/// input struct (whose values count as derived).
-pub trait WriteArg<A> {
-    /// The argument and where it came from.
-    fn split(self) -> (A, Source);
+impl sealed::Sealed for &str {}
+impl Given<String> for &str {
+    fn given(self) -> (String, Source) {
+        (self.to_owned(), Source::derived())
+    }
 }
-
-impl<A, G: Given<A>> WriteArg<A> for G {
-    fn split(self) -> (A, Source) {
+impl sealed::SealedArg<String> for &str {}
+impl WriteArg<String> for &str {
+    fn split(self) -> (String, Source) {
         self.given()
     }
 }
 
-impl sealed::Sealed for &str {}
-impl Given<String> for &str {
-    fn given(self) -> (String, Source) {
-        (self.to_owned(), Source::Derived)
+/// A type an attribute is stored as, read back by
+/// [`crate::run::Loaded::authored`]. Sealed.
+pub trait Stored: Sized + sealed::Sealed {
+    /// The value, if `value` is one of this type.
+    fn from_stored(value: &crate::run::Value) -> Option<Self>;
+}
+
+impl Stored for String {
+    fn from_stored(value: &crate::run::Value) -> Option<Self> {
+        match value {
+            crate::run::Value::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+impl Stored for bool {
+    fn from_stored(value: &crate::run::Value) -> Option<Self> {
+        match value {
+            crate::run::Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+impl Stored for i64 {
+    fn from_stored(value: &crate::run::Value) -> Option<Self> {
+        match value {
+            crate::run::Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+impl Stored for Money {
+    fn from_stored(value: &crate::run::Value) -> Option<Self> {
+        match value {
+            crate::run::Value::Money(m) => Some(*m),
+            _ => None,
+        }
+    }
+}
+impl Stored for Qty {
+    fn from_stored(value: &crate::run::Value) -> Option<Self> {
+        match value {
+            crate::run::Value::Qty(q) => Some(*q),
+            _ => None,
+        }
     }
 }
 
