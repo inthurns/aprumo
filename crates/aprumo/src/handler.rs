@@ -171,7 +171,8 @@ pub enum Channel {
 
 /// The group a role needs to read its members' own inbox (`aprumo.inbox`,
 /// one's own messages only). Every app with a `deliver` has a role with it
-/// (`catalog!` checks): the base grants nothing silently (R13).
+/// (`catalog!` checks): the base grants nothing silently.
+// Refs: R13.
 pub const INBOX_OWN_GROUP: &str = "aprumo.inbox_own";
 
 /// Most attributes one `deliver` may name (`fields`).

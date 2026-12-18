@@ -51,10 +51,12 @@ define_read_model! { accounts on Account,
   `MAX_FILTER_VALUE_BYTES` (256); `cursor` is never a filter.
   In `scope: owner` every filter is one of the `fields` (a row shows there
   without `read`: a filter on another attribute would tell its value).
-- Rows and answers may gain keys in later versions (`provenance` is
-  reserved): clients ignore keys they do not know.
-- A list row does not carry provenance yet (the key is reserved): whoever
-  shows a list's values must treat them as untrusted.
+- Rows and answers may gain keys in later versions: clients ignore keys
+  they do not know.
+- A list row shows `provenance` as a `GET` does (design §4): an attribute
+  whose last write was not `direct` (an agent's, a copy, a value derived
+  from what others wrote, one from before 0.3.0) is marked with its
+  origin; whoever shows a marked value must treat it as untrusted.
 
 ## Scopes
 

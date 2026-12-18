@@ -184,14 +184,15 @@ pub struct Catalog {
     pub roles: Vec<RoleDecl>,
     /// The two actions of each read model `scope: owner(<Link>)`.
     pub owned_views: Vec<OwnedViewDecl>,
-    /// The `<rm>.view` of every read model `scope: aggregate(...)` (L4):
+    /// The `<rm>.view` of every read model `scope: aggregate(...)`:
     /// root policies never permit it, and forbid it only unconditionally
     /// on the resource.
+    // Refs: L4.
     pub aggregate_views: Vec<&'static str>,
 }
 
-/// The two actions of a read model `scope: owner(<Link>)` (plan-leitura
-/// L3): `view_own` for the rows the caller owns (its group, and the base
+/// The two actions of a read model `scope: owner(<Link>)`:
+/// `view_own` for the rows the caller owns (its group, and the base
 /// forbids it on any other row), `view` for a manager (its group, by a role
 /// or a grant). Root policies never `permit` either, and a root policy that
 /// names one names both (a `forbid` always holds on both paths).

@@ -129,8 +129,8 @@ theirs, customers get grants, not roles.
 - A list examines at most `max_scan` rows a page, and filters apply after
   each row's decision: a page may be short or empty and still have
   `next`. Aggregates have the residues their macro doc lists, and stop at
-  `max_rows` (422) and 60 queries a person an hour (429). List rows carry
-  no `provenance` yet: treat what they show as untrusted.
+  `max_rows` (422) and 60 queries a person an hour (429). List rows show
+  `provenance` as a `GET` does: treat a marked value as untrusted.
 - Grants reach the subtree by `parent` only, not teams through `member_of`.
 - No agent writes a structural Link (`grant`, `member_of`, `cedar_attr`)
   or an `access` attribute: human confirmation of an agent's draft does not
@@ -327,7 +327,10 @@ is a whole `main`, compiled in CI. In order:
    `OUTBOX_RETENTION`.
 8. **If a handler delivers**, give `aprumo.inbox_own` to the roles whose
    people read their inbox (`define_role! { seller: [selling,
-   aprumo.inbox_own] }`).
+   aprumo.inbox_own] }`). Each run that delivers writes one Event
+   `aprumo.message.delivered`, whose `to` lists who got a message;
+   `aprumo_app` reads `aprumo.events`, so never show the `to` of these
+   Events to anyone but that recipient or an admin.
 9. **In CI**, run `base check --trust-lock trust.lock` when a handler uses
    `.trust("reason")`, and keep `trust.lock` under CODEOWNERS: each
    trusted value is then reviewed where it is written.

@@ -1,7 +1,6 @@
 //! The executor: runs one Operation, in a fixed order, in one transaction.
 //!
-//! Read `Executor::run` top to bottom; each numbered step is the plan's
-//! (M4b):
+//! Read `Executor::run` top to bottom; each numbered step is one of these:
 //!
 //! 1. Open the root's transaction (the membership lock first), establish
 //!    whose authority the caller uses (an agent: its delegation), and claim
@@ -26,6 +25,7 @@
 //! on a target (missing, of another type, not authorized, breaking an
 //! invariant the actor cannot read) is [`ExecError::Conflict`];
 //! [`ExecError::Denied`] only when no Object is involved.
+// Refs: M4b.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
@@ -157,11 +157,12 @@ pub enum ExecError {
     /// context): checked after the `view` and the filters.
     #[error("bad cursor")]
     BadCursor,
-    /// An aggregate query past a ceiling (plan-leitura L4): a scope with
+    /// An aggregate query past a ceiling: a scope with
     /// more than `max_rows` rows, more than `MAX_AGG_SCOPES_PER_QUERY`
     /// scopes, more than `MAX_AGG_ROWS_CEILING` rows or
     /// `MAX_AGG_FORBID_EVALUATIONS` Cedar evaluations in all, or a shown
     /// group's sum past what `i128` holds: a fixed 422.
+    // Refs: plan-leitura L4.
     #[error("aggregate too large")]
     AggregateTooLarge,
     /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
@@ -544,7 +545,7 @@ impl Executor {
         Ok(())
     }
 
-    /// Reads Object `id` of type `type_name` as `caller` (plan-leitura L1):
+    /// Reads Object `id` of type `type_name` as `caller`:
     /// its attributes, if the caller may `<type>.read` it, by the same rules
     /// as a target read in an Operation (roles, grants on its ancestors,
     /// root policies, an agent within its delegation, a Contact on what is
@@ -559,6 +560,7 @@ impl Executor {
     /// ([`Loaded::provenance`], design §4): one an agent wrote, a copy or a
     /// value derived from what others wrote is marked so, and whoever shows
     /// a marked value (or one with no provenance) treats it as untrusted.
+    // Refs: plan-leitura L1.
     pub async fn read(
         &self,
         client: &mut Client,
@@ -628,7 +630,7 @@ impl Executor {
         Ok(object)
     }
 
-    /// One page of read model `read_model` as `caller` (plan-leitura L2):
+    /// One page of read model `read_model` as `caller`:
     /// calling needs `<name>.view`; each row needs `<name>.view` and
     /// `<type>.read` on it (Cedar, row by row), so a `view` from a grant
     /// lists the grant's subtree only. Rows go in id order after `after`;
@@ -640,11 +642,12 @@ impl Executor {
     /// filters or `after`. A filter not declared, repeated or malformed:
     /// `BadFilter`.
     ///
-    /// A read model `scope: owner(<Link>)` (plan-leitura L3) shows a row
+    /// A read model `scope: owner(<Link>)` shows a row
     /// to its owner by `<name>.view_own` (its `own_group`) or to a manager
     /// by `<name>.view` (its `group`, by a role or a grant), and never by
     /// `<type>.read`'s permits; any `forbid` on `<type>.read` still hides
     /// the row.
+    // Refs: plan-leitura L2; plan-leitura L3.
     pub async fn list(
         &self,
         client: &mut Client,
@@ -2829,7 +2832,7 @@ impl Executor {
     }
 
     /// Creating or removing an owner Link other than for oneself on an
-    /// Object this Operation creates (plan-leitura L3: becoming the owner of
+    /// Object this Operation creates (becoming the owner of
     /// someone else's row, giving a row away, renouncing it): whoever does
     /// it holds, valid on that Object (by a role, or by a grant on it or on
     /// an ancestor), the manager group of every read model
@@ -3099,7 +3102,8 @@ impl Executor {
     /// Whether some `forbid` (of the base or of the root) denies `action` on
     /// `object`, whatever any `permit` says; for an agent, as its person and
     /// as itself. A read model `scope: owner(...)` keeps `<type>.read`'s
-    /// forbids this way, without its permits (plan-leitura L3).
+    /// forbids this way, without its permits.
+    // Refs: plan-leitura L3.
     async fn forbids(
         &self,
         scope: &Scope<'_, '_>,
@@ -4247,7 +4251,8 @@ pub enum ListFrom {
     BadCursor,
 }
 
-/// A page of a read model's list (plan-leitura L2).
+/// A page of a read model's list.
+// Refs: plan-leitura L2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     /// The rows the caller may see, in the declared order, each with the

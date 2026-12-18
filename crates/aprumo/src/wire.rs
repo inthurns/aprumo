@@ -1,5 +1,4 @@
-//! The JSON form of an Operation's input, read strictly (design §11, plan
-//! M5b).
+//! The JSON form of an Operation's input, read strictly (design §11).
 //!
 //! - `Id`: a UUID in text; `[Id]`: an array of them.
 //! - `Money`, `Money+`: `{"minor": "1234", "currency": "BRL"}`, the minor

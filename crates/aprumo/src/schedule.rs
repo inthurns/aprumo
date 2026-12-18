@@ -5,7 +5,7 @@
 //! `define_calendar!`, business days, and the five-field cron of a `Tick`.
 //! What depends on a time zone (the local date and time of an instant, and
 //! back) is the database's (`aprumo_postgres::schedule`): the base reads
-//! time from Postgres, never from a clock of its own (R27).
+//! time from Postgres, never from a clock of its own.
 //!
 //! - A calendar lists its weekend, its holidays (a file of one
 //!   `YYYY-MM-DD` per line, in increasing order, read with `include_str!`
@@ -19,7 +19,7 @@
 //!   or a list of those (`a/step` is refused); it restricts the day of the month or the day of
 //!   the week, never both. It is read in UTC, or in the zone of a calendar
 //!   (`Tick("<cron>", tz: <calendar>)`).
-// Refs: plan 0.3 D5; milestone R2.
+// Refs: plan 0.3 D5; milestone R2; R27.
 
 use core::time::Duration;
 

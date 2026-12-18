@@ -766,8 +766,8 @@ pub(crate) fn snake(name: &str) -> String {
     out
 }
 
-/// `base explain <type>.read`: who reads one Object, and its `GET` route
-/// (plan-leitura L1).
+/// `base explain <type>.read`: who reads one Object, and its `GET` route.
+// Refs: plan-leitura L1.
 fn explain_read(
     action: &str,
     declarations: &Declarations,
@@ -833,7 +833,8 @@ fn explain_read(
 }
 
 /// `base explain <read model>` (or `<read model>.view`): who lists it, what
-/// each row needs, its route, filters and ceilings (plan-leitura L2).
+/// each row needs, its route, filters and ceilings.
+// Refs: plan-leitura L2.
 fn explain_list(
     name: &str,
     declarations: &Declarations,
@@ -972,8 +973,7 @@ fn explain_list(
     Some(out)
 }
 
-/// `base explain` of a read model `scope: aggregate(...)` (plan-leitura
-/// L4): who asks and over which scopes, what is asked, what hides a group,
+/// `base explain` of a read model `scope: aggregate(...)`: who asks and over which scopes, what is asked, what hides a group,
 /// the ceilings, what each query writes, and the residues it accepts.
 fn explain_aggregate(
     model: &ReadModelMeta,
@@ -1118,9 +1118,10 @@ struct Owned {
     view_own: &'static str,
 }
 
-/// `base explain` of a read model `scope: owner(<Link>)` (plan-leitura L3):
+/// `base explain` of a read model `scope: owner(<Link>)`:
 /// its two actions, who reaches each, what each row needs, who may move
 /// the owner, and its route, filters and ceilings.
+// Refs: plan-leitura L3.
 fn explain_owned_list(
     model: &ReadModelMeta,
     owned: &Owned,

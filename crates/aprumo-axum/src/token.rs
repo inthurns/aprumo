@@ -1,4 +1,4 @@
-//! Access tokens: a JWT signed with EdDSA, checked strictly (plan M5b).
+//! Access tokens: a JWT signed with EdDSA, checked strictly.
 //!
 //! Header: `alg` exactly `EdDSA`, `typ` `at+jwt` (RFC 9068), a `kid` the
 //! issuer publishes; `jku`, `x5u`, `jwk` and `x5c` are never followed.
@@ -7,6 +7,7 @@
 //! not in the future with `exp − iat` within the configured lifetime, `sub`,
 //! the root (a claim or a resource indicator), and optionally `acr` with
 //! `auth_time` (a step-up) and `act` (an agent acting for `sub`, RFC 8693).
+// Refs: plan M5b.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

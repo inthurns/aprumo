@@ -1,5 +1,5 @@
-//! `Executor::aggregate`: a read model `scope: aggregate(...)`
-//! (plan-leitura L4), whole in this file.
+//! `Executor::aggregate`: a read model `scope: aggregate(...)`, whole in
+//! this file.
 //!
 //! In order: who may ask (403 before anything is read), what is asked (the
 //! same 400 for anything malformed), the use ceiling (429), then per scope
@@ -7,6 +7,7 @@
 //! where they changed since, the groups, the suppression and the
 //! truncation. Every accepted query, and the first refused by the ceiling
 //! in its hour, writes one Event; the answer leaves after the commit.
+// Refs: plan-leitura L4.
 
 use std::collections::{BTreeMap, BTreeSet};
 

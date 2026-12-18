@@ -1069,8 +1069,9 @@ pub enum ReadScope {
         /// `<name>.view_own`.
         view_own: &'static str,
     },
-    /// `scope: aggregate(...)` (plan-leitura L4): counts and sums by
+    /// `scope: aggregate(...)`: counts and sums by
     /// declared combinations of dimensions, per scope, with suppression.
+    // Refs: plan-leitura L4.
     Aggregate(&'static AggregateMeta),
 }
 

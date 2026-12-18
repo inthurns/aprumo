@@ -320,12 +320,13 @@ async fn run_call(
     }
 }
 
-/// `GET` of one Object (plan-leitura L1): root, token, identity, then the
+/// `GET` of one Object: root, token, identity, then the
 /// executor's read. Refused, missing, malformed or under another root: the
 /// same 404, byte for byte. No `Idempotency-Key`: nothing is written.
 /// Next to `attrs`, `provenance` marks the values not written `direct` by
 /// their own author (design §4, `wire::encode_object`): their origin and
 /// how many authors, never who.
+// Refs: plan-leitura L1.
 async fn read(
     State(api): State<Arc<Api>>,
     meta: &'static TypeMeta,
@@ -553,8 +554,8 @@ async fn list_on(
     response
 }
 
-/// `GET /r/{root}/views/<aggregate>?by=<dims>&<dim>=<value>` (plan-leitura
-/// L4): `by` exactly once (comma-separated canonical names, any order;
+/// `GET /r/{root}/views/<aggregate>?by=<dims>&<dim>=<value>`:
+/// `by` exactly once (comma-separated canonical names, any order;
 /// empty: the grand total), filters on the combo's dimensions. The answer
 /// is `{"scopes": [{"scope": "root" | "<id>", "groups": [{"dims": {...},
 /// "measures": {...}}], "truncated": bool}]}`; counts and sums are decimal

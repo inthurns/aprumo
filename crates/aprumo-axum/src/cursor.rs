@@ -1,4 +1,4 @@
-//! The list cursor (plan-leitura L2, decision 6): where the next page
+//! The list cursor: where the next page
 //! starts, encrypted with XChaCha20-Poly1305 so that the caller learns
 //! nothing from it. It may hold the id of a row the caller cannot read
 //! (a UUIDv7 tells an id and a time), and it never shows.
@@ -7,6 +7,7 @@
 //! the actor (and whom it acts for), the read model, its order and the
 //! filters: used in any other context,
 //! tampered with or past [`CURSOR_TTL`], it is refused, always the same way.
+// Refs: plan-leitura L2; decision 6.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +44,8 @@ impl CursorKey {
     }
 
     /// Whether two keys are the same (a rotation to the same key).
-    /// In constant time (R27): every byte is compared, whatever differs.
+    /// In constant time: every byte is compared, whatever differs.
+    // Refs: R27.
     pub(crate) fn same_as(&self, other: &CursorKey) -> bool {
         self.0
             .iter()

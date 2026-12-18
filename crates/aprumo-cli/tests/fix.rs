@@ -447,3 +447,31 @@ catalog! { operations: [order.place], handlers: [tell, tell_one] }
     assert_eq!(fixed[0].triggers, ["tell", "tell_one"]);
     assert!(changed[0].1.contains("triggers: [tell, tell_one],"));
 }
+
+/// A `do` whose body, without braces, has a comma inside `<...>` at its
+/// top level (`helper::<A, B>(x)`) is read whole, not cut at that comma.
+#[test]
+fn a_do_with_a_turbofish_is_read() {
+    let handlers = r#"
+define_handler! { mark, on: order.place, as: causer,
+    uses: { o: self => read },
+    do: |_ev, o| helper::<Order, Mark>(o).and_then(|o| op!(order.mark, o)),
+}
+catalog! { operations: [order.place, order.mark], handlers: [mark] }
+"#;
+    let ops = "define_operation! { place on Order, group: sales, creates: true,
+    apply: |_, i| vec![Effect::Set(i)],
+}
+define_operation! { mark on Order, group: sales,
+    apply: |_, i| vec![Effect::Set(i)],
+}
+";
+    let sources = vec![
+        ("ops.rs".to_owned(), ops.to_owned()),
+        ("handlers.rs".to_owned(), handlers.to_owned()),
+    ];
+    let (_changed, fixed, unreadable) = fix_sources(&sources);
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0].triggers, ["mark"]);
+}

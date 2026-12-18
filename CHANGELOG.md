@@ -61,7 +61,10 @@ messages to a person's inbox (`deliver`), and who wrote each value
    `migrate()` again. Until then the inbox only reads more slowly.
 4. **Give each `aprumo_worker_0` to `aprumo_worker_3` a password** out of
    band, as for `aprumo_app`.
-5. **For each root that exists, before starting the worker:**
+5. **For each root that exists, before starting the worker** (list them
+   with `SELECT id FROM aprumo.roots` as superuser, since row-level
+   security hides them from `aprumo_app`, or from the app's own registry
+   of roots):
    - run `Executor::backfill_provenance(&mut app, root)` (as `aprumo_app`)
      until it returns `done`. Each call is one short transaction of at
      most `BACKFILL_BATCH` (200) Objects and as many Links; it can stop
@@ -74,14 +77,11 @@ messages to a person's inbox (`deliver`), and who wrote each value
      of the worker's index, without which the worker never visits the
      root (a root that never woke a handler has none). `create_root`
      does both for every new root.
-6. **To list the roots**, query `SELECT id FROM aprumo.roots` as
-   superuser (row-level security hides them from `aprumo_app`), or use
-   the app's own registry of roots.
-7. **If any handler delivers** (`deliver(...)` in its `do`), give
+6. **If any handler delivers** (`deliver(...)` in its `do`), give
    `aprumo.inbox_own` to the roles whose people read their inbox:
    `define_role! { seller: [selling, aprumo.inbox_own] }`. `catalog!`
    refuses a `deliver` when no role has it.
-8. **Run the worker**, one process (or task) per partition, each logged
+7. **Run the worker**, one process (or task) per partition, each logged
    in as its `aprumo_worker_<n>`, in a Tokio runtime with timers
    (`rt` and `time`):
 
@@ -172,8 +172,11 @@ messages to a person's inbox (`deliver`), and who wrote each value
   `QueryCancel`, again every `ROW_CANCEL_EVERY` (250 ms) until the work
   ends. A cancel still on its way when the row ends is awaited (up to
   `CANCEL_SEND_LIMIT`, 2 s) and absorbed by short statements of no root
-  (`CANCEL_SETTLE`, at most `MAX_SETTLES`), so it cannot cancel the next
-  row. **At start, `run` checks the cancel works:** it cancels a
+  (`CANCEL_SETTLE`, at most `MAX_SETTLES`). This bounds a late cancel, it
+  does not rule it out: a signal later than all of that can still cancel
+  a statement of the next row, possibly of another root, and that row
+  fails transiently and comes back; never a change made by half.
+  **At start, `run` checks the cancel works:** it cancels a
   statement of its own (`CANCEL_PROBE`) and refuses to start
   (`WorkerError::CancelNotSent`, `CancelNotTaken`) when the cancel
   cannot be sent or never lands (a pooler in between, a connector that
@@ -197,6 +200,25 @@ messages to a person's inbox (`deliver`), and who wrote each value
   it (`forbid ... when { context.via == "handler" }`).
 - The Event of an Operation a handler runs carries `aprumo.handler` and
   `aprumo.cause` (the `seq` of the Event that woke it).
+- **The worker's API:** `WorkerSettings::new(batch, interval, lease,
+  max_attempts, partition, cancel)` checks every value against its
+  ceiling (`SettingsError`, `#[non_exhaustive]`, names the refused one) and takes a
+  `QueryCancel::new(tls)`, built from the TLS connector the worker's
+  connection was made with (the cancel opens a connection of its own);
+  it is `Clone` and `Debug`. `worker::run(client, executor, settings,
+  report)` runs rounds until the worker's own failure (`WorkerError`,
+  `#[non_exhaustive]`: `WrongLogin`, `WrongPartition`, `TooManyStuck`,
+  `UnknownZone`, `ClockAhead`, `CancelNotSent`, `CancelNotTaken`,
+  `Storage`) and hands each round's `Report` (`done`, `skipped`, `dead`,
+  `retried`, `lost`, `ticks`, `skipped_ticks`, `failed_roots`, `failed`)
+  to the callback. `worker::partition_of(root)` gives a root's partition.
+  It needs a Tokio runtime with `rt` and `time`.
+- **Handler types** (`aprumo::handler`): `HandlerMeta` (`on: On`, `after`,
+  `calls`, `trusts`, `delivers`), `HandlerEvent` (`kind: On`, `at:
+  EventAt`), `Handle`, `Tainted`, `TargetTrust`, `Calls`, `HandlerStop`
+  (why a `do` stopped), `PersonPrincipal` (the `to` of a Link `-> Person`
+  in a handler); in `aprumo_postgres::executor`, `DeadRow`, `DeadCursor`
+  and `BORN_DEAD`.
 - At `MAX_STUCK_RUNS` stuck `do` runs (per process) the worker stops
   (`TooManyStuck`). A row of a handler this binary does not know goes
   back to wait (during a deploy). At most `MAX_CALLS_PER_RUN` (64) `op!`
@@ -246,7 +268,7 @@ messages to a person's inbox (`deliver`), and who wrote each value
   wrote it; the key is absent when there is none. In the OpenAPI
   document.
 - **Setters take what the value came from** (`set_x(value: impl
-  Given<T>)`): `input.x` (an `Input<T>`, the caller's), a value read with
+  Given<T>)`, `Given` sealed): `input.x` (an `Input<T>`, the caller's), a value read with
   its authors (`target.view().with_authors().x()`, an `Authored<T>`), or
   any other `T`, which is *derived*: its authors are the caller's with
   those of every attribute the Operation read. A literal is derived too.
@@ -254,7 +276,13 @@ messages to a person's inbox (`deliver`), and who wrote each value
   or the attribute as loaded); anything else counts as derived, so app
   code cannot make up a cleaner author. `check` and `apply` are handed
   only what the declaration lets them read, also in an Operation written
-  by hand.
+  by hand. The types are in `aprumo::provenance`: `Authors`,
+  `Provenance`, `Source` (opaque: `Source::derived()` is the only one app
+  code builds; `Source::claim()` reads a `Claim`, `#[non_exhaustive]`:
+  `Derived`, `Input { field }`, `Read { object, attr }`), `Input`,
+  `Authored`, `Given` and `WriteArg` (both sealed: the base implements
+  them, for the value types it stores; a delta of an action is an input
+  field or derived), `MAX_AUTHORS`, `system_author`.
 - **`Tainted` in handlers:** `self` and targets along a structural Link
   are clean; a target along a `ref` Link arrives as `Tainted<...>`:
   readable (`iter()`, `len()`, `view()`), but no `.id()` and never an
@@ -275,8 +303,9 @@ messages to a person's inbox (`deliver`), and who wrote each value
   entry that matches none, and when the sources use `.trust` and no lock
   is given. An entry is `<handler> op<i>.<argument> #<k> <hash> <reason>`
   (or `<handler> deliver<i>.to #<k> <hash> <reason>`; see
-  `aprumo_cli::trust`). Keep `trust.lock` under CODEOWNERS and run the
-  check in CI.
+  `aprumo_cli::trust`, whose `TrustUse` names each one by its
+  `TrustCall`). Keep `trust.lock` under CODEOWNERS and run the check in
+  CI.
 - **The base writes for each owner as its own author**
   (`aprumo::provenance::system_author(owner)`): what a `system` handler of
   one owner writes is not trusted by a `system` handler of another.
@@ -298,11 +327,15 @@ messages to a person's inbox (`deliver`), and who wrote each value
   nothing; `channel: email` comes in 0.8.
 - **No oracle, per person:** each person must, by their own roles and
   grants now, read every Object the handler read, read `self` (or
-  reference it with `fields: []`) and reference every Object it took.
+  reference it with `fields: []`) and reference every other Object it
+  took (a person it took, an `aprumo.Principal` of the base, needs none).
   Who cannot is left out without an Event or a reason. One
   `aprumo.message.delivered` per run that asked for deliveries, whoever
   got a message (fields `handler`, `subject`, `messages`, `to`), so the
-  count of Events never tells who could read. A run that comes back
+  count of Events never tells who could read. The Event lists in `to`
+  who got a message: `aprumo_app` reads `aprumo.events`, so **never show
+  the `to` of these Events to anyone but that recipient or an admin**
+  (the missing name of a co-recipient tells who could not read). A run that comes back
   after its messages were written files the new ones under the same
   Event.
 - **An agent's run delivers nothing in 0.3:** a run an agent set off,
@@ -348,70 +381,51 @@ with `op!` and `deliver`, `as: system` with `after: 2
 business_days(br_business)`, and a weekday `Tick` in São Paulo time.
 `examples/sales/examples/worker.rs` runs the worker end to end, in CI.
 
-### Breaking changes
+### Breaking changes (against 0.2.0)
 
 Code that builds the base's structs by hand adds the new fields.
 
 - **`apply` and `check` get `input` as `<Marker>Given`**, whose fields
-  are `Input<T>` (`Option<Input<T>>` for optional ones). It derefs to `T`,
-  compares with `T` and passes straight to setters, actions and named
-  writes, so most code compiles as it is; where a plain `T` is needed,
-  dereference (`*input.amount + fee`).
-- **`WriteArg` is sealed** (`define_operation!` no longer generates it);
-  named writes take `impl WriteArg<Input>`. **`Source` is opaque** (was an
-  enum): `Source::derived()`, `Source::claim()`; `Source::Input` and
-  `Source::Authored(..)` are gone. **`Claim`** is `#[non_exhaustive]`.
-  `Input::__aprumo_given(field, value)` (hidden) takes the field name.
-  `Given`/`WriteArg` for `Authored<MoneyDelta>` and `Authored<QtyDelta>`
-  are gone (a delta is never stored).
-- `Loaded` gains `provenance` (build with `Loaded::new`); `Effect::Action`
-  and `Effect::Set` gain `source`; `decl::Write::effect` takes a `Source`;
-  `wire::encode_object` takes the `&Loaded`; `ApplyContext` hands only
-  what the declaration lets `apply` read.
-- `OperationMeta` gains `event`, `kinds`, `structural` (an
-  `Option<Structural>`), `system` and `triggers`; `LinkMeta` gains
-  `structural`; `Declarations` gains `handlers` and `calendars`.
-- `ExecError` gains `TooManyPending`, `TooManyWaiting`, `StoredProvenance`
-  and `StoredOrigin`. `StartError` gains `Calendar`. `Error` gains
-  `UnknownZone`, `LocalTime`, `IndexNotBuilt` and `CheckNotValidated`.
-  **`Error`, `StartError`, `WorkerError` and `SettingsError` are
+  are `Input<T>` (`Option<Input<T>>` for optional ones), not the input
+  struct. It derefs to `T`, compares with `T` and passes straight to
+  setters, actions and named writes, so most code compiles as it is;
+  where a plain `T` is needed, dereference (`*input.amount + fee`).
+- **Setters take `impl Given<T>`**: a `Text` setter takes a `String`, a
+  `&str`, an `Input<String>` or an `Authored<String>`, no longer any
+  `impl Into<String>`.
+- **`Loaded`** gains `provenance` (build it with `Loaded::new`);
+  `Effect::Action` and `Effect::Set` gain `source`;
+  `decl::Write::effect` takes a `Source`; `wire::encode_object` takes the
+  `&Loaded` (was its id and attributes); `ApplyContext` hands `apply`
+  only what the declaration lets it read (`self` with no attributes
+  without a `self => read` target; a target without `read` with only the
+  attribute a `reveals` answers from).
+- **`OperationMeta`** gains `event`, `kinds`, `structural`, `system` and
+  `triggers`; **`LinkMeta`** gains `structural`; **`Declarations`** gains
+  `handlers` and `calendars`.
+- **Errors:** `ExecError` gains `TooManyPending`, `TooManyWaiting`,
+  `StoredProvenance` and `StoredOrigin`; `StartError` gains `Calendar`;
+  `Error` gains `UnknownZone`, `LocalTime`, `IndexNotBuilt` and
+  `CheckNotValidated`. **`Error` and `StartError` are
   `#[non_exhaustive]`**: a `match` on them needs a `_` arm. `ExecError`
-  stays exhaustive (every variant has its own HTTP answer).
+  stays exhaustive (each variant has its own HTTP answer).
 - **Reserved names:** no declared name may start with `aprumo`; no
   Operation may take a name of the base (`role.give`, ...); `messages`
   and `handlers` join `RESERVED_PREFIXES` (a type `Messages`/`Handlers`
   or a route starting with one); an Operation's `context` cannot have
-  `via`; `apply` and `check` refuse names starting with `__aprumo`; a
-  view cannot have an attribute named `id` or `with_authors`. Rename any
-  that does.
+  `via` (`CatalogError::Reserved` for a hand-built catalog); `apply` and
+  `check` refuse names starting with `__aprumo`; a view cannot have an
+  attribute named `id` or `with_authors`. Rename any that does.
 - **Cedar:** every action's `context` has a required `via: String` in the
   generated schema (existing policies keep working).
 - **HTTP:** an `Idempotency-Key` starting with `aprumo/` is the base's
-  own: 400 (`BadIdempotencyKey`). New fixed 429s `too_many_pending` and
-  `too_many_waiting`. A `GET` and list rows gain the `provenance` key. The
-  inbox routes, and the OpenAPI document with all of it.
+  own: 400 (`BadIdempotencyKey`). Two new fixed 429s,
+  `{"error":"too_many_pending"}` and `{"error":"too_many_waiting"}`. A
+  `GET` and each list row carry a `provenance` key when an attribute
+  needs it (clients ignore keys they do not know).
 - **`create_root` signs as the root's own `System` principal** (the one
-  `system` handlers act as), not `System` id 0.
-- **CLI:** `base check` fails when the sources use `.trust` and no
-  `--trust-lock` is given. `aprumo_cli::trust::TrustUse.op: usize` is now
-  `TrustUse.call: TrustCall`. New: `base fix`, `base-fix`.
-- **Worker:** `WorkerSettings::new(batch, interval, lease, max_attempts,
-  partition, cancel)` takes a `QueryCancel` and is not `Copy`,
-  `PartialEq` or `Eq`. `worker::run(client, executor, settings, report)`
-  takes a callback that gets each round's `Report`. `Report` is not
-  `Copy`, and has `failed`. `WorkerError` gains `CancelNotSent` and
-  `CancelNotTaken`. `BORN_DEAD` is public. `TRANSIENT_SQLSTATES` is
-  `[&str; 5]`.
-- **Events:** one `aprumo.message.delivered` per run (fields `handler`,
-  `subject`, `messages`, `to`), not one per message. A `dead` row's
-  reason may be `max_attempts:<SQLSTATE>`.
-- `HandlerMeta` (`on: On`, `after`, `trusts`, `delivers`),
-  `HandlerEvent.at: EventAt`, `HandlerEvent.kind: On`, `TrustAt.call:
-  TrustCall`, `LinkTo::To` of a Link `-> Person` is
-  `aprumo::handler::PersonPrincipal`; `HandlerStop`, `TargetTrust`,
-  `handler::Calls` and `DeadRow` gain variants or fields. New modules:
-  `aprumo::provenance`, `aprumo::schedule`, `aprumo::handler`,
-  `aprumo_postgres::worker`.
+  `system` handlers act as), not `System` id 0: the root's first Events
+  name another actor.
 
 ### Known limits of 0.3
 

@@ -230,12 +230,22 @@ pub const ROW_CANCEL_EVERY: Duration = Duration::from_millis(250);
 pub const CANCEL_SEND_LIMIT: Duration = Duration::from_millis(2_000);
 /// How long each statement that absorbs a late cancel waits (`pg_sleep`):
 /// after a row the worker cancelled, a cancel whose signal reaches the
-/// session late lands in one of these statements, of no root, never in
-/// the next row's (see [`MAX_SETTLES`]).
+/// session late lands in one of these statements, of no root, rather
+/// than in the next row's (see [`MAX_SETTLES`] for what it bounds).
 pub const CANCEL_SETTLE: Duration = Duration::from_millis(50);
 /// Most statements the worker runs to absorb late cancels after a row it
 /// cancelled, each of [`CANCEL_SETTLE`]: it runs them while they are
 /// cancelled (`57014`), and fails the root if the last one still is.
+///
+/// What it bounds, not rules out: a signal later than
+/// [`CANCEL_SEND_LIMIT`] and these statements can still cancel a
+/// statement of the next row, possibly of another root; that row fails
+/// transiently and comes back, never a change made by half. When the
+/// last one is still cancelled, the row's outcome is recorded first (its
+/// `dead` mark or its return to `pending`; a row that ended is already
+/// committed), then the root fails with the `57014`; a recording that is
+/// itself cancelled leaves the row leased until its lease ends, and it
+/// comes back then.
 pub const MAX_SETTLES: u32 = 8;
 /// How long the statement [`run`] cancels when it starts may run (a
 /// `pg_sleep`): the cancel it sends must stop it before this, or the
@@ -254,8 +264,8 @@ pub const TRANSIENT_SQLSTATES: [&str; 5] = ["40001", "40P01", "57014", "25P04", 
 // Refs: RV-28.
 const INPUT_DOMAIN: &[u8] = b"aprumo/handler-input/v1";
 /// Prefix of the idempotency key of a handler call, and of a
-/// delivery (D3: the same scheme, in the domain [`DELIVER_DOMAIN`]).
-// Refs: RV-4.
+/// delivery (the same scheme, in the domain [`DELIVER_DOMAIN`]).
+// Refs: RV-4; D3.
 const KEY_PREFIX: &str = "aprumo/handler/v1:";
 /// Domain of the key and body hash of a delivery.
 // Refs: plan 0.3; R3.
@@ -330,7 +340,8 @@ impl fmt::Debug for QueryCancel {
     }
 }
 
-/// How a worker runs: every value written by the app (no `Default`, R18).
+/// How a worker runs: every value written by the app (no `Default`).
+// Refs: R18.
 #[derive(Clone, Debug)]
 pub struct WorkerSettings {
     batch: u32,
@@ -828,7 +839,8 @@ async fn begin_short(client: &mut Client, root: RootId) -> Result<Transaction<'_
 
 /// Runs up to the settings' batch of the due rows of `root`, one at a time
 /// (see the module). No loop beyond the batch, no sleep: for tests and
-/// tools (R23), and for [`run_round`].
+/// tools, and for [`run_round`].
+// Refs: R23.
 pub async fn run_pending(
     client: &mut Client,
     executor: &Executor,
@@ -879,7 +891,8 @@ pub async fn run_pending(
 }
 
 /// How long the oldest due `pending` row of `root` has waited (for a
-/// metric, D4); `None` when nothing is pending.
+/// metric); `None` when nothing is pending.
+// Refs: D4.
 pub async fn lag(client: &mut Client, root: RootId) -> Result<Option<Duration>, Error> {
     let tx = begin_root(client, root).await?;
     let row = tx
@@ -1343,11 +1356,29 @@ async fn work(
     )
     .await;
     // A cancel that reaches the server after the row's last statement
-    // must not cancel a statement of the next one (here or in another
-    // root): it lands now, on statements of no root.
-    if sent > 0 {
-        settle(client).await?;
-    }
+    // should not cancel a statement of the next one (here or in another
+    // root): it lands now, on statements of no root. If it keeps landing
+    // past MAX_SETTLES, the row's outcome is still recorded before the
+    // root fails with it.
+    let settled = if sent > 0 {
+        settle(client).await
+    } else {
+        Ok(())
+    };
+    let ended = record(client, root, leased, step).await?;
+    settled?;
+    Ok(ended)
+}
+
+/// Records how a row's work ended: `Ended` as it is (committed), `dead`
+/// marked, or the row given back (with the SQLSTATE of a transient
+/// failure).
+async fn record(
+    client: &mut Client,
+    root: RootId,
+    leased: &Lease,
+    step: Result<Step, ExecError>,
+) -> Result<Ended, WorkerError> {
     match step {
         Ok(Step::Ended(ended)) => Ok(ended),
         // All or nothing: what ran was rolled back with the transaction.

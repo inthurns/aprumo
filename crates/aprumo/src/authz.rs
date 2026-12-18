@@ -273,7 +273,8 @@ pub enum PolicyError {
         missing: String,
     },
     /// The policy permits an aggregate's `view`: an aggregate is reached
-    /// by its group only (plan-leitura L4).
+    /// by its group only.
+    // Refs: plan-leitura L4.
     #[error("policy {policy} permits `{action}`: an aggregate is reached by its group only")]
     PermitOnAggregate {
         /// Position in the text.
@@ -440,7 +441,8 @@ pub struct Naming {
 
 impl RootPolicies {
     /// Whether some root `forbid` names `action` (an aggregate then checks
-    /// each row against `<type>.read`'s forbids, plan-leitura L4).
+    /// each row against `<type>.read`'s forbids).
+    // Refs: plan-leitura L4.
     pub fn forbid_names(&self, action: &str) -> bool {
         self.effects
             .iter()
@@ -719,8 +721,7 @@ impl Authorizer {
 
     /// Whether some `forbid`, of the base or of the root, denies `request`,
     /// leaving out every `permit`: a read model `scope: owner(...)` replaces
-    /// `<type>.read`'s permits, never its forbids (plan-leitura L3, the
-    /// owner's decision 10). Anything malformed, or a policy that fails to
+    /// `<type>.read`'s permits, never its forbids. Anything malformed, or a policy that fails to
     /// evaluate, counts as forbidden.
     pub fn forbidden(&self, request: &Request, policies: &RootPolicies) -> bool {
         self.forbidden_by(request, policies, policies.forbids.as_ref())
