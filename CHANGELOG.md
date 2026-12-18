@@ -3,548 +3,428 @@
 Every `0.x` may break the API: pin the exact version. This file says what
 changed and how to move.
 
-## Unreleased
+## 0.3.0
 
-Handlers, declared (0.3, milestone R1a). Nothing runs them yet: the queue
-and the worker come in R1b.
+Reactions: handlers that run after an Operation (`define_handler!`), with
+`after` (a duration or business days of a calendar), schedules (`Tick`),
+messages to a person's inbox (`deliver`), and who wrote each value
+(provenance, `Tainted`), run by a worker in `aprumo_postgres::worker`.
 
-- **`define_handler!`**: `on` (an Operation's own Event `<type>.<op>`, an
-  Object's `<Type>.created`/`<Type>.<change>`/`<Type>.updated`, a Link's
-  `<Link>.created`/`<Link>.removed`), `as: causer` or
-  `as: system(owner: <role>, ops: [...])`, `uses` (`self` and structural
-  Links from it, `read`/`reference`), and a `do` with only `guard!(cond)?`
-  and `op!(<type>.<op>, target[, <Type><Op>Input { ... }])` (followed by
-  `?` or ending its block; neither inside another's arguments, no `async`;
-  the first that fails fails the run, even if its `Result` is dropped).
-  Targets are `Handle`s branded with their run,
-  and an `Id` in an input comes only from `.id()` of one. A `system`
-  handler's `ops` is exact, none of them is `sensitive`, structural, or
+**No new crate.** The worker is a library module of `aprumo-postgres`
+(`aprumo_postgres::worker`), run from a binary of the app: the app's own
+`Executor` runs it, because a handler's `do` is the app's code.
+
+### Upgrading from 0.2, in order
+
+1. **Pin `=0.3.0`** in every aprumo crate (`aprumo`, `aprumo-macros`,
+   `aprumo-postgres`, `aprumo-axum`, `aprumo-cli`).
+2. **Fix the code** (the breaking changes below), then run `base fix`
+   (the app's `base` command), or the `base-fix` binary of `aprumo-cli`
+   when the app does not compile: it rewrites each `define_operation!`'s
+   `triggers` from the sources alone and leaves everything else as it is.
+   `triggers` is required and exact once the catalog lists a handler: an
+   Operation that wakes a handler and does not list it, or lists one it
+   does not wake, is a compile error pointing at the Operation's entry in
+   `catalog!`, with the list to write. The compiler may show one such
+   error per build: `base fix` writes them all at once.
+3. **Run `migrate()` as superuser** (`aprumo_postgres::migrate`), once:
+   - **0012**: the outbox (`aprumo.outbox`), the worker's index
+     (`aprumo.work_index`), `aprumo.partition_of`, the roles
+     `aprumo_worker` and `aprumo_worker_0` to `aprumo_worker_3`, and a
+     restrictive partition policy on every root table;
+   - **0013** and **0014**: `aprumo.schedules` (one row per root and
+     `Tick` handler, with the identity of the schedule that wrote it),
+     `work_index.next_tick`, `ticks_since` and `waiting`, `outbox.waits`;
+   - **0015**: `objects.attr_meta` and `links.provenance` (nullable
+     `jsonb`); their `CHECK`s are added `NOT VALID`, so the migration
+     reads no old row;
+   - **0016**: messages (`aprumo.Message`, a base Object with the Links
+     `aprumo.MessageTo` and `aprumo.MessageAbout`; triggers only, no new
+     table, no backfill);
+   - **0017**: the partial index `outbox_dead`, the column
+     `work_index.busy_until` (with a default, no backfill) and
+     `outbox.backfill_requeued`.
+
+   After the migrations commit, `migrate()` builds the inbox's index
+   `message_to` `CONCURRENTLY` (a build cut short is dropped and built
+   again by the next call) and validates the `CHECK`s of 0015, without
+   holding the writes.
+
+   **What the operator sees in `migrate()`:** it records the migrations
+   first, in one transaction; then it builds the inbox's index
+   `CONCURRENTLY` and validates the `CHECK`s of 0015. Both wait, without a
+   limit, for the transactions already open on `aprumo.links` and
+   `aprumo.objects` (close the long ones), and hold a snapshot while they
+   read. If one fails, the migrations stay applied and
+   `Error::IndexNotBuilt { name, source }` or
+   `Error::CheckNotValidated { name, source }` says what and why: run
+   `migrate()` again. Until then the inbox only reads more slowly.
+4. **Give each `aprumo_worker_0` to `aprumo_worker_3` a password** out of
+   band, as for `aprumo_app`.
+5. **For each root that exists, before starting the worker:**
+   - run `Executor::backfill_provenance(&mut app, root)` (as `aprumo_app`)
+     until it returns `done`. Each call is one short transaction of at
+     most `BACKFILL_BATCH` (200) Objects and as many Links; it can stop
+     and start again anywhere. Until then, a value from before reads as
+     `many` authors, and a handler that judges a Link with no provenance
+     dies `provenance_unknown` (the backfill puts those rows back by
+     itself once the root is filled, see below);
+   - then call `Executor::schedule(&mut app, root)` once, **always**,
+     whether or not the app has a `Tick` today: it writes the root's row
+     of the worker's index, without which the worker never visits the
+     root (a root that never woke a handler has none). `create_root`
+     does both for every new root.
+6. **To list the roots**, query `SELECT id FROM aprumo.roots` as
+   superuser (row-level security hides them from `aprumo_app`), or use
+   the app's own registry of roots.
+7. **If any handler delivers** (`deliver(...)` in its `do`), give
+   `aprumo.inbox_own` to the roles whose people read their inbox:
+   `define_role! { seller: [selling, aprumo.inbox_own] }`. `catalog!`
+   refuses a `deliver` when no role has it.
+8. **Run the worker**, one process (or task) per partition, each logged
+   in as its `aprumo_worker_<n>`, in a Tokio runtime with timers
+   (`rt` and `time`):
+
+   ```rust
+   // Built ONCE, at process start, and shared with the HTTP server.
+   let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+   // The connector the worker's connection was made with (NoTls, or yours).
+   let cancel = QueryCancel::new(tls.clone());
+   let settings = WorkerSettings::new(batch, interval, lease, max_attempts, n, cancel)?;
+   worker::run(&mut client, &executor, &settings, |report| {
+       for (root, code) in &report.failed {
+           eprintln!("{root:?}: {code}");
+       }
+   })
+   .await?;
+   ```
+
+   Build **one** `Executor` at process start (it orders processes as
+   writers of `Tick` schedules by its start: a second one built later
+   makes the process look newer than it is). The HTTP server writes
+   schedules too, through `create_root`. Run `sweep_outbox(&mut shredder,
+   root)` as `aprumo_shredder` on a timer, as `sweep_idempotency`.
+   `worker::partition_of(root)` says which `n` serves a root.
+
+### What is new
+
+**Handlers.**
+
+- **`define_handler!`**: `on` an Operation's own Event (`<type>.<op>`), an
+  Object's (`<Type>.created`, `<Type>.<change>`, `<Type>.updated`), a
+  Link's (`<Link>.created`, `<Link>.removed`), or a schedule
+  (`Tick("<cron>"[, tz: <calendar>])`); `as: causer` (the authority of
+  whoever caused the Event, as a snapshot of their grants) or
+  `as: system(owner: <role>, ops: [...])`; `uses` (`self` and Links from
+  it, `read`/`reference`); an optional `after`; and a `do` with only
+  `guard!(cond)?`, `op!(<type>.<op>, target[, <Type><Op>Input { ... }])`
+  and `deliver(...)?`. The first that fails fails the run, even if its
+  `Result` is dropped. Targets are `Handle`s branded with their run; an
+  `Id` in an input comes only from `.id()` of a clean one. A `system`
+  handler's `ops` is exact; none of them is `sensitive`, structural, or
   without `System` among its `callers`, and its `owner` holds the group of
   each.
+- **`catalog! { handlers: [...], calendars: [...] }`** checks at compile
+  time that each kind is generated by a listed Operation (else it names
+  the closest), each `op!` names a listed Operation, a `system` owner is a
+  listed role, no handler leads back to an Operation that wakes it (the
+  cycle is shown), and no `system` handler calls an Operation that wakes
+  a `causer` one.
 - **`<Type>.updated` is costly**: every Operation that writes the type
-  wakes it, so each lists the handler in `triggers`, and an `op!` on the
-  same type in that handler is a cycle (refused) even behind a `guard!`.
-  Prefer an Operation's own Event (`order.place`) or a named write
-  (`Order.close`). A filter by attribute (`on: <Type>.updated(attr)`) is a
-  pendência for after 0.3.
-- **`catalog! { handlers: [...] }`**: checks at compile time that each kind
-  is generated by a listed Operation (else names the closest), each `op!`
-  names a listed Operation, a `system` owner is a listed role, and no
-  handler leads back to an Operation that wakes it (the cycle is shown).
-  No declared name may start with `aprumo`, and no Operation may take a
-  name of the base (`role.give`, ...): **rename any that does**.
-- **`triggers: [...]`** on `define_operation!`: the handlers it wakes,
-  exactly, counting the Operations it writes through. Left out, it is
-  `[]`. A missing or extra handler is a compile error with the list to
-  write.
-- **`base fix [--src <dir>]`**: rewrites the `triggers` lists from the
-  sources alone, leaving everything else as it is (a `catalog!` without
-  `handlers` wakes none). When it cannot read a declaration, the catalog
-  (or finds two), it says what is missing and writes nothing. When the app does not
-  compile, the `base-fix` binary of `aprumo-cli` does the same.
-- **`base explain`** shows the kinds each Operation may generate (and
-  whether from the Operation, an Object or a Link) and the handlers it
-  wakes; `base explain <handler>` explains a handler. `base check` finds a
-  `define_handler!` the catalog does not list.
-- `OperationMeta.structural` is an `Option<Structural>` (the Link, the
-  `access` attribute or the Operation written through that makes it so).
-- `HandlerEvent.at` is an `EventAt` (`Seq` now; a `Tick` handler, in
-  milestone R2, gets a variant of its own), not a bare `seq`.
-- `OperationMeta` gains `event`, `kinds`, `structural`, `system` and
-  `triggers`; `LinkMeta` gains `structural`; `Declarations` gains
-  `handlers`. Code that builds them by hand adds the fields.
-
-Handlers, run (0.3, milestone R1b).
-
-- **Migration 0012** (`aprumo.outbox`, `aprumo.work_index`,
-  `aprumo.partition_of`, roles `aprumo_worker` and `aprumo_worker_0` to
-  `aprumo_worker_3`, a restrictive partition policy on every root table).
-  **Give each `aprumo_worker_<n>` a password out of band**, as for
-  `aprumo_app`, and run one worker per partition.
-- **The outbox:** an Operation writes, in its own transaction, one row per
-  (Event, handler) it wakes. A root with `MAX_PENDING_PER_ROOT` (10 000)
-  rows waiting refuses the Operation whole: `ExecError::TooManyPending`, a
-  fixed 429 `{"error":"too_many_pending"}` over HTTP. Rows deeper than
-  `MAX_HANDLER_DEPTH` (8), of a `causer` handler woken by the base, or
-  whose snapshot passes `MAX_SNAPSHOT_GRANTS` are born `dead`.
-- **The worker** is a library: `aprumo_postgres::worker::{run, run_round,
-  run_pending, lag, sweep_outbox}` with `WorkerSettings::new(batch,
-  interval, lease, max_attempts, partition)` (every value written, checked
-  against its ceiling). It logs in as `aprumo_worker_<partition>`, re-reads
-  `uses` with the authority of now, runs the `do` under `DO_TIME_LIMIT`,
-  re-checks every call against the declaration and runs them all or none,
-  with Events `aprumo.handler.skipped`/`aprumo.handler.dead`.
-- **`Idempotency-Key` starting with `aprumo/`** is the base's own: refused
-  (`BadIdempotencyKey`, HTTP 400). Its keys live `OUTBOX_RETENTION` (30
-  days); `sweep_idempotency` keeps them that long, `sweep_outbox` deletes
-  finished rows older than that.
-- `catalog!` refuses a `system` handler that calls an Operation waking a
-  `causer` handler (the base has no authority of its own to lend).
+  wakes it, and an `op!` on the same type in that handler is a cycle
+  (refused) even behind a `guard!`. Prefer an Operation's own Event.
+- **The outbox:** an Operation writes, in its own transaction, one row
+  per (Event, handler) it wakes. A root with `MAX_PENDING_PER_ROOT`
+  (10 000) rows in its queue refuses the Operation whole:
+  `ExecError::TooManyPending`, a fixed 429 `{"error":"too_many_pending"}`.
+  A row deeper than `MAX_HANDLER_DEPTH` (8), of a `causer` handler woken
+  by the base, or whose snapshot passes `MAX_SNAPSHOT_GRANTS` is born
+  `dead`.
+- **The worker** (`aprumo_postgres::worker::{run, run_round,
+  run_pending, lag, skipped_ticks, sweep_outbox}`) logs in as
+  `aprumo_worker_<partition>`, reads `uses` again with the authority of
+  now, runs the `do` under `DO_TIME_LIMIT`, checks every call against the
+  declaration again and runs them all or none. Delivery is at least once,
+  the effect once (each call has the base's own idempotency key).
+  Each row ends `done`, `skipped` (Event `aprumo.handler.skipped`) or
+  `dead` (Event `aprumo.handler.dead`), with a reason code; the table of
+  codes is in the module docs of `aprumo_postgres::worker`, in
+  `DeadRow` and in `define_handler!`'s docs. A transient failure
+  (`TRANSIENT_SQLSTATES`: `40001`, `40P01`, `57014`, `25P04`, `55P03`)
+  gives the row back, with the SQLSTATE saved; past `max_attempts` it
+  dies `max_attempts:<SQLSTATE>` (`max_attempts` alone when the last
+  failure had no code).
+- **Fairness and isolation:** a round serves at most `MAX_ROOTS_PER_ROUND`
+  roots, oldest due first, at most `batch` rows each. A root that fails
+  on its own is counted in `Report::failed_roots` and named in
+  `Report::failed` (root, SQLSTATE or the error's name; never a value),
+  and the round goes on. Only the worker's own failures end it: the
+  session, the login, a privilege (`42501`) or an authentication (class
+  `28`) refused, a calendar's zone, the clock, `TooManyStuck`, a lost
+  connection.
+- **A row's work has a deadline:** its transaction runs at most
+  `ROW_DEADLINE` (3 s, from its start), the Operations its `op!` calls
+  included; each lock waits at most `ROW_LOCK_TIMEOUT` (1 s), and the
+  worker's short transactions wait at most `WORK_INDEX_LOCK_TIMEOUT`
+  (500 ms) for the root's row of the index, all well under the 5 s
+  `transaction_timeout` whose end closes the session. Past the deadline
+  the worker cancels the running statement (`57014`, transient) through
+  `QueryCancel`, again every `ROW_CANCEL_EVERY` (250 ms) until the work
+  ends. A cancel still on its way when the row ends is awaited (up to
+  `CANCEL_SEND_LIMIT`, 2 s) and absorbed by short statements of no root
+  (`CANCEL_SETTLE`, at most `MAX_SETTLES`), so it cannot cancel the next
+  row. **At start, `run` checks the cancel works:** it cancels a
+  statement of its own (`CANCEL_PROBE`) and refuses to start
+  (`WorkerError::CancelNotSent`, `CancelNotTaken`) when the cancel
+  cannot be sent or never lands (a pooler in between, a connector that
+  does not reach the server).
+- **A root whose row is in work comes last:** the lease marks
+  `aprumo.work_index.busy_until`, and the end of the row clears it; a
+  root whose worker lost its connection (or whose row was given back)
+  waits behind the partition's other roots until that lease ends.
 - **`Executor::retry_handler`** (`aprumo.handler.retry`): a person of
   `role_admin`, stepped up, puts one `dead` row back to `pending`; a row
-  born dead is refused (`Conflict`).
-- **`Executor::dead_handler_rows`**: the newest `MAX_DEAD_ROWS` (100)
-  `dead` rows, with why each died and whether it was born dead; same gate
-  as the retry (`role_admin`, stepped up).
+  born dead is refused (`Conflict`). **`Executor::dead_handler_rows`**
+  and **`dead_handler_rows_after(.., cursor)`** read the `dead` rows by
+  page (`MAX_DEAD_ROWS`, 100, newest first), with why each died
+  (`DeadRow::reason`) and whether it was born dead (`BORN_DEAD` lists
+  those codes); same gate, the membership lock taken shared.
+- A handler call's idempotency keys live `OUTBOX_RETENTION` (30 days), as
+  long as `sweep_idempotency` keeps them; `sweep_outbox` deletes `done`
+  and `skipped` rows older than that.
 - **`context.via`** in every Cedar request: `"handler"` when the worker
   runs a handler's Operation, `"direct"` otherwise. A root policy may test
-  it (`forbid ... when { context.via == "handler" }`). An Operation can no
-  longer declare a `context` attribute named `via` (compile error;
-  `CatalogError::Reserved` for a hand-built catalog).
-  The generated Cedar schema changes with it: every action's `context`
-  now has a required `via: String` (existing policies keep working).
+  it (`forbid ... when { context.via == "handler" }`).
 - The Event of an Operation a handler runs carries `aprumo.handler` and
   `aprumo.cause` (the `seq` of the Event that woke it).
-- At `MAX_STUCK_RUNS` stuck `do` runs the worker stops (`TooManyStuck`)
-  and leases nothing more; a row of a handler this binary does not know
-  goes back to wait. At most `MAX_CALLS_PER_RUN` (64) `op!` per run
-  (`HandlerStop::TooManyCalls`). `SettingsError` and `WrongLogin` say the
-  refused value.
-- `create_root` signs as the root's own `System` principal (the one
-  `system` handlers act as), not `System` id 0.
-- `examples/sales/examples/worker.rs` runs the worker end to end (in CI):
-  a large order and a reassignment, both handlers.
-- `ExecError` gains `TooManyPending`; `TRANSACTION_LIMIT_MS` is public.
+- At `MAX_STUCK_RUNS` stuck `do` runs (per process) the worker stops
+  (`TooManyStuck`). A row of a handler this binary does not know goes
+  back to wait (during a deploy). At most `MAX_CALLS_PER_RUN` (64) `op!`
+  and `deliver` together per run.
 
-`after`, calendars and `Tick` (0.3, milestone R2).
+**Time: `after`, calendars and `Tick`.**
 
-- **Migrations 0013 and 0014** (`aprumo.schedules` with each schedule's
-  identity, `work_index.next_tick`, `ticks_since` and `waiting`,
-  `outbox.waits`, one outbox row per `Tick` firing). Nothing to do by
-  hand.
-- **`after:`** on `define_handler!`: a duration (`after: 30m`, 1 s to
-  `MAX_AFTER`, 365 days) or `after: N business_days(<calendar>)` (1 to
-  `MAX_BUSINESS_DAYS`, 200). The row is due then; a count that ends more
-  than `MAX_AFTER_DAYS` (365, derived from `MAX_AFTER`) days later is
-  born `dead` (`after_too_far`). **Every row in the queue counts in
-  `MAX_PENDING_PER_ROOT`.** A row of an `after` not yet due stays out of
-  it, in `MAX_WAITING_PER_ROOT` (100 000); past that the Operation is
-  refused whole with `ExecError::TooManyWaiting`, a fixed 429
-  `{"error":"too_many_waiting"}`. Due, it enters the queue when the worker
-  leases it, only if the queue has room; otherwise it waits.
-- **`define_calendar!`** (`weekend`, `holidays` file, `tz`, all required)
-  and **`catalog! { calendars: [...] }`**: a handler's calendar is listed.
-  The holidays file is the whole truth: past its last date every weekday
-  is a business day; `base explain <calendar>` shows the last one. Time
-  zones come from Postgres; **a worker refuses to start**
+- **`after:`** a duration (`after: 30m`, 1 s to `MAX_AFTER`, 365 days) or
+  `after: N business_days(<calendar>)` (1 to `MAX_BUSINESS_DAYS`, 200).
+  A count that ends more than `MAX_AFTER_DAYS` (365) days later is born
+  `dead` (`after_too_far`). A row of an `after` not yet due waits outside
+  the queue, within `MAX_WAITING_PER_ROOT` (100 000): past it the
+  Operation is refused whole (`ExecError::TooManyWaiting`, a fixed 429
+  `{"error":"too_many_waiting"}`). Due, it enters the queue when there is
+  room.
+- **`define_calendar!`** (`weekend`, a `holidays` file, `tz`, all
+  required). The holidays file is the whole truth: past its last date
+  every weekday is a business day; `base explain <calendar>` shows the
+  last one. Time zones come from Postgres: a worker refuses to start
   (`WorkerError::UnknownZone`) when a calendar's zone is unknown there,
-  and a zone unknown in the middle of `create_root` or an `after` is
-  `Error::UnknownZone`, naming the calendar. **`Executor::new` refuses**
-  (`StartError::Calendar`) a calendar written by hand that
-  `define_calendar!` would refuse, and a handler using a calendar that is
-  not exactly the listed one.
-- **`on: Tick("<cron>"[, tz: <calendar>])`**: five fields, compile-checked
-  (no seconds: `MIN_TICK` is one minute; not both day fields; a cron that
-  never fires is refused). A `Tick` handler acts as `system`, with no
-  `uses`, no `after`, no causer. `create_root` schedules each one and
-  writes the root's row of the worker's index. **For each root created
-  before 0.3, call `Executor::schedule(client, root)` once after
-  deploying:** a root that never woke a handler has no row in the
-  worker's index, and the worker cannot find it. In roots that have one,
-  the worker schedules a new `Tick` and reschedules a changed one (cron or
-  zone) from now, the first time a process started after the last one
-  that did visits the root. During a deploy, a process started earlier
+  and `Executor::new` refuses (`StartError::Calendar`) a calendar written
+  by hand that `define_calendar!` would refuse.
+- **`on: Tick("<cron>"[, tz: <calendar>])`**: five fields, checked at
+  compile time (no seconds: `MIN_TICK` is one minute; a cron that never
+  fires is refused). A `Tick` handler acts as `system`, with no `self`, no
+  `uses`, no `after`, and reads no Objects. Missed firings fire once.
+- **Deploys that change a `Tick`:** the worker reschedules a new or
+  changed `Tick` (cron or zone) from now, the first time a process started
+  after the last one that did visits the root. A process started earlier
   neither fires nor rewrites a schedule it reads differently, and says so
-  in `Report::skipped_ticks` at every visit and in
-  **`worker::skipped_ticks(client, executor, root)`**, a read to poll like
-  `lag` (`run` keeps running). Such a schedule never puts its root ahead
-  of work due elsewhere: its index entry is at least
-  `SKIPPED_TICK_BACKOFF` (10 min) from now. **A deploy that changes a
-  `Tick` restarts its new processes after the last old one exits** (an
-  old process restarted in the middle wins, and once it exits nothing
-  realigns by itself). A process whose start is more than
-  `MAX_CLOCK_AHEAD` (60 s) ahead of the database's clock aligns nothing,
-  and `worker::run` refuses to start (`WorkerError::ClockAhead`).
-  Missed firings fire once.
-- **API changes:** `HandlerMeta.on` is an `On` (`On::Event(kind)` or
-  `On::Tick(..)`) and `HandlerMeta` gains `after`; `HandlerEvent.kind` is
-  an `On` (`ev.kind.event()` gives the `EventKind` of an Event);
-  `EventAt` gains `Tick(µs)` and is no longer `non_exhaustive`;
-  `Declarations` gains `calendars` (and `check_calendars`); `StartError`
-  gains `Calendar`; `Error` gains `UnknownZone` and `LocalTime`;
-  `ExecError` gains `TooManyWaiting`; `DeadRow` gains `tick`;
-  `worker::Report` gains `ticks` and `skipped_ticks`. Code that builds these by hand adds the
-  fields. `handler::wakes` replaces `generates` where an `On` is at hand.
-- `base explain` shows a handler's `after`, the next firing of a `Tick`
-  in UTC (for a `Tick` with `tz:`, only that it fires at local time
-  there: no instant, the CLI has no zone data) and a calendar; a `Tick`
-  shows as written (`Tick("0 3 * * *")`, `Tick("..", tz: <calendar>)`); `base check` finds a `define_calendar!` outside the
-  catalog; `base fix` reads `Tick` handlers (no Operation lists them).
+  in `Report::skipped_ticks` and in `worker::skipped_ticks` (a read to
+  poll, like `lag`). Restart the new processes after the last old one
+  exits. A process whose start is more than `MAX_CLOCK_AHEAD` (60 s)
+  ahead of the database's clock aligns nothing, and `run` refuses to
+  start (`WorkerError::ClockAhead`).
 
+**Provenance and `Tainted`.**
 
-Provenance and `Tainted` (0.3, milestone R4).
-
-- **Migration 0015** adds `objects.attr_meta` and `links.provenance`
-  (nullable `jsonb`; their `CHECK`s are added `NOT VALID`, so the
-  migration reads no old row, and `migrate()` validates them after it
-  commits, without holding the writes). Every write from now on records, per attribute,
-  its origin (`direct`, `by_agent`, `system`, `imported`), its authors
-  (up to `MAX_AUTHORS`, 16, then `many`) and who wrote it; a new Link,
-  its origin and the authors of whoever chose its `to` (the caller when
-  the input names it; `many` when it was reached along a path; in a
-  handler's `op!`, also the authors of the Link the handler reached it
-  by). **For each root created
-  before 0.3 R4, run `Executor::backfill_provenance(client, root)` until
-  it returns `done`:** each call is one short transaction of at most
-  `BACKFILL_BATCH` (200) Objects and as many Links, and it can stop and
-  start again anywhere; each batch that fills anything leaves an Event
-  `aprumo.provenance.backfill` with its counts. Until then, a value from
-  before reads as `many` authors, and a handler that judges a Link
-  without provenance dies `provenance_unknown`; once everything is
-  filled, the backfill puts those rows back to `pending` by itself (see
-  R5 below). **Backfill every root before you start the 0.3 worker**
-  anyway: 0.2 had no worker, so until then the rows stay `pending` and
-  none dies `provenance_unknown`. A Link whose Event was
-  erased is backfilled `many` with no writer (`by: null`), and is never
-  clean. A stored provenance that does not read is an error
-  (`ExecError::StoredProvenance`, naming the Object or Link and the
-  attribute; `StoredOrigin` names the Event of an unreadable origin),
-  never `many`. Base objects (roles, members) and Links the base writes
-  keep no provenance.
-- **Reads show provenance, never who:** a read of an Object gains
-  `"provenance": { "<attr>": { "origin": "...", "authors": "<n>" | "many" } }`
-  for each attribute not written only by whoever wrote it (another
-  origin, or other authors); the key is absent when there is none. List
-  rows carry it the same way. The OpenAPI document describes it on the
-  read and on each list row. `wire::encode_object` now takes the
-  `&Loaded` (was its attributes): **breaking** for code that calls it.
-- **Setters take what the value came from** (`set_x(value: impl Given<T>)`):
-  `input.x` (an `Input<T>`, the caller's), a value read with its authors
-  (`target.view().with_authors().x()`, an `Authored<T>`, theirs, kept by
-  `clone`) or any other `T`, which is *derived*: its authors are the
-  caller's together with those of every attribute of every Object the
-  Operation read. **A literal is derived too** (more restrictive than
-  "enums carry no authorship" in design §4.1). An action adds the
-  value's old authors to the new ones; `init` is derived. `Authored<T>`
-  cannot be built outside the base.
-- **Breaking: `apply` and `check` get `input` as `<Marker>Given`**, whose
-  fields are `Input<T>` (`Option<Input<T>>` for optional ones). It
-  derefs to `T`, compares with `T` and passes straight to setters,
-  actions and named writes, so most code compiles as it is. Where a
-  plain `T` is needed, dereference:
-  ```rust
-  // before
-  let total = input.amount + fee;
-  // after
-  let total = *input.amount + fee;
-  ```
-  A view can no longer have an attribute named `id` or `with_authors`
-  (compile error naming it). Named writes (`target.close(arg)`) take
-  `impl WriteArg<Input>`.
-- **`Tainted` in handlers:** `self` and structural Link targets are clean;
-  a target along a `ref` Link arrives as `Tainted<Handles>`: `iter()`,
-  `len()`, and `view()` on each, but no `.id()` and not an `op!` target.
-  `x.if_authored_by_causer()?` (`as: causer` only: the Link was written
-  by the causer alone) and `x.if_trusted()?` (for `causer` the same; for
-  `system`, every author is the base writing for this `owner` or a person
-  holding the `owner` role now) give the clean handle, or end the run
-  `skipped` (`untrusted`, `HandlerStop::Untrusted`; the skipped Event
-  names the `target`) like a `guard!`. `x.authored_by_causer()` and
-  `x.trusted()` give an `Option` instead, so the run passes over that
-  Object and goes on. The Link must be written directly or by the base,
-  by a known writer. In `as: system`, `if_authored_by_causer` and
-  `authored_by_causer` do not compile. A structural Link written by an
-  agent, imported, or by an unknown writer: the run is `skipped`
-  (`untrusted`) before the `do`; one with no provenance stored yet: `dead`
-  (`provenance_unknown`, `HandlerStop::ProvenanceUnknown`), retriable.
-- **The base writes for each owner as its own author**
-  (`aprumo::provenance::system_author(owner)`): what a `system` handler
-  of one owner writes is not trusted by a `system` handler of another,
-  and Links the base wrote before this (as the root's `System`) are not
-  trusted by `system` handlers. Before: any `System` author was trusted
-  by every owner.
-- **Key input fields need a clean value:** an `op!` input field that
-  finds a target of the called Operation (`input.x`, `root.T[attr ==
-  input.x]`, `input.xs[] in ...`) takes only an id of a clean handle or
-  `value.trust("reason")`, never a literal; other fields take plain
-  values. `.trust("reason")` goes only on a whole `op!` argument, with a
-  non-empty literal reason on one line and no space at either end. Only
-  the `op!` can run it (`Trust::clean` takes a `TrustKey` nothing else
-  makes), and each one is listed in `HandlerMeta::trusts`. The worker
-  checks again that every target and input id of each call came from a
-  clean or trusted handle, and that every key field holding a value (not
-  an id) went through `.trust` at that `op!` (`dead`, `call_untrusted`);
-  a `.trust` the handler does not declare: `dead`, `trust_undeclared`.
-  The `HandlerOrigin` of a handler's Operation now carries the authors of
-  what the `do` read and of the Links its ids came through.
-- **Clearer compile errors:** passing a `Tainted` target where an `op!`
-  wants a target or an id names the three ways out (`if_trusted()?`,
-  `trusted()`, `.trust("reason")`), and a key field's error points at its
-  value.
-- `apply` and `check` refuse names starting with `__aprumo`.
+- **Every write records who wrote each value:** per attribute, its
+  origin (`direct`, `by_agent`, `system`, `imported`), its authors (up to
+  `MAX_AUTHORS`, 16, then `many`) and who wrote it; per new Link, its
+  origin and the authors of whoever chose its `to`. Base Objects (roles,
+  members) and Links the base writes keep none.
+- **Reads show provenance, never who:** a `GET` of an Object and each
+  list row gain `"provenance": { "<attr>": { "origin": "...", "authors":
+  "<n>" | "many" } }` for each attribute not written only by whoever
+  wrote it; the key is absent when there is none. In the OpenAPI
+  document.
+- **Setters take what the value came from** (`set_x(value: impl
+  Given<T>)`): `input.x` (an `Input<T>`, the caller's), a value read with
+  its authors (`target.view().with_authors().x()`, an `Authored<T>`), or
+  any other `T`, which is *derived*: its authors are the caller's with
+  those of every attribute the Operation read. A literal is derived too.
+  The executor holds each claim to the value it names (the input's field,
+  or the attribute as loaded); anything else counts as derived, so app
+  code cannot make up a cleaner author. `check` and `apply` are handed
+  only what the declaration lets them read, also in an Operation written
+  by hand.
+- **`Tainted` in handlers:** `self` and targets along a structural Link
+  are clean; a target along a `ref` Link arrives as `Tainted<...>`:
+  readable (`iter()`, `len()`, `view()`), but no `.id()` and never an
+  `op!` target or a `deliver` recipient until cleared.
+  `x.if_authored_by_causer()?` (`as: causer` only) and `x.if_trusted()?`
+  give the clean handle or end the run `skipped` (`untrusted`);
+  `x.authored_by_causer()` and `x.trusted()` give an `Option`, so the run
+  passes over that Object. `value.trust("reason")` on a whole `op!`
+  argument trusts it on purpose. A structural Link written by an agent,
+  imported, or by an unknown writer: `skipped` (`untrusted`) before the
+  `do`; with no provenance stored yet: `dead` (`provenance_unknown`).
+- **Key input fields need a clean value:** an `op!` input field that the
+  called Operation finds Objects by takes only an id of a clean handle or
+  `value.trust("reason")`. The worker checks it again, one `.trust` per
+  call (`call_untrusted`, `trust_undeclared`).
 - **`base check --trust-lock <file>`** lists every `.trust` (file, line,
   handler, reason) and fails for one with no entry in the lock, for an
   entry that matches none, and when the sources use `.trust` and no lock
   is given. An entry is `<handler> op<i>.<argument> #<k> <hash> <reason>`
-  (see `aprumo_cli::trust`); keep `trust.lock` under CODEOWNERS. What is
-  checked is every `.trust` the catalog's handlers compiled, one a
-  `macro_rules!` writes included (`trust::from_handlers`); the source
-  gives only its file and line.
-- **API changes:** `Loaded` gains `provenance` (build with
-  `Loaded::new`); `Effect::Action` and `Effect::Set` gain `source`;
-  `decl::Write::effect` takes a `Source`; `HandlerContext::new` keeps the
-  old meaning and `HandlerContext::with_trust` adds the targets' trust;
-  `Scope::field` takes a `const KEY: bool`; `Scope::trust` takes the
-  place it trusts at (`op!`, argument, order); `Trust::clean` takes a
-  `TrustKey`; `HandlerStop` gains `Untrusted` and `ProvenanceUnknown`;
-  `TargetTrust` gains `known`; `HandlerMeta` gains `trusts`
-  (`TrustSite`, `TrustAt`); `handler::Calls` gains `cleared()` and
-  `trusted()`; `ExecError` gains `StoredProvenance` and `StoredOrigin`.
-  Code that builds these by hand adds the fields (`trusts: &[]`). New:
-  `aprumo::provenance` (`Authors`, `Provenance`, `Source`, `Input`,
-  `Authored`, `Given`, `WriteArg`, `MAX_AUTHORS`, `system_author`),
-  `aprumo_postgres::executor::{Backfill, BACKFILL_BATCH}`.
-  `Input<T>` shows (`Display`) as its value; it has no `Default`.
-- Not yet: the Event chain still lists the actor alone as each field's
-  author (format v1); a `Tick` still reads nothing.
+  (or `<handler> deliver<i>.to #<k> <hash> <reason>`; see
+  `aprumo_cli::trust`). Keep `trust.lock` under CODEOWNERS and run the
+  check in CI.
+- **The base writes for each owner as its own author**
+  (`aprumo::provenance::system_author(owner)`): what a `system` handler of
+  one owner writes is not trusted by a `system` handler of another.
+- **`Executor::backfill_provenance`** fills what was written before 0.3.0
+  (step 5 above). Each batch that fills anything leaves an Event
+  `aprumo.provenance.backfill` with its counts. Once a root is filled, it
+  puts the root's `provenance_unknown` rows back to `pending`, up to
+  `BACKFILL_BATCH` per call and within `MAX_PENDING_PER_ROOT`, each row
+  once only (`Backfill::requeued`). A Link whose Event was erased is
+  backfilled `many` with no writer, and is never clean.
 
-`deliver` and the inbox (0.3, milestone R3). Migration 0016 (triggers
-only, no new table, no backfill); the inbox's index is built by
-`migrate()` after the migrations commit, `CONCURRENTLY`, without holding
-the writes to `aprumo.links`.
+**`deliver` and the inbox.**
 
 - **`deliver(person, fields: [..], channel: inbox)?`** in a handler's
   `do`: a message to a person's inbox about `self`. `person` is a clean
-  handle of a `Person` (a structural Link target, or a `ref` one after
-  `if_authored_by_causer()?`, `if_trusted()?` or `.trust("reason")`, whose
-  `trust.lock` entry is `<handler> deliver<i>.to #<k> <hash> <reason>`).
-  A `Tainted` handle, a `Contact`, an agent or any other type does not
-  compile; `channel: email` comes in 0.8. `fields` are attributes of
-  `self`'s type, no repeats, at most `MAX_DELIVER_FIELDS` (16), and need
-  `self => read` (`fields: []` sends only the reference). A `Tick` cannot
-  deliver. `op!` and `deliver` count together: at most `MAX_CALLS_PER_RUN`
-  (64) per run (`too_many_effects` past it).
+  handle of a `Person` (a target along a structural Link, or a `ref` one
+  cleared). `fields` are attributes of `self`'s type, at most
+  `MAX_DELIVER_FIELDS` (16), and need `self => read`. A `Tick` delivers
+  nothing; `channel: email` comes in 0.8.
 - **No oracle, per person:** each person must, by their own roles and
-  grants now, `read` every Object the handler reads and `read` `self` (or
-  reference it, with `fields: []`). Who can gets the message; who cannot
-  is skipped without an Event or a reason on the row, so neither the
-  causer nor anyone else learns who could read. The `op!` calls and the
-  other messages never depend on it, nor does how many Events the run
-  writes: one `aprumo.message.delivered` per run that asked for
-  deliveries, whoever got a message. It lists the messages written and
-  their persons, so whoever reads the root's Events (no route does today)
-  can tell who got nothing by the name that is missing. Also `dead`:
-  `deliver_undeclared`,
-  `deliver_untrusted`, `deliver_not_a_person`, `deliver_without_self`.
-- **Listen to the Operation, not the Link:** a handler on
-  `<Link>.created` reaches every Link of that kind on `self`, not only the
-  one of its Event; with N mentions it would deliver N² messages. Listen
-  to the Operation's Event (`on: comment.post`), as the `notify_mention`
-  recipe does.
+  grants now, read every Object the handler read, read `self` (or
+  reference it with `fields: []`) and reference every Object it took.
+  Who cannot is left out without an Event or a reason. One
+  `aprumo.message.delivered` per run that asked for deliveries, whoever
+  got a message (fields `handler`, `subject`, `messages`, `to`), so the
+  count of Events never tells who could read. A run that comes back
+  after its messages were written files the new ones under the same
+  Event.
+- **An agent's run delivers nothing in 0.3:** a run an agent set off,
+  down the whole chain of handlers, dies `deliver_by_agent` when its `do`
+  asks for a `deliver`. It comes back with the confirmations of 0.4.
 - **Nothing is copied:** a message stores the handler, the field names
-  and links to the person (`aprumo.MessageTo`) and to `self`
-  (`aprumo.MessageAbout`). Each read reads the fields again with the
-  reader's authorization now; the body may have been edited since.
-- **Adopting it: give a role `aprumo.inbox_own`** (`define_role! {
-  member: [commenting, aprumo.inbox_own] }`). `catalog!` refuses a handler
-  with `deliver` when no role has it, and it is the only dotted name a
-  role takes. Only people read their own inbox; agents get 403 in 0.3.
-- **Routes:** `GET /r/<root>/views/aprumo.inbox` (not archived, newest
-  first, 50 a page, `cursor` only), `GET /r/<root>/messages/<id>`,
-  `POST /r/<root>/messages/<id>/read` and `.../archive` (409 when already
-  so). Without `aprumo.inbox_own`: 403 before any message, parameter or
-  id is looked at; then a bad parameter or cursor (also one of another
-  read model or caller): 400; another person's message, none or a
-  malformed id: the same 404. Newest first by message id (UUIDv7; two of
-  the same millisecond come in a fixed but arbitrary order). The routes
-  are mounted in every app (403 without the group). Events
-  `aprumo.message.delivered`, `aprumo.message.read`,
-  `aprumo.message.archive`. In OpenAPI. Executor:
-  `Executor::{inbox, message, read_message, archive_message}`.
-- **Breaking:** `messages` and `handlers` join `RESERVED_PREFIXES` (a
-  type named `Messages`/`Handlers` or an Operation route starting with
-  one: rename); `HandlerMeta` gains `delivers`
-  (`DeliverMeta`, `Channel`; hand-written ones add `delivers: &[]`);
-  `TrustAt.op: usize` is now `TrustAt.call: TrustCall` (`Op(i)` or
-  `Deliver(i)`); `aprumo_cli::trust::TrustUse.op: usize` is now
-  `TrustUse.call: TrustCall`; `handler::Calls` gains `deliveries()` and
-  `effects()`; `LinkTo::To` of a Link `-> Person` is now
-  `aprumo::handler::PersonPrincipal`.
-- The database refuses (AP010, AP011) a message or its Links written by
-  anyone but the worker, a message whose `kind` is not text or whose
-  `fields` is not a list of text, and any change but `read`/`archived`
-  going from false to true (`id`, `parent` and `root` never change). A
-  partial index (`message_to`) serves the inbox; `migrate()` builds it
-  after the migrations, concurrently (a build cut short is dropped and
-  built again by the next call; `Error::IndexNotBuilt` if it still is
-  not valid).
-- The inbox envelope (that a message exists, its kind, field names,
-  read/archived) is decided by the base, not by Cedar: a root `forbid`
-  does not hide a person's own envelopes. The subject is always read
-  again through Cedar.
-- Not yet: the manager group `aprumo.inbox` (reading others' inboxes),
-  e-mail (0.8).
+  and Links to the person and to `self`; each read reads the fields again
+  with the reader's authorization now.
+- **Routes**, mounted in every app: `GET /r/{root}/views/aprumo.inbox`
+  (not archived, newest first, 50 a page, `cursor` only),
+  `GET /r/{root}/messages/{id}`, `POST /r/{root}/messages/{id}/read` and
+  `POST /r/{root}/messages/{id}/archive` (409 when already so). Without
+  `aprumo.inbox_own`: 403 before anything is looked at; another person's
+  message, none or a malformed id: the same 404. Only people read their
+  own inbox; an agent gets 403. Executor: `Executor::{inbox, message,
+  read_message, archive_message}`. Events `aprumo.message.read` and
+  `aprumo.message.archive`.
+- **Listen to the Operation, not the Link:** a handler on
+  `<Link>.created` reaches every Link of that kind on `self`; with N
+  mentions it would deliver N² messages. Listen to the Operation's Event
+  (`on: comment.post`).
 
-Hardening before the 0.3 review (0.3, milestone R5). Migration 0017 (one
-partial index and one column with a default, no backfill).
+**CLI.**
 
-- **Who wrote a value can no longer be made up by the app's code.**
-  `Source` is opaque: it only claims (`Source::claim()`: `Derived`,
-  `Input { field }`, or `Read { object, attr }`; `Claim` is
-  `#[non_exhaustive]`), and the executor holds a claim to the value it
-  names before it believes it: an input field counts as the caller's only
-  when the value written is the one the input has in that field, a read
-  value has the authors the executor loaded for that attribute of that
-  Object (with `read`), and only when the value is the one loaded.
-  Anything else counts as derived (never cleaner than what was read). A
-  delta of an action is an input field or derived; an Operation written
-  through writes derived values. `check` and `apply` are handed only what
-  the declaration lets them read, so an Operation written by hand (with
-  `Runnable` and `Write`, without `define_operation!`) gets no more than a
-  generated one: `self` with no attributes (reading it needs `self =>
-  read`), a target without `read` with only the attribute a `reveals`
-  answers from, an Operation written through with no attributes. A derived
-  value has the authors of every attribute handed over, the one a
-  `reveals` answers from included.
-  **Breaking:** `Source` is a struct (was an enum): build the derived one
-  with `Source::derived()`; `Source::Input` and `Source::Authored(..)` no
-  longer exist. `Input::__aprumo_given` (hidden) takes the field name.
+- `base fix` and the `base-fix` binary (step 2), which also read handlers
+  with `deliver`. `base explain` shows the kinds each Operation may
+  generate and the handlers it wakes; `base explain <handler>` explains a
+  handler (its `after`, the next firing of a `Tick`, each `deliver`);
+  `base explain <calendar>` its weekend, zone and last holiday.
+  `base check` finds a `define_handler!` or `define_calendar!` outside
+  the catalog, and checks `trust.lock`.
+
+**Aggregates.** The grace now also covers editing a summed value,
+removing the subject, and changing what a root `forbid` on `<type>.read`
+reads (an `access` attribute or a `cedar_attr` Link). A row sealed within
+the grace never counts, and its whole scope answers no group until the
+grace passes; a removed subject keeps counting until then. New ceiling:
+`MAX_AGG_LINK_CHANGES` (5 000) `cedar_attr` Link changes to undo in one
+query, past it the fixed 422. No code change.
+
+**Example.** `examples/sales` has handlers of every kind: `as: causer`
+with `op!` and `deliver`, `as: system` with `after: 2
+business_days(br_business)`, and a weekday `Tick` in São Paulo time.
+`examples/sales/examples/worker.rs` runs the worker end to end, in CI.
+
+### Breaking changes
+
+Code that builds the base's structs by hand adds the new fields.
+
+- **`apply` and `check` get `input` as `<Marker>Given`**, whose fields
+  are `Input<T>` (`Option<Input<T>>` for optional ones). It derefs to `T`,
+  compares with `T` and passes straight to setters, actions and named
+  writes, so most code compiles as it is; where a plain `T` is needed,
+  dereference (`*input.amount + fee`).
+- **`WriteArg` is sealed** (`define_operation!` no longer generates it);
+  named writes take `impl WriteArg<Input>`. **`Source` is opaque** (was an
+  enum): `Source::derived()`, `Source::claim()`; `Source::Input` and
+  `Source::Authored(..)` are gone. **`Claim`** is `#[non_exhaustive]`.
+  `Input::__aprumo_given(field, value)` (hidden) takes the field name.
   `Given`/`WriteArg` for `Authored<MoneyDelta>` and `Authored<QtyDelta>`
-  are gone (a delta is never stored). `WriteArg` is sealed: an app can no longer implement it
-  (the input struct of every Operation has it from the base, so
-  `define_operation!` no longer generates it). `Authored::__aprumo_read`
-  is gone: `view().with_authors()` builds its values with
-  `Loaded::authored::<T>(attr)` (`T: provenance::Stored`). A `Loaded` the
-  app makes up can be read, but what it claims never reaches the store.
-- **Each `.trust` recorded covers one call:** the worker spends a
-  recorded `.trust` per `op!` call and key field, so in a loop each turn
-  trusts again (as the macro writes it); a hand-written `HandlerRun` that
-  trusts once and calls twice dies `call_untrusted`. A hand-written
-  `HandlerRun` is otherwise outside what the macro guarantees (its `.trust`
-  entries in `trust.lock` are the macro's).
-- **The backfill brings back what died for want of it:** once a root is
-  filled, `backfill_provenance` puts its `provenance_unknown` rows back to
-  `pending` (attempts from zero, due now), up to `BACKFILL_BATCH` per call
-  and within `MAX_PENDING_PER_ROOT`, each row once only (one that dies
-  again for the same want stays `dead`, for `retry_handler`; column
-  `outbox.backfill_requeued`). What the ceiling leaves out stays `dead`
-  until a later call of the backfill finds room, or `retry_handler`.
-  `Backfill` gains `requeued`; `Backfill.done` can be `true` with such
-  rows still dead. The backfill Event gains a `requeued` count and `rows`
-  (the ids put back, joined by `,`). No other dead row is touched.
-- **Dead rows by page:** `DeadRow` gains `finished_at` (µs) and
-  `cursor()`; `Executor::dead_handler_rows_after(client, root, caller,
-  cursor)` reads the next `MAX_DEAD_ROWS`, so rows born dead never hide
-  older ones a retry could run. Both read with the membership lock taken
-  shared (they no longer hold up the root's Operations). A
-  `malformed_row` is born dead (a retry is refused). Migration 0017 adds
-  the partial index `outbox_dead`.
-- **Clearer compile errors:** `.id()` on a `Tainted` target names the
-  three ways out (was "no method named `id`"); an unfit `deliver`
-  recipient points at the recipient, not at `deliver`.
-- `worker::MAX_STUCK_RUNS` counts per process, on purpose; its test runs
-  alone under `cargo nextest`.
+  are gone (a delta is never stored).
+- `Loaded` gains `provenance` (build with `Loaded::new`); `Effect::Action`
+  and `Effect::Set` gain `source`; `decl::Write::effect` takes a `Source`;
+  `wire::encode_object` takes the `&Loaded`; `ApplyContext` hands only
+  what the declaration lets `apply` read.
+- `OperationMeta` gains `event`, `kinds`, `structural` (an
+  `Option<Structural>`), `system` and `triggers`; `LinkMeta` gains
+  `structural`; `Declarations` gains `handlers` and `calendars`.
+- `ExecError` gains `TooManyPending`, `TooManyWaiting`, `StoredProvenance`
+  and `StoredOrigin`. `StartError` gains `Calendar`. `Error` gains
+  `UnknownZone`, `LocalTime`, `IndexNotBuilt` and `CheckNotValidated`.
+  **`Error`, `StartError`, `WorkerError` and `SettingsError` are
+  `#[non_exhaustive]`**: a `match` on them needs a `_` arm. `ExecError`
+  stays exhaustive (every variant has its own HTTP answer).
+- **Reserved names:** no declared name may start with `aprumo`; no
+  Operation may take a name of the base (`role.give`, ...); `messages`
+  and `handlers` join `RESERVED_PREFIXES` (a type `Messages`/`Handlers`
+  or a route starting with one); an Operation's `context` cannot have
+  `via`; `apply` and `check` refuse names starting with `__aprumo`; a
+  view cannot have an attribute named `id` or `with_authors`. Rename any
+  that does.
+- **Cedar:** every action's `context` has a required `via: String` in the
+  generated schema (existing policies keep working).
+- **HTTP:** an `Idempotency-Key` starting with `aprumo/` is the base's
+  own: 400 (`BadIdempotencyKey`). New fixed 429s `too_many_pending` and
+  `too_many_waiting`. A `GET` and list rows gain the `provenance` key. The
+  inbox routes, and the OpenAPI document with all of it.
+- **`create_root` signs as the root's own `System` principal** (the one
+  `system` handlers act as), not `System` id 0.
+- **CLI:** `base check` fails when the sources use `.trust` and no
+  `--trust-lock` is given. `aprumo_cli::trust::TrustUse.op: usize` is now
+  `TrustUse.call: TrustCall`. New: `base fix`, `base-fix`.
+- **Worker:** `WorkerSettings::new(batch, interval, lease, max_attempts,
+  partition, cancel)` takes a `QueryCancel` and is not `Copy`,
+  `PartialEq` or `Eq`. `worker::run(client, executor, settings, report)`
+  takes a callback that gets each round's `Report`. `Report` is not
+  `Copy`, and has `failed`. `WorkerError` gains `CancelNotSent` and
+  `CancelNotTaken`. `BORN_DEAD` is public. `TRANSIENT_SQLSTATES` is
+  `[&str; 5]`.
+- **Events:** one `aprumo.message.delivered` per run (fields `handler`,
+  `subject`, `messages`, `to`), not one per message. A `dead` row's
+  reason may be `max_attempts:<SQLSTATE>`.
+- `HandlerMeta` (`on: On`, `after`, `trusts`, `delivers`),
+  `HandlerEvent.at: EventAt`, `HandlerEvent.kind: On`, `TrustAt.call:
+  TrustCall`, `LinkTo::To` of a Link `-> Person` is
+  `aprumo::handler::PersonPrincipal`; `HandlerStop`, `TargetTrust`,
+  `handler::Calls` and `DeadRow` gain variants or fields. New modules:
+  `aprumo::provenance`, `aprumo::schedule`, `aprumo::handler`,
+  `aprumo_postgres::worker`.
 
-Fixes from the final review of 0.3 (milestone R5).
+### Known limits of 0.3
 
-- **One `aprumo.message.delivered` per run** that asked for deliveries,
-  written whoever got a message, with the fields `handler`, `subject`,
-  `messages` and `to` (ids, `,`-separated, in the same order; empty when
-  nobody could read). Before: one Event per message written, so the
-  root's `seq`, which every answer carries, told the causer how many
-  persons could read. **Breaking** for whoever reads these Events.
-- **An agent's run delivers nothing in 0.3:** a run set off by an agent
-  (or a person's agent), as its causer or through the Operation that
-  woke a `system` handler, down the whole chain of handlers, dies
-  `deliver_by_agent` before any effect when its `do` asks for a
-  `deliver`. It comes back with the confirmations of 0.4. The outbox row
-  records it (`by_agent` in the authority snapshot).
-- **A causer with no identity left acts for nobody:** an `as: causer` run
-  whose person has no identity linked any more dies
-  `causer_unauthenticated`.
-- **A recipient must also `reference` every Object the handler took**
-  without reading it, not only those it read (a person it took, an
-  `aprumo.Principal` of the base, needs none).
-- **One root never stops its partition's round:** `run_round` counts a
-  root that fails on its own in `Report::failed_roots` and goes on;
-  only a lost connection, the login, the clock or `TooManyStuck` end it.
-  The worker's short transactions wait at most
-  `worker::WORK_INDEX_LOCK_TIMEOUT` (500 ms) for the root's row of the
-  index.
-- **`begin_root` refuses a worker login** that can switch (`SET`) to
-  `aprumo_app`, `aprumo_worker` or another `aprumo_worker_<n>`, or that
-  runs as a role other than itself (`UnsafeReason::PrivilegedLogin`).
-- **`migrate()` builds the inbox's index concurrently** after the
-  migrations and validates the `CHECK`s of 0015 there (see above);
-  `Error::IndexNotBuilt` is new.
-- What a `reveals` hands an `apply` follows the type of the row: an
-  action named for another type hands nothing.
-
-Round 1 of the review of the fixes (PR #35).
-
-- **A root never closes the worker's session:** a row's work transaction
-  waits for a lock at most `worker::ROW_LOCK_TIMEOUT` (1 s) and giving a
-  row back at most `WORK_INDEX_LOCK_TIMEOUT`, well under the 5 s
-  `transaction_timeout` whose end closes the session (FATAL in Postgres
-  17). `55P03` (a lock not had in time) joins `TRANSIENT_SQLSTATES`; a root
-  whose run fails transiently leaves the rest of its batch to the next
-  round.
-- **`run_round` ends on the worker's own failures, with the error:** the
-  session (checked once at the start, so an unsafe login is named even
-  with no root due), a privilege (`42501`) or an authentication (class
-  `28`) refused, a calendar's zone, a connection really closed. A root's
-  own failure is counted and named in `Report::failed` (root, SQLSTATE or
-  kind; never a value). `Report` is no longer `Copy`.
-- **Breaking:** `worker::run(client, executor, settings, report)` takes a
-  callback that gets each round's `Report` (log `report.failed`).
-- **What the operator sees in `migrate()`:** it records the migrations
-  first, in one transaction; then it builds the inbox's index
-  `CONCURRENTLY` and validates the `CHECK`s of 0015. Both wait, without a
-  limit, for the transactions already open on `aprumo.links` and
-  `aprumo.objects` (close the long ones), and hold a snapshot while they
-  read. If one fails, the migrations stay applied and
-  `Error::IndexNotBuilt { name, source }` or
-  `Error::CheckNotValidated { name, source }` (new) says what and why:
-  run `migrate()` again. Until then the inbox only reads more slowly.
-- A run that comes back after its deliveries were written writes no
-  second `aprumo.message.delivered` (the run has a key of its own).
-
-Round 2 of the review of the fixes (PR #35).
-
-- **A row's work has a deadline:** its work transaction runs at most
-  `worker::ROW_DEADLINE` (3 s, from its start), whatever it waits for
-  (many locks in a row, each under `ROW_LOCK_TIMEOUT`) or runs; past it
-  the worker cancels the running statement (`57014`, transient), again
-  every `ROW_CANCEL_EVERY` (250 ms) until the work ends, and the row goes
-  back. Lock waits no longer add up to the 5 s `transaction_timeout`,
-  which closes the session.
-- **Breaking:** `WorkerSettings::new(batch, interval, lease, max_attempts,
-  partition, cancel)` takes a `worker::QueryCancel`, built from the TLS
-  connector the worker's connection was made with
-  (`QueryCancel::new(NoTls)`, or your connector): the cancel opens a
-  connection of its own. `WorkerSettings` is no longer `Copy`,
-  `PartialEq` or `Eq`.
-- **A root whose row lost the connection comes last:** the lease marks
-  `aprumo.work_index.busy_until` (new column, migration 0017) and the end
-  of the row clears it; the next round (a restarted worker) serves the
-  partition's other roots first until that lease ends.
-- `Report::failed` names a failure by its SQLSTATE or by the error's
-  variant in snake case (`local_time`, `wrong_partition`, `client`, ...),
-  never a generic `storage`.
-- `Error::IndexNotBuilt` and `Error::CheckNotValidated` also wrap a
-  failed read of the catalog in `migrate()`'s late steps, so every
-  failure there names its index or check.
-- `worker::TRANSIENT_SQLSTATES` is new in 0.3 (no break against 0.2); it
-  grew from four codes to five during the review (`55P03`), so its type
-  is `[&str; 5]`.
-- Under continuous contention a row spends an attempt on each `55P03` or
-  `57014` (the lease counts it): it dies at `max_attempts` (with
-  `MAX_ATTEMPTS` and `RETRY_BASE`, about 2.8 h) and comes back with
-  `retry_handler`.
-
-### Changed
-- **Aggregates (`scope: aggregate`):** the grace now also covers editing a
-  summed value, removing the subject, and changing what a root `forbid` on
-  `<type>.read` reads (an `access` attribute or a `cedar_attr` Link). A
-  row sealed within the grace never counts, and its whole scope answers
-  no group (every combo) until the grace passes. Before: these took effect
-  at once. Nothing to change in code: a report may come back empty for
-  `grace` after a sealing, and a removed subject keeps counting until
-  `grace` passes. A new ceiling, `MAX_AGG_LINK_CHANGES` (5 000): past that
-  many `cedar_attr` Link changes within the grace to undo in one query,
-  the fixed 422.
-  `aprumo.dimension_changes` now also records these changes (no migration:
-  same table).
+- `call` (outbound) and `deliver` by e-mail come in 0.8.
+- The inbox is for people only: agents get 403, and a run an agent set
+  off delivers nothing (`deliver_by_agent`) until 0.4.
+- A handler on `<Link>.created` gives N² messages for N Links: listen to
+  the Operation.
+- `dead` rows have no HTTP route (read them with `dead_handler_rows`, as
+  `role_admin`): the feed comes in 0.7.
+- A `Tick` reads no Objects.
+- The Event chain still lists the actor alone as each field's author
+  (format v1); per-attribute authors live in `attr_meta`.
 
 ## 0.2.0 — 2026-12-17
 
