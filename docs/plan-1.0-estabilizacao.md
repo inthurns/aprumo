@@ -176,6 +176,7 @@ As regras:
 - Push e SMS no `deliver`.
 - KMS e BlobStore de nuvem como crates oficiais.
 - Transações longas de relatório em réplica, com as garantias de RLS.
+- RAR (RFC 9396) no step-up da confirmação da 0.4 (`authorization_details` com o id da confirmação), opcional; fecha o resíduo do script hostil na própria UI (RV4-7 do plano 0.4).
 
 ---
 

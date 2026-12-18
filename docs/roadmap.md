@@ -57,6 +57,7 @@ O dono verá estas perguntas em "Para o dono", no `docs/diario.md`, ao longo do 
 | 0.4 | Ligar a escrita de `access` por agente via confirmação (feature `confirm-access`). |
 | 0.4 | Handler `system` com Operation estrutural em `ops` (a RV-9 do plano; D-0142). |
 | 0.4 | Dispensar a confirmação do `owner` para si, por agente, em Object criado pela mesma Operation (D-0142). |
+| 0.4 | Exceção da caixa interna para a própria delegante, que relaxa a letra do §4.1 (D-0172). |
 | 0.6 | Onde guardar as DEKs: schema `aprumo_keys` com `SECURITY DEFINER` revisado, ou processo/banco separado. |
 | 0.6 | Shredding automático quando a retenção vence (hoje exige humano com step-up). |
 | 0.8 | Importar já com dono (`cedar_attr: owner`), hoje proibido pelo §6. Publicar `aprumo-s3`/`aprumo-clamav`. |

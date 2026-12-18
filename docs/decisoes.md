@@ -1135,14 +1135,15 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 ## D-0130 — Caixa interna por agente vira confirmação (RV2-1) (revisão do plano 0.4, rodada 1, 2026-12-18)
 - **Dúvida:** a D2 do plano deixava a caixa interna fora da confirmação; a pendência D-0105 e o §4.1 do desenho pedem a troca da recusa `deliver_by_agent` pelo rascunho, "até para a caixa interna".
 - **Opções:** (a) caixa fora da confirmação (D2 do rascunho); (b) toda entrega posta em marcha por agente vira confirmação; (c) (b), menos quando o único destinatário pedido é a pessoa delegante.
-- **Escolha:** (c), escolhida pelo dono nesta revisão. Os testes `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o nome; a asserção vira "nada entregue e existe uma confirmação para X" (mais forte). Agentes seguem com 403 na própria caixa e nas rotas dela; a D-0096 passa a "bloqueia a chegada de agentes à caixa" (pendência no plano 0.9); `aprumo.message.read`/`archive` sem agentes; a caixa não ganha action de gestor no Cedar.
+- **Escolha:** (c) (atribuição corrigida pela D-0172: o dono não escolheu nada nesta revisão; a escolha foi do revisor, e a exceção relaxa o §4.1). Os testes `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o nome; a asserção vira "nada entregue e existe uma confirmação para X" (mais forte). Agentes seguem com 403 na própria caixa e nas rotas dela; a D-0096 passa a "bloqueia a chegada de agentes à caixa" (pendência no plano 0.9); `aprumo.message.read`/`archive` sem agentes; a caixa não ganha action de gestor no Cedar.
 - **Por quê:** desenho §4.1 e §5.1 (o desenho vence o plano), R1, parada 5 (renomear teste de ataque).
 - **Muda:** plano 0.4 (D2, C2c, pendências), plano 0.9 (pendência); desenho no C2c (R30).
+- **Revista pela** D-0172 (a exceção da delegante sai; vale a opção (b)).
 
 ## D-0131 — Efeitos de handler confirmados no worker, `awaiting_confirmation` (RV2-2) (revisão do plano 0.4, rodada 1, 2026-12-18)
 - **Dúvida:** o 202 síncrono cobria a cadeia `causer`, que só roda no worker; como confirmar o efeito de um handler?
 - **Opções:** (a) 202 para a cadeia `causer` inteira, rodando os handlers na proposta; (b) 202 só para a Operation e as aninhadas, e cada efeito de handler vira confirmação própria no worker.
-- **Escolha:** (b), escolhida pelo dono. Estado novo `awaiting_confirmation` no outbox, com teto `MAX_AWAITING_CONFIRMATION` contado no balde de quem causou (nunca de quem confirma); no teto, a linha espera com recuo até `CONFIRMATION_WAIT_CEILING` sem gastar tentativa. Confirmada, volta a `pending`; o worker roda o `do` de novo e age só se o conjunto de efeitos for o confirmado (senão `skipped` `confirmation_changed`); vencida, `dead` `confirmation_expired` com Event. Execução confirmada: ator = agente (`on_behalf_of` P), autoridade = retrato ∩ agora ∩ quem confirma, `by_agent` em toda linha. Revogação do agente ou da delegação, ou P sem o grant, cancela; presa ao id do Link de delegação. GRANTs e policy de partição do worker nas tabelas novas.
+- **Escolha:** (b), pelas regras (R1, R8, §4.1; atribuição corrigida pela D-0172). Estado novo `awaiting_confirmation` no outbox, com teto `MAX_AWAITING_CONFIRMATION` contado no balde de quem causou (nunca de quem confirma); no teto, a linha espera com recuo até `CONFIRMATION_WAIT_CEILING` sem gastar tentativa. Confirmada, volta a `pending`; o worker roda o `do` de novo e age só se o conjunto de efeitos for o confirmado (senão `skipped` `confirmation_changed`); vencida, `dead` `confirmation_expired` com Event. Execução confirmada: ator = agente (`on_behalf_of` P), autoridade = retrato ∩ agora ∩ quem confirma, `by_agent` em toda linha. Revogação do agente ou da delegação, ou P sem o grant, cancela; presa ao id do Link de delegação. GRANTs e policy de partição do worker nas tabelas novas.
 - **Por quê:** desenho §4.1 (reexecuta e reautoriza; a autoridade reduzida propaga), §5, R1, R8.
 - **Muda:** plano 0.4 (D2, D3, C2c); formato do outbox (dois revisores no C2c); desenho §4.1 e §5 no C2c.
 
@@ -1166,6 +1167,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:** (b): `objects.version` incrementada por gatilho em todo UPDATE, nula até a primeira escrita, sem backfill (D-0107); criar ou remover Link incrementa as duas pontas; `target_versions`, `read_versions` e `display_hash` a usam. `op_hash` = SHA-256 de `aprumo/confirmation/v1` ‖ JCS de `{op, self, input, decl}`, com `decl` o hash da declaração (Operation, aninhadas, handler): catálogo mudado cancela. `display_hash` em `aprumo/confirmation/display/v1`, sobre tudo o que o GET mostrou, com o input canônico inteiro. JCS mínimo próprio (só inteiros), sem dependência nova. O C2a confere que AP005/AP010 não olham `version`.
 - **Por quê:** desenho §4.1, B1, R10, R12, R24, R27.
 - **Muda:** formato persistido (dois revisores no C2a), desenho §4.1 e B1 no C2a.
+- **Revista pela** D-0156 (versão só na ponta `from`, recálculo dos efeitos).
 
 ## D-0135 — Recusa estrutural no executor; `confirmed_by` reservado (RV2-6) (revisão do plano 0.4, rodada 1, 2026-12-18)
 - **Dúvida:** a RV-3 do rascunho punha a recusa "agente não faz estrutural" num `forbid` Cedar lendo `context.confirmed_by`.
@@ -1180,6 +1182,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:** (b), com as colunas da D3 do plano. Gatilho AP012 (padrão AP010): colunas de identidade e autoridade imutáveis, estado só de `pending` para um final, para todo papel menos o dono do banco (testes envelhecem por ele, R27). `SELECT ... FOR UPDATE` e troca de estado na transação da Operation; chave de idempotência do efeito derivada do id. Retenção `CONFIRMATION_RETENTION` (30 d); `input` no `SHRED_INVENTORY` (linha no plano 0.6). Lista: read model `aprumo.confirmations_pending`, decidido pela base; grupo `aprumo.confirmations_own` explícito num `define_role!` (exigido pelo `catalog!`); por cargo, membros atuais conferidos na hora; agentes 403; lista e GET concordam (proptest).
 - **Por quê:** R11, R13, R21, regra do roteiro (`SHRED_INVENTORY`), desenho §4.1.
 - **Muda:** formato (dois revisores no C2a), planos 0.4 e 0.6, desenho §5.1 (segundo nome `aprumo.*` num cargo) e B1 no C2a.
+- **Revista pela** D-0153 (AP012 para todo papel; vencimento por inserção) e D-0169 (ciclo de vida, gatilho do INSERT, DELETE).
 
 ## D-0137 — O que quem confirma vê e precisa ler (RV2-8, RV2-9) (revisão do plano 0.4, rodada 1, 2026-12-18)
 - **Dúvida:** destinatários mostrados: os pedidos ou os filtrados? E o que quem confirma precisa ler?
@@ -1208,6 +1211,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:** (b): `Outcome` vira enum `#[non_exhaustive]` com `Done`/`Pending`; `ExecError` `#[non_exhaustive]`; `Executor::propose/confirm/reject/confirmation/pending_confirmations/confirmation_state`; tabela de rotas com ordem dos status (401 de step-up recente antes de olhar o id); rota de estado só para o agente que propôs (`pending|closed` e o `seq` quando confirmada); estado `failed` para 403/409/422 da reexecução; 409 `confirmation_stale`; corpos fixos dos 429; Events `requested/confirmed/rejected/cancelled/expired`; expiração calculada na consulta; OpenAPI com 202 só em `agents: confirm`.
 - **Por quê:** R2, R12, R13, R16, R17, desenho §12 e §13.
 - **Muda:** API pública (dois revisores no C2a e no C2b), plano 0.4.
+- **Revista pela** D-0154 (`Proposal`) e D-0171 (`confirm` devolve `Outcome`).
 
 ## D-0141 — Tetos da confirmação (RV2-14) (revisão do plano 0.4, rodada 1, 2026-12-18)
 - **Dúvida:** quais tetos, onde contam e se o app muda o TTL.
@@ -1215,6 +1219,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Escolha:** (b): `MAX_PENDING_CONFIRMATIONS` 50, `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` 60 (criadas, por pessoa representada, agentes somam nela), `MAX_PENDING_CONFIRMATIONS_PER_ROLE` 200, `MAX_AWAITING_CONFIRMATION` 50, `CONFIRM_TTL` 24 h (o app não baixa na 0.4), `CONFIRMATION_RETENTION` 30 d, `CONFIRMATION_WAIT_CEILING` 1 h. Bucket `write`: 0.7. Valores no README e no OpenAPI.
 - **Por quê:** R14, desenho §0 e §4.1.
 - **Muda:** plano 0.4, plano 0.7 (pendência).
+- **Revista pela** D-0157 (`CONFIRMATION_WAIT_CEILING` passou a 24 h de espera total).
 
 ## D-0142 — RV-9 e `owner` para si viram perguntas ao dono (RV2-15, RV2-21) (revisão do plano 0.4, rodada 1, 2026-12-18)
 - **Dúvida:** a RV-9 (handler `system` com estrutural em `ops`) e dispensar a confirmação do `owner` para si em Object criado pela mesma Operation, por agente.
@@ -1293,6 +1298,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R13, R16, R1, desenho §3.1 e §5 (completa; pendência de desenho do C2a).
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (D2, D6, C2a, C4, C6); API das macros.
+- **Revista pela** D-0162 (`writes_access` só para agentes; `system` com o critério de hoje).
 
 ## D-0153 — Vencimento testado sem envelhecer pelo dono (RV3-2) (revisão do plano 0.4, rodada 2, 2026-12-18)
 - **Dúvida:** o teste de confirmação vencida pedia envelhecer pelo papel dono do banco (R27), o que a lint não aceita sem o dono (D-0066) e o AP012 impede.
@@ -1301,6 +1307,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R27 (pendente com o dono), D-0024, R1.
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (D3, C2a, RV2-7), diário; formato da tabela.
+- **Revista pela** D-0169 (`created_at <= now()` passou de CHECK para o gatilho do INSERT).
 
 ## D-0154 — `Proposal` em vez de mudar `Outcome` (RV3-3) (revisão do plano 0.4, rodada 2, 2026-12-18)
 - **Dúvida:** transformar `Outcome` em enum quebra todo chamador de `execute`.
@@ -1309,6 +1316,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** regra de decisão (muda menos o publicado), parada 6, R13.
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (C2a, C6, RV2-13); API pública.
+- **Revista pela** D-0171 (`confirm` devolve `Outcome`).
 
 ## D-0155 — Retrato v2 do outbox (RV3-4) (revisão do plano 0.4, rodada 2, 2026-12-18)
 - **Dúvida:** o retrato da 0.3 não sabe o agente de origem nem a delegação, de que dependem a exceção da delegante e o cancelamento.
@@ -1317,6 +1325,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R10, desenho §4.1.
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (C2c, C6); formato do outbox.
+- **Revista pela** D-0172 (o retrato v2 não alimenta mais exceção da delegante).
 
 ## D-0156 — `objects.version` só na ponta `from` e recálculo dos efeitos (RV3-5) (revisão do plano 0.4, rodada 2, 2026-12-18)
 - **Dúvida:** incrementar as duas pontas de um Link disputava linhas populares (Principal, Message) e virava oráculo; e a versão não pegava filho novo que muda os efeitos.
@@ -1355,6 +1364,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** desenho §12.1, R1, R2, R7, R13.
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (D3, C2b, C6); `HttpSettings`, formato.
+- **Revista pela** D-0165 (`client_claim` por `Issuer`) e D-0168 (primeira e última vista).
 
 ## D-0161 — Menores da rodada 2 (RV3-11 a RV3-19) (revisão do plano 0.4, rodada 2, 2026-12-18)
 - **Dúvida:** estado para o agente, `display` de Person, AP012, identidades na vista, proveniência da mensagem, fixture `share`, `BORN_DEAD`, exemplo sales, 503 e resíduos.
@@ -1442,4 +1452,12 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (C2a, C2b, C5, C6), plano 0.6; `confirm` (API).
 
-<!-- Próxima: D-0172 -->
+## D-0172 — Caixa interna sem exceção para a delegante; atribuições corrigidas (revisão de coerência do PR #37, 2026-12-18)
+- **Dúvida:** a D-0130 escolheu a exceção "a entrega posta em marcha por agente entra sem confirmação quando o único destinatário é a pessoa delegante" e a atribuiu ao dono, assim como a D-0131. O dono não escreveu nada sobre a 0.4 nesta revisão, e a exceção contraria a letra do §4.1 ("`deliver` sempre pede confirmação" para agente externo).
+- **Opções:** (b) toda entrega posta em marcha por agente vira confirmação, inclusive para a própria delegante; (c) a exceção da D-0130 (relaxa o §4.1: parada 5).
+- **Escolha:** (b). A exceção sai da D2, da RV2-1, da RV2-2, do C2c (entrega e teste) e do retrato v2, que continua pelo cancelamento por delegação e pela autoridade. A pergunta vai para "Para o dono" no diário e na tabela de paradas do roteiro; até a resposta, vale (b). No plano 0.8, e-mail para si é decisão da 0.8, sem relaxar o §4.1. As atribuições "escolhida pelo dono" da D-0130 e da D-0131 estão corrigidas no texto delas; a escolha (b) da D-0131 segue, por R1, R8 e o §4.1.
+- **Por quê:** parada 5 (relaxar o desenho), R1, `docs/autonomia.md` (só conta como do dono o que ele escreve na sessão).
+- **Revisa:** D-0130 (escolha) e a atribuição de D-0130 e D-0131.
+- **Muda:** plano 0.4 (D2, C2a, C2c, RV2-1, RV2-2, RV3-4, Para o dono), plano 0.8 (pendência), diário, roteiro.
+
+<!-- Próxima: D-0173 -->

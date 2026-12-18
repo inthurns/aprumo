@@ -1,7 +1,7 @@
 # aprumo — 0.4: confirmação humana e agentes externos
 
 **Objetivo:** um agente externo (LLM do app ou script, chamando a API HTTP com token de agente, `act`, RFC 8693) delegado por uma pessoa faz tudo o que a delegação permite. O servidor MCP é da 0.9.
-- O que é estrutural, e o que sai para fora (`deliver`, inclusive para a caixa interna salvo a própria pessoa delegante; `call` a partir da 0.8), passa por **confirmação humana**.
+- O que é estrutural, e o que sai para fora (`deliver`, inclusive para a caixa interna e para a própria pessoa delegante; `call` a partir da 0.8), passa por **confirmação humana**.
 - O resto fica marcado `by_agent` e chega `Tainted` a quem ler.
 
 **Desenho:** §4.1 (confirmação, precisões finais), §5 (proveniência), §5.1 (caixa), §7 (revogação), §12.1 (agente nunca estrutural sem humano; step-up).
@@ -26,7 +26,7 @@ Vale o `docs/autonomia.md`. O prefixo de branch é `c<N>-<nome>`.
 ### D2. Quando há confirmação (RV2-1, RV2-2, RV2-12)
 Quem chama é agente (delegado ou, só pela biblioteca, por cargo) e algum efeito é de um destes tipos:
 - **estrutural:** cria ou remove `grant`, `member_of` ou `cedar_attr`, ou, **para agentes**, é Operation que declara `writes_access: [campo, ...]` (RV3-1, RV4-1; só ela ganha o setter do campo `access`; em execução, `access_writes` não vazio sem `writes_access` que cubra o campo recusa **qualquer** ator); a de `access` só com a feature `confirm-access`, D6. Handler `system` mantém o critério de hoje (escreve tipo com atributo `access` = estrutural);
-- **`deliver`, inclusive para a caixa interna:** toda entrega posta em marcha por agente vira confirmação, **exceto** quando o único destinatário pedido é a própria pessoa delegante (`on_behalf_of` da delegação de onde a cadeia saiu): essa entra sem confirmação (RV2-1). A partir da 0.8, e-mail pela mesma regra;
+- **`deliver`, inclusive para a caixa interna:** toda entrega posta em marcha por agente vira confirmação, **inclusive** quando o único destinatário pedido é a própria pessoa delegante (RV2-1, D-0172: a exceção relaxaria a letra do §4.1, "`deliver` sempre pede confirmação" para agente externo; é pergunta ao dono, e até a resposta vale esta regra). A partir da 0.8, e-mail pela mesma regra;
 - **`call`:** a partir da 0.8;
 - **`agents: confirm` declarado:** o app pode marcar qualquer Operation assim (substitui o `confirm: human` do rascunho).
 
@@ -39,7 +39,7 @@ Quem chama é agente (delegado ou, só pela biblioteca, por cargo) e algum efeit
 - **Tabela `aprumo.confirmations`** (não Objects; precedente D-0096), colunas completas na RV2-7: tipo `sync | worker`, linha do outbox (no tipo `worker`), `op`, `input`, `self_ref`, `op_hash`, `target_versions`, `read_versions`, `recipients` (os pedidos), `effects` (o conjunto do worker), `agent`, `on_behalf_of`, `delegation` (id do Link de delegação), `owner_role`, `authority_snapshot`, `display_hash`, `confirmed_by`, `confirmed_at`, `rejected_by`, `created_at`, `expires_at`, `state` (`pending | confirmed | rejected | cancelled | expired | failed`). Imutável pelo gatilho AP012 (RV2-7).
 - **Versão do Object (RV2-5, RV3-5):** coluna `objects.version`, gatilho `NEW.version := coalesce(OLD.version, 0) + 1` em todo UPDATE (ignora a versão que vier do app), nula até a primeira escrita (Object de antes da 0.4), sem backfill; criar ou remover Link incrementa só a ponta `from`, nunca pelos Links da base `aprumo.Message*`, e nunca em linhas de Principal, Role ou Message. Comparações com `IS NOT DISTINCT FROM`. `target_versions` e `read_versions` usam essa coluna. Formato: conferir com os dois revisores no PR do C2a.
 - **Hashes (RV2-11):** `op_hash` = SHA-256 de `aprumo/confirmation/v1` ‖ JCS de `{op, self, input, decl}`, onde `decl` é o hash da declaração da Operation (e das aninhadas; no tipo `worker`, do handler). `display_hash` = SHA-256 de `aprumo/confirmation/display/v1` ‖ JCS de tudo o que o GET mostrou, com o input canônico inteiro. JCS mínimo próprio (sem dependência nova, R24).
-- **A proposta (RV2-4):** a chamada do agente roda a **Operation inteira** com a autoridade dele numa transação que é desfeita no fim, ignorando só a recusa "agente não faz estrutural" e o step-up exigido por escrever `access` que libera Operation `sensitive` (RV3-7; esse step-up passa a valer para quem confirma), e só para os efeitos que a confirmação cobre. Toda proposta, inclusive a que será recusada, conta em `MAX_PROPOSALS_PER_PERSON_PER_HOUR` (por pessoa, todos os agentes dela somados), numa transação curta separada **antes** da execução desfeita: o 429 vem antes dos erros da Operation (RV4-3); `allocate` é desfeito junto (conferir no C2a). Numa Operation `agents: confirm`, se P (ou o cargo `owner`) não tem `aprumo.confirmations_own`, `propose` dá 403 antes de ler qualquer Object (RV3-8, RV4-13). O que seria 403/404/409/422/429 dá o mesmo status de sempre, nunca 202. Se passa, grava a confirmação numa transação nova (versões lidas na proposta, conferidas de novo na gravação; mudou no meio = 409 genérico) e responde `202 {"confirmation": "<id>", "expires_at": "<RFC 3339>"}`, com o Event `aprumo.confirmation.requested` (ids e `op`, sem input).
+- **A proposta (RV2-4):** a chamada do agente roda a **Operation inteira** com a autoridade dele numa transação que é desfeita no fim, ignorando só a recusa "agente não faz estrutural" e o step-up exigido por escrever `access` que libera Operation `sensitive` (RV3-7; esse step-up passa a valer para quem confirma), e só para os efeitos que a confirmação cobre. Toda proposta que passa do 403 de `confirmations_own` conta em `MAX_PROPOSALS_PER_PERSON_PER_HOUR` (por pessoa, todos os agentes dela somados), numa transação curta separada **antes** da execução desfeita: o 429 vem antes dos erros da Operation (RV4-3); `allocate` é desfeito junto (conferir no C2a). Numa Operation `agents: confirm`, se P (ou o cargo `owner`) não tem `aprumo.confirmations_own`, `propose` dá 403 antes de ler qualquer Object (RV3-8, RV4-13). O que seria 403/404/409/422/429 dá o mesmo status de sempre, nunca 202. Se passa, grava a confirmação numa transação nova (versões lidas na proposta, conferidas de novo na gravação; mudou no meio = 409 genérico) e responde `202 {"confirmation": "<id>", "expires_at": "<RFC 3339>"}`, com o Event `aprumo.confirmation.requested` (ids e `op`, sem input).
   - A `Idempotency-Key` do agente vale: repetir devolve o mesmo 202, com o `expires_at` relido da linha.
 - **Quem confirma:**
   - agente delegado: só a pessoa que delegou;
@@ -54,7 +54,7 @@ Quem chama é agente (delegado ou, só pela biblioteca, por cargo) e algum efeit
   - a chave de idempotência do efeito deriva do id da confirmação;
   - o Event da Operation leva `aprumo.confirmation` e `aprumo.confirmed_by` (RV2-10).
 - **Sem lote:** uma confirmação por requisição; `POST /r/{raiz}/confirmations` não existe (404).
-- **Tetos (RV2-14, R14):** `MAX_PENDING_CONFIRMATIONS` = 50 (por agente e por pessoa representada), `MAX_PROPOSALS_PER_PERSON_PER_HOUR` = 120 (toda proposta, inclusive recusada, por pessoa; RV4-3), `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` = 60 (criadas, por pessoa representada; os agentes dela somam nela), `MAX_PENDING_CONFIRMATIONS_PER_ROLE` = 200 (pendentes que um cargo confirma), `MAX_AWAITING_CONFIRMATION` = 50 (linhas do outbox esperando, por quem causou), `MAX_AWAITING_CONFIRMATION_PER_ROOT` = 500 (linhas `awaiting_confirmation` por raiz; essas linhas não contam em `MAX_PENDING_PER_ROOT`, RV3-6), `CONFIRM_TTL` = 24 h (o app não muda na 0.4; CHECK `expires_at = created_at + CONFIRM_TTL` e CHECK `created_at <= now()`, RV3-2), `CONFIRMATION_RETENTION` = 30 d, `CONFIRMATION_WAIT_CEILING` = 24 h de espera **total** de uma linha do worker por vaga (RV3-6). Os tetos de pendentes contam só `state = 'pending' AND expires_at > now()`.
+- **Tetos (RV2-14, R14):** `MAX_PENDING_CONFIRMATIONS` = 50 (por agente e por pessoa representada), `MAX_PROPOSALS_PER_PERSON_PER_HOUR` = 120 (toda proposta que passa do 403 de `confirmations_own`, por pessoa; RV4-3), `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` = 60 (criadas, por pessoa representada; os agentes dela somam nela), `MAX_PENDING_CONFIRMATIONS_PER_ROLE` = 200 (pendentes que um cargo confirma), `MAX_AWAITING_CONFIRMATION` = 50 (linhas do outbox esperando, por quem causou), `MAX_AWAITING_CONFIRMATION_PER_ROOT` = 500 (linhas `awaiting_confirmation` por raiz; essas linhas não contam em `MAX_PENDING_PER_ROOT`, RV3-6), `CONFIRM_TTL` = 24 h (o app não muda na 0.4; CHECK `expires_at = created_at + CONFIRM_TTL`; `created_at <= now()` no gatilho do INSERT, RV3-2, RV4-8), `CONFIRMATION_RETENTION` = 30 d, `CONFIRMATION_WAIT_CEILING` = 24 h de espera **total** de uma linha do worker por vaga, com recuo dobrando a partir de `RETRY_BASE` até `CONFIRMATION_WAIT_STEP_MAX` = 1 h por passo (RV3-6). Os tetos de pendentes contam só `state = 'pending' AND expires_at > now()`.
 - **Cancelamento com Event** (`aprumo.confirmation.cancelled`) nos atos explícitos: delegação removida, ou renovada com grupos diferentes; agente sem o cargo; pessoa ou agente revogado (C5); P sem identidade ligada; alvo, leitura ou catálogo mudou (conferido no confirm). A renovação com **os mesmos grupos** (o mesmo Link, `ON CONFLICT ... DO UPDATE`) não cancela; remover e delegar de novo cria outro Link e não ressuscita nada (a confirmação fica presa ao id do Link de delegação).
 - **Expiração:** calculada na consulta (`expires_at <= statement_timestamp()`): 404 idêntico ao de inexistente, sem Event. Só a confirmação do tipo `worker` ganha estado `expired` e Event `aprumo.confirmation.expired`, gravados pelo worker quando arrenda a linha no `expires_at` (a linha morre `confirmation_expired`).
 - **Rejeitar** (`aprumo.confirmation.reject`): só quem poderia confirmar, sem step-up, grava `rejected_by` e o Event `aprumo.confirmation.rejected`.
@@ -63,7 +63,7 @@ Quem chama é agente (delegado ou, só pela biblioteca, por cargo) e algum efeit
 ### D4. O que a confirmação mostra (RV2-8, RV2-9, RV2-24, RV2-25)
 - `GET /r/{raiz}/confirmations/{id}` devolve, para quem pode confirmar, o **conteúdo inteiro** do efeito:
   - `op`, o input completo e canônico;
-  - os alvos com os atributos que quem confirma lê, pelo modo declarado (RV-4: alvo `reference` mostra só os atributos `display`; principal pelo id e pelas identidades `(iss, sub)` ligadas a ele, RV3-14; alvo Person é a exceção escrita do `display`, RV3-12);
+  - os alvos com os atributos que quem confirma lê, pelo modo declarado (RV-4: alvo `reference` mostra só os atributos `display`; principal pelo id, com `iss` e rótulo do app; `sub` de terceiros só com `role_admin` (RV4-10); alvo Person é a exceção escrita do `display`, RV3-12);
   - os **destinatários pedidos** pelo handler (nunca os filtrados, RV2-8);
   - a `provenance` dos atributos dos alvos lidos (a do input é sempre quem chamou, então não informa nada);
   - cada `Text` com caractere bidi ou de largura zero vem marcado (`"suspicious_chars": true`);
@@ -130,8 +130,9 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - `Executor::propose/confirm/reject/confirmation/pending_confirmations/confirmation_state`; `execute` segue com o `struct Outcome` de hoje, `propose` devolve `#[non_exhaustive] pub enum Proposal { Done(Outcome), Pending { .. } }` e `confirm` devolve `Outcome` (RV4-11); `ExecError` `#[non_exhaustive]` (RV2-13, RV3-3; conferir com os dois revisores no PR);
 - a recusa estrutural continua no executor para `execute`; a entrada própria `propose`/`confirm` a ignora só para o que a confirmação cobre (RV2-6);
 - tetos da RV2-14;
+- identidades na vista (`Executor::confirmation`): `iss` e rótulo do app; `sub` de terceiros só para quem tem `role_admin` (RV4-10; entrega e teste no C2a, onde a vista é montada);
 - `base explain` com "202 na chamada";
-- desenho (pendência de desenho do C2a, R30): §4.1 (tabela, proposta, versões, hashes, autoridade, Events), §3.1 (`display` com efeito e exceção de Person; `writes_access` no marcador `access`), §5 (handler `system` e `writes_access`), §12.1 (recusa no executor, entrada própria), B1 (`objects.version`, AP012).
+- desenho (pendência de desenho do C2a, R30): §4.1 (tabela, proposta, versões, hashes, autoridade, Events), §3.1 (`display` com efeito e exceção de Person; `writes_access` no marcador `access`), §5: nada (RV4-1), §12.1 (recusa no executor, entrada própria), B1 (`objects.version`, AP012).
 
 **Testes de ataque (antes):**
 - Agente propõe grant: `Proposal::Pending`, nada muda; a pessoa confirma: aplica, com `by_agent`, `granted_by` = quem confirma e o agente nos autores e no Event.
@@ -146,7 +147,7 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - Quem confirma sem ler um Object que a computação leu: 404 idêntico.
 - Input com campo que quem confirma não lê: 404 idêntico, nunca exibido.
 - `display_hash` divergente: 409 `confirmation_stale` e cancelada.
-- Confirmação vencida: o teste insere, pelo papel do app em `begin_root`, uma confirmação com `created_at` no passado (precedente D-0056/D-0066; a R27 segue no item aberto em "Para o dono"): 404. `created_at` no futuro ou `expires_at` diferente de `created_at + CONFIRM_TTL`: o CHECK recusa (RV3-2).
+- Confirmação vencida: o teste insere, pelo papel do app em `begin_root`, uma confirmação com `created_at` no passado (precedente D-0056/D-0066; a R27 segue no item aberto em "Para o dono"): 404. `created_at` no futuro: o gatilho do INSERT recusa; `expires_at` diferente de `created_at + CONFIRM_TTL`: o CHECK recusa (RV3-2, RV4-8).
 - Gatilho AP012: `aprumo_app` e `aprumo_worker_<n>` não mudam colunas imutáveis (inclusive `delegation`, `owner_role`, `recipients`, efeitos, `read_versions`) nem voltam um estado final a `pending`; `confirmation_views` só aceita INSERT; `confirmation_step_ups` só cresce (RV3-13).
 - `execute` de agente em Operation `agents: confirm`: o mesmo erro de hoje; `an_agent_never_creates_structural_links` com as asserções intactas (só o `share` do fixture passa a `agents: confirm`, e o PR diz isso, RV3-16).
 - `propose` quando P (ou o cargo `owner`) não tem `aprumo.confirmations_own`: 403, sem ler Object (RV3-8).
@@ -157,14 +158,13 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - `creates: true` com `access` no input sem `writes_access`, e action sobre `access`: não compilam (trybuild, RV4-1).
 - AP012: INSERT já confirmado é recusado; `created_at` no futuro é recusado pelo gatilho; DELETE de `pending` ou recente é recusado, inclusive pelo dono (RV4-8).
 - `objects.version` não muda em tipos `aprumo.*` (RV4-14).
-- Identidades: `sub` de terceiro só com `role_admin` (RV4-10).
-- `writes_access`: Operation que escreve `access` sem declarar não compila; Operation que declara é estrutural para agente e para handler `system` (trybuild dos dois casos, RV3-1).
+- `writes_access` (RV4-1, só acréscimo): Operation que escreve `access` sem declarar não compila; Operation que declara é estrutural para agente (trybuild novo). Os trybuild `handler_access_*` não mudam e o handler `system` mantém o critério de hoje.
 - 51ª pendente do agente; 61ª criada na hora pela pessoa (dois agentes dela somando); 201ª do cargo: 429 com o corpo fixo de cada uma.
 - `confirmed_by` no `context:` do app: não compila (trybuild); o executor grava por último.
-- `agents: allow` em Operation estrutural (ou com aninhada estrutural): não compila, com culpado e conserto (trybuild).
+- `agents: allow` em Operation estrutural por Link (ou com aninhada estrutural): não compila, com culpado e conserto (trybuild). `agents: allow` com `writes_access` só passa a não compilar no C4.
 - Alvo `reference` de tipo sem `display` numa Operation `agents: confirm`: não compila; alvo Person compila (exceção escrita, trybuild, RV3-12).
 - `agents: confirm` com `reveals` ou `unique` sobre campo `personal`: não compila (RV3-10).
-- A vista mostra as identidades `(iss, sub)` do principal destinatário ou alvo (RV3-14).
+- A vista mostra, do principal destinatário ou alvo, `iss` e rótulo do app; `sub` de terceiros só com `role_admin` (RV4-10).
 - `aprumo.confirmation.confirm` em `ops` de handler ou num `op!`: não compila; com `via == "handler"`: recusada.
 - `Text` com bidi ou largura zero: marcado na visão.
 - Lista × GET: proptest (R21).
@@ -178,7 +178,7 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 | `explain` com "202 na chamada" | snapshot do `explain` do bank |
 | prova por mutação de cada guarda nova | lista no PR |
 | verificação padrão | duas vezes seguidas |
-| exemplo | `examples/bank`: `deposit` segue `agents: allow`, `freeze` declara `writes_access: [frozen]`; `examples/sales`: `place` vira `agents: confirm` (RV3-18); `examples/bank/tests/execution.rs`: agente chama `appoint` → `Pending` sem mudança; `confirmation` mostra o conteúdo e o `display_hash`; a pessoa confirma; rejeitar; alvo mudado |
+| exemplo | `examples/bank`: `deposit` segue `agents: allow`; `freeze` declara `writes_access: [frozen]` e **fica `agents: allow`**, com a recusa de execução de hoje para agentes, até o C4 (feature `confirm-access`); não vira `agents: confirm` antes disso (a conferência "`agents: allow` em estrutural não compila" do C2a cobre Links estruturais; a de `writes_access` entra no C4); `examples/sales`: `place` vira `agents: confirm` (RV3-18); `examples/bank/tests/execution.rs`: agente chama `appoint` → `Pending` sem mudança; `confirmation` mostra o conteúdo e o `display_hash`; a pessoa confirma; rejeitar; alvo mudado |
 
 ### C2b — Confirmação pela HTTP
 
@@ -188,7 +188,6 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - OpenAPI: 202 só nas Operations `agents: confirm`; schema do input por Operation no GET; valores dos tetos; snapshot atualizado;
 - `HttpSettings::step_up_clients` e, por `Issuer`, `client_claim: ClientId | Azp`, explícito e sem `Default`; claim ausente = fora da lista; step-up de cliente fora da lista dá `step_up_at = None` para toda Operation `sensitive` (RV3-9, RV4-4; conferir com os dois revisores no PR);
 - vistas com primeira (`shown_at`) e última (`last_shown_at`) por pessoa; linha inicial de `confirmation_step_ups` por `INSERT ... ON CONFLICT DO NOTHING` antes do `UPDATE`; `shown_at` exposto em `ConfirmationView` (RV4-7);
-- identidades na vista: `sub` de terceiros só para quem tem `role_admin`, senão `iss` e um rótulo do app (RV4-10);
 - corpo fixo do 503 do confirm e a entrada no OpenAPI (RV3-18);
 - README: rotas, trecho `curl` de ponta a ponta, receita OIDC do step-up (`client_id`, `auth_time`, `acr`), "Known limits" com os tetos, `CONFIRM_TTL`, um step-up por confirmação, a comparação em segundos inteiros sem tolerância de relógio, e os resíduos da RV3-19;
 - desenho: §12.1 (step-up preso à confirmação, clientes de UI), §13 (rotas e status).
@@ -203,7 +202,7 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - "vê C1, vê C2, vê C1, step-up, confirma C1" passa; "vê A, vê B, step-up, confirma A" dá 401 (RV4-7).
 - Dez confirms concorrentes na **primeira** vez da pessoa (sem linha em `confirmation_step_ups`): um passa (RV4-7).
 - Operation `sensitive` com step-up de cliente fora de `step_up_clients`: 401 (RV4-4).
-- Token de pessoa de cliente fora da lista de UI, ou sem `client_id`: 403 em lista, GET, confirm e reject; e o step-up dele não vale para Operation `sensitive` nenhuma.
+- Token de pessoa de cliente fora da lista de UI, ou sem a claim configurada no `Issuer` (RV4-4): 403 em lista, GET, confirm e reject; e o step-up dele não vale para Operation `sensitive` nenhuma.
 - `POST /r/{raiz}/confirmations` com uma lista: 404 (rota inexistente). Corpo de confirm que não é objeto com `display_hash`: 400.
 - Rota de estado: o agente que propôs vê só `pending | confirmed | rejected | closed` (vencida, cancelada ou `failed` = `closed`; confirmada cujo efeito depois ficou `skipped` = `confirmed`) e o `seq` quando confirmada; confirmações de worker não aparecem para ele; quem não é o agente: 404 idêntico (RV3-11).
 - Status na ordem da RV2-13, bytes iguais entre os casos que quem chama não distingue (R2).
@@ -229,7 +228,7 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - proveniência da mensagem na caixa (RV3-15);
 - `BORN_DEAD` passa a `&'static [&'static str]` (RV3-17);
 - todo efeito de handler que pede confirmação (estrutural de `causer`, `deliver` que exige confirmação) vira confirmação própria (RV2-2); a recusa `deliver_by_agent` sai;
-- caixa por agente (RV2-1): exceção da pessoa delegante como única destinatária;
+- caixa por agente (RV2-1, D-0172): toda entrega posta em marcha por agente vira confirmação, inclusive para a própria delegante;
 - `deliver_by_agent` das linhas da 0.3 fica final (RV2-20);
 - `base check` dá erro para `RUN` que não veio do `define_handler!` (RV2-16);
 - `base explain` com "confirmação no worker";
@@ -238,7 +237,7 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 **Testes de ataque (antes):**
 - `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o **nome**; a asserção passa a ser "nada entregue **e** existe uma confirmação para X" (mais forte). `a_row_that_does_not_say_by_agent_still_knows_its_agent` idem.
 - Agente cria Object; o `deliver` do handler `system` não sai, e surge uma confirmação para o `owner`; um membro confirma: entrega exatamente aos destinatários pedidos que leem.
-- Entrega posta em marcha por agente só para a própria pessoa delegante: entra sem confirmação; com mais um destinatário: confirmação.
+- Entrega posta em marcha por agente só para a própria pessoa delegante: também vira confirmação, nada entregue antes dela (D-0172).
 - Confirmada, o `do` roda de novo e pede outro conjunto de efeitos que pediram confirmação (ou com outros argumentos): `skipped` `confirmation_changed`, nada sai; um `op!` comum diferente não muda o veredito (RV3-5).
 - Linha v1 `by_agent` (ou de ator agente) da 0.3: `dead` `snapshot_outdated`; `retry_handler` não a volta com retrato v1; v1 de pessoa segue normal. `a_row_that_does_not_say_by_agent_still_knows_its_agent` mantém o nome, sobre linha v2 (RV4-5).
 - Ninguém pode confirmar: `dead` `no_confirmer`; `retry_handler` a volta (RV4-6).
@@ -360,14 +359,14 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 - Da 0.3 (D-0105): resolvida pela RV2-1/RV2-2 (confirmação no lugar de `deliver_by_agent`, C2c).
 - Da 0.3 (D-0108): resolvida pela RV2-16 (erro do `base check`, C2c).
 - Bucket `write` contando as propostas (RV-5): 0.7, com o mecanismo único de limite.
-- RAR (RFC 9396, `authorization_details` com o id da confirmação) no step-up: depois da 0.4, opcional.
+- RAR (RFC 9396, `authorization_details` com o id da confirmação) no step-up: depois da 1.0, opcional (linha no "Depois da 1.0" do plano 1.0); fecha o resíduo do script hostil na própria UI (RV4-7).
 - Participações em equipe removidas na revogação (RV-6): 0.5, com as equipes.
 - `CONFIRM_TTL` menor pedido pelo app: não na 0.4 (desenho fixa 24 h).
 - **Pendências de desenho (R30, sem mudar o `docs/design.md` neste PR):** C2a: `writes_access` no marcador `access` do §3.1 (só para agentes; o §5 não muda, RV4-1), exceção de Person no `display`, `objects.version` só na ponta `from`; C2b: `step_up_clients`, `client_claim` e step-up de cliente fora da lista no §12.1; C2c: retrato v2 e os códigos novos no §5; C5: como antes.
 - Possível parada futura (RV4-8): uma migração que precise desligar o AP012 pede entrada sancionada na lint, que é do dono.
 - Da RV4-12: o erro da RV3-10 estendido aos atributos `personal` de tipo vai para a 0.6.
 - Resíduos para o Known limits (RV3-19): uma pessoa com dois principais conta como "dois humanos" (restaurar, D7); um LLM do app que usa o token de sessão da UI conta como a pessoa.
-- Renomear as Operations estruturais antigas (`role.give`, `grant.renounce`, `identity.add`, `delegation.give`) para `aprumo.*`: 1.0 (API estável), com caminho de migração (RV2-30).
+- Renomear as Operations estruturais antigas (`role.give`, `role.take`, `grant.renounce`, `identity.add`, `identity.remove`, `delegation.give`, `delegation.take`) para `aprumo.*`: 1.0 (API estável), com caminho de migração (RV2-30).
 - RV-9 e `owner` para si em Object criado pela mesma Operation: perguntas ao dono (RV2-15, RV2-21).
 
 ---
@@ -380,7 +379,7 @@ Histórico. Cada item tem a nota de onde foi revisto pela RV2.
   - Efeito externo (`deliver` não interno, `call`) ou estrutural de um handler `system`, cujo Event causador tenha sido gerado por agente, vira confirmação do `owner` do handler.
   - **Teste:** um agente cria Object; o handler `system` com `deliver(email)` responde 202 e nada sai.
 - **RV-2. A confirmação prende o que foi exibido.** *(Mantida; completada pela RV2-3, RV2-8 e RV2-11.)*
-  - O `GET` devolve `display_hash` = SHA-256 (JCS) de tudo o que mostrou: ids resolvidos (inclusive por `unique`), endereços reais, versões de alvos **e de destinatários**.
+  - O `GET` devolve `display_hash` = SHA-256 (JCS) de tudo o que mostrou: ids resolvidos (inclusive por `unique`), endereços reais, versões de alvos **e de destinatários**. *(Revista pela RV4-14: a versão de um Principal nunca muda, então para destinatários vale a identidade e o estado do principal, não a versão.)*
   - O `POST confirm` exige esse `display_hash`; divergiu, 409 e cancela.
   - Os efeitos assíncronos da cadeia (handlers no worker) carregam o conjunto confirmado e conferem de novo antes de agir; se divergiu, não agem (`skipped`).
 - **RV-3. Autoridade na confirmação:** exige as duas ao mesmo tempo. *(Mantida, menos o terceiro ponto: a recusa estrutural fica no executor, não num `forbid` Cedar, RV2-6.)*
@@ -421,12 +420,12 @@ Três revisores independentes (executor, atacante, usuário do framework) leram 
 
 - **RV2-1. Caixa interna por agente** (D-0130).
   - **Dúvida:** a D2 deixava a caixa interna fora da confirmação; a pendência D-0105 e o §4.1 ("a 0.4 troca a recusa pelo rascunho", "até para a caixa interna") dizem o contrário.
-  - **Escolha:** o desenho vence. Entrega na caixa posta em marcha por agente vira confirmação, exceto quando o único destinatário pedido é a própria pessoa delegante (essa entra sem confirmação). Os testes `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o nome (renomear é parada); a asserção vira "nada entregue e existe uma confirmação para X" (mais forte). Agentes seguem com 403 na própria caixa e nas rotas da caixa (R1); a D-0096 passa a "bloqueia a chegada de agentes à caixa" (pendência posterior); `aprumo.message.read`/`archive` sem agentes. A caixa **não** ganha action de gestor no Cedar.
-  - **Por quê:** desenho §4.1 e §5.1 (ordem de autoridade), R1, parada 5 (nome de teste), decisão do dono nesta revisão.
+  - **Escolha:** o desenho vence. Entrega na caixa posta em marcha por agente vira confirmação, inclusive quando o único destinatário pedido é a própria pessoa delegante (D-0172: a exceção para ela, proposta na primeira versão desta decisão, relaxa a letra do §4.1 e é pergunta ao dono). Os testes `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o nome (renomear é parada); a asserção vira "nada entregue e existe uma confirmação para X" (mais forte). Agentes seguem com 403 na própria caixa e nas rotas da caixa (R1); a D-0096 passa a "bloqueia a chegada de agentes à caixa" (pendência posterior); `aprumo.message.read`/`archive` sem agentes. A caixa **não** ganha action de gestor no Cedar.
+  - **Por quê:** desenho §4.1 e §5.1 (ordem de autoridade), R1, parada 5 (nome de teste e relaxamento do §4.1).
 - **RV2-2. Efeitos de handler viram confirmação no worker** (D-0131). *(Completada pela RV3-4 e RV3-6.)*
   - **Dúvida:** o 202 síncrono cobria a cadeia `causer`, que só roda no worker.
   - **Escolha:** o 202 cobre só a Operation e as aninhadas. Todo efeito de handler (`causer` ou `system`) que pede confirmação (estrutural, `deliver` que exige confirmação, `access`) vira, no worker, uma confirmação própria (RV-8 estendida ao `causer`). A linha fica em `awaiting_confirmation`, com teto escrito (`MAX_AWAITING_CONFIRMATION`), contado no balde de quem **causou**, nunca de quem confirma; no teto a linha espera com recuo (até `CONFIRMATION_WAIT_CEILING`), sem gastar tentativa, e não morre. Confirmada, volta a `pending`; o worker roda o `do` de novo, compara com o conjunto confirmado e age, ou fica `skipped` (`confirmation_changed`). Vencida: `dead` `confirmation_expired`. Execução confirmada: ator = agente (`on_behalf_of` P), autoridade = retrato ∩ estado atual ∩ quem confirma, `by_agent` em toda linha gravada. Revogar o agente ou a delegação, ou P perder o grant, cancela; a confirmação fica presa ao id do Link de delegação. GRANTs e policy de partição do worker nas tabelas novas.
-  - **Por quê:** desenho §4.1 (reexecuta e reautoriza; autoridade reduzida propaga), §5 (execução no worker), R1, R8, decisão do dono. O C2c atualiza o desenho (R30).
+  - **Por quê:** desenho §4.1 (reexecuta e reautoriza; autoridade reduzida propaga), §5 (execução no worker), R1, R8. O C2c atualiza o desenho (R30).
 - **RV2-3. Step-up preso à confirmação** (D-0132). *(Completada pela RV3-9: primeira vista, consumo atômico, `client_id`.)*
   - **Dúvida:** um step-up recente qualquer confirmava qualquer coisa dentro da janela.
   - **Escolha:** o `POST confirm` exige `auth_time` posterior ao `created_at` da confirmação **e** ao GET que gerou o `display_hash` (`aprumo.confirmation_views.shown_at`); cada `(principal, auth_time)` confirma uma só (`aprumo.confirmation_step_ups` guarda o último consumido; exige maior). `HttpSettings` ganha a lista explícita (sem `Default`, validada na partida) de clientes de UI humana (`azp`/`client_id`): só eles usam as rotas de quem confirma; token de pessoa de outro cliente nunca confirma (403). RAR (RFC 9396) fica como pendência. GET sem step-up.
@@ -474,11 +473,11 @@ Três revisores independentes (executor, atacante, usuário do framework) leram 
     | `GET /r/{raiz}/confirmations/{id}/state` | o agente que propôs | — | `200 {"state": "pending"\|"closed", "event"?}` | 401 → 404 |
 
   - **Estados da reexecução no confirm:** sucesso → `confirmed`; 403/409/422 da reexecução → `failed`, com o mesmo status; 429 do outbox ou falha transitória → segue `pending` (429 ou 503), sem mudar estado. `confirmation_stale` só fala do que já foi mostrado a quem confirma (R7).
-  - **Corpos fixos dos 429 novos:** `too_many_pending_confirmations`, `too_many_confirmations`, `too_many_role_confirmations`.
+  - **Corpos fixos dos 429 novos:** `too_many_pending_confirmations`, `too_many_confirmations`, `too_many_role_confirmations`, `too_many_proposals` (RV4-3), e o `too_many_pending` de hoje no confirm de tipo `worker` (RV4-9).
   - **Events:** `aprumo.confirmation.requested`, `.confirmed`, `.rejected`, `.cancelled`, `.expired` (este só do tipo `worker`). Expiração calculada na consulta (404 idêntico, sem Event); cancelamento com Event nos atos explícitos.
   - **OpenAPI:** 202 só nas Operations `agents: confirm`; o schema do input por Operation no GET (`oneOf` por `op`); os tetos.
   - **Por quê:** R2, R12, R13, R16, R17, desenho §12 e §13. Muda API pública: dois revisores no C2a e no C2b.
-- **RV2-14. Tetos** (D-0141). *(Revista pela RV3-6: teto de espera total, limite por raiz, só pendentes não vencidas.)*
+- **RV2-14. Tetos** (D-0141). *(Revista pela RV3-6: `CONFIRMATION_WAIT_CEILING` passou de 1 h por passo a 24 h de espera total, com `CONFIRMATION_WAIT_STEP_MAX`; limite por raiz; só pendentes não vencidas.)*
   - **Escolha:** `MAX_PENDING_CONFIRMATIONS` (50, por agente e por pessoa representada), `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` (60, criadas, por pessoa representada; os agentes dela somam nela; contador em transação curta separada), `MAX_PENDING_CONFIRMATIONS_PER_ROLE` (200), `MAX_AWAITING_CONFIRMATION` (50), `CONFIRM_TTL` (24 h; o app **não** baixa na 0.4), `CONFIRMATION_RETENTION` (30 d), `CONFIRMATION_WAIT_CEILING` (1 h). O bucket `write` vira pendência da 0.7. Valores no README "Known limits" e no OpenAPI.
   - **Por quê:** R14, desenho §0 (nenhum limite invisível), §4.1 (TTL 24 h), regra do roteiro (contadores em transação separada).
 
@@ -533,6 +532,7 @@ Três revisores independentes (executor, atacante, usuário do framework) leram 
 - `owner` para si em Object criado pela mesma Operation, por agente, sem confirmação (RV2-21).
 - PR da R1 (D5), quando o C3 o abrir.
 - Feature `confirm-access` (D6).
+- Exceção da caixa interna para a própria delegante, que relaxa a letra do §4.1 (D-0172); até a resposta, toda entrega posta em marcha por agente pede confirmação.
 - Tag `v0.3.0` (parada 1): nenhum merge de código da 0.4 antes dela.
 - R27 (D-0066), que segue aberta.
 
@@ -559,13 +559,13 @@ Os mesmos três revisores (E = executor, A = atacante, U = usuário do framework
   - **Escolha:** `execute` continua devolvendo o `struct Outcome` de hoje (sem quebra); `propose`/`confirm` devolvem `#[non_exhaustive] pub enum Proposal { Done(Outcome), Pending { confirmation: ConfirmationId, expires_at: SystemTime } }`. Conferir com os dois revisores no PR do C2a.
   - **Por quê:** regra de decisão (muda menos o publicado), parada 6, R13.
 - **RV3-4. Retrato v2 do outbox** (E-I2, A-N9, A-N11, D-0155). *(Completada pela RV4-5.)*
-  - **Escolha:** o retrato v2 guarda agente de origem, `on_behalf_of`, id do Link de delegação e grupos reduzidos; alimenta a exceção da pessoa delegante e o cancelamento por delegação. Linha v1 com `by_agent = true`: `dead` `snapshot_outdated`, com Event, não retentável com o retrato v1; o CHANGELOG manda drenar o outbox antes do upgrade. Autoridade da confirmação de handler `system` = grupos do `owner` ∩ delegação de origem ∩ quem confirma. Formato: conferir com os dois revisores no PR do C2c.
+  - **Escolha:** o retrato v2 guarda agente de origem, `on_behalf_of`, id do Link de delegação e grupos reduzidos; alimenta o cancelamento por delegação e a autoridade da confirmação (a exceção da delegante saiu, D-0172). Linha v1 com `by_agent = true`: `dead` `snapshot_outdated`, com Event, não retentável com o retrato v1; o CHANGELOG manda drenar o outbox antes do upgrade. Autoridade da confirmação de handler `system` = grupos do `owner` ∩ delegação de origem ∩ quem confirma. Formato: conferir com os dois revisores no PR do C2c.
   - **Por quê:** R1 (a mais restritiva), R10 (formato com versão), desenho §4.1 (a autoridade reduzida propaga).
 - **RV3-5. `objects.version`** (E-I3, A-N3, A-N4, U-5, D-0156).
   - **Escolha:** Link novo incrementa só a ponta `from`, nunca pelos Links da base `aprumo.Message*` e nunca em linhas de Principal, Role ou Message (evita disputa e oráculo de quem recebe Links). Gatilho `NEW.version := coalesce(OLD.version, 0) + 1`, ignora a versão vinda do app; comparações com `IS NOT DISTINCT FROM`; testes com versão nula. O teste vira "um Link de saída novo". No confirm, recalcular os efeitos e comparar com o conjunto confirmado (cobre filho novo sem mexer no pai), só os efeitos que pediram confirmação e seus argumentos (E-M6): outro `op!` comum diferente não vira `confirmation_changed`. Medir no `perf` e anotar no CHANGELOG. Formato: conferir com os dois revisores no PR do C2a.
   - **Por quê:** R1, R7, R10, R22, desenho §4.1 (presa às versões dos alvos).
 - **RV3-6. Teto de espera e limites** (E-I4, A-N5, D-0157).
-  - **Escolha:** `CONFIRMATION_WAIT_CEILING` (24 h) é tempo **total**; passado, a linha vai a `dead` `confirmation_wait_exceeded`, com Event, retentável por `retry_handler`. Enquanto espera, recua (dobrando a partir de `RETRY_BASE`, até 1 h por passo) sem gastar tentativa. Linha `awaiting_confirmation` não conta em `MAX_PENDING_PER_ROOT`; limite próprio `MAX_AWAITING_CONFIRMATION_PER_ROOT` (500). Os limites de pendentes contam só `pending AND expires_at > now()`. Limite do cargo cheio: a linha espera com recuo, até o teto.
+  - **Escolha:** `CONFIRMATION_WAIT_CEILING` (24 h) é tempo **total**; passado, a linha vai a `dead` `confirmation_wait_exceeded`, com Event, retentável por `retry_handler`. Enquanto espera, recua (dobrando a partir de `RETRY_BASE`, até `CONFIRMATION_WAIT_STEP_MAX` = 1 h por passo) sem gastar tentativa. Linha `awaiting_confirmation` não conta em `MAX_PENDING_PER_ROOT`; limite próprio `MAX_AWAITING_CONFIRMATION_PER_ROOT` (500). Os limites de pendentes contam só `pending AND expires_at > now()`. Limite do cargo cheio: a linha espera com recuo, até o teto.
   - **Por quê:** R14, R1 (nada espera para sempre), B1 (uma raiz não trava as outras).
 - **RV3-7. O que a proposta desfeita ignora** (E-I5, D-0158).
   - **Escolha:** além da recusa estrutural, o step-up exigido por escrever `access` que libera Operation `sensitive`; esse step-up passa a valer para quem confirma.
@@ -585,7 +585,7 @@ Os mesmos três revisores (E = executor, A = atacante, U = usuário do framework
     - receita OIDC no README; Known limits: um step-up por confirmação (U-8).
   - Formato e `HttpSettings`: conferir com os dois revisores no PR do C2b.
   - **Por quê:** desenho §12.1 (step-up só interativo do humano), R1, R2, R7, R13.
-- **RV3-10. Proposta como sonda grátis** (A-N6, D-0158).
+- **RV3-10. Proposta como sonda grátis** (A-N6, D-0158). *(Revista pela RV4-3: a taxa é por pessoa, `MAX_PROPOSALS_PER_PERSON_PER_HOUR`.)*
   - **Escolha:** erro de compilação para `agents: confirm` em Operation com `reveals` ou `unique` sobre campo `personal`; toda proposta conta no orçamento de taxa do agente; o C2a confere que `allocate` é transacional (desfeito junto).
   - **Por quê:** R7 (oráculo limitado), R1, desenho §3.1 (`reveals`, `unique` em `personal`).
 
@@ -594,7 +594,7 @@ Os mesmos três revisores (E = executor, A = atacante, U = usuário do framework
 - **RV3-11. Estado para o agente** (U-6, E-M1, E-M7): `pending | confirmed | rejected | closed`. Vencida (ou cancelada, `failed`) → `closed`; confirmada cujo efeito depois fica `skipped` → `confirmed` (a linha fica `skipped`). Confirmações de worker não aparecem para o agente (documentado). 404 idêntico só para quem não é o agente. Conferir com os dois revisores no PR do C2b (API).
 - **RV3-12. `display`:** exceção escrita para alvo Person (mostrado pelo id e identidades), com caso trybuild (U-4).
 - **RV3-13. AP012** torna imutáveis também `delegation`, `owner_role`, `recipients`, os efeitos e `read_versions`; `confirmation_views` append-only; `confirmation_step_ups` só cresce (A-N8). Formato: dois revisores no C2a.
-- **RV3-14.** A vista mostra as identidades `(iss, sub)` do principal (A-N10).
+- **RV3-14.** A vista mostra as identidades `(iss, sub)` do principal (A-N10). *(Revista pela RV4-10: `iss` e rótulo do app; `sub` de terceiros só com `role_admin`.)*
 - **RV3-15.** Proveniência da mensagem na caixa (A-N12), no C2c.
 - **RV3-16.** O `share` do fixture de `grants.rs` passa a `agents: confirm`; as asserções de `an_agent_never_creates_structural_links` ficam intactas, e o PR do C2a diz isso (E-M4).
 - **RV3-17.** `BORN_DEAD` passa a `&'static [&'static str]` nesta versão, para acréscimos futuros não quebrarem o tipo; vai no CHANGELOG (E-M5).
@@ -616,7 +616,7 @@ Terceira e última rodada (`docs/autonomia.md`: no máximo três). Estas decisõ
   - **Escolha:** escritas, Links, aninhadas, ids de destino e argumentos resolvidos. O relaxamento da E-M6 (RV3-5) vale só para a reexecução no worker. Teste: filho novo de `T` depois do GET dá 409; o controle sem o filho confirma.
   - **Por quê:** desenho §4.1 (presa ao hash e às versões; reexecuta), R1.
 - **RV4-3. Taxa de propostas** (A-I3, E-I5, U-10; D-0164).
-  - **Escolha:** `MAX_PROPOSALS_PER_PERSON_PER_HOUR` = 120, por pessoa (soma todos os agentes dela). Conta toda proposta, inclusive a recusada, numa transação curta separada **antes** da execução desfeita; o 429 `too_many_proposals` vem antes dos erros da Operation. `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` segue contando as criadas. Ordem da tabela da RV2-13 corrigida. Corpo fixo, OpenAPI e Known limits. Teste: a proposta N+1 dá 429 mesmo depois de N 409.
+  - **Escolha:** `MAX_PROPOSALS_PER_PERSON_PER_HOUR` = 120, por pessoa (soma todos os agentes dela). Conta toda proposta que passa do 403 de `confirmations_own`, numa transação curta separada **antes** da execução desfeita; o 429 `too_many_proposals` vem antes dos erros da Operation. `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` segue contando as criadas. Ordem da tabela da RV2-13 corrigida. Corpo fixo, OpenAPI e Known limits. Teste: a proposta N+1 dá 429 mesmo depois de N 409.
   - **Por quê:** R7 (a proposta não vira sonda), R14, R2 (ordem: teto antes do que depende de Object), regra do roteiro (contador em transação separada).
 - **RV4-4. Claim do cliente** (E-I3, U-1; D-0165).
   - **Escolha:** `HttpSettings::step_up_clients` e, por `Issuer`, `client_claim: ClientId | Azp`, explícito e sem `Default`; claim ausente = fora da lista. Passo numerado no CHANGELOG ("liste todo cliente cujos usuários fazem step-up"). Teste: `sensitive` com cliente fora da lista dá 401. Revê o "só `client_id`" da RV3-9. Conferir com os dois revisores no PR do C2b.

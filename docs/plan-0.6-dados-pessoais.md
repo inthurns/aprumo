@@ -182,7 +182,7 @@ Formato do L5, com um **revisor extra de criptografia**: o terceiro foco, com pr
 - Exportação de dados do titular (direito de acesso): 0.7, como Operation `export`.
 - Da 0.3 (D-0100): agenda de handler que saiu do catálogo fica parada em `schedules` (o app não tem `DELETE`); varrê-la pelo papel de shredding ou de manutenção.
 - Da 0.4 (RV2-7, D-0136): `aprumo.confirmations.input` guarda dado de titular (o input da Operation proposta): entra no `SHRED_INVENTORY` e no teste de varredura. Até lá, a retenção é `CONFIRMATION_RETENTION` (30 d).
-- Da 0.4 (RV4-8, RV4-10, RV4-12; D-0169, D-0171): apagar dado de titular de uma confirmação é apagar a linha inteira de `aprumo.confirmations` (o AP012 não deixa editar `input`; vistas e step-ups saem em cascata), pelo papel de limpeza; a vista com `sub` de terceiros (só `role_admin`) entra no inventário; o erro de `agents: confirm` com `reveals`/`unique` sobre `personal` se estende aos atributos `personal` de tipo.
+- Da 0.4 (RV4-8, RV4-10, RV4-12; D-0169, D-0171): apagar dado de titular de uma confirmação é apagar a linha inteira de `aprumo.confirmations` (o AP012 não deixa editar `input`; vistas e step-ups saem em cascata), pelo papel de limpeza (`confirmation_views` guarda só confirmação, pessoa, `display_hash` e os instantes, nenhum `sub`); o erro de `agents: confirm` com `reveals`/`unique` sobre `personal` se estende aos atributos `personal` de tipo.
 
 ---
 
