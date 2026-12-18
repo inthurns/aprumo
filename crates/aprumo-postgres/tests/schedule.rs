@@ -143,12 +143,13 @@ fn leak<T>(items: Vec<T>) -> &'static [T] {
     Box::leak(items.into_boxed_slice())
 }
 
-/// The app's declarations without its `Tick` handlers (an older binary).
-fn without_ticks() -> Declarations {
+/// The app's declarations without `nightly` (an older binary, which knows
+/// `morning`).
+fn without_nightly() -> Declarations {
     let handlers: Vec<HandlerRun> = app::DECLARATIONS
         .handlers
         .iter()
-        .filter(|h| h.meta.on.event().is_some())
+        .filter(|h| h.meta.name != "nightly")
         .copied()
         .collect();
     Declarations {
@@ -826,22 +827,28 @@ fn a_round_finds_a_root_by_its_tick_alone() -> TestResult {
 #[test]
 fn an_unknown_tick_waits_for_a_worker_that_knows_it_then_fires_once() -> TestResult {
     run(async {
-        // An older binary creates the root: no schedule.
-        let mut s = office_with(without_ticks(), &[ROOT_A]).await?;
-        assert!(s.schedules(ROOT_A).await?.is_empty());
-        // The new one schedules its Ticks in the existing root, once.
+        // An older binary creates the root: only `morning`.
+        let mut s = office_with(without_nightly(), &[ROOT_A]).await?;
+        assert_eq!(s.schedules(ROOT_A).await?.len(), 1);
+        // The new one schedules its other Tick in the existing root, once.
         let new = Executor::new(app::DECLARATIONS, app::catalog())?;
-        assert_eq!(new.schedule(&mut s.app, ROOT_A).await?, 2);
+        assert_eq!(new.schedule(&mut s.app, ROOT_A).await?, 1);
         assert_eq!(new.schedule(&mut s.app, ROOT_A).await?, 0);
         age_tick(&mut s, ROOT_A, "nightly", 48).await?;
-        // The old worker does not know `nightly`: it leaves the schedule.
+        age_tick(&mut s, ROOT_A, "morning", 48).await?;
+        // The old worker fires `morning` only: it leaves `nightly` alone.
         let report = s.work(ROOT_A).await?;
-        assert_eq!(report.ticks, 0, "{report:?}");
+        assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
         assert!(s.rows(ROOT_A, "nightly").await?.is_empty());
+        // Nor does its index point at `nightly` (rounds would visit the
+        // root for nothing): its next firing is `morning`'s.
+        let morning = s.schedules(ROOT_A).await?[0].1;
+        assert_eq!(s.index(ROOT_A).await?.1, Some(morning));
         // The new one fires it once.
         let report =
             worker::run_pending(&mut s.worker, &new, &settings(PARTITION)?, ROOT_A).await?;
         assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
+        assert_eq!(s.rows(ROOT_A, "nightly").await?.len(), 1);
         s.db.drop().await
     })
 }
