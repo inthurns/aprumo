@@ -1848,3 +1848,86 @@ fn a_hand_written_key_that_was_never_trusted_dies() -> TestResult {
         desk.db.drop().await
     })
 }
+
+/// `stamp_trusted` (a `system` handler) written by hand to ask what its
+/// macro refuses: whether the causer alone wrote the Link.
+fn run_system_by_causer(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
+    let targets = <app::stamp_trusted as Handler>::RUN.targets;
+    cx.enter(calls, targets, |scope| {
+        let cited =
+            scope.all_along::<app::Ticket, aprumo::handler::Reference, false>(1, "cited")?;
+        for other in cited.iter() {
+            let other = other.if_authored_by_causer()?;
+            scope.call::<app::Ticket, { name_key("mark") }, _>(
+                0,
+                &other,
+                app::TicketMarkInput {},
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn with_run(
+    name: &'static str,
+    run: fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>,
+) -> Declarations {
+    let handlers: Vec<HandlerRun> = app::DECLARATIONS
+        .handlers
+        .iter()
+        .map(|h| {
+            if h.meta.name == name {
+                HandlerRun { run, ..*h }
+            } else {
+                *h
+            }
+        })
+        .collect();
+    Declarations {
+        handlers: Box::leak(handlers.into_boxed_slice()),
+        ..app::DECLARATIONS
+    }
+}
+
+#[test]
+fn a_system_handler_never_trusts_the_causer_alone() -> TestResult {
+    run(async {
+        let mut desk = desk_with(with_run("stamp_trusted", run_system_by_causer)).await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        // Bruno (not a lead) cites: he alone wrote the Link, which is no
+        // reason for the leads' handler to act (RV-7), even written by hand.
+        desk.cite(BRUNO, hub, other).await?;
+        desk.work().await?;
+        assert_eq!(
+            desk.rows_of("stamp_trusted").await?,
+            [("skipped".into(), "untrusted".into())]
+        );
+        assert_eq!(desk.attr(other, "note").await?, "");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_stored_link_provenance_that_does_not_read_is_an_error() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(ANA, hub, other).await?;
+        // An object, so the column takes it, but no provenance.
+        desk.as_app(
+            "UPDATE aprumo.links SET provenance = '{\"origin\": \"sideways\"}'::jsonb
+             WHERE root = $1::text::uuid AND type = 'Cites'",
+        )
+        .await?;
+        desk.work().await?;
+        // Never read as unknown: the run dies naming what failed.
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("dead".into(), "stored_provenance".into())]
+        );
+        assert_eq!(desk.attr(other, "stamped").await?, false);
+        desk.db.drop().await
+    })
+}
