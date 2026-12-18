@@ -18,12 +18,12 @@ use aprumo::id::RootId;
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::schedule::{After, CalendarMeta, Cron, Date, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf};
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::schedule;
 use aprumo_postgres::worker::{
     self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_PENDING_PER_ROOT, MAX_WAITING_PER_ROOT, MIN_LEASE,
-    Report, WorkerError, WorkerSettings,
+    QueryCancel, Report, WorkerError, WorkerSettings,
 };
 use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, uuid};
 use proptest::strategy::{Strategy, ValueTree};
@@ -136,6 +136,7 @@ fn settings(partition: u32) -> Result<WorkerSettings, Box<dyn Error>> {
         MIN_LEASE,
         MAX_ATTEMPTS,
         partition,
+        QueryCancel::new(tokio_postgres::NoTls),
     )?)
 }
 
@@ -188,6 +189,19 @@ async fn office_with(
             .await?;
         executor
             .give_role(&mut app, *root, caller(*root, BOSS), "clerk", BRUNO)
+            .await?;
+        // Bruno signs in: a causer with no identity acts for nobody (M1).
+        executor
+            .add_identity(
+                &mut app,
+                *root,
+                caller(*root, BOSS),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno",
+                },
+                IdentityOf::Existing(BRUNO),
+            )
             .await?;
     }
     let worker = db.connect_as(Role::Worker(PARTITION)).await?;
@@ -540,7 +554,7 @@ fn an_unknown_zone_is_named_before_the_worker_starts() -> TestResult {
         // Bounded: a worker that did not check would run forever.
         let ran = tokio::time::timeout(
             Duration::from_secs(10),
-            worker::run(&mut worker, &executor, &settings(PARTITION)?),
+            worker::run(&mut worker, &executor, &settings(PARTITION)?, |_| {}),
         )
         .await
         .map_err(|_| "the worker started with an unknown zone")?;

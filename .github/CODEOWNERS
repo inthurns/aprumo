@@ -25,4 +25,7 @@
 /crates/aprumo-cli/tests/trust_deliver_app/        @inthurns/maintainers
 /crates/aprumo-cli/src/trust.rs                    @inthurns/maintainers
 **/trust.lock                                      @inthurns/maintainers
+/crates/aprumo/tests/provenance.rs                 @inthurns/maintainers
+/crates/aprumo/tests/handler_run.rs                @inthurns/maintainers
+/crates/aprumo/tests/macros/fail/                  @inthurns/maintainers
 /.github/CODEOWNERS                               @inthurns/maintainers

@@ -150,7 +150,9 @@ jobs:
             /crates/aprumo-postgres/tests/provenance.rs /crates/aprumo-postgres/tests/inbox.rs \
             /crates/aprumo-cli/tests/trust.rs /crates/aprumo-cli/tests/trust_deliver_app/ \
             /crates/aprumo-cli/src/trust.rs '**/trust.lock' \
-            /.config/ /.cargo/ /Cargo.toml /.github/CODEOWNERS; do
+            /.config/ /.cargo/ /Cargo.toml /.github/CODEOWNERS \
+            /crates/aprumo/tests/provenance.rs /crates/aprumo/tests/handler_run.rs \
+            /crates/aprumo/tests/macros/fail/; do
             grep -qE "^$(printf '%s' "$path" | sed 's/[.*]/\\&/g')[[:space:]]+@inthurns/maintainers\$" .github/CODEOWNERS \
               || { echo "::error::CODEOWNERS does not cover $path"; exit 1; }
           done

@@ -25,7 +25,7 @@ use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::executor::{Caller, Executor};
 use aprumo_postgres::roles::Identity;
-use aprumo_postgres::worker::{self, MAX_ATTEMPTS, MIN_LEASE, WorkerSettings};
+use aprumo_postgres::worker::{self, MAX_ATTEMPTS, MIN_LEASE, QueryCancel, WorkerSettings};
 use tokio_postgres::{Client, Config, NoTls};
 
 const URL_VAR: &str = "APRUMO_TEST_DATABASE_URL";
@@ -156,7 +156,9 @@ async fn demo(admin_config: &Config, name: &str) -> Result<(), Box<dyn Error>> {
 
     // The worker of the root's partition runs both.
     let mut worker_client = connect(config.clone().user(&login).password(&password)).await?;
-    let settings = WorkerSettings::new(BATCH, INTERVAL, MIN_LEASE, MAX_ATTEMPTS, partition)?;
+    let cancel = QueryCancel::new(NoTls);
+    let settings =
+        WorkerSettings::new(BATCH, INTERVAL, MIN_LEASE, MAX_ATTEMPTS, partition, cancel)?;
     let report = worker::run_pending(&mut worker_client, &executor, &settings, ROOT).await?;
     println!("worker {login}: {report:?}");
     if report.done != 2 || worker::lag(&mut app, ROOT).await?.is_some() {

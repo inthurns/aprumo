@@ -169,6 +169,8 @@ Formato do L5:
 - Da 0.3 (D-0096, **bloqueia a 0.4**): a caixa de entrada decide o envelope fora do Cedar (dono + grupo `aprumo.inbox_own`); antes de agentes chegarem à caixa, modelar `aprumo.Message` no Cedar (`scope: owner(aprumo.MessageTo)`), como a D9 pede.
 - Da 0.3 (D-0100): aviso do `base check` quando a última data de feriado de um calendário está a menos de N dias (escolher o N; aviso, não brecha).
 - Da 0.3 (D-0100): handler de `<Link>.created` que alcance só o Link do seu Event (o `id` do Link no Event, um `uses` que o aponte); a receita escuta a Operation enquanto isso.
+- Da 0.3 (D-0105, **bloqueia a 0.4**): a execução de handler que um agente pôs em marcha (causer agente, ou Operation de agente que acordou um `system`, por toda a cadeia; `by_agent` no retrato do outbox) e pede `deliver` morre `deliver_by_agent` antes de qualquer efeito. A confirmação (C2) substitui essa recusa pelo rascunho; o teste `a_deliver_of_a_system_handler_an_agent_woke_dies` muda para "vira rascunho", nunca para "entrega".
+- Da 0.3 (D-0108, revisão do PR #34): o `HandlerRun` escrito à mão fica fora da garantia (D-0099). Selar `HandlerRun` (só a macro o implementa) ou fazer o `base check` avisar de handler cujo `RUN` não veio do `define_handler!`; escolher na 0.4, antes de agentes executarem handlers.
 
 ---
 

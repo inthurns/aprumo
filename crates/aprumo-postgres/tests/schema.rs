@@ -144,6 +144,118 @@ fn migration_cleans_dirty_preexisting_roles() -> TestResult {
     })
 }
 
+/// Runs alone (see `.config/nextest.toml`): it dirties the cluster-wide
+/// worker roles (isolation 3 of the final review): `aprumo_worker_3` with
+/// `BYPASSRLS`, settings of its own and in this database, a membership in
+/// `aprumo_owner`, a member of its own, and its grant of the worker group
+/// with `SET TRUE`; migration 0012 puts each back.
+#[test]
+fn migration_cleans_dirty_worker_roles() -> TestResult {
+    run(async {
+        let dirty = "
+            DO $$ BEGIN CREATE ROLE aprumo_worker; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            DO $$ BEGIN CREATE ROLE aprumo_worker_3; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            DO $$ BEGIN CREATE ROLE aprumo_owner; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            DO $$ BEGIN CREATE ROLE aprumo_t_rider; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            ALTER ROLE aprumo_worker_3 BYPASSRLS;
+            ALTER ROLE aprumo_worker_3 SET row_security = off;
+            DO $$ BEGIN
+                EXECUTE format('ALTER ROLE aprumo_worker_3 IN DATABASE %I SET session_replication_role = replica',
+                               current_database());
+            END $$;
+            GRANT aprumo_owner TO aprumo_worker_3;
+            GRANT aprumo_worker_3 TO aprumo_t_rider;
+            GRANT aprumo_worker TO aprumo_worker_3 WITH SET TRUE;
+        ";
+        let db = TestDb::fresh_after(dirty).await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        let checked = assert_worker_roles_are_clean(&admin).await;
+        admin
+            .batch_execute("DROP ROLE IF EXISTS aprumo_t_rider")
+            .await?;
+        checked?;
+        db.drop().await
+    })
+}
+
+/// The worker roles are exactly what migration 0012 promises.
+async fn assert_worker_roles_are_clean(admin: &Client) -> TestResult {
+    for n in 0..4 {
+        let role = format!("aprumo_worker_{n}");
+        let row = admin
+            .query_one(
+                "SELECT rolsuper, rolbypassrls, rolcanlogin, rolreplication,
+                        coalesce(array_to_string(rolconfig, ','), '')
+                 FROM pg_roles WHERE rolname = $1",
+                &[&role],
+            )
+            .await?;
+        assert!(!row.try_get::<_, bool>(0)?, "{role} is superuser");
+        assert!(!row.try_get::<_, bool>(1)?, "{role} has BYPASSRLS");
+        assert!(row.try_get::<_, bool>(2)?, "{role} cannot log in");
+        assert!(!row.try_get::<_, bool>(3)?, "{role} has REPLICATION");
+        assert_eq!(
+            row.try_get::<_, String>(4)?,
+            "transaction_timeout=5s,idle_in_transaction_session_timeout=5s",
+            "{role} has other per-role settings"
+        );
+    }
+    let group = admin
+        .query_one(
+            "SELECT rolcanlogin, rolbypassrls, rolconfig IS NULL FROM pg_roles
+             WHERE rolname = 'aprumo_worker'",
+            &[],
+        )
+        .await?;
+    assert!(!group.try_get::<_, bool>(0)?, "aprumo_worker can log in");
+    assert!(!group.try_get::<_, bool>(1)?, "aprumo_worker has BYPASSRLS");
+    assert!(group.try_get::<_, bool>(2)?, "aprumo_worker has settings");
+    let per_database = admin
+        .query_one(
+            "SELECT count(*) FROM pg_db_role_setting s
+             JOIN pg_database d ON d.oid = s.setdatabase
+             JOIN pg_roles r ON r.oid = s.setrole
+             WHERE d.datname = current_database() AND r.rolname LIKE 'aprumo\\_worker%'",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        per_database.try_get::<_, i64>(0)?,
+        0,
+        "per-database settings"
+    );
+    // Exactly the five grants of 0012, each INHERIT TRUE and SET FALSE.
+    let rows = admin
+        .query(
+            "SELECT g.rolname::text || ' to ' || m.rolname::text
+                    || ' inherit ' || a.inherit_option || ' set ' || a.set_option
+                    || ' admin ' || a.admin_option
+             FROM pg_auth_members a
+             JOIN pg_roles m ON m.oid = a.member
+             JOIN pg_roles g ON g.oid = a.roleid
+             WHERE m.rolname IN ('aprumo_worker', 'aprumo_worker_0', 'aprumo_worker_1',
+                                 'aprumo_worker_2', 'aprumo_worker_3')
+                OR g.rolname IN ('aprumo_worker', 'aprumo_worker_0', 'aprumo_worker_1',
+                                 'aprumo_worker_2', 'aprumo_worker_3')
+             ORDER BY 1",
+            &[],
+        )
+        .await?;
+    let grants: Vec<String> = rows
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<Result<_, _>>()?;
+    let mut expected =
+        vec!["aprumo_app to aprumo_worker inherit true set false admin false".to_owned()];
+    for n in 0..4 {
+        expected.push(format!(
+            "aprumo_worker to aprumo_worker_{n} inherit true set false admin false"
+        ));
+    }
+    assert_eq!(grants, expected);
+    Ok(())
+}
+
 #[test]
 fn every_root_table_forces_rls() -> TestResult {
     run(async {
@@ -262,6 +374,193 @@ fn policies_snapshot() -> TestResult {
             ));
         }
         insta::assert_snapshot!(rendered);
+        db.drop().await
+    })
+}
+
+/// The migrations after 0.2.0 run in the migrations' one transaction: none
+/// may scan a table a 0.2 base already holds under a lock that stops its
+/// writes (B1: no long transaction; the named exception is 0009 alone).
+/// So no index on such a table (`CREATE INDEX` reads every row, even for
+/// a partial one), and no `CHECK` added to it that is validated on the
+/// spot (`ADD COLUMN ... CHECK` reads every row too; `NOT VALID` does
+/// not). The index of the inbox (`message_to`) is built after the
+/// migrations, concurrently, and is valid (I4 of the final review).
+#[test]
+fn no_migration_after_0_2_scans_a_table_of_0_2() -> TestResult {
+    let tables = "roots|objects|links|events|event_commitments|event_values|erasures|identities|idempotency|dimension_changes|aggregate_queries";
+    let index = regex::Regex::new(&format!(
+        r"(?is)\bcreate\s+(unique\s+)?index\b[^;]*?\bon\s+aprumo\.({tables})\b"
+    ))?;
+    let check = regex::Regex::new(&format!(
+        r"(?is)\balter\s+table\s+aprumo\.({tables})\b[^;]*\bcheck\b[^;]*;"
+    ))?;
+    let after_0_2 = [
+        (
+            "0012",
+            include_str!("../migrations/0012_outbox_workers.sql"),
+        ),
+        ("0013", include_str!("../migrations/0013_schedules.sql")),
+        (
+            "0014",
+            include_str!("../migrations/0014_schedule_identity.sql"),
+        ),
+        ("0015", include_str!("../migrations/0015_provenance.sql")),
+        ("0016", include_str!("../migrations/0016_messages.sql")),
+        ("0017", include_str!("../migrations/0017_outbox_dead.sql")),
+    ];
+    for (name, sql) in after_0_2 {
+        // Comments say what they like.
+        let code: String = sql
+            .lines()
+            .map(|line| line.split("--").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!index.is_match(&code), "{name} indexes a table of 0.2");
+        for found in check.find_iter(&code) {
+            let statement = found.as_str().to_lowercase();
+            assert!(
+                statement.contains("not valid"),
+                "{name} checks a table of 0.2 on the spot: {statement}"
+            );
+        }
+    }
+    run(async {
+        let db = TestDb::fresh().await?;
+        let admin = db.connect_as(Role::Admin).await?;
+        let row = admin
+            .query_opt(
+                "SELECT i.indisvalid FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indexrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'aprumo' AND c.relname = 'message_to'",
+                &[],
+            )
+            .await?
+            .ok_or("no index message_to")?;
+        assert!(row.try_get::<_, bool>(0)?, "message_to is not valid");
+        // The CHECKs of 0015, added NOT VALID, are validated after it.
+        let rows = admin
+            .query(
+                "SELECT c.conname::text, c.convalidated FROM pg_constraint c
+                 WHERE c.conname IN ('objects_attr_meta_check', 'links_provenance_check')
+                 ORDER BY 1",
+                &[],
+            )
+            .await?;
+        let checks: Vec<(String, bool)> = rows
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect::<Result<_, tokio_postgres::Error>>()?;
+        assert_eq!(
+            checks,
+            [
+                ("links_provenance_check".to_owned(), true),
+                ("objects_attr_meta_check".to_owned(), true),
+            ]
+        );
+        db.drop().await
+    })
+}
+
+/// A build of the inbox's index cut short leaves it invalid (as
+/// `CREATE INDEX CONCURRENTLY` does when it fails): the next `migrate()`
+/// drops it and builds it again (I4 of the final review of 0.3).
+#[test]
+fn migrate_builds_again_an_index_left_invalid() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        let valid = "SELECT i.indisvalid FROM pg_index i
+                     WHERE i.indexrelid = 'aprumo.message_to'::regclass";
+        admin
+            .execute(
+                "UPDATE pg_catalog.pg_index SET indisvalid = false
+                 WHERE indexrelid = 'aprumo.message_to'::regclass",
+                &[],
+            )
+            .await?;
+        assert!(!admin.query_one(valid, &[]).await?.try_get::<_, bool>(0)?);
+        aprumo_postgres::migrate(&mut admin).await?;
+        assert!(
+            admin.query_one(valid, &[]).await?.try_get::<_, bool>(0)?,
+            "migrate left message_to invalid"
+        );
+        db.drop().await
+    })
+}
+
+/// When the index cannot be built after the migrations, `migrate()` says
+/// which, why, and that the migrations are already applied, so running it
+/// again is the fix (DX I-2, round 1 of the review of PR #35). A table
+/// squatting the index's name makes every build fail.
+#[test]
+fn migrate_names_the_index_it_could_not_build() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        admin
+            .batch_execute(
+                "DROP INDEX aprumo.message_to;
+                 CREATE TABLE aprumo.message_to (x int);",
+            )
+            .await?;
+        let failed = aprumo_postgres::migrate(&mut admin).await;
+        let named = match &failed {
+            Err(aprumo_postgres::Error::IndexNotBuilt { name, .. }) => *name == "message_to",
+            _ => false,
+        };
+        assert!(named, "{failed:?}");
+        let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            message.contains("applied") && message.contains("migrate"),
+            "{message}"
+        );
+        let version: i32 = admin
+            .query_one("SELECT max(version) FROM aprumo.migrations", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(version, 17);
+        db.drop().await
+    })
+}
+
+/// A `CHECK` of 0015 that cannot be validated after the migrations (an
+/// old row breaks it) is named, with the migrations said to be applied
+/// (DX I-2, round 1 of the review of PR #35).
+#[test]
+fn migrate_names_the_check_it_could_not_validate() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        common::seed(&db, common::ROOT_A, 0x100).await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        admin
+            .batch_execute("ALTER TABLE aprumo.objects DROP CONSTRAINT objects_attr_meta_check")
+            .await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut app, common::ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.objects SET attr_meta = '[]' WHERE root = $1::text::uuid",
+            &[&common::uuid(common::ROOT_A.raw())],
+        )
+        .await?;
+        tx.commit().await?;
+        admin
+            .batch_execute(
+                "ALTER TABLE aprumo.objects ADD CONSTRAINT objects_attr_meta_check
+                 CHECK (attr_meta IS NULL OR jsonb_typeof(attr_meta) = 'object') NOT VALID",
+            )
+            .await?;
+        let failed = aprumo_postgres::migrate(&mut admin).await;
+        let named = match &failed {
+            Err(aprumo_postgres::Error::CheckNotValidated { name, .. }) => {
+                *name == "objects_attr_meta_check"
+            }
+            _ => false,
+        };
+        assert!(named, "{failed:?}");
+        let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(message.contains("applied"), "{message}");
         db.drop().await
     })
 }

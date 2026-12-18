@@ -110,6 +110,25 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
 /// login reaches every privilege).
 pub const MAX_REPORTED_CULPRITS: i64 = 10;
 
+/// Indexes on tables a 0.2 base already holds, built by [`migrate`] after
+/// the migrations commit, `CONCURRENTLY`: `CREATE INDEX` inside the
+/// migrations' transaction would read the whole table while holding its
+/// writes (I4 of the final review of 0.3). (name, statement).
+const CONCURRENT_INDEXES: [(&str, &str); 1] = [(
+    "message_to",
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS message_to ON aprumo.links (root, to_id, from_id)
+     WHERE type = 'aprumo.MessageTo'",
+)];
+
+/// `CHECK`s the migrations add `NOT VALID` to tables a 0.2 base already
+/// holds, validated by [`migrate`] after they commit (`VALIDATE
+/// CONSTRAINT` reads the table without holding its writes). (table,
+/// constraint).
+const LATE_CHECKS: [(&str, &str); 2] = [
+    ("objects", "objects_attr_meta_check"),
+    ("links", "links_provenance_check"),
+];
+
 /// Base migrations, applied in order. Each runs once, in one transaction.
 const MIGRATIONS: [(i32, &str); 17] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
@@ -242,6 +261,34 @@ pub enum Error {
     /// The client failed without a server error (connection, protocol, types).
     #[error("database client error")]
     Client(#[source] tokio_postgres::Error),
+    /// An index [`migrate`] builds after the migrations (`CONCURRENTLY`)
+    /// could not be built, twice. The migrations are applied and
+    /// recorded; run [`migrate`] again (it drops an invalid index and
+    /// builds it anew). Until then the inbox only reads more slowly.
+    #[error(
+        "the migrations are applied, but the index aprumo.{name} could not be built; run migrate() again"
+    )]
+    IndexNotBuilt {
+        /// The index, in schema `aprumo`.
+        name: &'static str,
+        /// Why the last build failed (none: it ended without an error but
+        /// left the index invalid).
+        #[source]
+        source: Option<Box<Error>>,
+    },
+    /// A `CHECK` the migrations added `NOT VALID` could not be validated
+    /// after them. The migrations are applied and recorded, and the
+    /// `CHECK` already holds for every new write; run [`migrate`] again.
+    #[error(
+        "the migrations are applied, but the check {name} could not be validated; run migrate() again"
+    )]
+    CheckNotValidated {
+        /// The constraint.
+        name: &'static str,
+        /// Why.
+        #[source]
+        source: Box<Error>,
+    },
 }
 
 impl From<tokio_postgres::Error> for Error {
@@ -271,7 +318,26 @@ impl From<tokio_postgres::Error> for Error {
 /// calls on one database are safe (applied migrations are skipped). The roles
 /// are shared by the whole server, so never migrate two databases of the same
 /// server at the same time.
+///
+/// The migrations run in one transaction. After it commits, the indexes on
+/// tables of an older base are built `CONCURRENTLY` and the `CHECK`s added
+/// to them `NOT VALID` are validated, neither holding the tables' writes
+/// (it waits for the transactions already open on them). A build cut short
+/// leaves an invalid index, which the next call drops and builds again;
+/// while another call is building it, this one returns without waiting
+/// (the inbox reads without the index until it is done). Both steps wait,
+/// with no limit, for the transactions already open on those tables to
+/// end (close the long ones), and hold a snapshot while they read them.
+/// If one fails, the migrations stay applied and recorded:
+/// [`Error::IndexNotBuilt`] or [`Error::CheckNotValidated`] names what,
+/// and running `migrate` again is the fix.
 pub async fn migrate(client: &mut Client) -> Result<(), Error> {
+    migrate_in_one_transaction(client).await?;
+    build_concurrent_indexes(client).await?;
+    validate_late_checks(client).await
+}
+
+async fn migrate_in_one_transaction(client: &mut Client) -> Result<(), Error> {
     let tx = client.transaction().await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
         .await?;
@@ -298,6 +364,106 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
         .await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+/// Builds [`CONCURRENT_INDEXES`] outside any transaction (see [`migrate`]).
+/// Every failure, its reads of the catalog included, names the index and
+/// says the migrations are applied ([`Error::IndexNotBuilt`]).
+async fn build_concurrent_indexes(client: &Client) -> Result<(), Error> {
+    for (name, create) in CONCURRENT_INDEXES {
+        let not_built = |source: Option<Error>| Error::IndexNotBuilt {
+            name,
+            source: source.map(Box::new),
+        };
+        let named = |error: Error| not_built(Some(error));
+        if index_valid(client, name).await.map_err(named)? {
+            continue;
+        }
+        // Two calls at once: one builds, the other skips the name (or
+        // fails on it); the state is read again either way, and the
+        // failure is kept, to name it if the second build fails too.
+        let first = client.batch_execute(create).await.err().map(Error::from);
+        if index_valid(client, name).await.map_err(named)?
+            || index_being_built(client, name).await.map_err(named)?
+        {
+            continue;
+        }
+        // A build cut short left the index invalid: drop it, build again.
+        let again = async {
+            client
+                .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS aprumo.{name}"))
+                .await?;
+            client.batch_execute(create).await
+        };
+        if let Err(error) = again.await {
+            return Err(not_built(Some(error.into())));
+        }
+        if !index_valid(client, name).await.map_err(named)? {
+            return Err(not_built(first));
+        }
+    }
+    Ok(())
+}
+
+async fn index_valid(client: &Client, name: &str) -> Result<bool, Error> {
+    let row = client
+        .query_one(
+            "SELECT coalesce(bool_and(i.indisvalid), false) FROM pg_catalog.pg_index i
+             WHERE i.indexrelid = pg_catalog.to_regclass('aprumo.' || $1)",
+            &[&name],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+async fn index_being_built(client: &Client, name: &str) -> Result<bool, Error> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p
+                            WHERE p.pid <> pg_catalog.pg_backend_pid()
+                              AND p.datid = (SELECT d.oid FROM pg_catalog.pg_database d
+                                             WHERE d.datname = pg_catalog.current_database())
+                              AND p.index_relid = pg_catalog.to_regclass('aprumo.' || $1))",
+            &[&name],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// Validates [`LATE_CHECKS`] still not validated (see [`migrate`]). Every
+/// failure, its read of the catalog included, names the constraint
+/// ([`Error::CheckNotValidated`]).
+async fn validate_late_checks(client: &Client) -> Result<(), Error> {
+    for (table, constraint) in LATE_CHECKS {
+        let named = |error: tokio_postgres::Error| Error::CheckNotValidated {
+            name: constraint,
+            source: Box::new(error.into()),
+        };
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+                                WHERE c.conrelid = pg_catalog.to_regclass('aprumo.' || $1)
+                                  AND c.conname = $2 AND NOT c.convalidated)",
+                &[&table, &constraint],
+            )
+            .await
+            .map_err(named)?;
+        if !row.try_get::<_, bool>(0).map_err(named)? {
+            continue;
+        }
+        let validated = client
+            .batch_execute(&format!(
+                "ALTER TABLE aprumo.{table} VALIDATE CONSTRAINT {constraint}"
+            ))
+            .await;
+        if let Err(error) = validated {
+            return Err(Error::CheckNotValidated {
+                name: constraint,
+                source: Box::new(error.into()),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -344,6 +510,10 @@ pub enum UnsafeReason {
     ///   root);
     /// - `member of aprumo_app and aprumo_shredder`, or `not a member of
     ///   aprumo_app or aprumo_shredder`;
+    /// - for a member of [`WORKER_GROUP`], whose partition is read from
+    ///   the current role: `can switch to <role>` (`aprumo_app`, the group,
+    ///   another `aprumo_worker_<n>`), or `current role <role> is not the
+    ///   login`;
     /// - `and <n> more`, past [`MAX_REPORTED_CULPRITS`].
     ///
     /// Log in as `aprumo_app` (or `aprumo_shredder`), or as a role that is a
@@ -413,6 +583,10 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
     //   the base beyond BASE_GRANTS. Grants are read from the ACLs, not
     //   through has_table_privilege, which counts only inherited
     //   privileges, whole-table ones, and whatever the base role holds now.
+    // - A worker's partition is read from current_user: a worker login
+    //   that can switch (with SET) to another base role (the app, the
+    //   group, another partition), or runs as a role other than itself, is
+    //   refused.
     let row = tx
         .query_one(
             "WITH acl AS (
@@ -468,6 +642,22 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
                  FROM me
                  WHERE NOT pg_catalog.pg_has_role(me.login, $4, 'MEMBER')
                    AND NOT pg_catalog.pg_has_role(me.login, $5, 'MEMBER')
+                 UNION ALL
+                 -- A worker's partition comes from current_user: its login
+                 -- switches to no other base role (iso 2).
+                 SELECT 4, 'can switch to ' || r.rolname
+                 FROM me, pg_catalog.pg_roles r
+                 WHERE pg_catalog.pg_has_role(me.login, $10, 'MEMBER')
+                   AND r.oid <> me.login
+                   AND (r.rolname IN ($4, $10) OR r.rolname ~ ('^' || $10 || '_[0-9]{1,4}$'))
+                   AND pg_catalog.pg_has_role(me.login, r.oid, 'SET')
+                 UNION ALL
+                 SELECT 4, 'current role ' || current_user || ' is not the login'
+                 FROM me
+                 WHERE pg_catalog.pg_has_role(me.login, $10, 'MEMBER')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_roles r
+                       WHERE r.rolname = current_user AND r.oid = me.login)
              )
              SELECT pg_catalog.current_setting('app.root', true),
                     pg_catalog.current_setting('session_replication_role') = 'origin',
@@ -489,6 +679,7 @@ async fn bind_root(tx: Transaction<'_>, root: RootId) -> Result<Transaction<'_>,
                 &grant_objects,
                 &grant_privileges,
                 &MAX_REPORTED_CULPRITS,
+                &WORKER_GROUP,
             ],
         )
         .await?;

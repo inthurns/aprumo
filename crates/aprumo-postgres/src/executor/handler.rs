@@ -175,6 +175,9 @@ pub(crate) struct Snapshot {
     grants: Option<BTreeSet<u128>>,
     /// An agent's delegated groups then.
     delegation: Option<BTreeSet<String>>,
+    /// An agent set the Event off: it acted, or acted up the chain of
+    /// handler runs that led to it (design §4.1).
+    pub(crate) by_agent: bool,
 }
 
 impl Snapshot {
@@ -209,13 +212,28 @@ impl Snapshot {
             None | Some(Json::Null) => None,
             Some(value) => Some(texts(value)?),
         };
+        // Written by `write_outbox`; a `Tick`'s snapshot has none (no
+        // agent sets a `Tick` off).
+        let by_agent = match json.get("by_agent") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
         Some(Self {
             actor,
             groups,
             grants,
             delegation,
+            by_agent,
         })
     }
+}
+
+/// Whether `actor` is an agent: an `Agent` principal, or anything acting
+/// for a person (design §4.1). The base's `System` acting for a role (a
+/// handler `as: system`) is not one.
+pub(crate) fn acts_as_agent(actor: Actor) -> bool {
+    actor.principal.kind == PrincipalKind::Agent
+        || matches!(actor.on_behalf_of, Some(Delegator::Person(_)))
 }
 
 fn principal_json(principal: Principal) -> Json {
@@ -340,6 +358,16 @@ async fn after_due(
             schedule::business_days_due(tx, now, days, calendar).await
         }
     }
+}
+
+/// Where an Operation's Events sit in a chain of handler runs: how deep
+/// their rows are, and whether an agent set the chain off.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Chain {
+    /// The depth of the rows the Operation writes.
+    pub(crate) depth: i32,
+    /// An agent acted up the chain.
+    pub(crate) by_agent: bool,
 }
 
 /// The snapshot of a `Tick` row: the root's `System`, which no one is
@@ -603,11 +631,19 @@ impl Executor {
         root: RootId,
         actor: Actor,
         authority: &Authority,
-        depth: i32,
+        chain: Chain,
         events: &[(u64, String, u128)],
     ) -> Result<(), ExecError> {
+        let Chain { depth, by_agent } = chain;
+        // An agent acts, or acted up the chain (design §4.1): every row
+        // says so, whatever authority its handler has.
+        let by_agent = by_agent || acts_as_agent(actor);
         let mut rows: Vec<NewRow<'_>> = Vec::new();
-        let system_snapshot = json!({ "v": SNAPSHOT_VERSION, "actor": actor_json(actor) });
+        let system_snapshot = json!({
+            "v": SNAPSHOT_VERSION,
+            "actor": actor_json(actor),
+            "by_agent": by_agent,
+        });
         let mut causer_snapshot: Option<Result<Json, &'static str>> = None;
         // The statement's time, in µs, read once if some handler waits.
         let mut base: Option<i64> = None;
@@ -620,8 +656,12 @@ impl Executor {
                     Acts::System { .. } => (system_snapshot.clone(), None),
                     Acts::Causer => {
                         if causer_snapshot.is_none() {
-                            causer_snapshot =
-                                Some(self.causer_snapshot(tx, root, actor, authority).await?);
+                            let mut taken =
+                                self.causer_snapshot(tx, root, actor, authority).await?;
+                            if let Ok(Json::Object(map)) = &mut taken {
+                                map.insert("by_agent".to_owned(), Json::Bool(by_agent));
+                            }
+                            causer_snapshot = Some(taken);
                         }
                         match &causer_snapshot {
                             Some(Ok(snapshot)) => (snapshot.clone(), None),
@@ -842,7 +882,9 @@ impl Executor {
     /// within its snapshot. A role counts only if all its groups were the
     /// causer's then; a grant only if it is one of the snapshot's. Refused
     /// (`dead`, with the reason): the base itself as causer (S7), a causer
-    /// who no longer authenticates, a delegation that changed.
+    /// who no longer authenticates (`causer_unauthenticated`: no identity
+    /// linked, or an agent whose person has none or whose delegation
+    /// ended), a delegation that changed.
     pub(crate) async fn causer_as(
         &self,
         tx: &Transaction<'_>,
@@ -866,6 +908,12 @@ impl Executor {
             Err(ExecError::Unauthenticated) => return Ok(Err("causer_unauthenticated")),
             Err(error) => return Err(error),
         };
+        // Who has no identity linked any more is not authenticated (design
+        // §12.1): the handler acts for nobody (an agent's person is checked
+        // by `authority`; here, the causer itself).
+        if !roles::has_identity(tx, root, snapshot.actor.principal).await? {
+            return Ok(Err("causer_unauthenticated"));
+        }
         if authority.delegated != snapshot.delegation {
             return Ok(Err("delegation_changed"));
         }

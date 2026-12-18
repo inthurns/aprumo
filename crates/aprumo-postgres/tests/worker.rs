@@ -19,13 +19,13 @@ use aprumo::handler::{
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::{Id, Loaded, Mode, Operation, Origin, PathStep, Target};
-use aprumo_postgres::begin_root;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, Once};
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::worker::{
     self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_HANDLER_DEPTH, MAX_PENDING_PER_ROOT, MIN_LEASE,
-    Report, WorkerError, WorkerSettings,
+    QueryCancel, Report, WorkerError, WorkerSettings,
 };
+use aprumo_postgres::{TRANSACTION_LIMIT_MS, begin_root};
 use common::{ROOT_A, ROOT_B, ROOT_TABLES, Role, TestDb, TestResult, run, uuid};
 use tokio_postgres::Client;
 
@@ -181,6 +181,7 @@ fn settings(partition: u32) -> Result<WorkerSettings, Box<dyn Error>> {
         MIN_LEASE,
         MAX_ATTEMPTS,
         partition,
+        QueryCancel::new(tokio_postgres::NoTls),
     )?)
 }
 
@@ -224,6 +225,19 @@ async fn shop_with_policies(
                 .give_role(&mut app, *root, caller(*root, BOSS), role, BRUNO)
                 .await?;
         }
+        // Bruno signs in: a causer with no identity acts for nobody (M1).
+        executor
+            .add_identity(
+                &mut app,
+                *root,
+                caller(*root, BOSS),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno",
+                },
+                IdentityOf::Existing(BRUNO),
+            )
+            .await?;
     }
     let worker = db.connect_as(Role::Worker(PARTITION)).await?;
     Ok(Shop {
@@ -922,6 +936,7 @@ fn a_transient_failure_gives_the_row_back_to_wait_its_backoff() -> TestResult {
             MIN_LEASE,
             MAX_ATTEMPTS,
             PARTITION,
+            QueryCancel::new(tokio_postgres::NoTls),
         )?;
         let (report, cancelled) =
             tokio::join!(worker::run_pending(worker, executor, &one, ROOT_A), cancel);
@@ -1600,19 +1615,7 @@ fn a_changed_delegation_kills_an_agents_row() -> TestResult {
         let mut s = shop_with(declarations, &[ROOT_A]).await?;
         let order = s.place(ROOT_A, &[]).await?;
         s.work(ROOT_A).await?;
-        // A person who cannot sign in has no agents: Bruno gets an identity.
-        s.executor
-            .add_identity(
-                &mut s.app,
-                ROOT_A,
-                caller(ROOT_A, BOSS),
-                Identity {
-                    iss: ISSUER,
-                    sub: "bruno",
-                },
-                IdentityOf::Existing(BRUNO),
-            )
-            .await?;
+        // Bruno signs in (the shop gave him an identity): he may have agents.
         let (_, agent) = s
             .executor
             .add_identity(
@@ -2187,6 +2190,494 @@ fn a_malformed_row_is_born_dead_for_the_admin() -> TestResult {
             .retry_handler(&mut s.app, ROOT_A, caller(ROOT_A, BOSS), read[0].id)
             .await;
         assert!(matches!(retried, Err(ExecError::Conflict)), "{retried:?}");
+        s.db.drop().await
+    })
+}
+
+/// A root whose row of the worker's index stays locked (by its own users'
+/// Operations, or anything else) never stops the round of its partition
+/// (isolation 1 of the final review): the round moves on to root C, of
+/// the same partition, and runs its rows. Held here by a superuser
+/// session, which no time limit ends (row-level security does not apply
+/// to it; `FOR UPDATE` writes nothing).
+#[test]
+fn a_root_held_locked_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        hold.rollback().await?;
+        let round = round.map_err(|e| format!("the round stopped: {e}"))?;
+        let rows = s.rows(ROOT_C).await?;
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        // A waits for a later round: nothing of it ran.
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        // ...and the round says so, in a counter of its own.
+        assert_eq!(round.failed_roots, 1, "{round:?}");
+        // ...and which, and why (a code, never a value).
+        assert_eq!(round.failed, [(ROOT_A, "55P03".to_owned())]);
+        // It gave up on A's lock well before a transaction's limit: the
+        // round does not wait out the limit on a root it cannot take.
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A root whose Objects stay locked longer than a transaction's limit (its
+/// users' concurrent Operations on one Object, a handler that gives a
+/// role) never stops the round of its partition (isolation 1, round 1 of
+/// the review of PR #35): the run of A gives up on the lock well before
+/// the limit, keeps the session open, and the round runs root C, of the
+/// same partition. Held here by a superuser session.
+#[test]
+fn a_root_whose_objects_are_held_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        for _ in 0..4 {
+            s.place(ROOT_A, &[]).await?;
+        }
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        hold.rollback().await?;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        assert!(!s.worker.is_closed(), "a root closed the worker's session");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        // A's first row gave up on the lock and went back; the rest of A's
+        // batch waits for a later round instead of waiting again.
+        assert_eq!(round.retried, 1, "{round:?}");
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A worker login that can switch to `aprumo_app` is the worker's fault,
+/// not a root's: the round ends with the culprit named, even with roots
+/// due (DX I-1, round 1 of the review of PR #35). Changes the cluster's
+/// role `aprumo_worker_3`: runs alone under nextest (`.config/nextest.toml`).
+#[test]
+fn a_round_ends_on_an_unsafe_worker_login_and_names_why() -> TestResult {
+    run(async {
+        let mut s = shop().await?;
+        let admin = s.db.connect_as(Role::Admin).await?;
+        let login = worker::worker_role(PARTITION);
+        admin
+            .batch_execute(&format!(
+                "GRANT aprumo_app TO {login} WITH INHERIT FALSE, SET TRUE"
+            ))
+            .await?;
+        // With no root due (checked at the start of the round), then with
+        // one.
+        let idle = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let placed = s.place(ROOT_A, &[]).await;
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        admin
+            .batch_execute(&format!("REVOKE aprumo_app FROM {login}"))
+            .await?;
+        placed?;
+        for round in [idle, round] {
+            let named = match &round {
+                Err(WorkerError::Storage(aprumo_postgres::Error::UnsafeSession {
+                    reason: aprumo_postgres::UnsafeReason::PrivilegedLogin { via, .. },
+                })) => via.iter().any(|v| v == "can switch to aprumo_app"),
+                _ => false,
+            };
+            assert!(named, "{round:?}");
+        }
+        s.db.drop().await
+    })
+}
+
+/// A connection really lost ends the round with the error: the roots after
+/// it are not counted as failed one by one (round 1 of the review of PR
+/// #35). The worker's backend is ended while it waits on root A's row of
+/// the index.
+#[test]
+fn a_lost_connection_ends_the_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let pid: i32 = s
+            .worker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .try_get(0)?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let killer = s.db.connect_as(Role::Admin).await?;
+        let settings = settings(PARTITION)?;
+        let (round, killed) = tokio::join!(
+            worker::run_round(&mut s.worker, &s.executor, &settings),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                killer
+                    .execute("SELECT pg_terminate_backend($1)", &[&pid])
+                    .await
+            }
+        );
+        hold.rollback().await?;
+        killed?;
+        assert!(round.is_err(), "{round:?}");
+        s.db.drop().await
+    })
+}
+
+/// A root whose outbox rows someone holds never stops the round either:
+/// the lease passes over a held row (round 1 of the review of PR #35).
+#[test]
+fn a_root_whose_outbox_rows_are_held_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.outbox WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        hold.rollback().await?;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        let rows = s.rows(ROOT_C).await?;
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// Giving a row back after a transient failure waits for its outbox row
+/// only so long: held by someone from the moment the work transaction let
+/// it go, it never makes the round wait out a transaction's limit (round
+/// 1 of the review of PR #35; found by a mutation of `release`). A's
+/// Objects are held, so its run gives up; meanwhile a second session
+/// takes A's outbox row as soon as the run lets it go.
+#[test]
+fn giving_a_row_back_never_stops_its_partitions_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut objects = s.db.connect_as(Role::Admin).await?;
+        let hold = objects.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let mut rows_of_a = s.db.connect_as(Role::Admin).await?;
+        let settings = settings(PARTITION)?;
+        let started = Instant::now();
+        let (round, held) = tokio::join!(
+            async {
+                let round = worker::run_round(&mut s.worker, &s.executor, &settings).await;
+                (round, started.elapsed())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let tx = rows_of_a.transaction().await?;
+                // Waits for the run to let A's row go, then keeps it.
+                tx.execute(
+                    "SELECT 1 FROM aprumo.outbox WHERE root = $1::text::uuid FOR UPDATE",
+                    &[&uuid(ROOT_A.raw())],
+                )
+                .await?;
+                tokio::time::sleep(Duration::from_millis(
+                    u64::try_from(TRANSACTION_LIMIT_MS)? + 1_000,
+                ))
+                .await;
+                tx.rollback().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            }
+        );
+        hold.rollback().await?;
+        held?;
+        let (round, took) = round;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// Ends, every 25 ms, the sessions that hold what a worker of [`PARTITION`]
+/// waits for, once they have held it `after`; stops when `done` is set.
+/// How many it ended.
+async fn end_holders_after(
+    monitor: Client,
+    after: Duration,
+    done: &AtomicBool,
+) -> Result<u32, Box<dyn Error>> {
+    let mut seen: BTreeMap<i32, Instant> = BTreeMap::new();
+    let mut ended = 0;
+    while !done.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let rows = monitor
+            .query(
+                "SELECT b FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) b
+                 WHERE a.usename = $1 AND a.wait_event_type = 'Lock'",
+                &[&worker::worker_role(PARTITION)],
+            )
+            .await?;
+        for row in rows {
+            let pid: i32 = row.try_get(0)?;
+            let since = *seen.entry(pid).or_insert_with(Instant::now);
+            if since.elapsed() < after {
+                continue;
+            }
+            monitor
+                .execute("SELECT pg_terminate_backend($1)", &[&pid])
+                .await?;
+            ended += 1;
+        }
+    }
+    Ok(ended)
+}
+
+/// Lock waits each under [`worker::ROW_LOCK_TIMEOUT`] never add up to a
+/// transaction's limit, whose end closes the worker's session (round 2
+/// of the review of PR #35, reviewer's probe): a handler with one `op!`
+/// per shop of an order, ten shops each held by a session of its own for
+/// 0.9 s. The row gives up at its deadline, keeps the session open, and
+/// the round serves root C.
+#[test]
+fn lock_waits_that_add_up_past_the_limit_never_stop_the_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        let mut shops = Vec::new();
+        for i in 0..10 {
+            shops.push(s.open_shop(ROOT_A, &format!("s{i}")).await?);
+        }
+        s.place(ROOT_A, &shops).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut holders = Vec::new();
+        for shop in &shops {
+            let holder = s.db.connect_as(Role::Admin).await?;
+            holder
+                .batch_execute(&format!(
+                    "BEGIN; SELECT 1 FROM aprumo.objects WHERE root = '{}' AND id = '{}' FOR UPDATE",
+                    uuid(ROOT_A.raw()),
+                    uuid(*shop)
+                ))
+                .await?;
+            holders.push(holder);
+        }
+        let monitor = s.db.connect_as(Role::Admin).await?;
+        let done = AtomicBool::new(false);
+        let settings = settings(PARTITION)?;
+        let started = Instant::now();
+        let (round, ended) = tokio::join!(
+            async {
+                let round = worker::run_round(&mut s.worker, &s.executor, &settings).await;
+                done.store(true, Ordering::SeqCst);
+                (round, started.elapsed())
+            },
+            end_holders_after(monitor, Duration::from_millis(900), &done)
+        );
+        drop(holders);
+        ended?;
+        let (round, took) = round;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        assert!(!s.worker.is_closed(), "a root closed the worker's session");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        // A's row went back, to wait for its due time.
+        let rows = s.rows(ROOT_A).await?;
+        let ping = of(&rows, "ping_shops");
+        assert_eq!(ping[0].state, "pending", "{rows:?}");
+        assert_eq!(round.retried, 1, "{round:?}");
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A row whose own work (no one's lock: a statement that runs long) passes
+/// its deadline is cancelled and given back before a transaction's limit:
+/// the session stays open and the round serves root C (round 2 of the
+/// review of PR #35). The long statement is a trigger an admin put on A's
+/// Objects.
+#[test]
+fn a_rows_own_work_past_its_deadline_never_stops_the_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let admin = s.db.connect_as(Role::Admin).await?;
+        let sleep_ms = TRANSACTION_LIMIT_MS + 1_000;
+        admin
+            .batch_execute(&format!(
+                "CREATE FUNCTION public.slow_update() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM pg_sleep({sleep_ms} / 1000.0); RETURN NEW; END $$;
+                 CREATE TRIGGER slow_update BEFORE UPDATE ON aprumo.objects FOR EACH ROW
+                 WHEN (NEW.root = '{}') EXECUTE FUNCTION public.slow_update();",
+                uuid(ROOT_A.raw())
+            ))
+            .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        admin
+            .batch_execute(
+                "DROP TRIGGER slow_update ON aprumo.objects; DROP FUNCTION public.slow_update()",
+            )
+            .await?;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        assert!(!s.worker.is_closed(), "a root closed the worker's session");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        assert_eq!(round.retried, 1, "{round:?}");
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A root during whose row the connection is lost is not the first root
+/// of the next round (round 2 of the review of PR #35): a restarted
+/// worker serves the partition's other roots before it, so a root that
+/// keeps losing the connection never stops the others. Here every wait of
+/// the worker for a lock on A's Objects ends its session.
+#[test]
+fn a_root_that_lost_the_connection_is_not_first_again() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        for _ in 0..4 {
+            s.place(ROOT_A, &[]).await?;
+        }
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let killer = s.db.connect_as(Role::Admin).await?;
+        let done = AtomicBool::new(false);
+        let settings = settings(PARTITION)?;
+        let kill_waiting_workers = async {
+            while !done.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                killer
+                    .execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE usename = $1 AND wait_event_type = 'Lock'",
+                        &[&worker::worker_role(PARTITION)],
+                    )
+                    .await?;
+            }
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let rounds = async {
+            // The first round loses the connection on A, its oldest root.
+            let first = worker::run_round(&mut s.worker, &s.executor, &settings).await;
+            // A restarted worker.
+            let second = match s.db.connect_as(Role::Worker(PARTITION)).await {
+                Ok(mut again) => Ok(worker::run_round(&mut again, &s.executor, &settings).await),
+                Err(error) => Err(error),
+            };
+            done.store(true, Ordering::SeqCst);
+            Ok::<_, Box<dyn Error>>((first, second?))
+        };
+        let (rounds, killed) = tokio::join!(rounds, kill_waiting_workers);
+        hold.rollback().await?;
+        killed?;
+        let (first, second) = rounds?;
+        assert!(first.is_err(), "{first:?}");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served before A: {rows:?} ({second:?})"
+        );
+        s.db.drop().await
+    })
+}
+
+/// A root whose rows ended is not kept last: only a row still in work
+/// (the connection lost during it) puts its root after the others (round
+/// 2 of the review of PR #35; found by a mutation of the end of a row).
+/// A, worked to the end, then due before C, is served before C.
+#[test]
+fn a_root_whose_rows_ended_is_not_kept_last() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        let first = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await?;
+        assert!(first.done > 0 && first.failed.is_empty(), "{first:?}");
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let second = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await?;
+        assert!(second.failed.is_empty(), "{second:?}");
+        let ended = "SELECT (extract(epoch FROM max(finished_at)) * 1000000)::bigint,
+                            (extract(epoch FROM min(finished_at)) * 1000000)::bigint
+                     FROM aprumo.outbox WHERE state = 'done'";
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        let a: i64 = tx.query_one(ended, &[]).await?.try_get(0)?;
+        tx.commit().await?;
+        let tx = begin_root(&mut s.app, ROOT_C).await?;
+        let c: i64 = tx.query_one(ended, &[]).await?.try_get(1)?;
+        tx.commit().await?;
+        assert!(a < c, "A ended at {a}, after C began at {c}");
         s.db.drop().await
     })
 }

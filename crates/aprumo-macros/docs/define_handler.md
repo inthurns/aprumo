@@ -99,9 +99,17 @@ define_handler! { review_reassigned, on: order.reassign,
     past it the run dies (`too_many_effects`).
 
     Each person who may read, by their own roles and grants when the
-    worker runs, every Object the handler reads (and `self`) gets the
-    message; anyone else is passed over with no trace, and nothing else
-    of the run depends on it (the `op!`s, the other messages, the row).
+    worker runs, every Object the handler reads (and `self`), and
+    reference every other Object it took, gets the message; anyone else
+    is passed over with no trace, and nothing else of the run depends on
+    it (the `op!`s, the other messages, the row, how many Events it
+    writes: one `aprumo.message.delivered` per run).
+
+    Until the confirmations of 0.4, a run an agent set off (as its
+    causer, or through the Operation that woke a `system` handler, down
+    the whole chain) that asks for a `deliver` dies `deliver_by_agent`
+    before any effect, its `op!`s included. Only the runs that deliver
+    are refused: a run of `op!`s alone runs as usual for an agent.
     Nothing is copied: a read of the message reads `self` again, as the
     reader may see it then. People read their inbox through the group
     `aprumo.inbox_own`, which some role must include.

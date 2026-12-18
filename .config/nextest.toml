@@ -1,5 +1,7 @@
 # Tests that change cluster-wide state (the base roles) must not overlap with
-# any other test.
+# any other test. They rely on cargo nextest (threads-required): under plain
+# `cargo test` they may overlap with others and fail, or make others fail.
+# The verification of CLAUDE.md and CI run nextest.
 [[profile.default.overrides]]
-filter = "test(migration_cleans_dirty_preexisting_roles) | test(begin_root_refuses_logins_that_can_escape_rls)"
+filter = "test(migration_cleans_dirty_preexisting_roles) | test(begin_root_refuses_logins_that_can_escape_rls) | test(migration_cleans_dirty_worker_roles) | test(begin_root_refuses_a_worker_login_that_can_change_role) | test(a_round_ends_on_an_unsafe_worker_login_and_names_why)"
 threads-required = "num-test-threads"

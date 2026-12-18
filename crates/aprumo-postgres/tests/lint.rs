@@ -80,6 +80,8 @@ const SANCTIONED: [(&str, &str, usize); 10] = [
         4,
     ),
     // The worker roles (0012) start clean too, then get the same limits.
+    // `[0-3]` is PARTITION_COUNT (4, `aprumo_postgres::worker`): a change
+    // of PARTITION_COUNT changes these patterns and their counts too.
     (
         MIGRATION_12,
         r"alter role aprumo_worker(_[0-3])? reset all;",

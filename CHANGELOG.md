@@ -175,7 +175,9 @@ Handlers, run (0.3, milestone R1b).
 Provenance and `Tainted` (0.3, milestone R4).
 
 - **Migration 0015** adds `objects.attr_meta` and `links.provenance`
-  (nullable `jsonb`). Every write from now on records, per attribute,
+  (nullable `jsonb`; their `CHECK`s are added `NOT VALID`, so the
+  migration reads no old row, and `migrate()` validates them after it
+  commits, without holding the writes). Every write from now on records, per attribute,
   its origin (`direct`, `by_agent`, `system`, `imported`), its authors
   (up to `MAX_AUTHORS`, 16, then `many`) and who wrote it; a new Link,
   its origin and the authors of whoever chose its `to` (the caller when
@@ -297,7 +299,9 @@ Provenance and `Tainted` (0.3, milestone R4).
   author (format v1); a `Tick` still reads nothing.
 
 `deliver` and the inbox (0.3, milestone R3). Migration 0016 (triggers
-only, no new table, no backfill).
+only, no new table, no backfill); the inbox's index is built by
+`migrate()` after the migrations commit, `CONCURRENTLY`, without holding
+the writes to `aprumo.links`.
 
 - **`deliver(person, fields: [..], channel: inbox)?`** in a handler's
   `do`: a message to a person's inbox about `self`. `person` is a clean
@@ -315,10 +319,12 @@ only, no new table, no backfill).
   reference it, with `fields: []`). Who can gets the message; who cannot
   is skipped without an Event or a reason on the row, so neither the
   causer nor anyone else learns who could read. The `op!` calls and the
-  other messages never depend on it. The `aprumo.message.delivered`
-  Event of each delivery names its recipient, so whoever reads the root's
-  Events (no route does today) can tell who got nothing by the Event that
-  is missing. Also `dead`: `deliver_undeclared`,
+  other messages never depend on it, nor does how many Events the run
+  writes: one `aprumo.message.delivered` per run that asked for
+  deliveries, whoever got a message. It lists the messages written and
+  their persons, so whoever reads the root's Events (no route does today)
+  can tell who got nothing by the name that is missing. Also `dead`:
+  `deliver_undeclared`,
   `deliver_untrusted`, `deliver_not_a_person`, `deliver_without_self`.
 - **Listen to the Operation, not the Link:** a handler on
   `<Link>.created` reaches every Link of that kind on `self`, not only the
@@ -358,7 +364,10 @@ only, no new table, no backfill).
   anyone but the worker, a message whose `kind` is not text or whose
   `fields` is not a list of text, and any change but `read`/`archived`
   going from false to true (`id`, `parent` and `root` never change). A
-  partial index (`message_to`) serves the inbox.
+  partial index (`message_to`) serves the inbox; `migrate()` builds it
+  after the migrations, concurrently (a build cut short is dropped and
+  built again by the next call; `Error::IndexNotBuilt` if it still is
+  not valid).
 - The inbox envelope (that a message exists, its kind, field names,
   read/archived) is decided by the base, not by Cedar: a root `forbid`
   does not hide a person's own envelopes. The subject is always read
@@ -425,6 +434,103 @@ partial index and one column with a default, no backfill).
   recipient points at the recipient, not at `deliver`.
 - `worker::MAX_STUCK_RUNS` counts per process, on purpose; its test runs
   alone under `cargo nextest`.
+
+Fixes from the final review of 0.3 (milestone R5).
+
+- **One `aprumo.message.delivered` per run** that asked for deliveries,
+  written whoever got a message, with the fields `handler`, `subject`,
+  `messages` and `to` (ids, `,`-separated, in the same order; empty when
+  nobody could read). Before: one Event per message written, so the
+  root's `seq`, which every answer carries, told the causer how many
+  persons could read. **Breaking** for whoever reads these Events.
+- **An agent's run delivers nothing in 0.3:** a run set off by an agent
+  (or a person's agent), as its causer or through the Operation that
+  woke a `system` handler, down the whole chain of handlers, dies
+  `deliver_by_agent` before any effect when its `do` asks for a
+  `deliver`. It comes back with the confirmations of 0.4. The outbox row
+  records it (`by_agent` in the authority snapshot).
+- **A causer with no identity left acts for nobody:** an `as: causer` run
+  whose person has no identity linked any more dies
+  `causer_unauthenticated`.
+- **A recipient must also `reference` every Object the handler took**
+  without reading it, not only those it read (a person it took, an
+  `aprumo.Principal` of the base, needs none).
+- **One root never stops its partition's round:** `run_round` counts a
+  root that fails on its own in `Report::failed_roots` and goes on;
+  only a lost connection, the login, the clock or `TooManyStuck` end it.
+  The worker's short transactions wait at most
+  `worker::WORK_INDEX_LOCK_TIMEOUT` (500 ms) for the root's row of the
+  index.
+- **`begin_root` refuses a worker login** that can switch (`SET`) to
+  `aprumo_app`, `aprumo_worker` or another `aprumo_worker_<n>`, or that
+  runs as a role other than itself (`UnsafeReason::PrivilegedLogin`).
+- **`migrate()` builds the inbox's index concurrently** after the
+  migrations and validates the `CHECK`s of 0015 there (see above);
+  `Error::IndexNotBuilt` is new.
+- What a `reveals` hands an `apply` follows the type of the row: an
+  action named for another type hands nothing.
+
+Round 1 of the review of the fixes (PR #35).
+
+- **A root never closes the worker's session:** a row's work transaction
+  waits for a lock at most `worker::ROW_LOCK_TIMEOUT` (1 s) and giving a
+  row back at most `WORK_INDEX_LOCK_TIMEOUT`, well under the 5 s
+  `transaction_timeout` whose end closes the session (FATAL in Postgres
+  17). `55P03` (a lock not had in time) joins `TRANSIENT_SQLSTATES`; a root
+  whose run fails transiently leaves the rest of its batch to the next
+  round.
+- **`run_round` ends on the worker's own failures, with the error:** the
+  session (checked once at the start, so an unsafe login is named even
+  with no root due), a privilege (`42501`) or an authentication (class
+  `28`) refused, a calendar's zone, a connection really closed. A root's
+  own failure is counted and named in `Report::failed` (root, SQLSTATE or
+  kind; never a value). `Report` is no longer `Copy`.
+- **Breaking:** `worker::run(client, executor, settings, report)` takes a
+  callback that gets each round's `Report` (log `report.failed`).
+- **What the operator sees in `migrate()`:** it records the migrations
+  first, in one transaction; then it builds the inbox's index
+  `CONCURRENTLY` and validates the `CHECK`s of 0015. Both wait, without a
+  limit, for the transactions already open on `aprumo.links` and
+  `aprumo.objects` (close the long ones), and hold a snapshot while they
+  read. If one fails, the migrations stay applied and
+  `Error::IndexNotBuilt { name, source }` or
+  `Error::CheckNotValidated { name, source }` (new) says what and why:
+  run `migrate()` again. Until then the inbox only reads more slowly.
+- A run that comes back after its deliveries were written writes no
+  second `aprumo.message.delivered` (the run has a key of its own).
+
+Round 2 of the review of the fixes (PR #35).
+
+- **A row's work has a deadline:** its work transaction runs at most
+  `worker::ROW_DEADLINE` (3 s, from its start), whatever it waits for
+  (many locks in a row, each under `ROW_LOCK_TIMEOUT`) or runs; past it
+  the worker cancels the running statement (`57014`, transient), again
+  every `ROW_CANCEL_EVERY` (250 ms) until the work ends, and the row goes
+  back. Lock waits no longer add up to the 5 s `transaction_timeout`,
+  which closes the session.
+- **Breaking:** `WorkerSettings::new(batch, interval, lease, max_attempts,
+  partition, cancel)` takes a `worker::QueryCancel`, built from the TLS
+  connector the worker's connection was made with
+  (`QueryCancel::new(NoTls)`, or your connector): the cancel opens a
+  connection of its own. `WorkerSettings` is no longer `Copy`,
+  `PartialEq` or `Eq`.
+- **A root whose row lost the connection comes last:** the lease marks
+  `aprumo.work_index.busy_until` (new column, migration 0017) and the end
+  of the row clears it; the next round (a restarted worker) serves the
+  partition's other roots first until that lease ends.
+- `Report::failed` names a failure by its SQLSTATE or by the error's
+  variant in snake case (`local_time`, `wrong_partition`, `client`, ...),
+  never a generic `storage`.
+- `Error::IndexNotBuilt` and `Error::CheckNotValidated` also wrap a
+  failed read of the catalog in `migrate()`'s late steps, so every
+  failure there names its index or check.
+- `worker::TRANSIENT_SQLSTATES` is new in 0.3 (no break against 0.2); it
+  grew from four codes to five during the review (`55P03`), so its type
+  is `[&str; 5]`.
+- Under continuous contention a row spends an attempt on each `55P03` or
+  `57014` (the lease counts it): it dies at `max_attempts` (with
+  `MAX_ATTEMPTS` and `RETRY_BASE`, about 2.8 h) and comes back with
+  `retry_handler`.
 
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
