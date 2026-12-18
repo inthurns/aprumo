@@ -135,8 +135,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "expose" => expose = parse_expose(&value)?,
             "input" => fields = parse_input(&value)?,
             "uses" => uses = parse_uses(&value)?,
-            "check" => check = Some(value),
-            "apply" => apply = Some(value),
+            "check" => check = Some(no_reserved(value)?),
+            "apply" => apply = Some(no_reserved(value)?),
             "triggers" => triggers = ident_list(&value, "`triggers: [handler, ...]`")?,
             other => {
                 return Err(syn::Error::new(
@@ -1443,4 +1443,30 @@ fn check_route(path: &str, creates: bool, short: &Ident) -> syn::Result<()> {
             "route `{path}`: segments of a-z, 0-9, `_`, `-`, starting with `/`, and `{{id}}` once when the Operation runs on an existing Object (never when it creates)"
         ),
     ))
+}
+
+/// `apply` and `check` as written, refusing any name that starts with
+/// `__aprumo`: those are the base's (`Authored::__aprumo_read` gives a
+/// value its authors), never the app's (review R4).
+fn no_reserved(tokens: TokenStream) -> syn::Result<TokenStream> {
+    for token in tokens.clone() {
+        match token {
+            proc_macro2::TokenTree::Ident(ident)
+                if syn::ext::IdentExt::unraw(&ident)
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .starts_with("__aprumo") =>
+            {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "names starting with `__aprumo` are reserved: `apply` and `check` take values from the input, the targets and `view().with_authors()`",
+                ));
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                no_reserved(group.stream())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(tokens)
 }

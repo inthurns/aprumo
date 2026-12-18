@@ -107,9 +107,9 @@ fn operation(run: &Runnable) -> Value {
 }
 
 /// `provenance` of an Object: for each attribute marked (not written
-/// `direct` by its own author), its origin and how many authors (`"2"`,
-/// `"many"`), never who.
-fn provenance_schema(meta: &TypeMeta) -> Value {
+/// `direct` by its own author) among those `shown`, its origin and how
+/// many authors (`"2"`, `"many"`), never who.
+fn provenance_schema(meta: &TypeMeta, shown: impl Fn(&str) -> bool) -> Value {
     let entry = json!({
         "type": "object",
         "properties": {
@@ -122,6 +122,7 @@ fn provenance_schema(meta: &TypeMeta) -> Value {
     let properties: Map<String, Value> = meta
         .attrs
         .iter()
+        .filter(|attr| shown(attr.name))
         .map(|attr| (attr.name.to_owned(), entry.clone()))
         .collect();
     json!({ "type": "object", "properties": properties, "additionalProperties": false })
@@ -147,7 +148,7 @@ fn read(meta: &TypeMeta) -> Value {
                 "properties": {
                     "id": { "type": "string", "format": "uuid" },
                     "attrs": { "type": "object", "properties": properties, "additionalProperties": false },
-                    "provenance": provenance_schema(meta),
+                    "provenance": provenance_schema(meta, |_| true),
                 },
                 "required": ["id", "attrs"],
                 "additionalProperties": false,
@@ -228,6 +229,7 @@ fn list(model: &ReadModelMeta, meta: &TypeMeta) -> Value {
                         "properties": {
                             "id": { "type": "string", "format": "uuid" },
                             "attrs": { "type": "object", "properties": properties, "additionalProperties": false },
+                            "provenance": provenance_schema(meta, |name| model.fields.contains(&name)),
                         },
                         "required": ["id", "attrs"],
                         "additionalProperties": true,

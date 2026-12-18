@@ -1,0 +1,19 @@
+error: names starting with `__aprumo` are reserved: `apply` and `check` take values from the input, the targets and `view().with_authors()`
+  --> tests/macros/fail/apply_authored_read_forged.rs:13:66
+   |
+13 |     apply: |t, input| t.set_body(::aprumo::provenance::Authored::__aprumo_read(
+   |                                                                  ^^^^^^^^^^^^^
+
+error[E0277]: `Ticket` has no action or Operation by this name
+  --> tests/macros/fail/apply_authored_read_forged.rs:21:18
+   |
+21 |     operations: [ticket.write],
+   |                  ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `aprumo::decl::Write<13347000996286213884>` is not implemented for `Ticket`
+  --> tests/macros/fail/apply_authored_read_forged.rs:6:1
+   |
+ 6 | define_type! { Ticket {
+   | ^^^^^^^^^^^^^^^^^^^^^
+   = note: actions come from `actions:` in define_type!, Operations from `define_operation! { <name> on Ticket, ... }`
+   = note: this error originates in the macro `define_type` (in Nightly builds, run with -Z macro-backtrace for more info)

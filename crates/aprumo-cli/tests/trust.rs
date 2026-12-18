@@ -171,7 +171,10 @@ fn a_trust_a_macro_writes_is_read_from_the_catalog() -> Result<(), String> {
     let scanned = trust_uses(&sources);
     assert_eq!(scanned.len(), 1, "{scanned:?}");
     assert_eq!(uses[0].entry(), scanned[0].entry());
-    assert_eq!((uses[0].file.as_str(), uses[0].line), (APP_FILE, scanned[0].line));
+    assert_eq!(
+        (uses[0].file.as_str(), uses[0].line),
+        (APP_FILE, scanned[0].line)
+    );
     // Without its entry, the macro's `.trust` fails the check.
     let lock = lock_of(&uses[..1]);
     let findings = check_lock(&uses, Some(&lock));
@@ -189,8 +192,19 @@ fn a_trust_a_macro_writes_is_read_from_the_catalog() -> Result<(), String> {
 fn base_check_reads_the_lock_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("aprumo-trust-{}", std::process::id()));
     let src = dir.join("src");
-    std::fs::create_dir_all(&src)?;
-    std::fs::write(src.join("lib.rs"), APP)?;
+    std::fs::create_dir_all(src.join("app"))?;
+    // The app at its module (`app`), as a crate whose handler `relayed` a
+    // macro of another crate writes: the source has no `define_handler!`
+    // for it (one inside a `macro_rules!` of the source is refused by the
+    // check), the catalog has it and its `.trust`.
+    let (before, rest) = APP
+        .split_once("// A handler a macro writes")
+        .ok_or("fixture: no macro")?;
+    let (_, after) = rest
+        .split_once("trusting!(relayed);")
+        .ok_or("fixture: no macro use")?;
+    std::fs::write(src.join("lib.rs"), "mod app;\n")?;
+    std::fs::write(src.join("app").join("mod.rs"), format!("{before}{after}"))?;
     let lock = dir.join("trust.lock");
     let check = |with_lock: bool| {
         let mut args: Vec<String> = vec!["check".into(), "--src".into(), src.display().to_string()];

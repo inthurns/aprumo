@@ -166,6 +166,32 @@ impl Provenance {
     }
 }
 
+/// Domain of [`system_author`].
+const SYSTEM_AUTHOR_DOMAIN: &[u8] = b"aprumo/system-author/v1";
+
+/// Who the base writes as, for the provenance of what a `system` handler
+/// with this `owner` writes (review R4-1): one author per owner role, so
+/// that what the base wrote for one role is never trusted by a handler of
+/// another. Never the base's own principal, which no handler is an author
+/// as. Derived from the role's name (SHA-256, domain
+/// `aprumo/system-author/v1`).
+pub fn system_author(owner: &str) -> Principal {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(SYSTEM_AUTHOR_DOMAIN);
+    hasher.update([0]);
+    hasher.update(owner.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    for (byte, from) in bytes.iter_mut().zip(digest.iter()) {
+        *byte = *from;
+    }
+    Principal {
+        kind: PrincipalKind::System,
+        id: u128::from_be_bytes(bytes),
+    }
+}
+
 /// `<kind>:<uuid>`, how a principal is stored in provenance.
 pub fn principal_text(principal: Principal) -> String {
     format!("{}:{}", principal.kind.as_str(), uuid_text(principal.id))
@@ -216,6 +242,13 @@ impl<T> Deref for Input<T> {
 impl<T: PartialEq> PartialEq<T> for Input<T> {
     fn eq(&self, other: &T) -> bool {
         self.0 == *other
+    }
+}
+
+impl<T: std::fmt::Display> std::fmt::Display for Input<T> {
+    /// As the value: what `format!` makes of it is derived (a plain `T`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 

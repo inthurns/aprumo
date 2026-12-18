@@ -5,6 +5,7 @@ error[E0277]: `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>` is n
    |             ^^ the trait `AsHandle<'_>` is not implemented for `Tainted<'_, Handle<'_, Ticket, aprumo::handler::Reference>>`
    |
    = note: an `op!` acts on a target the handler's `uses` declares
+   = note: a target along a `ref` Link arrives `Tainted`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`), or write `x.trust("reason")` as the whole `op!` argument, with its entry in `trust.lock`
 help: the following other types implement trait `AsHandle<'b>`
   --> src/handler.rs
    |

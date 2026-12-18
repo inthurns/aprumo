@@ -24,7 +24,14 @@
 //!
 //! Blank lines and lines starting with `#` are comments. The file and line
 //! of each `.trust` are shown, never part of the key.
+//!
+//! What is checked is the catalog: every `.trust` `define_handler!`
+//! compiled, as each handler's `HandlerMeta::trusts` lists it, a `.trust`
+//! written by a `macro_rules!` included ([`from_handlers`]). The source is
+//! read only to show where each one is; one the source does not show (a
+//! macro wrote it) is shown at [`GENERATED`].
 
+use aprumo::handler::HandlerRun;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use sha2::{Digest, Sha256};
 use syn::visit::Visit;
@@ -35,6 +42,9 @@ use crate::check::Finding;
 pub const EXPR_DOMAIN: &[u8] = b"aprumo/trust-expr/v1";
 /// Hex digits of the hash kept in an entry.
 pub const HASH_DIGITS: usize = 16;
+/// The file shown for a `.trust` the source does not show (a macro wrote
+/// it); its line is 0.
+pub const GENERATED: &str = "(written by a macro)";
 
 /// One `.trust` found in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +90,38 @@ pub fn trust_uses(sources: &[(String, String)]) -> Vec<TrustUse> {
             found: &mut found,
         };
         scan.visit_file(&parsed);
+    }
+    found
+}
+
+/// Every `.trust` of the catalog's `handlers`, in order, each shown at the
+/// file and line of the matching one of `source_uses` (same handler, `op!`,
+/// argument and occurrence), or at [`GENERATED`].
+pub fn from_handlers(handlers: &[HandlerRun], source_uses: &[TrustUse]) -> Vec<TrustUse> {
+    let mut found = Vec::new();
+    for handler in handlers {
+        for site in handler.meta.trusts {
+            let shown = source_uses.iter().find(|u| {
+                u.handler == handler.meta.name
+                    && u.op == site.at.op
+                    && u.argument == site.at.argument
+                    && u.occurrence == site.at.occurrence
+            });
+            let (file, line) = match shown {
+                Some(u) => (u.file.clone(), u.line),
+                None => (GENERATED.to_owned(), 0),
+            };
+            found.push(TrustUse {
+                file,
+                line,
+                handler: handler.meta.name.to_owned(),
+                op: site.at.op,
+                argument: site.at.argument.to_owned(),
+                occurrence: site.at.occurrence,
+                hash: expr_hash(site.expr),
+                reason: site.reason.to_owned(),
+            });
+        }
     }
     found
 }
@@ -290,14 +332,19 @@ fn trusted(tokens: &[TokenTree]) -> Option<(usize, String, String)> {
     }
     let reason: syn::LitStr = syn::parse2(args.stream()).ok()?;
     let text = quote_tokens(&receiver.iter().cloned().collect());
+    Some((method.span().start().line, expr_hash(&text), reason.value()))
+}
+
+/// The entry's hash of an expression's tokens, joined as [`quote_tokens`]
+/// (and `define_handler!`) join them.
+fn expr_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(EXPR_DOMAIN);
     hasher.update([0]);
     hasher.update(text.as_bytes());
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let hash = hex.chars().take(HASH_DIGITS).collect();
-    Some((method.span().start().line, hash, reason.value()))
+    hex.chars().take(HASH_DIGITS).collect()
 }
 
 /// The tokens as text, one space between each: the same for the same

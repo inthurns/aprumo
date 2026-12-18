@@ -24,15 +24,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aprumo::event::Origin;
+use aprumo::event::{Draft, DraftField, Origin};
 use aprumo::id::RootId;
-use aprumo::principal::{Principal, PrincipalKind};
+use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::provenance::{Authors, MAX_AUTHORS, Provenance};
 use serde_json::Value as Json;
 use tokio_postgres::{Client, Transaction};
 
 use super::{ExecError, Executor};
-use crate::{begin_root, parse_uuid, uuid_text};
+use crate::{begin_root, chain, parse_uuid, roles, uuid_text};
 
 /// Most Objects, and most Links, one call of
 /// [`Executor::backfill_provenance`] fills: one short transaction, far
@@ -64,12 +64,43 @@ impl Executor {
         let links: Vec<&str> = self.declarations.links.iter().map(|l| l.name).collect();
         let objects = backfill_objects(&tx, root, &types).await?;
         let link_count = backfill_links(&tx, root, &links).await?;
+        // A batch that filled anything leaves its trace in the chain.
+        if objects > 0 || link_count > 0 {
+            chain::append(&tx, root, backfill_draft(objects, link_count)).await?;
+        }
         tx.commit().await?;
         Ok(Backfill {
             objects: objects as u64,
             links: link_count as u64,
             done: objects < BACKFILL_BATCH && link_count < BACKFILL_BATCH,
         })
+    }
+}
+
+/// Kind of the Event a batch of the backfill leaves.
+pub const BACKFILL_EVENT: &str = "aprumo.provenance.backfill";
+
+/// The Event of one batch: by the base, with how many Objects and Links it
+/// filled.
+fn backfill_draft(objects: usize, links: usize) -> Draft {
+    let actor = Actor {
+        principal: roles::system_principal(),
+        on_behalf_of: None,
+    };
+    let authors = BTreeSet::from([actor.principal]);
+    let field = |value: usize| DraftField {
+        value: value.to_string().into_bytes(),
+        authors: authors.clone(),
+    };
+    Draft {
+        kind: BACKFILL_EVENT.to_owned(),
+        actor,
+        origin: Origin::System,
+        cause: None,
+        fields: BTreeMap::from([
+            ("objects".to_owned(), field(objects)),
+            ("links".to_owned(), field(links)),
+        ]),
     }
 }
 
@@ -113,7 +144,7 @@ async fn backfill_objects(
         .query(
             "SELECT DISTINCT ON (v.value, c.field)
                     convert_from(v.value, 'UTF8'), c.field, e.origin,
-                    c.author_kinds, c.author_ids::text[], e.actor_kind, e.actor_id::text
+                    c.author_kinds, c.author_ids::text[], e.actor_kind, e.actor_id::text, e.seq
              FROM aprumo.event_values v
              JOIN aprumo.events e ON e.root = v.root AND e.seq = v.seq
              JOIN aprumo.event_commitments c ON c.root = v.root AND c.seq = v.seq AND c.field <> 'id'
@@ -131,8 +162,9 @@ async fn backfill_objects(
         let author_ids: Vec<String> = row.try_get(4)?;
         let actor_kind: String = row.try_get(5)?;
         let actor_id: String = row.try_get(6)?;
+        let seq: i64 = row.try_get(7)?;
         let entry = Provenance {
-            origin: Origin::parse(&origin).ok_or(ExecError::StoredValue { attr: "origin" })?,
+            origin: Origin::parse(&origin).ok_or(ExecError::StoredOrigin { seq })?,
             authors: authors(&kinds, &author_ids),
             by: principal(&actor_kind, &actor_id),
         };
@@ -210,7 +242,7 @@ async fn link_entry(
     let to_hex = format!("{to_id:032x}");
     let row = tx
         .query_opt(
-            "SELECT e.origin, e.actor_kind, e.actor_id::text,
+            "SELECT e.origin, e.actor_kind, e.actor_id::text, e.seq,
                     EXISTS (SELECT 1 FROM aprumo.event_values i
                             WHERE i.root = e.root AND i.seq = e.cause_seq
                               AND position($5 in convert_from(i.value, 'UTF8')) > 0)
@@ -229,7 +261,8 @@ async fn link_entry(
     let origin: String = row.try_get(0)?;
     let actor_kind: String = row.try_get(1)?;
     let actor_id: String = row.try_get(2)?;
-    let from_input: bool = row.try_get(3)?;
+    let seq: i64 = row.try_get(3)?;
+    let from_input: bool = row.try_get(4)?;
     let by = principal(&actor_kind, &actor_id);
     let own = by.is_some_and(|p| p.id == to_id);
     let authors = match (by, from_input || own) {
@@ -237,7 +270,7 @@ async fn link_entry(
         _ => Authors::Many,
     };
     Ok(Provenance {
-        origin: Origin::parse(&origin).ok_or(ExecError::StoredValue { attr: "origin" })?,
+        origin: Origin::parse(&origin).ok_or(ExecError::StoredOrigin { seq })?,
         authors,
         by,
     })

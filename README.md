@@ -70,11 +70,15 @@ says how to move from 0.1.
     group shown only with at least `k` distinct subjects and none
     dominant, changes counted after a grace period, each query an Event.
 
-  Lists page with an encrypted cursor and no total. Answers do not yet
-  mark values an agent wrote (`Tainted` does not exist): an app that shows
-  them must treat them as untrusted.
-- `aprumo-cli`: the `base` command (`new`, `check`, `explain`). It never
-  connects to a database.
+  Lists page with an encrypted cursor and no total. In the release,
+  answers do not mark values an agent wrote: an app that shows them must
+  treat them as untrusted. On `main` (unreleased, plan 0.3), a `GET` and
+  each list row carry `provenance` for every attribute not written
+  directly by its own author: its origin and how many authors, never who.
+- `aprumo-cli`: the `base` command (`new`, `check`, `explain`, `fix`). It
+  never connects to a database. On `main`, `base check --trust-lock
+  <file>` also holds every `.trust("reason")` of a handler to its line in
+  `trust.lock`.
 
 Roles give permission groups in the whole root. A `grant(...)` Link gives
 groups only on the subtree of the Object it starts from (by `parent`), to a
@@ -105,8 +109,10 @@ theirs, customers get grants, not roles.
   `next`. Aggregates have the residues their macro doc lists, and stop at
   `max_rows` (422) and 60 queries a person an hour (429).
 - Grants reach the subtree by `parent` only, not teams through `member_of`.
-- A `GET` does not mark values an agent wrote (`Tainted`, design §4.1, does
-  not exist yet): treat what it returns as untrusted wherever it is shown.
+- In the release, a `GET` does not mark values an agent wrote (design
+  §4.1): treat what it returns as untrusted wherever it is shown. On
+  `main`, it marks them (`provenance`), and a handler cannot act on an
+  Object it reached by a Link it was not told to trust (`Tainted`).
 - No agent writes a structural Link (`grant`, `member_of`, `cedar_attr`)
   or an `access` attribute: human confirmation of an agent's draft does not
   exist yet.

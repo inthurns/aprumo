@@ -181,6 +181,22 @@ pub enum ExecError {
         /// The summed attribute.
         attr: &'static str,
     },
+    /// A stored provenance does not read (`objects.attr_meta` of this
+    /// Object, entry of this attribute): never read as `many` in silence.
+    #[error("stored provenance of `{attr}` of Object {object:032x} does not read")]
+    StoredProvenance {
+        /// The Object, raw.
+        object: u128,
+        /// The attribute.
+        attr: String,
+    },
+    /// An Event the provenance backfill reads has an origin that does not
+    /// read (the column's `CHECK` keeps this from happening).
+    #[error("stored Event {seq} has an origin that does not read")]
+    StoredOrigin {
+        /// The Event's `seq`.
+        seq: i64,
+    },
     /// The root's stored policies no longer pass `root_policies` (a rule
     /// added after they were written): nothing in the root is allowed until
     /// they are rewritten. A 500, so the operator sees the root and why.
@@ -777,7 +793,7 @@ impl Executor {
         let mut overflow = false;
         for candidate in examined {
             let attrs = decode_attrs(meta, &candidate.attrs);
-            let provenance = decode_provenance(candidate.attr_meta.as_ref(), &attrs);
+            let provenance = decode_provenance(candidate.id, candidate.attr_meta.as_ref(), &attrs)?;
             let object = Loaded {
                 id: candidate.id,
                 attrs,
@@ -1963,14 +1979,33 @@ impl Executor {
         // 9. Write state and Events, then commit.
         let root_text = uuid_text(root.raw());
         let origin_now = roles::origin_of(caller.actor);
-        // A Link's `to` comes from the input (an id, a lookup) or from what
-        // was read: the input's authors.
-        let link_meta = Provenance {
-            origin: origin_now,
-            authors: input_authors.clone(),
-            by: Some(caller.actor.principal),
+        // A Link's `to` chosen by the input (`input.x`, a lookup, a list,
+        // `actor`, with no step after) is the input's authors'; one reached
+        // along a path was chosen by whoever wrote that path: `many` (RV-31,
+        // the backfill's rule; review R4-1).
+        let mut chosen: BTreeSet<u128> = BTreeSet::new();
+        for (target, objects) in run.targets.iter().zip(&targets) {
+            let by_input = matches!(
+                target.origin,
+                Origin::Input(_) | Origin::Lookup { .. } | Origin::List { .. } | Origin::Actor
+            );
+            if by_input && target.steps.is_empty() {
+                chosen.extend(objects.iter().map(|o| o.id));
+            }
         }
-        .to_json();
+        let link_meta = |to: u128| {
+            let authors = if chosen.contains(&to) {
+                input_authors.clone()
+            } else {
+                Authors::Many
+            };
+            Provenance {
+                origin: origin_now,
+                authors,
+                by: Some(caller.actor.principal),
+            }
+            .to_json()
+        };
         if let Some(id) = created {
             let (_, attrs) = state.get(&id).ok_or(ExecError::Conflict)?;
             tx.execute(
@@ -2078,7 +2113,7 @@ impl Executor {
                         &uuid_text(write.from),
                         &uuid_text(write.to),
                         &owner,
-                        &link_meta,
+                        &link_meta(write.to),
                     ],
                 )
                 .await
@@ -3154,7 +3189,7 @@ impl Executor {
             None => BTreeMap::new(),
         };
         let meta: Option<Json> = row.try_get(2)?;
-        let provenance = decode_provenance(meta.as_ref(), &attrs);
+        let provenance = decode_provenance(id, meta.as_ref(), &attrs)?;
         Ok(Some(Row {
             type_name,
             attrs,
@@ -3420,20 +3455,30 @@ fn meta_json(
 /// The provenance of each attribute in `attrs` from `objects.attr_meta`;
 /// an attribute with none (a row written before provenance existed, or an
 /// entry that does not read) is left out, and so untrusted.
+///
+/// An entry that is there but does not read is an error naming the Object
+/// and the attribute ([`ExecError::StoredProvenance`]), never `many` in
+/// silence.
 pub(crate) fn decode_provenance(
+    object: u128,
     meta: Option<&Json>,
     attrs: &BTreeMap<String, Value>,
-) -> BTreeMap<String, Provenance> {
+) -> Result<BTreeMap<String, Provenance>, ExecError> {
     let Some(meta) = meta else {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
-    attrs
-        .keys()
-        .filter_map(|name| {
-            let entry = Provenance::from_json(meta.get(name)?)?;
-            Some((name.clone(), entry))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for name in attrs.keys() {
+        let Some(stored) = meta.get(name) else {
+            continue;
+        };
+        let entry = Provenance::from_json(stored).ok_or_else(|| ExecError::StoredProvenance {
+            object,
+            attr: name.clone(),
+        })?;
+        out.insert(name.clone(), entry);
+    }
+    Ok(out)
 }
 
 /// The declared attributes of a stored Object, each read by its type.

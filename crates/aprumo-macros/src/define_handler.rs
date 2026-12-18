@@ -173,11 +173,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         handler: &name,
         calls: Vec::new(),
         inside: None,
+        trusts: Vec::new(),
+        system: matches!(authority, As::System { .. }),
     };
     if let OnSpec::Tick { word, .. } = &on {
         check_tick(&name, word, &authority, uses_key.as_ref(), after.as_ref())?;
     }
     let body_fn = rewrite(body_fn, true, &mut walk)?;
+    let trusts_meta = walk.trusts;
     let calls = walk.calls;
     if let As::System { ops, .. } = &authority {
         check_ceiling(&name, ops, &calls)?;
@@ -406,6 +409,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 after: #after_meta,
                 authority: #authority_meta,
                 calls: &[#(#calls_meta),*],
+                trusts: &[#(#trusts_meta),*],
             };
             const RUN: ::aprumo::handler::HandlerRun = ::aprumo::handler::HandlerRun {
                 meta: <Self as ::aprumo::handler::Handler>::META,
@@ -838,7 +842,14 @@ struct Walk<'a> {
     /// The `guard!` or `op!` whose arguments are being rewritten, if any:
     /// no `guard!` nor `op!` goes inside one.
     inside: Option<&'static str>,
+    /// Each `.trust`, in order: a `TrustSite` of `HandlerMeta::trusts`.
+    trusts: Vec<TokenStream>,
+    /// `as: system`: what the causer alone wrote is no reason to act.
+    system: bool,
 }
+
+/// What clears a target by its causer: meaningless for `as: system`.
+const BY_CAUSER: [&str; 2] = ["if_authored_by_causer", "authored_by_causer"];
 
 /// The method that clears a tainted value: only as a whole `op!` argument.
 const TRUST: &str = "trust";
@@ -877,6 +888,20 @@ fn rewrite(tokens: TokenStream, tail: bool, walk: &mut Walk<'_>) -> syn::Result<
                 return Err(syn::Error::new(
                     ident.span(),
                     "`.trust(\"reason\")` goes only on a whole `op!` argument (its target, or the value of one input field), so that `base check` lists it",
+                ));
+            }
+            TokenTree::Ident(ident)
+                if walk.system
+                    && BY_CAUSER.iter().any(|m| ident == m)
+                    && i > 0
+                    && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.') =>
+            {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    format!(
+                        "handler `{}` acts as `system`, with its owner's authority: that the causer alone wrote a Link is no reason for it to act (RV-7). Use `x.if_trusted()?` or `x.trusted()` (written by the owner's members or base), or `x.trust(\"reason\")` as a whole `op!` argument",
+                        walk.handler
+                    ),
                 ));
             }
             TokenTree::Ident(ident) if reserved(ident) => {
@@ -1009,7 +1034,7 @@ fn expand_call(name: &Ident, args: &Group, walk: &mut Walk<'_>) -> syn::Result<T
     // goes through `Scope::field`, which takes an `Id` only from a handle
     // of this run (checked by the compiler, not by the text).
     walk.inside = Some("op");
-    let args = argument(&target, &scope, walk).and_then(|target| {
+    let args = argument(&target, "target", &scope, walk).and_then(|target| {
         let input = match input {
             Some(expr) => input_fields(&expr, &input_struct, &scope, walk)?,
             None => quote!(#input_struct {}),
@@ -1072,24 +1097,32 @@ fn input_fields(
     let mut fields = Vec::new();
     for field in &literal.fields {
         let member = &field.member;
-        let value = argument(&field.expr, scope, walk)?;
         let key = match member {
             syn::Member::Named(name) => name.to_string(),
             syn::Member::Unnamed(_) => return Err(refuse(syn::spanned::Spanned::span(member))),
         };
+        let value = argument(&field.expr, &key, scope, walk)?;
         // A field the Operation finds Objects by takes only a clean `Id`
-        // or a `.trust`ed value (RV-29).
-        fields.push(quote! {
+        // or a `.trust`ed value (RV-29). The error, if any, points at the
+        // value.
+        let span = syn::spanned::Spanned::span(&field.expr);
+        fields.push(quote_spanned! {span=>
             #member: #scope.field::<_, _, { ::aprumo::decl::contains(#input_struct::__APRUMO_KEYS, #key) }>(#value)
         });
     }
     Ok(quote!(#input_struct { #(#fields),* }))
 }
 
-/// One `op!` argument: `x.trust("reason")` (a non-empty literal) becomes
-/// `Scope::trust`; any other expression is rewritten as the rest of the
-/// `do` (where `.trust` is refused).
-fn argument(expr: &syn::Expr, scope: &Ident, walk: &mut Walk<'_>) -> syn::Result<TokenStream> {
+/// One `op!` argument (`target`, or an input field): `x.trust("reason")`
+/// (a non-empty literal, as it reads) becomes `Scope::trust` and a
+/// `TrustSite` of the handler; any other expression is rewritten as the
+/// rest of the `do` (where `.trust` is refused).
+fn argument(
+    expr: &syn::Expr,
+    at: &str,
+    scope: &Ident,
+    walk: &mut Walk<'_>,
+) -> syn::Result<TokenStream> {
     let syn::Expr::MethodCall(call) = expr else {
         return rewrite(quote!(#expr), false, walk);
     };
@@ -1104,17 +1137,63 @@ fn argument(expr: &syn::Expr, scope: &Ident, walk: &mut Walk<'_>) -> syn::Result
                 ..
             })),
             None,
-        ) if !reason.value().trim().is_empty() => reason.clone(),
+        ) if plain_reason(&reason.value()) => reason.clone(),
         _ => {
             return Err(syn::Error::new(
                 call.method.span(),
-                "write `.trust(\"reason\")` with the reason as a non-empty string literal: `base check` lists it and `trust.lock` must hold it",
+                "write `.trust(\"reason\")` with the reason as a non-empty string literal on one line, with no space at either end: `base check` lists it and `trust.lock` must hold it as written",
             ));
         }
     };
     let receiver = &call.receiver;
+    let expr = joined(&quote!(#receiver));
     let receiver = rewrite(quote!(#receiver), false, walk)?;
-    Ok(quote!(#scope.trust(#receiver, #reason)))
+    // Its place: this `op!` (pushed once its arguments are done), the
+    // argument, and its order among the handler's `.trust`.
+    let op = walk.calls.len();
+    let occurrence = walk.trusts.len();
+    walk.trusts.push(quote! {
+        ::aprumo::handler::TrustSite {
+            at: ::aprumo::handler::TrustAt { op: #op, argument: #at, occurrence: #occurrence },
+            expr: #expr,
+            reason: #reason,
+        }
+    });
+    Ok(quote!(#scope.trust(#receiver, #op, #at, #occurrence)))
+}
+
+/// A reason as `trust.lock` holds it: not empty, one line, no space at
+/// either end.
+fn plain_reason(reason: &str) -> bool {
+    !reason.is_empty() && reason.trim() == reason && !reason.chars().any(char::is_control)
+}
+
+/// The tokens as text, one space between each: the same for the same
+/// expression however it is laid out (what `base check` hashes; the same
+/// as `aprumo_cli::trust` reads from the source).
+fn joined(tokens: &TokenStream) -> String {
+    let mut out = Vec::new();
+    flatten(tokens, &mut out);
+    out.join(" ")
+}
+
+fn flatten(tokens: &TokenStream, out: &mut Vec<String>) {
+    for token in tokens.clone() {
+        match token {
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push(open.to_owned());
+                flatten(&group.stream(), out);
+                out.push(close.to_owned());
+            }
+            other => out.push(other.to_string()),
+        }
+    }
 }
 
 /// `as: system(..., ops: [...])` is the exact ceiling: every `op!` names an

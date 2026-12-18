@@ -365,6 +365,7 @@ fn meta(
         after: None,
         authority,
         calls,
+        trusts: &[],
     }
 }
 

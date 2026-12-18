@@ -29,8 +29,11 @@
 //!   `base new operation <type>.<op> --group <g>` (`--dir <src>`, default
 //!   `src`): writes a new file with every limit written, never overwrites,
 //!   and prints the lines to add.
-//! - `base check [--src <dir>] [--policies <file>]`: see [`check`]; exits
-//!   with an error if anything is found.
+//! - `base check [--src <dir>] [--policies <file>] [--trust-lock <file>]`:
+//!   see [`check`]; exits with an error if anything is found. Every
+//!   `.trust("reason")` the catalog's handlers compiled is listed and must
+//!   have its line in the `--trust-lock` file (see [`trust`]); without
+//!   `--trust-lock`, any `.trust` fails the check.
 //! - `base explain <type.op | handler | calendar> [--policies <file>]`: see
 //!   [`explain`].
 //! - `base fix [--src <dir>]`: rewrites the `triggers` of each Operation
@@ -166,7 +169,8 @@ pub fn run(
             };
             let mut findings =
                 check::check_sources(&sources, &declarations, &catalog, policies.as_ref());
-            let uses = trust::trust_uses(&sources);
+            // The catalog's `.trust`s, shown where the source has them.
+            let uses = trust::from_handlers(declarations.handlers, &trust::trust_uses(&sources));
             findings.extend(trust::check_lock(&uses, lock.as_deref()));
             findings.sort();
             let text: String = findings.iter().map(|f| format!("{f}\n")).collect();

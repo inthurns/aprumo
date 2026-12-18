@@ -617,6 +617,17 @@ fn listed(principals: &[Principal]) -> Authors {
 
 /// Every way an author's id could be written in a body: the uuid, its 32
 /// hex digits, and its decimal value.
+/// Whether `form` is in `text` as a whole token (not inside another id
+/// or number: the short test ids, in decimal, are also digits of others).
+fn shows(text: &str, form: &str) -> bool {
+    text.match_indices(form).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + form.len()..].chars().next();
+        let apart = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric());
+        apart(before) && apart(after)
+    })
+}
+
 fn id_forms(principal: Principal) -> Vec<String> {
     vec![
         uuid(principal.id),
@@ -809,7 +820,7 @@ fn a_read_never_shows_author_ids() -> TestResult {
         for text in &texts {
             for principal in [ANA, BRUNO, CONTACT] {
                 for form in id_forms(principal) {
-                    assert!(!text.contains(&form), "{form} in {text}");
+                    assert!(!shows(text, &form), "{form} in {text}");
                 }
             }
         }
@@ -1450,10 +1461,7 @@ fn a_hand_written_call_on_a_tainted_target_dies_with_no_effect() -> TestResult {
 
 impl Desk {
     /// The (state, reason) of each outbox row of `handler`, oldest first.
-    async fn rows_of(
-        &mut self,
-        handler: &str,
-    ) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    async fn rows_of(&mut self, handler: &str) -> Result<Vec<(String, String)>, Box<dyn Error>> {
         Ok(self
             .rows()
             .await?
@@ -1510,7 +1518,10 @@ fn a_system_handler_cannot_launder_what_it_was_told_to_trust() -> TestResult {
         // writes a Link back, as the leads' base.
         desk.cite(BRUNO, hub, other).await?;
         desk.work_all().await?;
-        assert_eq!(desk.rows_of("relay_vouched").await?, [("done".into(), "".into())]);
+        assert_eq!(
+            desk.rows_of("relay_vouched").await?,
+            [("done".into(), "".into())]
+        );
         // The Link back carries Bruno, who chose `other`.
         let back = desk.link_meta("RelayA", other).await?;
         let Authors::Listed(authors) = &back.authors else {
@@ -1557,12 +1568,18 @@ fn a_link_written_for_one_owner_is_not_trusted_by_another() -> TestResult {
         desk.cite(CARLA, hub, other).await?;
         desk.work_all().await?;
         // The clerks' base trusts Carla's citation and writes a Link back.
-        assert_eq!(desk.rows_of("relay_clerk").await?, [("done".into(), "".into())]);
+        assert_eq!(
+            desk.rows_of("relay_clerk").await?,
+            [("done".into(), "".into())]
+        );
         let back = desk.link_meta("RelayB", other).await?;
         let Authors::Listed(authors) = &back.authors else {
             return Err("many".into());
         };
-        assert!(authors.contains(&aprumo::provenance::system_author("clerk")), "{authors:?}");
+        assert!(
+            authors.contains(&aprumo::provenance::system_author("clerk")),
+            "{authors:?}"
+        );
         assert!(!authors.contains(&aprumo_postgres::roles::system_principal()));
         // Written by the clerks' base: never the leads'.
         assert_eq!(
@@ -1655,7 +1672,10 @@ fn a_run_before_the_backfill_dies_and_comes_back_after_it() -> TestResult {
             .retry_handler(&mut desk.app, ROOT_A, caller(ANA), id)
             .await?;
         desk.work().await?;
-        assert_eq!(desk.rows_of("stamp_mine").await?, [("done".into(), "".into())]);
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("done".into(), "".into())]
+        );
         assert_eq!(desk.attr(other, "stamped").await?, true);
         desk.db.drop().await
     })
@@ -1779,9 +1799,7 @@ fn run_undeclared_trust(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), Ha
     })
 }
 
-fn with_point_run(
-    run: fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>,
-) -> Declarations {
+fn with_point_run(run: fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>) -> Declarations {
     let handlers: Vec<HandlerRun> = app::DECLARATIONS
         .handlers
         .iter()
@@ -1800,7 +1818,10 @@ fn with_point_run(
 fn a_hand_written_key_that_was_never_trusted_dies() -> TestResult {
     run(async {
         for (run, reason) in [
-            (run_untrusted_key as fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>, "call_untrusted"),
+            (
+                run_untrusted_key as fn(&HandlerContext<'_>, &Calls) -> Result<(), HandlerStop>,
+                "call_untrusted",
+            ),
             (run_undeclared_trust, "trust_undeclared"),
         ] {
             let mut desk = desk_with(with_point_run(run)).await?;
@@ -1820,7 +1841,10 @@ fn a_hand_written_key_that_was_never_trusted_dies() -> TestResult {
         let other = desk.open(caller(ANA), "other").await?;
         desk.cite(ANA, hub, other).await?;
         desk.work().await?;
-        assert_eq!(desk.rows_of("point_title").await?, [("done".into(), "".into())]);
+        assert_eq!(
+            desk.rows_of("point_title").await?,
+            [("done".into(), "".into())]
+        );
         desk.db.drop().await
     })
 }

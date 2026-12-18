@@ -909,6 +909,7 @@ fn tick_meta(name: &'static str, authority: Authority) -> Result<HandlerMeta, Bo
         after: None,
         authority,
         calls: &[],
+        trusts: &[],
     })
 }
 

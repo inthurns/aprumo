@@ -14,7 +14,7 @@ use aprumo::event::{Draft, DraftField, Origin as EventOrigin};
 use aprumo::handler::{Authority as Acts, EventAt, HandlerRun, On, TargetTrust};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
-use aprumo::provenance::{Authors, Provenance};
+use aprumo::provenance::{Authors, Provenance, system_author};
 use aprumo::run::{InputValues, Loaded, Origin, PathStep, Runnable, Target};
 use aprumo::schedule::{After, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use serde_json::{Value as Json, json};
@@ -110,6 +110,13 @@ pub(crate) enum TargetsRead {
     /// The `uses` is not one a handler may declare (a `HandlerRun` written
     /// by hand): `dead`, with this reason.
     Refused(&'static str),
+    /// A structural Link to an Object of this target was written by an
+    /// agent, imported, or by whom cannot be known: `skipped`, `untrusted`.
+    Untrusted(&'static str),
+    /// A structural Link to an Object of a target has no provenance yet
+    /// (not backfilled): `dead`, `provenance_unknown`, to retry after the
+    /// backfill.
+    Unknown,
 }
 
 /// The targets of a handler run, as read again.
@@ -126,6 +133,10 @@ pub(crate) struct Found {
     /// target it reads): with the acting principal, the authors of what its
     /// `op!` inputs carry (plan 0.3, D12).
     pub(crate) read_authors: Authors,
+    /// The authors of the Link each Object along a Link was reached by
+    /// (`many` when not known): they go with its id into what an `op!`
+    /// does with it (review R4-1).
+    pub(crate) link_authors: BTreeMap<u128, Authors>,
 }
 
 /// The causer, as the snapshot of its outbox row holds it.
@@ -1035,6 +1046,7 @@ impl Executor {
         let mut trust = Vec::with_capacity(targets.len());
         let mut clean = BTreeSet::from([subject]);
         let mut read_authors = Authors::Listed(BTreeSet::new());
+        let mut link_authors: BTreeMap<u128, Authors> = BTreeMap::new();
         for (target, resolved) in targets.iter().zip(&found) {
             let mut objects = Vec::with_capacity(resolved.ids.len());
             let mut trusts = Vec::with_capacity(resolved.ids.len());
@@ -1053,25 +1065,51 @@ impl Executor {
                 };
                 if let Some(link) = link {
                     let written = link_provenance(tx, root, link.name, subject, *id).await?;
+                    // No provenance stored yet (not backfilled): not judged.
+                    // A structural Link waits for the backfill (`dead`,
+                    // retried after it); a reference one is neither trusted
+                    // nor known, and its id carries `many` authors.
+                    let known = written.is_some();
+                    let written = match written {
+                        Some(written) => written,
+                        None if link.structural => {
+                            return Ok(TargetsRead::Unknown);
+                        }
+                        None => Provenance {
+                            origin: EventOrigin::Imported,
+                            authors: Authors::Many,
+                            by: None,
+                        },
+                    };
+                    // Clean only when a person or the base wrote it, and who
+                    // is known (the backfill stores `by: null` when the
+                    // Event that made it is gone).
+                    let clean_origin = human_or_base(written.origin) && written.by.is_some();
                     if link.structural {
-                        // Clean only when a person or the base wrote it.
-                        if !written.as_ref().is_some_and(|p| human_or_base(p.origin)) {
-                            return Ok(TargetsRead::Skipped("untrusted"));
+                        if !clean_origin {
+                            return Ok(TargetsRead::Untrusted(target.name));
                         }
                         clean.insert(*id);
                     }
-                    let by_causer = written
-                        .as_ref()
-                        .is_some_and(|p| human_or_base(p.origin) && p.authors.is_only(causer));
-                    let trusted = match (owner, &written) {
-                        (None, _) => by_causer,
-                        (Some(owner), Some(p)) => {
-                            human_or_base(p.origin)
-                                && owner_wrote(tx, root, owner, &p.authors).await?
+                    // For `system`, what the causer alone wrote is no reason
+                    // to act (RV-7): `define_handler!` refuses asking it.
+                    let by_causer =
+                        owner.is_none() && clean_origin && written.authors.is_only(causer);
+                    let trusted = match owner {
+                        None => by_causer,
+                        Some(owner) => {
+                            clean_origin && owner_wrote(tx, root, owner, &written.authors).await?
                         }
-                        (Some(_), None) => false,
                     };
-                    trusts.push(TargetTrust { by_causer, trusted });
+                    trusts.push(TargetTrust {
+                        by_causer,
+                        trusted,
+                        known,
+                    });
+                    link_authors
+                        .entry(*id)
+                        .or_insert_with(|| Authors::Listed(BTreeSet::new()))
+                        .extend(&written.authors);
                 }
                 if target.has_read() {
                     for name in object.attrs.keys() {
@@ -1101,6 +1139,7 @@ impl Executor {
             targets: loaded,
             trust,
             clean,
+            link_authors,
             read_authors,
         }))
     }
@@ -1270,7 +1309,17 @@ async fn link_provenance(
         return Ok(None);
     };
     let json: Option<Json> = row.try_get(0)?;
-    Ok(json.as_ref().and_then(Provenance::from_json))
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    // Stored but unreadable: an error naming the Link, never `unknown`.
+    match Provenance::from_json(&json) {
+        Some(provenance) => Ok(Some(provenance)),
+        None => Err(ExecError::StoredProvenance {
+            object: to,
+            attr: format!("link {link}"),
+        }),
+    }
 }
 
 /// Whether a write of this origin can be clean: never one by an agent
@@ -1280,7 +1329,9 @@ fn human_or_base(origin: EventOrigin) -> bool {
 }
 
 /// Whether every author is a person who holds role `owner` now, or the
-/// base (RV-7); never with authors not known.
+/// base writing for `owner` (RV-7, review R4-1); never with authors not
+/// known. The base writing for another owner, or the base before authors
+/// were kept per owner, is not `owner`.
 async fn owner_wrote(
     tx: &Transaction<'_>,
     root: RootId,
@@ -1293,7 +1344,7 @@ async fn owner_wrote(
     if authors.is_empty() {
         return Ok(false);
     }
-    let system = roles::system_principal();
+    let system = system_author(owner);
     for author in authors {
         if *author == system {
             continue;

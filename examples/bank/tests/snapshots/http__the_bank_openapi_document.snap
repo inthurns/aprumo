@@ -1077,6 +1077,58 @@ expression: document
                               }
                             },
                             "additionalProperties": false
+                          },
+                          "provenance": {
+                            "type": "object",
+                            "properties": {
+                              "number": {
+                                "type": "object",
+                                "properties": {
+                                  "origin": {
+                                    "type": "string",
+                                    "enum": [
+                                      "direct",
+                                      "by_agent",
+                                      "system",
+                                      "imported"
+                                    ]
+                                  },
+                                  "authors": {
+                                    "type": "string",
+                                    "description": "How many authors, in decimal, or `many`."
+                                  }
+                                },
+                                "required": [
+                                  "origin",
+                                  "authors"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "balance": {
+                                "type": "object",
+                                "properties": {
+                                  "origin": {
+                                    "type": "string",
+                                    "enum": [
+                                      "direct",
+                                      "by_agent",
+                                      "system",
+                                      "imported"
+                                    ]
+                                  },
+                                  "authors": {
+                                    "type": "string",
+                                    "description": "How many authors, in decimal, or `many`."
+                                  }
+                                },
+                                "required": [
+                                  "origin",
+                                  "authors"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "required": [

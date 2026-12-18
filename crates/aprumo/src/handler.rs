@@ -126,6 +126,34 @@ pub struct HandlerMeta {
     pub authority: Authority,
     /// Each `op!` of its `do`, in order: (type path, short name).
     pub calls: &'static [(&'static str, &'static str)],
+    /// Each `.trust("reason")` of its `do`, in order (plan 0.3, RV-32):
+    /// what `base check` compares with `trust.lock`, and the only places
+    /// the worker lets a run trust a value.
+    pub trusts: &'static [TrustSite],
+}
+
+/// One `.trust("reason")` in a handler's `do`, as `define_handler!` saw it
+/// (after any `macro_rules!` that wrote it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustSite {
+    /// Where it is.
+    pub at: TrustAt,
+    /// The trusted expression, its tokens one space apart.
+    pub expr: &'static str,
+    /// The reason, as written.
+    pub reason: &'static str,
+}
+
+/// Where a `.trust` sits: the `op!` (its index in the `do`), the argument
+/// (`target` or an input field) and its order among the handler's `.trust`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrustAt {
+    /// The `op!`'s index.
+    pub op: usize,
+    /// `target`, or the input field.
+    pub argument: &'static str,
+    /// The `.trust`'s index in the handler.
+    pub occurrence: usize,
 }
 
 /// What runs a handler: its metadata, what it reads and its `do`.
@@ -198,6 +226,10 @@ pub struct TargetTrust {
     /// the `owner` role or by the base; for `as: causer`, by the causer
     /// alone. What `if_trusted()` asks.
     pub trusted: bool,
+    /// The Link's provenance is stored. A Link written before 0.3 R4 and
+    /// not backfilled has none: nothing about it is judged, and the run
+    /// stops ([`HandlerStop::ProvenanceUnknown`]).
+    pub known: bool,
 }
 
 impl<'a> HandlerContext<'a> {
@@ -244,6 +276,7 @@ impl<'a> HandlerContext<'a> {
         let recorded = calls.calls.borrow().len();
         let failed = RefCell::new(None);
         let cleared = calls.cleared.borrow().len();
+        let trusted = calls.trusted.borrow().len();
         let result = f(Scope {
             event: &self.event,
             specs,
@@ -263,6 +296,9 @@ impl<'a> HandlerContext<'a> {
             calls.calls.borrow_mut().truncate(recorded);
             let mut kept = calls.cleared.borrow_mut();
             let keep = kept.len().min(cleared);
+            kept.truncate(keep);
+            let mut kept = calls.trusted.borrow_mut();
+            let keep = kept.len().min(trusted);
             kept.truncate(keep);
         }
         result
@@ -436,7 +472,9 @@ impl<'b, T: crate::run::Viewable> Tainted<'b, Handle<'b, T, Read>> {
 impl<'b, T, M> Tainted<'b, Handle<'b, T, M>> {
     /// The handle, when the Link to the Object was written by the causer
     /// alone; otherwise the run stops, skipped (`untrusted`), even if the
-    /// `Result` is dropped.
+    /// `Result` is dropped. Only in `as: causer` handlers: for `as: system`
+    /// `define_handler!` refuses it (the owner's authority is no reason to
+    /// act on what the causer chose, RV-7).
     pub fn if_authored_by_causer(self) -> Result<Handle<'b, T, M>, HandlerStop> {
         let holds = self.trust.by_causer;
         self.clear(holds)
@@ -450,17 +488,48 @@ impl<'b, T, M> Tainted<'b, Handle<'b, T, M>> {
         self.clear(holds)
     }
 
+    /// As [`Self::if_authored_by_causer`], without stopping the run: the
+    /// handle, or `None` (the Object is passed over, never acted on). A
+    /// Link whose provenance is not stored still stops the run
+    /// ([`HandlerStop::ProvenanceUnknown`]): it is not judged.
+    pub fn authored_by_causer(self) -> Option<Handle<'b, T, M>> {
+        let holds = self.trust.by_causer;
+        self.judge(holds, false).ok()
+    }
+
+    /// As [`Self::if_trusted`], without stopping the run: the handle, or
+    /// `None` (see [`Self::authored_by_causer`]).
+    pub fn trusted(self) -> Option<Handle<'b, T, M>> {
+        let holds = self.trust.trusted;
+        self.judge(holds, false).ok()
+    }
+
     fn clear(self, holds: bool) -> Result<Handle<'b, T, M>, HandlerStop> {
-        if holds {
+        self.judge(holds, true)
+    }
+
+    /// The handle when `holds` (and the provenance is known), recorded as
+    /// cleared. Otherwise the stop, recorded as the run's failure when
+    /// `stops` or when the provenance is not known.
+    fn judge(self, holds: bool, stops: bool) -> Result<Handle<'b, T, M>, HandlerStop> {
+        if holds && self.trust.known {
             self.refs.calls.clear(self.inner.object.id);
             return Ok(self.inner);
         }
-        let stop = HandlerStop::Untrusted {
-            target: self.refs.target,
+        let stop = if self.trust.known {
+            HandlerStop::Untrusted {
+                target: self.refs.target,
+            }
+        } else {
+            HandlerStop::ProvenanceUnknown {
+                target: self.refs.target,
+            }
         };
-        let mut failed = self.refs.failed.borrow_mut();
-        if failed.is_none() {
-            *failed = Some(stop.clone());
+        if stops || !self.trust.known {
+            let mut failed = self.refs.failed.borrow_mut();
+            if failed.is_none() {
+                *failed = Some(stop.clone());
+            }
         }
         Err(stop)
     }
@@ -505,7 +574,17 @@ pub struct Trusted<'b, V> {
     _brand: Brand<'b>,
 }
 
-/// What `.trust("reason")` takes, and what it gives back. Sealed.
+/// What only [`Scope::trust`] holds, so that only `.trust("reason")`
+/// written as a whole `op!` argument clears a value: not constructible
+/// outside this crate, and branded with the run.
+#[derive(Debug)]
+pub struct TrustKey<'b> {
+    calls: &'b Calls,
+    _brand: Brand<'b>,
+}
+
+/// What `.trust("reason")` takes, and what it gives back. Sealed, and
+/// callable only with a [`TrustKey`] (review R4-2).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be trusted with `.trust`",
     note = "`.trust(\"reason\")` takes a tainted target of this handler or a plain value"
@@ -514,19 +593,19 @@ pub trait Trust<'b>: sealed::MadeByAprumo {
     /// The clean value.
     type Clean;
     /// Clears it.
-    fn clean(self, calls: &Calls) -> Self::Clean;
+    fn clean(self, key: TrustKey<'b>) -> Self::Clean;
 }
 impl<T, M> sealed::MadeByAprumo for Tainted<'_, Handle<'_, T, M>> {}
 impl<'b, T, M> Trust<'b> for Tainted<'b, Handle<'b, T, M>> {
     type Clean = Handle<'b, T, M>;
-    fn clean(self, calls: &Calls) -> Handle<'b, T, M> {
-        calls.clear(self.inner.object.id);
+    fn clean(self, key: TrustKey<'b>) -> Handle<'b, T, M> {
+        key.calls.clear(self.inner.object.id);
         self.inner
     }
 }
 impl<'b, T, M> Trust<'b> for Handle<'b, T, M> {
     type Clean = Handle<'b, T, M>;
-    fn clean(self, _: &Calls) -> Handle<'b, T, M> {
+    fn clean(self, _: TrustKey<'b>) -> Handle<'b, T, M> {
         self
     }
 }
@@ -552,7 +631,8 @@ mod sealed {
 /// reference to one). Sealed.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a target of this handler",
-    note = "an `op!` acts on a target the handler's `uses` declares"
+    note = "an `op!` acts on a target the handler's `uses` declares",
+    note = "a target along a `ref` Link arrives `Tainted`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`), or write `x.trust(\"reason\")` as the whole `op!` argument, with its entry in `trust.lock`"
 )]
 pub trait AsHandle<'b>: sealed::MadeByAprumo {
     /// Type of the Object.
@@ -590,7 +670,9 @@ impl<'b, H: AsHandle<'b> + ?Sized> AsHandle<'b> for &H {
 /// 0.3, RV-29).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be an `op!` input field of type `{T}` here",
-    note = "a handler passes values of the field's own type; an `Id` comes only from `.id()` of a clean target; a field the Operation finds Objects by takes only a clean `Id` or `value.trust(\"reason\")`"
+    label = "this value goes to an `op!` input field of type `{T}`",
+    note = "a handler passes values of the field's own type; an `Id` comes only from `.id()` of a clean target; a field the Operation finds Objects by takes only a clean `Id` or `value.trust(\"reason\")`",
+    note = "a target along a `ref` Link arrives `Tainted` and has no `.id()`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()`, or write `value.trust(\"reason\")` as the whole field value, with its entry in `trust.lock`"
 )]
 pub trait IntoField<'b, T, const KEY: bool>: sealed::MadeByAprumo {
     /// The value.
@@ -607,8 +689,8 @@ macro_rules! plain_fields {
         }
         impl<'b> Trust<'b> for $ty {
             type Clean = Trusted<'b, $ty>;
-            fn clean(self, _: &Calls) -> Trusted<'b, $ty> {
-                Trusted { value: self, _brand: PhantomData }
+            fn clean(self, key: TrustKey<'b>) -> Trusted<'b, $ty> {
+                Trusted { value: self, _brand: key._brand }
             }
         }
         impl<'b, const KEY: bool> IntoField<'b, $ty, KEY> for Trusted<'b, $ty> {
@@ -778,12 +860,27 @@ impl<'b> Scope<'b> {
     }
 
     /// What `x.trust("reason")` expands to, as a whole `op!` argument: the
-    /// value, clean. The reason is listed by `base check` and must have an
-    /// entry in `trust.lock`. Called by `op!` only.
+    /// value, clean, and the place recorded (`op!` index, argument, order
+    /// in the handler). The worker runs nothing trusted at a place the
+    /// handler's [`HandlerMeta::trusts`] does not list; `base check` holds
+    /// each listed one to its `trust.lock` entry. Called by `op!` only.
     #[doc(hidden)]
-    pub fn trust<V: Trust<'b>>(&self, value: V, reason: &'static str) -> V::Clean {
-        let _ = reason;
-        value.clean(self.calls)
+    pub fn trust<V: Trust<'b>>(
+        &self,
+        value: V,
+        op: usize,
+        argument: &'static str,
+        occurrence: usize,
+    ) -> V::Clean {
+        self.calls.trusted.borrow_mut().push(TrustAt {
+            op,
+            argument,
+            occurrence,
+        });
+        value.clean(TrustKey {
+            calls: self.calls,
+            _brand: PhantomData,
+        })
     }
 
     /// An `op!` input field (what `op!` wraps each field in). Called by
@@ -880,6 +977,15 @@ pub enum HandlerStop {
         /// The target.
         target: &'static str,
     },
+    /// The Link to an Object of target `target` has no stored provenance
+    /// (written before 0.3 R4, not backfilled): nothing is judged, the row
+    /// is `dead` (`provenance_unknown`) and can be retried after
+    /// `Executor::backfill_provenance`.
+    #[error("the provenance of a Link of target `{target}` is not stored yet")]
+    ProvenanceUnknown {
+        /// The target.
+        target: &'static str,
+    },
     /// The input of an `op!` did not fit its Operation.
     #[error("op! #{index}: {error}")]
     Input {
@@ -910,6 +1016,8 @@ pub struct Calls {
     calls: RefCell<Vec<Call>>,
     /// Objects of tainted targets the run cleared (`if_*`, `.trust`).
     cleared: RefCell<Vec<u128>>,
+    /// Where the run trusted a value (`.trust`).
+    trusted: RefCell<Vec<TrustAt>>,
 }
 
 impl Calls {
@@ -929,6 +1037,13 @@ impl Calls {
     /// act on (the worker checks it again).
     pub fn cleared(&self) -> BTreeSet<u128> {
         self.cleared.borrow().iter().copied().collect()
+    }
+
+    /// Where the run trusted a value (`.trust`), in order: the worker runs
+    /// nothing trusted at a place the handler does not declare, and no key
+    /// field it was not trusted at.
+    pub fn trusted(&self) -> Vec<TrustAt> {
+        self.trusted.borrow().clone()
     }
 
     fn clear(&self, id: u128) {
