@@ -106,6 +106,38 @@ Handlers, run (0.3, milestone R1b).
   a large order and a reassignment, both handlers.
 - `ExecError` gains `TooManyPending`; `TRANSACTION_LIMIT_MS` is public.
 
+`after`, calendars and `Tick` (0.3, milestone R2).
+
+- **Migration 0013** (`aprumo.schedules`, `work_index.next_tick`, one
+  outbox row per `Tick` firing). Nothing to do by hand.
+- **`after:`** on `define_handler!`: a duration (`after: 30m`, 1 s to
+  `MAX_AFTER`, 365 days) or `after: N business_days(<calendar>)` (1 to
+  `MAX_BUSINESS_DAYS`, 200). The row is due then; a count that ends more
+  than `MAX_AFTER_DAYS` (365) days later is born `dead`
+  (`after_too_far`).
+- **`define_calendar!`** (`weekend`, `holidays` file, `tz`, all required)
+  and **`catalog! { calendars: [...] }`**: a handler's calendar is listed.
+  The holidays file is the whole truth: past its last date every weekday
+  is a business day; `base explain <calendar>` shows the last one. Time
+  zones come from Postgres; **a worker refuses to start**
+  (`WorkerError::UnknownZone`) when a calendar's zone is unknown there.
+- **`on: Tick("<cron>"[, tz: <calendar>])`**: five fields, compile-checked
+  (no seconds: `MIN_TICK` is one minute; not both day fields; a cron that
+  never fires is refused). A `Tick` handler acts as `system`, with no
+  `uses`, no `after`, no causer. `create_root` schedules each one; for
+  roots created before, call **`Executor::schedule(client, root)`** once
+  per root after deploying. Missed firings fire once.
+- **API changes:** `HandlerMeta.on` is an `On` (`On::Event(kind)` or
+  `On::Tick(..)`) and `HandlerMeta` gains `after`; `HandlerEvent.kind` is
+  an `On` (`ev.kind.event()` gives the `EventKind` of an Event);
+  `EventAt` gains `Tick(µs)` and is no longer `non_exhaustive`;
+  `Declarations` gains `calendars`; `DeadRow` gains `tick`;
+  `worker::Report` gains `ticks`. Code that builds these by hand adds the
+  fields. `handler::wakes` replaces `generates` where an `On` is at hand.
+- `base explain` shows a handler's `after`, the next firing of a `Tick`
+  and a calendar; `base check` finds a `define_calendar!` outside the
+  catalog; `base fix` reads `Tick` handlers (no Operation lists them).
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on

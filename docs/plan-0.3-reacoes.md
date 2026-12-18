@@ -215,6 +215,13 @@ Mesmo formato do L5 da leitura:
   - A disputa do estado atômico das execuções presas não tem teste determinístico.
   - Resíduos (R7): `aprumo_worker` herda tudo de `aprumo_app` (inclusive inserir em `identities` e `roots`), limitado só pela policy de partição; restringir pede papéis separados por tabela. Linhas que nascem mortas não têm teto próprio (o de pendentes não as conta) nem retenção (`sweep_outbox` só apaga `done`/`skipped`): um teto e uma retenção para `dead` ficam para o R5.
   - Rota HTTP de `dead_handler_rows`/`retry_handler`: feed da 0.7.
+- **R2, o que ficou (D-0061 a D-0066):**
+  - Alvos de um `Tick`: no R2 um `Tick` não tem `self` nem `uses`, então não chama Operation (`ops: []` na prática). Ler Objects por consulta (e com que autoridade) depende de `Tainted`/proveniência: decidir no R4.
+  - `base explain` de um `Tick` com `tz:` mostra só que o disparo é na hora local do fuso: o CLI não tem os dados de fuso (vêm do Postgres). Mostrar o instante pede uma tabela de fusos no CLI ou consultar o banco.
+  - Calendário cujos feriados acabam: depois da última data todo dia fora do fim de semana é útil, sem alarme em execução (de propósito, para não virar bomba-relógio). Um aviso do `base check` quando a última data está a menos de N dias fica para o R5.
+  - Agenda de handler que saiu do catálogo fica parada para sempre (o app não tem `DELETE` em `schedules`): uma varredura pelo papel de shredding ou de manutenção fica para o R5.
+  - Disparo bloqueado pelo teto de pendentes: a raiz volta à rodada a cada volta enquanto o teto durar (o `next_tick` fica no passado). Aceitável com o teto alto; um recuo fica para o R5.
+  - Binários de versões diferentes (deploy em andamento) recalculam `next_tick` cada um com os `Tick` que conhece: o índice pode oscilar até o deploy terminar, sem perder disparo (a agenda é a verdade).
 - **Receita `abandon_invoice`** (S6): precisa de numeração no `apply` (`n.void`), que nenhuma release planeja, e de `call` (0.8). Fica `#[ignore]` citando esta pendência até um plano trazer a numeração.
 
 ---
