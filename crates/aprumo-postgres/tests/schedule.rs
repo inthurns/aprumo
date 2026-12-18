@@ -1,0 +1,908 @@
+//! `after`, calendars and `Tick` on Postgres 17 (plan 0.3, R2: D5, RV-4,
+//! RV-25). Due times and next firings are aged by the database owner's
+//! side (R27): the superuser fixes `app.root` for one transaction (the one
+//! `set_config` the lint sanctions in this file, under CODEOWNERS), so the
+//! root checks still hold. The app role never moves a time.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::time::{Duration, SystemTime};
+
+use aprumo::decl::Declarations;
+use aprumo::handler::{
+    Authority, Calls, Handler, HandlerContext, HandlerMeta, HandlerRun, HandlerStop, KindSource,
+    On,
+};
+use aprumo::id::RootId;
+use aprumo::principal::{Actor, Principal, PrincipalKind};
+use aprumo::schedule::{CalendarMeta, Cron, Date, TickMeta};
+use aprumo_postgres::begin_root;
+use aprumo_postgres::executor::{Caller, Executor};
+use aprumo_postgres::roles::Identity;
+use aprumo_postgres::schedule;
+use aprumo_postgres::worker::{
+    self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_PENDING_PER_ROOT, MIN_LEASE, Report, WorkerError,
+    WorkerSettings,
+};
+use common::{ROOT_A, ROOT_B, Role, TestDb, TestResult, run, uuid};
+use proptest::prelude::*;
+use tokio_postgres::Client;
+
+mod app {
+    use aprumo::handler::EventAt;
+    use aprumo::{
+        catalog, define_calendar, define_handler, define_operation, define_role, define_type,
+    };
+
+    // Business days are Monday, Wednesday and Friday: every Tuesday and
+    // Thursday from 2026 to 2030 is a holiday. A fixed offset (UTC-3; the
+    // sign of `Etc/` zones is inverted) keeps the pure model exact.
+    define_calendar! { mwf, weekend: [sat, sun], holidays: "calendars/mwf.txt", tz: "Etc/GMT+3" }
+    // One business day a week: 200 of them are past MAX_AFTER_DAYS.
+    define_calendar! { sundays, weekend: [mon, tue, wed, thu, fri, sat], holidays: "calendars/none.txt", tz: "UTC" }
+
+    define_type! { Approval {
+        attrs: { escalated: Bool init false, reminded: Bool init false },
+        permissions: { read: approvals, create: approvals },
+        ops: [request, escalate, remind],
+    }}
+    define_operation! { request on Approval, group: approvals, creates: true,
+        triggers: [escalate_sla, remind_later, far_away],
+    }
+    define_operation! { escalate on Approval, group: approvals, callers: [Person, System],
+        apply: |approval, _input| approval.set_escalated(true),
+    }
+    define_operation! { remind on Approval, group: approvals, callers: [Person, System],
+        apply: |approval, _input| approval.set_reminded(true),
+    }
+
+    define_handler! { escalate_sla, on: Approval.created, after: 2 business_days(mwf),
+        as: system(owner: boss, ops: [approval.escalate]),
+        uses: { a: self => reference },
+        do: |_ev, a| op!(approval.escalate, a),
+    }
+    define_handler! { remind_later, on: Approval.created, after: 30m, as: causer,
+        uses: { a: self => reference },
+        do: |_ev, a| op!(approval.remind, a),
+    }
+    define_handler! { far_away, on: Approval.created, after: 200 business_days(sundays),
+        as: system(owner: boss, ops: [approval.escalate]),
+        uses: { a: self => reference },
+        do: |_ev, a| op!(approval.escalate, a),
+    }
+    // Runs only when what woke it is a Tick at a time: skipped otherwise.
+    define_handler! { nightly, on: Tick("0 3 * * *"), as: system(owner: boss, ops: []),
+        do: |ev| {
+            let at_tick = if let EventAt::Tick(_) = ev.at { true } else { false };
+            guard!(at_tick && ev.kind.event().is_none())?;
+            Ok(())
+        },
+    }
+    define_handler! { morning, on: Tick("30 9 * * 1-5", tz: mwf),
+        as: system(owner: boss, ops: []),
+        do: |_ev| Ok(()),
+    }
+
+    define_role! { boss: [approvals, staff] }
+    define_role! { clerk: [approvals] }
+
+    catalog! {
+        types: [Approval],
+        links: [],
+        operations: [approval.request, approval.escalate, approval.remind],
+        roles: [boss, clerk],
+        handlers: [escalate_sla, remind_later, far_away, nightly, morning],
+        calendars: [mwf, sundays],
+        role_admin: staff,
+    }
+}
+
+const PARTITION: u32 = 3;
+const ISSUER: &str = "https://idp.example";
+const BOSS: Principal = Principal {
+    kind: PrincipalKind::Person,
+    id: 0x100,
+};
+const BRUNO: Principal = Principal {
+    kind: PrincipalKind::Person,
+    id: 0x200,
+};
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
+
+fn caller(root: RootId, principal: Principal) -> Caller {
+    Caller {
+        root,
+        actor: Actor {
+            principal,
+            on_behalf_of: None,
+        },
+        step_up_at: Some(SystemTime::now()),
+    }
+}
+
+fn settings(partition: u32) -> Result<WorkerSettings, Box<dyn Error>> {
+    Ok(WorkerSettings::new(
+        MAX_BATCH_PER_ROOT,
+        Duration::from_millis(50),
+        MIN_LEASE,
+        MAX_ATTEMPTS,
+        partition,
+    )?)
+}
+
+fn leak<T>(items: Vec<T>) -> &'static [T] {
+    Box::leak(items.into_boxed_slice())
+}
+
+/// The app's declarations without its `Tick` handlers (an older binary).
+fn without_ticks() -> Declarations {
+    let handlers: Vec<HandlerRun> = app::DECLARATIONS
+        .handlers
+        .iter()
+        .filter(|h| h.meta.on.event().is_some())
+        .copied()
+        .collect();
+    Declarations {
+        handlers: leak(handlers),
+        ..app::DECLARATIONS
+    }
+}
+
+struct Office {
+    db: TestDb,
+    executor: Executor,
+    app: Client,
+    worker: Client,
+    admin: Client,
+}
+
+async fn office_with(declarations: Declarations, roots: &[RootId]) -> Result<Office, Box<dyn Error>> {
+    let db = TestDb::fresh().await?;
+    let executor = Executor::new(declarations, app::catalog())?;
+    let mut app = db.connect_as(Role::App).await?;
+    for root in roots {
+        executor
+            .create_root(
+                &mut app,
+                *root,
+                "",
+                BOSS,
+                "boss",
+                Identity {
+                    iss: ISSUER,
+                    sub: "boss",
+                },
+            )
+            .await?;
+        executor
+            .give_role(&mut app, *root, caller(*root, BOSS), "clerk", BRUNO)
+            .await?;
+    }
+    let worker = db.connect_as(Role::Worker(PARTITION)).await?;
+    let admin = db.connect_as(Role::Admin).await?;
+    Ok(Office {
+        db,
+        executor,
+        app,
+        worker,
+        admin,
+    })
+}
+
+async fn office() -> Result<Office, Box<dyn Error>> {
+    office_with(app::DECLARATIONS, &[ROOT_A]).await
+}
+
+/// Now, in microseconds since 1970, by the database's clock.
+async fn db_now(client: &Client) -> Result<i64, Box<dyn Error>> {
+    Ok(client
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+            &[],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+impl Office {
+    async fn request(&mut self, root: RootId) -> Result<u128, Box<dyn Error>> {
+        let done = self
+            .executor
+            .execute::<app::ApprovalRequest>(
+                &mut self.app,
+                root,
+                caller(root, BRUNO),
+                None,
+                &app::ApprovalRequestInput {},
+            )
+            .await?;
+        Ok(done.created.ok_or("no approval")?)
+    }
+
+    async fn work(&mut self, root: RootId) -> Result<Report, Box<dyn Error>> {
+        Ok(worker::run_pending(&mut self.worker, &self.executor, &settings(PARTITION)?, root).await?)
+    }
+
+    /// Runs `sql` (the root as `$1`) as the superuser, with `app.root` for
+    /// this transaction only: the root checks hold (R27, D-0039).
+    async fn as_owner(&mut self, root: RootId, sql: &str) -> Result<u64, Box<dyn Error>> {
+        let root = uuid(root.raw());
+        let tx = self.admin.transaction().await?;
+        tx.execute("SELECT set_config('app.root', $1, true)", &[&root])
+            .await?;
+        let n = tx.execute(sql, &[&root]).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// `(handler, next_at in µs)` of `root`'s schedules, by handler.
+    async fn schedules(&mut self, root: RootId) -> Result<Vec<(String, i64)>, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, root).await?;
+        let rows = tx
+            .query(
+                "SELECT handler, (extract(epoch FROM next_at) * 1000000)::bigint
+                 FROM aprumo.schedules ORDER BY handler",
+                &[],
+            )
+            .await?;
+        tx.commit().await?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((row.try_get(0)?, row.try_get(1)?));
+        }
+        Ok(out)
+    }
+
+    /// `(state, reason, tick_at in µs, due_at in µs)` of `handler`'s rows.
+    async fn rows(
+        &mut self,
+        root: RootId,
+        handler: &str,
+    ) -> Result<Vec<(String, String, Option<i64>, i64)>, Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, root).await?;
+        let rows = tx
+            .query(
+                "SELECT state, coalesce(reason, ''),
+                        (extract(epoch FROM tick_at) * 1000000)::bigint,
+                        (extract(epoch FROM due_at) * 1000000)::bigint
+                 FROM aprumo.outbox WHERE handler = $1 ORDER BY tick_at, due_at",
+                &[&handler],
+            )
+            .await?;
+        tx.commit().await?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?));
+        }
+        Ok(out)
+    }
+
+    /// `(pending, next_tick in µs)` of `root`'s index row.
+    async fn index(&mut self, root: RootId) -> Result<(i64, Option<i64>), Box<dyn Error>> {
+        let tx = begin_root(&mut self.app, root).await?;
+        let row = tx
+            .query_one(
+                "SELECT pending, (extract(epoch FROM next_tick) * 1000000)::bigint
+                 FROM aprumo.work_index",
+                &[],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+}
+
+// ---------------------------------------------------------------------
+// The pure model of a business-day count in a fixed-offset zone.
+
+/// The holidays of a calendar file, as days since 1970-01-01.
+fn holidays(text: &str) -> BTreeSet<i64> {
+    text.lines()
+        .filter_map(Date::parse)
+        .map(Date::days_since_epoch)
+        .collect()
+}
+
+/// `base` plus `n` business days of a calendar (weekend bit set, Monday
+/// bit 0) in a zone `offset` µs east of UTC, at the same local time. Day by
+/// day, nothing shared with the code under test.
+fn model_due(base: i64, n: u32, weekend: u8, holidays: &BTreeSet<i64>, offset: i64) -> i64 {
+    let local = base + offset;
+    let mut day = local.div_euclid(MICROS_PER_DAY);
+    let time = local.rem_euclid(MICROS_PER_DAY);
+    let mut left = n;
+    while left > 0 {
+        day += 1;
+        // 1970-01-01 was a Thursday (Monday is 0).
+        let weekday = (day + 3).rem_euclid(7);
+        let off = weekend & (1 << weekday) != 0 || holidays.contains(&day);
+        if !off {
+            left -= 1;
+        }
+    }
+    day * MICROS_PER_DAY + time - offset
+}
+
+const MWF: CalendarMeta = <app::mwf as aprumo::schedule::Calendar>::META;
+
+fn fixed(zone: &'static str, weekend: u8) -> CalendarMeta {
+    CalendarMeta {
+        name: "fixed",
+        path: "tests::fixed",
+        weekend,
+        holidays: MWF.holidays,
+        zone,
+    }
+}
+
+#[test]
+fn business_days_in_postgres_match_the_pure_model() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let client = db.connect_as(Role::App).await?;
+        let days = holidays(MWF.holidays);
+        // Fixed offsets (`Etc/GMT+3` is UTC-3) and weekends of every shape.
+        let zones = [("UTC", 0i64), ("Etc/GMT+3", -3), ("Etc/GMT-14", 14), ("Etc/GMT+12", -12)];
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 64,
+            ..ProptestConfig::default()
+        });
+        // 2025-06-01 to 2031-06-01: across the turns of the years, inside
+        // and past the holidays.
+        let strategy = (
+            1_748_736_000i64 * MICROS_PER_SECOND..1_938_124_800i64 * MICROS_PER_SECOND,
+            1u32..=40,
+            0usize..zones.len(),
+            0u8..0x7f,
+        );
+        let mut cases = Vec::new();
+        runner.run(&strategy, |case| {
+            cases.push(case);
+            Ok(())
+        })?;
+        for (base, n, zone, weekend) in cases {
+            let (name, hours) = zones[zone];
+            let calendar = fixed(name, weekend);
+            let offset = hours * 3_600 * MICROS_PER_SECOND;
+            let expected = model_due(base, n, weekend, &days, offset);
+            let got = schedule::business_days_due(&client, base, n, &calendar).await?;
+            // Past MAX_AFTER_DAYS days (local dates) the count gives up:
+            // the row is born dead.
+            let span = (expected + offset).div_euclid(MICROS_PER_DAY)
+                - (base + offset).div_euclid(MICROS_PER_DAY);
+            let want = (span <= i64::from(aprumo::schedule::MAX_AFTER_DAYS)).then_some(expected);
+            assert_eq!(got, want, "{base} + {n} in {name}, weekend {weekend:#x}");
+        }
+        db.drop().await
+    })
+}
+
+#[test]
+fn business_days_across_daylight_saving_keep_the_local_time() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let client = db.connect_as(Role::App).await?;
+        let new_york = |weekend| CalendarMeta {
+            name: "ny",
+            path: "tests::ny",
+            weekend,
+            holidays: "",
+            zone: "America/New_York",
+        };
+        let at = |text: &str| -> Result<i64, Box<dyn Error>> {
+            let micros: i64 = text.parse()?;
+            Ok(micros * MICROS_PER_SECOND)
+        };
+        // Friday 2026-03-06 10:00 EST (15:00 UTC) + 1 → Monday 10:00 EDT
+        // (14:00 UTC): the same local hour, one hour less in UTC.
+        let friday = at("1772809200")?;
+        let due = schedule::business_days_due(&client, friday, 1, &new_york(0b110_0000)).await?;
+        assert_eq!(due, Some(at("1773064800")?));
+        // Saturday 2026-03-07 02:30 EST + 1 (no weekend) → Sunday 02:30,
+        // which does not exist: 03:30 EDT (07:30 UTC), forward.
+        let saturday = at("1772868600")?;
+        let due = schedule::business_days_due(&client, saturday, 1, &new_york(0)).await?;
+        assert_eq!(due, Some(at("1772955000")?));
+        // Saturday 2026-10-31 01:30 EDT + 1 → Sunday 01:30, which happens
+        // twice: the later one, EST (06:30 UTC).
+        let before = at("1793424600")?;
+        let due = schedule::business_days_due(&client, before, 1, &new_york(0)).await?;
+        assert_eq!(due, Some(at("1793514600")?));
+        db.drop().await
+    })
+}
+
+#[test]
+fn next_firings_in_a_zone_fire_once_a_day_across_daylight_saving() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let client = db.connect_as(Role::App).await?;
+        let calendar: &'static CalendarMeta = Box::leak(Box::new(CalendarMeta {
+            name: "ny",
+            path: "tests::ny",
+            weekend: 0,
+            holidays: "",
+            zone: "America/New_York",
+        }));
+        let text = "30 2 * * *";
+        let tick = TickMeta {
+            text,
+            cron: Cron::parse(text).map_err(|e| format!("{e:?}"))?,
+            zone: Some(calendar),
+        };
+        // From Saturday 2026-03-07 03:00 EST: Sunday's 02:30 does not
+        // exist (03:30 EDT, 07:30 UTC), then Monday 02:30 EDT (06:30 UTC).
+        let mut after = 1_772_870_400 * MICROS_PER_SECOND;
+        let mut fired = Vec::new();
+        for _ in 0..2 {
+            after = schedule::next_tick(&client, after, &tick)
+                .await?
+                .ok_or("no next firing")?;
+            fired.push(after / MICROS_PER_SECOND);
+        }
+        assert_eq!(fired, [1_772_955_000, 1_773_037_800]);
+        // From Saturday 2026-10-31 03:00 EDT, around the repeated hour:
+        // one firing on Sunday (02:30 EST, 07:30 UTC).
+        let after = 1_793_430_000 * MICROS_PER_SECOND;
+        let next = schedule::next_tick(&client, after, &tick)
+            .await?
+            .ok_or("no next firing")?;
+        assert_eq!(next / MICROS_PER_SECOND, 1_793_518_200);
+        db.drop().await
+    })
+}
+
+#[test]
+fn an_unknown_zone_is_named_before_the_worker_starts() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let client = db.connect_as(Role::App).await?;
+        let mars = CalendarMeta {
+            name: "mars",
+            path: "tests::mars",
+            weekend: 0,
+            holidays: "",
+            zone: "Mars/Olympus",
+        };
+        let known = schedule::check_zones(&client, &[MWF]).await;
+        assert!(known.is_ok(), "{known:?}");
+        let unknown = schedule::check_zones(&client, &[MWF, mars]).await;
+        let message = format!("{}", unknown.as_ref().err().ok_or("accepted")?);
+        assert!(
+            message.contains("mars") && message.contains("Mars/Olympus"),
+            "{message}"
+        );
+        // The worker checks first, and stops.
+        let executor = Executor::new(
+            Declarations {
+                calendars: leak(vec![MWF, mars]),
+                ..app::DECLARATIONS
+            },
+            app::catalog(),
+        )?;
+        let mut worker = db.connect_as(Role::Worker(PARTITION)).await?;
+        let ran = worker::run(&mut worker, &executor, &settings(PARTITION)?).await;
+        assert!(
+            matches!(&ran, Err(WorkerError::UnknownZone { calendar, zone })
+                if calendar == "mars" && zone == "Mars/Olympus"),
+            "{ran:?}"
+        );
+        db.drop().await
+    })
+}
+
+// ---------------------------------------------------------------------
+// `after`.
+
+#[test]
+fn after_a_duration_the_row_waits_its_due_time() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let before = db_now(&s.admin).await?;
+        s.request(ROOT_A).await?;
+        let after = db_now(&s.admin).await?;
+        let rows = s.rows(ROOT_A, "remind_later").await?;
+        let [(state, _, None, due)] = rows.as_slice() else {
+            return Err(format!("{rows:?}").into());
+        };
+        assert_eq!(state, "pending");
+        let wait = 30 * 60 * MICROS_PER_SECOND;
+        assert!(
+            (before + wait..=after + wait).contains(due),
+            "{before} {due} {after}"
+        );
+        // Not due: the worker leaves it (and the business-day row).
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.done, 0, "{report:?}");
+        assert_eq!(s.rows(ROOT_A, "remind_later").await?[0].0, "pending");
+        // 31 minutes later (by the owner): it runs.
+        s.as_owner(
+            ROOT_A,
+            "UPDATE aprumo.outbox SET due_at = due_at - interval '31 minutes'
+             WHERE root = $1::text::uuid AND handler = 'remind_later'",
+        )
+        .await?;
+        s.as_owner(
+            ROOT_A,
+            "UPDATE aprumo.work_index SET next_due = next_due - interval '31 minutes'
+             WHERE root = $1::text::uuid",
+        )
+        .await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.done, 1, "{report:?}");
+        assert_eq!(s.rows(ROOT_A, "remind_later").await?[0].0, "done");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn after_business_days_skips_the_weekend_and_the_holidays() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let before = db_now(&s.admin).await?;
+        s.request(ROOT_A).await?;
+        let after = db_now(&s.admin).await?;
+        let rows = s.rows(ROOT_A, "escalate_sla").await?;
+        let [(state, _, None, due)] = rows.as_slice() else {
+            return Err(format!("{rows:?}").into());
+        };
+        assert_eq!(state, "pending");
+        let days = holidays(MWF.holidays);
+        let offset = -3 * 3_600 * MICROS_PER_SECOND;
+        let low = model_due(before, 2, MWF.weekend, &days, offset);
+        let high = model_due(after, 2, MWF.weekend, &days, offset);
+        assert!((low..=high).contains(due), "{low} {due} {high}");
+        // A Monday, a Wednesday or a Friday, local time.
+        let weekday = ((due + offset).div_euclid(MICROS_PER_DAY) + 3).rem_euclid(7);
+        assert!([0, 2, 4].contains(&weekday), "{weekday}");
+        // Due: the worker escalates.
+        s.as_owner(
+            ROOT_A,
+            "UPDATE aprumo.outbox SET due_at = now() - interval '1 second'
+             WHERE root = $1::text::uuid AND handler = 'escalate_sla'",
+        )
+        .await?;
+        s.as_owner(
+            ROOT_A,
+            "UPDATE aprumo.work_index SET next_due = now() - interval '1 second'
+             WHERE root = $1::text::uuid",
+        )
+        .await?;
+        s.work(ROOT_A).await?;
+        assert_eq!(s.rows(ROOT_A, "escalate_sla").await?[0].0, "done");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn business_days_past_the_ceiling_are_born_dead() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        s.request(ROOT_A).await?;
+        let rows = s.rows(ROOT_A, "far_away").await?;
+        let [(state, reason, None, _)] = rows.as_slice() else {
+            return Err(format!("{rows:?}").into());
+        };
+        assert_eq!((state.as_str(), reason.as_str()), ("dead", "after_too_far"));
+        // Born dead: a retry changes nothing, so it is refused.
+        let dead = s
+            .executor
+            .dead_handler_rows(&mut s.app, ROOT_A, caller(ROOT_A, BOSS))
+            .await?;
+        let row = dead.iter().find(|r| r.handler == "far_away").ok_or("listed")?;
+        assert!(row.born_dead, "{row:?}");
+        // The two others count; the dead one does not.
+        assert_eq!(s.index(ROOT_A).await?.0, 2);
+        s.db.drop().await
+    })
+}
+
+// ---------------------------------------------------------------------
+// `Tick`.
+
+#[test]
+fn create_root_schedules_each_tick_and_indexes_the_first() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let now = db_now(&s.admin).await?;
+        let schedules = s.schedules(ROOT_A).await?;
+        let names: Vec<&str> = schedules.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(names, ["morning", "nightly"]);
+        for (handler, next) in &schedules {
+            // Strictly later, within a week (`morning` skips the weekend).
+            assert!(*next > now - MICROS_PER_SECOND, "{handler}");
+            assert!(*next <= now + 7 * MICROS_PER_DAY, "{handler}");
+        }
+        // `nightly` fires at 03:00 UTC.
+        let nightly = schedules[1].1;
+        assert_eq!(nightly.rem_euclid(MICROS_PER_DAY), 3 * 3_600 * MICROS_PER_SECOND);
+        // `morning` at 09:30 UTC-3 (12:30 UTC), Monday to Friday.
+        let morning = schedules[0].1;
+        assert_eq!(morning.rem_euclid(MICROS_PER_DAY), (12 * 60 + 30) * 60 * MICROS_PER_SECOND);
+        let first = schedules.iter().map(|(_, n)| *n).min();
+        assert_eq!(s.index(ROOT_A).await?, (0, first));
+        s.db.drop().await
+    })
+}
+
+/// Dates `handler`'s next firing in `root` back by `hours`, and the index.
+async fn age_tick(s: &mut Office, root: RootId, handler: &str, hours: i32) -> TestResult {
+    s.as_owner(
+        root,
+        &format!(
+            "UPDATE aprumo.schedules SET next_at = next_at - make_interval(hours => {hours})
+             WHERE root = $1::text::uuid AND handler = '{handler}'"
+        ),
+    )
+    .await?;
+    s.as_owner(
+        root,
+        "UPDATE aprumo.work_index
+         SET next_tick = (SELECT min(next_at) FROM aprumo.schedules WHERE root = $1::text::uuid)
+         WHERE root = $1::text::uuid",
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn missed_firings_fire_once() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        // Three days missed.
+        age_tick(&mut s, ROOT_A, "nightly", 3 * 24).await?;
+        let missed = s.schedules(ROOT_A).await?[1].1;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
+        let rows = s.rows(ROOT_A, "nightly").await?;
+        let [(state, _, Some(tick_at), _)] = rows.as_slice() else {
+            return Err(format!("{rows:?}").into());
+        };
+        // Ran as a Tick (its guard held), for the firing it missed.
+        assert_eq!((state.as_str(), *tick_at), ("done", missed));
+        // The next firing is after now, at 03:00 UTC again.
+        let now = db_now(&s.admin).await?;
+        let next = s.schedules(ROOT_A).await?[1].1;
+        assert!(next > now && next <= now + MICROS_PER_DAY, "{now} {next}");
+        assert_eq!(next.rem_euclid(MICROS_PER_DAY), 3 * 3_600 * MICROS_PER_SECOND);
+        // Nothing more until then.
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        assert_eq!(s.rows(ROOT_A, "nightly").await?.len(), 1);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn two_workers_fire_one_firing_once() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let mut second = s.db.connect_as(Role::Worker(PARTITION)).await?;
+        let settings = settings(PARTITION)?;
+        let (one, two) = tokio::join!(
+            worker::run_pending(&mut s.worker, &s.executor, &settings, ROOT_A),
+            worker::run_pending(&mut second, &s.executor, &settings, ROOT_A),
+        );
+        let (one, two) = (one?, two?);
+        assert_eq!(one.ticks + two.ticks, 1, "{one:?} {two:?}");
+        assert_eq!(s.rows(ROOT_A, "nightly").await?.len(), 1);
+        // The outbox refuses a second row of the same firing outright.
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        let again = tx
+            .execute(
+                "INSERT INTO aprumo.outbox (root, id, tick_at, kind, handler, state, due_at, depth)
+                 SELECT root, gen_random_uuid(), tick_at, kind, handler, 'pending', now(), 1
+                 FROM aprumo.outbox WHERE handler = 'nightly'",
+                &[],
+            )
+            .await;
+        let code = again.as_ref().err().and_then(common::sqlstate);
+        assert_eq!(code, Some("23505"), "{again:?}");
+        drop(tx);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_worker_sees_no_schedule_of_another_partition_nor_without_app_root() -> TestResult {
+    run(async {
+        let mut s = office_with(app::DECLARATIONS, &[ROOT_A, ROOT_B]).await?;
+        assert_eq!(worker::partition_of(ROOT_B), 0);
+        // The worker of B's partition, with app.root A: nothing.
+        let mut other = s.db.connect_as(Role::Worker(0)).await?;
+        let tx = begin_root(&mut other, ROOT_A).await?;
+        let seen: i64 = tx
+            .query_one("SELECT count(*) FROM aprumo.schedules", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(seen, 0);
+        let moved = tx
+            .execute("UPDATE aprumo.schedules SET next_at = now()", &[])
+            .await?;
+        assert_eq!(moved, 0);
+        tx.commit().await?;
+        // Without app.root, no schedule at all, even its own partition's.
+        let seen: i64 = s
+            .worker
+            .query_one("SELECT count(*) FROM aprumo.schedules", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(seen, 0);
+        // A's schedules stay A's: B has its own two.
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        let mine: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM aprumo.schedules WHERE root = $1::text::uuid",
+                &[&uuid(ROOT_B.raw())],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        assert_eq!(mine, 0);
+        assert_eq!(s.schedules(ROOT_B).await?.len(), 2);
+        // And the app may not delete a schedule (no DELETE grant).
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        let refused = tx.execute("DELETE FROM aprumo.schedules", &[]).await;
+        let code = refused.as_ref().err().and_then(common::sqlstate);
+        assert_eq!(code, Some("42501"), "{refused:?}");
+        drop(tx);
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_round_finds_a_root_by_its_tick_alone() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        let settings = settings(PARTITION)?;
+        let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let report = worker::run_round(&mut s.worker, &s.executor, &settings).await?;
+        assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn an_unknown_tick_waits_for_a_worker_that_knows_it_then_fires_once() -> TestResult {
+    run(async {
+        // An older binary creates the root: no schedule.
+        let mut s = office_with(without_ticks(), &[ROOT_A]).await?;
+        assert!(s.schedules(ROOT_A).await?.is_empty());
+        // The new one schedules its Ticks in the existing root, once.
+        let new = Executor::new(app::DECLARATIONS, app::catalog())?;
+        assert_eq!(new.schedule(&mut s.app, ROOT_A).await?, 2);
+        assert_eq!(new.schedule(&mut s.app, ROOT_A).await?, 0);
+        age_tick(&mut s, ROOT_A, "nightly", 48).await?;
+        // The old worker does not know `nightly`: it leaves the schedule.
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        assert!(s.rows(ROOT_A, "nightly").await?.is_empty());
+        // The new one fires it once.
+        let report =
+            worker::run_pending(&mut s.worker, &new, &settings(PARTITION)?, ROOT_A).await?;
+        assert_eq!((report.ticks, report.done), (1, 1), "{report:?}");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn a_full_root_fires_nothing_until_it_has_room() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        age_tick(&mut s, ROOT_A, "nightly", 1).await?;
+        let due = s.schedules(ROOT_A).await?[1].1;
+        s.as_owner(
+            ROOT_A,
+            &format!(
+                "UPDATE aprumo.work_index SET pending = {MAX_PENDING_PER_ROOT}
+                 WHERE root = $1::text::uuid"
+            ),
+        )
+        .await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.ticks, 0, "{report:?}");
+        assert!(s.rows(ROOT_A, "nightly").await?.is_empty());
+        // The firing is not lost: it waits.
+        assert_eq!(s.schedules(ROOT_A).await?[1].1, due);
+        s.as_owner(
+            ROOT_A,
+            "UPDATE aprumo.work_index SET pending = 0 WHERE root = $1::text::uuid",
+        )
+        .await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.ticks, 1, "{report:?}");
+        s.db.drop().await
+    })
+}
+
+// ---------------------------------------------------------------------
+// Rows a `Tick` handler cannot run (written by hand, as a tampered catalog
+// or a poisoned row would hand them to the worker).
+
+#[test]
+fn an_event_row_for_a_tick_handler_dies_malformed() -> TestResult {
+    run(async {
+        let mut s = office().await?;
+        s.request(ROOT_A).await?;
+        let tx = begin_root(&mut s.app, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.outbox (root, id, event_seq, kind, handler, state, due_at, depth,
+                                        authority_snapshot)
+             SELECT root, gen_random_uuid(), event_seq, kind, 'nightly', 'pending',
+                    now() - interval '1 hour', 1, authority_snapshot
+             FROM aprumo.outbox WHERE handler = 'remind_later'",
+            &[],
+        )
+        .await?;
+        tx.execute("UPDATE aprumo.work_index SET pending = pending + 1", &[])
+            .await?;
+        tx.commit().await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!(report.dead, 1, "{report:?}");
+        let rows = s.rows(ROOT_A, "nightly").await?;
+        assert_eq!(rows[0].1, "malformed_row", "{rows:?}");
+        s.db.drop().await
+    })
+}
+
+fn tick_meta(name: &'static str, authority: Authority) -> Result<HandlerMeta, Box<dyn Error>> {
+    let text = "0 3 * * *";
+    Ok(HandlerMeta {
+        name,
+        path: name,
+        on: On::Tick(TickMeta {
+            text,
+            cron: Cron::parse(text).map_err(|e| format!("{e:?}"))?,
+            zone: None,
+        }),
+        source: KindSource::Tick,
+        after: None,
+        authority,
+        calls: &[],
+    })
+}
+
+fn run_nothing(_cx: &HandlerContext<'_>, _calls: &Calls) -> Result<(), HandlerStop> {
+    Ok(())
+}
+
+#[test]
+fn hand_written_ticks_with_a_causer_or_targets_die_with_their_reason() -> TestResult {
+    run(async {
+        let system = Authority::System {
+            owner: "boss",
+            ops: &[],
+        };
+        let targeted = HandlerRun {
+            meta: tick_meta("tick_targeted", system)?,
+            targets: <app::remind_later as Handler>::RUN.targets,
+            run: run_nothing,
+        };
+        let causer = HandlerRun {
+            meta: tick_meta("tick_causer", Authority::Causer)?,
+            targets: &[],
+            run: run_nothing,
+        };
+        let mut handlers = app::DECLARATIONS.handlers.to_vec();
+        handlers.extend([targeted, causer]);
+        let declarations = Declarations {
+            handlers: leak(handlers),
+            ..app::DECLARATIONS
+        };
+        let mut s = office_with(declarations, &[ROOT_A]).await?;
+        assert_eq!(s.schedules(ROOT_A).await?.len(), 4);
+        age_tick(&mut s, ROOT_A, "tick_targeted", 1).await?;
+        age_tick(&mut s, ROOT_A, "tick_causer", 1).await?;
+        let report = s.work(ROOT_A).await?;
+        assert_eq!((report.ticks, report.dead), (2, 2), "{report:?}");
+        assert_eq!(s.rows(ROOT_A, "tick_targeted").await?[0].1, "tick_targets");
+        assert_eq!(s.rows(ROOT_A, "tick_causer").await?[0].1, "tick_causer");
+        s.db.drop().await
+    })
+}
