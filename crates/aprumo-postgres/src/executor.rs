@@ -50,6 +50,8 @@ use tokio_postgres::{Client, Transaction};
 use crate::roles::Identity;
 
 mod aggregate;
+pub(crate) mod handler;
+pub use handler::{DeadRow, MAX_DEAD_ROWS};
 
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 pub use aggregate::{
@@ -72,6 +74,10 @@ pub const IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Longest `Idempotency-Key`, in characters (printable ASCII).
 pub const IDEMPOTENCY_KEY_MAX: usize = 255;
+
+/// Keys that start with this are the base's own (a handler's `op!`, plan
+/// 0.3 RV-28): a call from outside never uses one (`BadIdempotencyKey`).
+pub const RESERVED_KEY_PREFIX: &str = "aprumo/";
 
 /// Longest validity of a delegation to an agent. Renewing is delegating
 /// again (with step-up); an app may ask for less.
@@ -153,6 +159,11 @@ pub enum ExecError {
     /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
     #[error("rate limited")]
     RateLimited,
+    /// The root already has [`crate::worker::MAX_PENDING_PER_ROOT`]
+    /// handler runs waiting: the Operation that would add more is refused
+    /// whole (plan 0.3, RV-22). A fixed 429.
+    #[error("too many pending handler runs")]
+    TooManyPending,
     /// A stored value an aggregate sums or groups by does not read as the
     /// attribute's type (a sum within `aprumo::money::REACHABLE`, an `Int`
     /// dimension within `MAX_JSON_INT`): never a zero nor a `null`.
@@ -269,6 +280,39 @@ pub fn lock_order(requests: &[(u128, Strength)]) -> Vec<(u128, Strength)> {
     by_id.into_iter().collect()
 }
 
+/// Whether running `run` gives or takes a membership: its transaction
+/// takes the membership lock exclusive (first command after binding).
+fn gives_membership(run: &Runnable) -> bool {
+    run.targets
+        .iter()
+        .flat_map(|t| t.modes)
+        .any(|m| matches!(m, Mode::Link(l) | Mode::Unlink(l) if l.kind == LinkKind::MemberOf))
+}
+
+/// The handler run that asked for an Operation (the worker sets it).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HandlerOrigin {
+    /// The depth of its outbox row: the rows the Operation writes are one
+    /// deeper.
+    pub(crate) depth: i32,
+    /// The handler.
+    pub(crate) handler: &'static str,
+    /// The seq of the Event that woke it.
+    pub(crate) event: u64,
+}
+
+/// The Cedar `context.via` of a request made for a handler run (plan 0.3,
+/// RV-26): fixed, never from an input.
+pub(crate) const VIA_HANDLER: &str = "handler";
+/// The `context.via` of every other request.
+pub(crate) const VIA_DIRECT: &str = "direct";
+/// Field of a handler-run Operation's Event naming the handler (a dot: no
+/// input field can be named so).
+pub const HANDLER_FIELD: &str = "aprumo.handler";
+/// Field of a handler-run Operation's Event with the seq of the Event that
+/// woke the handler (its cause, plan 0.3, R1b).
+pub const CAUSE_FIELD: &str = "aprumo.cause";
+
 /// Runs Operations of one app.
 pub struct Executor {
     declarations: Declarations,
@@ -329,6 +373,7 @@ pub struct Call<'a> {
 }
 
 /// Whose authority an execution uses.
+#[derive(Clone, Debug)]
 struct Authority {
     /// Whose roles and grants count: the caller, or the person an agent
     /// acts for.
@@ -341,6 +386,10 @@ struct Authority {
     /// against every forbid but the base owner one (the person is the
     /// principal of the policies).
     agent: Option<Principal>,
+    /// The grant Links that count, by id: `None`, every grant the holder
+    /// has now; `Some`, only these (a `causer` handler: the grants of the
+    /// snapshot that still exist, plan 0.3 RV-26).
+    grants: Option<BTreeSet<u128>>,
 }
 
 /// What authorization needs inside one execution.
@@ -357,6 +406,8 @@ struct Scope<'a, 't> {
     /// them for every row at once): (Link name, `to`). An Object absent here
     /// has its Links read when authorized.
     cedar_links: BTreeMap<u128, Vec<(String, u128)>>,
+    /// `context.via` of every request ([`VIA_DIRECT`] or [`VIA_HANDLER`]).
+    via: &'static str,
 }
 
 /// A group held through a grant Link given on Object `at`.
@@ -456,6 +507,7 @@ impl Executor {
             return Err(ExecError::NotFound);
         }
         let holder = authority.holder;
+        let only = authority.grants.clone();
         let mut scope = Scope {
             tx: &tx,
             root,
@@ -476,9 +528,12 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: VIA_DIRECT,
         };
         let ancestry = ancestors(&tx, root, id).await?;
-        let held = self.grants_on(&tx, root, holder, &ancestry).await?;
+        let held = self
+            .grants_on(&tx, root, holder, only.as_ref(), &ancestry)
+            .await?;
         scope.held.insert(id, held);
         let object = Loaded {
             id,
@@ -613,6 +668,7 @@ impl Executor {
         // 3. Each row, as an Operation's target would be authorized: grants
         //    on its ancestors (from its path), then Cedar.
         let holder = authority.holder;
+        let only = authority.grants.clone();
         let mut scope = Scope {
             tx: &tx,
             root,
@@ -630,6 +686,7 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: VIA_DIRECT,
         };
         let everyone: Vec<u128> = examined
             .iter()
@@ -637,7 +694,9 @@ impl Executor {
             .collect::<BTreeSet<u128>>()
             .into_iter()
             .collect();
-        let all_held = self.grants_on(&tx, root, holder, &everyone).await?;
+        let all_held = self
+            .grants_on(&tx, root, holder, only.as_ref(), &everyone)
+            .await?;
         for candidate in examined {
             let held = all_held
                 .iter()
@@ -1265,6 +1324,9 @@ impl Executor {
         once: Once<'_>,
     ) -> Result<Outcome, ExecError> {
         same_root(root, caller)?;
+        if once.key.starts_with(RESERVED_KEY_PREFIX) {
+            return Err(ExecError::BadIdempotencyKey);
+        }
         let values = input.values()?;
         self.run(client, root, caller, this, &O::RUN, values, Some(once))
             .await
@@ -1278,6 +1340,12 @@ impl Executor {
         call: Call<'_>,
     ) -> Result<Outcome, ExecError> {
         same_root(call.root, call.caller)?;
+        if call
+            .once
+            .is_some_and(|once| once.key.starts_with(RESERVED_KEY_PREFIX))
+        {
+            return Err(ExecError::BadIdempotencyKey);
+        }
         self.run(
             client,
             call.root,
@@ -1303,24 +1371,47 @@ impl Executor {
         input: InputValues,
         once: Option<Once<'_>>,
     ) -> Result<Outcome, ExecError> {
-        let principal = caller.actor.principal;
-        let self_type = run.self_type;
-        let gives_membership =
-            run.targets.iter().flat_map(|t| t.modes).any(
-                |m| matches!(m, Mode::Link(l) | Mode::Unlink(l) if l.kind == LinkKind::MemberOf),
-            );
-
         // 1. Open the root's transaction; the membership lock comes first
         //    (exclusive when this Operation gives or takes a membership).
         let tx = begin_root(client, root).await?;
-        roles::lock_memberships(&tx, root, gives_membership).await?;
-        let policies = self.policies(&tx, root).await?;
+        roles::lock_memberships(&tx, root, gives_membership(run)).await?;
         let authority = self.authority(&tx, root, caller).await?;
+        let outcome = self
+            .run_in(&tx, root, caller, authority, None, this, run, input, once)
+            .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Steps 1 (after the lock) to 9 of [`Executor::run`], in a transaction
+    /// already bound to `root` whose first command took the membership lock
+    /// (see [`gives_membership`]), with `authority` already established.
+    /// Commits nothing: the caller does. `handler` is set when a handler
+    /// asked for the Operation (the worker): its depth and Event.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_in(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        caller: Caller,
+        authority: Authority,
+        handler: Option<HandlerOrigin>,
+        this: Option<u128>,
+        run: &'static Runnable,
+        input: InputValues,
+        once: Option<Once<'_>>,
+    ) -> Result<Outcome, ExecError> {
+        let principal = caller.actor.principal;
+        let self_type = run.self_type;
+        let policies = self.policies(tx, root).await?;
         if let Some(once) = once
-            && let Some(done) = claim(&tx, root, caller.actor, run.meta.name, this, once).await?
+            && let Some(done) = claim(tx, root, caller.actor, run.meta.name, this, once).await?
         {
             return Ok(done);
         }
+        // Whose authority the new outbox rows snapshot (plan 0.3, RV-26).
+        let snapshot_of = authority.clone();
+        let only = authority.grants.clone();
 
         // 2. Authorize the Operation on an existing `self` as it is now, with
         //    the roles read from member_of and the grants on its ancestors.
@@ -1331,13 +1422,13 @@ impl Executor {
         //    (grants come from there).
         let holder = authority.holder;
         if !self
-            .callable(&tx, root, &authority, &policies, caller, run.meta.name)
+            .callable(tx, root, &authority, &policies, caller, run.meta.name)
             .await?
         {
             return Err(ExecError::Denied);
         }
         let mut scope = Scope {
-            tx: &tx,
+            tx,
             root,
             // The principal of the policies is whom the caller acts for: an
             // agent acting for a person is checked as the person, and again,
@@ -1356,6 +1447,11 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
+            via: if handler.is_some() {
+                VIA_HANDLER
+            } else {
+                VIA_DIRECT
+            },
         };
         let draft_self = match (run.creates, this) {
             (true, None) => Loaded {
@@ -1364,7 +1460,7 @@ impl Executor {
             },
             (false, Some(id)) => {
                 let row = self
-                    .read_row(&tx, root, id, None)
+                    .read_row(tx, root, id, None)
                     .await?
                     .ok_or(ExecError::NotFound)?;
                 if row.type_name != self_type.name {
@@ -1379,8 +1475,10 @@ impl Executor {
         };
         let context = cedar_context(&self.catalog, run.meta.name, &input);
         if !run.creates {
-            let ancestry = ancestors(&tx, root, draft_self.id).await?;
-            let held = self.grants_on(&tx, root, holder, &ancestry).await?;
+            let ancestry = ancestors(tx, root, draft_self.id).await?;
+            let held = self
+                .grants_on(tx, root, holder, only.as_ref(), &ancestry)
+                .await?;
             scope.held.insert(draft_self.id, held);
             if !self
                 .allows(
@@ -1402,7 +1500,7 @@ impl Executor {
         let mut resolved: Vec<Resolved> = Vec::with_capacity(run.targets.len());
         for target in run.targets {
             resolved
-                .push(resolve(&tx, root, target, &draft_self, run.creates, holder, &input).await?);
+                .push(resolve(tx, root, target, &draft_self, run.creates, holder, &input).await?);
         }
 
         // 4. Lock everything, in canonical order: what the paths go through
@@ -1425,7 +1523,7 @@ impl Executor {
         let authorized: BTreeSet<u128> = requests.iter().map(|(id, _)| *id).collect();
         // One query for every chain (a transaction stays short with many
         // targets).
-        chains.extend(ancestors_of(&tx, root, &authorized).await?);
+        chains.extend(ancestors_of(tx, root, &authorized).await?);
         for chain in chains.values() {
             requests.extend(chain.iter().skip(1).map(|a| (*a, Strength::Share)));
         }
@@ -1436,14 +1534,13 @@ impl Executor {
         let mut rows: BTreeMap<u128, Row> = BTreeMap::new();
         for (id, strength) in order {
             let row = self
-                .read_row(&tx, root, id, Some(strength))
+                .read_row(tx, root, id, Some(strength))
                 .await?
                 .ok_or(ExecError::Conflict)?;
             rows.insert(id, row);
         }
         for (target, found) in run.targets.iter().zip(&resolved) {
-            let again =
-                resolve(&tx, root, target, &draft_self, run.creates, holder, &input).await?;
+            let again = resolve(tx, root, target, &draft_self, run.creates, holder, &input).await?;
             if again != *found {
                 return Err(ExecError::Conflict);
             }
@@ -1456,7 +1553,9 @@ impl Executor {
             .collect::<BTreeSet<u128>>()
             .into_iter()
             .collect();
-        let all_held = self.grants_on(&tx, root, holder, &everyone).await?;
+        let all_held = self
+            .grants_on(tx, root, holder, only.as_ref(), &everyone)
+            .await?;
         for (id, chain) in &chains {
             let held = all_held
                 .iter()
@@ -1502,7 +1601,9 @@ impl Executor {
             if let Some(parent) = parent {
                 chain.extend(chains.get(&parent).ok_or(ExecError::Conflict)?);
             }
-            let held = self.grants_on(&tx, root, holder, &chain).await?;
+            let held = self
+                .grants_on(tx, root, holder, only.as_ref(), &chain)
+                .await?;
             scope.held.insert(this_loaded.id, held);
             // Under a parent, a refusal must not tell the parent exists: it
             // is the generic conflict, like a missing parent. The depth is
@@ -1763,7 +1864,7 @@ impl Executor {
                 attr,
             });
         }
-        self.check_unique(&tx, root, &written, &state).await?;
+        self.check_unique(tx, root, &written, &state).await?;
         // 9. Write state and Events, then commit.
         let root_text = uuid_text(root.raw());
         if let Some(id) = created {
@@ -1795,7 +1896,7 @@ impl Executor {
             for attr in self.graced_attrs(type_name) {
                 let old = before.and_then(|b| b.get(attr)).map(Value::to_json);
                 let new = attrs.get(attr).map(Value::to_json);
-                aggregate::record_change(&tx, root, *id, attr, old, new).await?;
+                aggregate::record_change(tx, root, *id, attr, old, new).await?;
             }
         }
         // A Link exists at most once: creating one that exists, or removing
@@ -1813,7 +1914,7 @@ impl Executor {
             }
             if self.is_graced_link(write.link.from, write.link.name) {
                 let old = Some(aggregate::subject_json(write.to));
-                aggregate::record_change(&tx, root, write.from, write.link.name, old, None).await?;
+                aggregate::record_change(tx, root, write.from, write.link.name, old, None).await?;
             }
         }
         for write in links.iter().filter(|w| w.create) {
@@ -1831,7 +1932,7 @@ impl Executor {
             };
             if graced {
                 let new = Some(aggregate::subject_json(write.to));
-                aggregate::record_change(&tx, root, write.from, write.link.name, None, new).await?;
+                aggregate::record_change(tx, root, write.from, write.link.name, None, new).await?;
             }
             // One owner per Object (L3): a `cedar_attr: owner` Link takes
             // the Object's owner slot, and finds it free first (old data
@@ -1896,8 +1997,20 @@ impl Executor {
             "self".to_owned(),
             field(uuid_text(this_loaded.id).into_bytes()),
         );
+        // A handler's Operation names the handler and the Event that woke
+        // it: the chain links every effect to its cause.
+        if let Some(origin) = handler {
+            operation_fields.insert(
+                HANDLER_FIELD.to_owned(),
+                field(origin.handler.as_bytes().to_vec()),
+            );
+            operation_fields.insert(
+                CAUSE_FIELD.to_owned(),
+                field(origin.event.to_string().into_bytes()),
+            );
+        }
         let operation = chain::append(
-            &tx,
+            tx,
             root,
             Draft {
                 kind: run.meta.name.to_owned(),
@@ -1912,6 +2025,8 @@ impl Executor {
         // One per Object and Link written, appended together (a short
         // transaction even near the write ceiling).
         let mut drafts = Vec::with_capacity(written.len() + links.len());
+        // The kind and the Object (`self` of a handler) of each, in order.
+        let mut subjects: Vec<(String, u128)> = Vec::with_capacity(written.len() + links.len());
         for id in &written {
             let (type_name, attrs) = state.get(id).ok_or(ExecError::Conflict)?;
             let what = match (Some(*id) == created, changed.get(id)) {
@@ -1933,6 +2048,7 @@ impl Executor {
                 .collect();
             fields.insert("id".to_owned(), field(uuid_text(*id).into_bytes()));
             let kind = format!("{type_name}.{what}");
+            subjects.push((kind.clone(), *id));
             drafts.push(Draft {
                 kind,
                 actor,
@@ -1948,6 +2064,7 @@ impl Executor {
                 ("to".to_owned(), field(uuid_text(write.to).into_bytes())),
             ]);
             let kind = format!("{}.{what}", write.link.name);
+            subjects.push((kind.clone(), write.from));
             drafts.push(Draft {
                 kind,
                 actor,
@@ -1956,15 +2073,27 @@ impl Executor {
                 fields,
             });
         }
-        chain::append_all(&tx, root, drafts).await?;
+        let sealed = chain::append_all(tx, root, drafts).await?;
+        // 10. One outbox row per (Event, handler) whose `on` matches it
+        //     (plan 0.3, RV-23), in this same transaction.
+        let mut events = vec![(
+            operation.header.seq,
+            run.meta.name.to_owned(),
+            this_loaded.id,
+        )];
+        for ((kind, subject), event) in subjects.into_iter().zip(&sealed) {
+            events.push((event.header.seq, kind, subject));
+        }
+        let depth = handler.map_or(1, |origin| origin.depth + 1);
+        self.write_outbox(tx, root, caller.actor, &snapshot_of, depth, &events)
+            .await?;
         let outcome = Outcome {
             event: operation.header.seq,
             created,
         };
         if let Some(once) = once {
-            remember(&tx, root, caller.actor, run.meta.name, once, outcome).await?;
+            remember(tx, root, caller.actor, run.meta.name, once, outcome).await?;
         }
-        tx.commit().await?;
         Ok(outcome)
     }
 
@@ -2251,6 +2380,7 @@ impl Executor {
                 roles: roles::load(tx, root, actor.principal).await?,
                 delegated: None,
                 agent: None,
+                grants: None,
             }),
             (true, Some(Delegator::Person(id))) => {
                 let person = Principal {
@@ -2271,6 +2401,7 @@ impl Executor {
                     roles: roles::load(tx, root, person).await?,
                     delegated: Some(delegation.groups),
                     agent: Some(actor.principal),
+                    grants: None,
                 })
             }
             (true, Some(Delegator::Role(id))) => {
@@ -2292,6 +2423,7 @@ impl Executor {
                     roles: vec![role.name.to_owned()],
                     delegated: None,
                     agent: None,
+                    grants: None,
                 })
             }
             _ => Err(ExecError::Unauthenticated),
@@ -2346,7 +2478,7 @@ impl Executor {
         }
         let rows = tx
             .query(
-                "SELECT DISTINCT l.type FROM aprumo.links l
+                "SELECT l.type, l.id::text FROM aprumo.links l
                  JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
                  WHERE l.root = $1::text::uuid AND l.to_id = $2::text::uuid
                    AND p.type = $3 AND p.attrs ->> 'kind' = $4",
@@ -2358,8 +2490,19 @@ impl Executor {
                 ],
             )
             .await?;
+        // Only the grants that count (a snapshot's, for a `causer` handler).
+        let counts = |row: &tokio_postgres::Row| {
+            let Some(only) = &authority.grants else {
+                return true;
+            };
+            row.try_get::<_, String>(1)
+                .ok()
+                .and_then(|id| parse_uuid(&id))
+                .is_some_and(|id| only.contains(&id))
+        };
         let granted = rows
             .iter()
+            .filter(|row| counts(row))
             .filter_map(|row| row.try_get::<_, String>(0).ok())
             .any(|name| {
                 self.declarations.links.iter().any(|l| {
@@ -2507,6 +2650,7 @@ impl Executor {
         tx: &Transaction<'_>,
         root: RootId,
         principal: Principal,
+        only: Option<&BTreeSet<u128>>,
         chain: &[u128],
     ) -> Result<Vec<GrantHeld>, ExecError> {
         if chain.is_empty() {
@@ -2515,7 +2659,7 @@ impl Executor {
         let ids: Vec<String> = chain.iter().map(|id| uuid_text(*id)).collect();
         let rows = tx
             .query(
-                "SELECT l.type, l.from_id::text FROM aprumo.links l
+                "SELECT l.type, l.from_id::text, l.id::text FROM aprumo.links l
                  JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
                  WHERE l.root = $1::text::uuid AND l.from_id = ANY($2::text[]::uuid[])
                    AND l.to_id = $3::text::uuid AND p.type = $4 AND p.attrs ->> 'kind' = $5",
@@ -2532,9 +2676,20 @@ impl Executor {
         for row in &rows {
             let link_name: String = row.try_get(0)?;
             let from: String = row.try_get(1)?;
+            let link_id: String = row.try_get(2)?;
             let Some(at) = parse_uuid(&from) else {
                 continue;
             };
+            // A grant outside the snapshot (given after the Event) counts
+            // for nothing.
+            let counted = match (only, parse_uuid(&link_id)) {
+                (None, _) => true,
+                (Some(only), Some(id)) => only.contains(&id),
+                (Some(_), None) => false,
+            };
+            if !counted {
+                continue;
+            }
             let grant = self
                 .declarations
                 .links
@@ -2802,7 +2957,12 @@ impl Executor {
                     })
                     .collect(),
             },
-            context,
+            context: {
+                // Set last: a declared context attribute never stands for it.
+                let mut context = context;
+                context.insert("via".to_owned(), authz::Value::Text(scope.via.to_owned()));
+                context
+            },
         };
         Ok(Some(request))
     }
@@ -3369,16 +3529,28 @@ fn declared(
 }
 
 /// Deletes the idempotency keys of `root` older than
-/// [`IDEMPOTENCY_WINDOW`]. Runs as `aprumo_shredder`: the app role cannot
+/// [`IDEMPOTENCY_WINDOW`] (the base's own, of handler calls, older than
+/// [`crate::worker::OUTBOX_RETENTION`]). Runs as `aprumo_shredder`: the app role cannot
 /// delete them. Returns how many were deleted.
 pub async fn sweep_idempotency(shredder: &mut Client, root: RootId) -> Result<u64, Error> {
     let window = f64::from(u32::try_from(IDEMPOTENCY_WINDOW.as_secs()).unwrap_or(u32::MAX));
+    let retention =
+        f64::from(u32::try_from(crate::worker::OUTBOX_RETENTION.as_secs()).unwrap_or(u32::MAX));
     let tx = begin_root(shredder, root).await?;
+    // The base's keys (`aprumo/...`, a handler's calls) are kept as long as
+    // the outbox keeps its finished rows (plan 0.3, RV-28).
     let deleted = tx
         .execute(
             "DELETE FROM aprumo.idempotency
-             WHERE root = $1::text::uuid AND at < now() - make_interval(secs => $2)",
-            &[&uuid_text(root.raw()), &window],
+             WHERE root = $1::text::uuid
+               AND at < now() - make_interval(secs => CASE WHEN starts_with(key, $4::text)
+                                                           THEN $3::float8 ELSE $2::float8 END)",
+            &[
+                &uuid_text(root.raw()),
+                &window,
+                &retention,
+                &RESERVED_KEY_PREFIX,
+            ],
         )
         .await?;
     tx.commit().await?;
@@ -3404,9 +3576,15 @@ async fn claim(
     if once.key.is_empty() || once.key.len() > IDEMPOTENCY_KEY_MAX || !printable {
         return Err(ExecError::BadIdempotencyKey);
     }
-    let window = f64::from(
-        u32::try_from(IDEMPOTENCY_WINDOW.as_secs()).map_err(|_| ExecError::BadIdempotencyKey)?,
-    );
+    // The base's own keys (a handler's calls) live as long as the outbox
+    // keeps its finished rows (plan 0.3, RV-28).
+    let lives = if once.key.starts_with(RESERVED_KEY_PREFIX) {
+        crate::worker::OUTBOX_RETENTION
+    } else {
+        IDEMPOTENCY_WINDOW
+    };
+    let window =
+        f64::from(u32::try_from(lives.as_secs()).map_err(|_| ExecError::BadIdempotencyKey)?);
     let root_text = uuid_text(root.raw());
     let actor_id = uuid_text(actor.principal.id);
     let behalf = on_behalf_text(actor);

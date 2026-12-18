@@ -36,11 +36,12 @@ const MIGRATION: &str = "crates/aprumo-postgres/migrations/0001_root_isolation.s
 const MIGRATION_9: &str = "crates/aprumo-postgres/migrations/0009_object_path.sql";
 const LIB: &str = "crates/aprumo-postgres/src/lib.rs";
 const AGGREGATES_TEST: &str = "crates/aprumo-postgres/tests/aggregates.rs";
+const MIGRATION_12: &str = "crates/aprumo-postgres/migrations/0012_outbox_workers.sql";
 
 /// The only statements allowed to touch protected settings: each one in one
 /// file, exactly that many times. They are removed from that file's text
 /// before the rules run.
-const SANCTIONED: [(&str, &str, usize); 7] = [
+const SANCTIONED: [(&str, &str, usize); 10] = [
     // The 0009 backfill writes `path` with the root checks off, in the
     // migration's one transaction (a failure rolls the switch back too);
     // nowhere else turns a trigger off.
@@ -77,6 +78,22 @@ const SANCTIONED: [(&str, &str, usize); 7] = [
         MIGRATION,
         r"alter role aprumo_(app|shredder) set (transaction_timeout|idle_in_transaction_session_timeout) = '5s';",
         4,
+    ),
+    // The worker roles (0012) start clean too, then get the same limits.
+    (
+        MIGRATION_12,
+        r"alter role aprumo_worker(_[0-3])? reset all;",
+        5,
+    ),
+    (
+        MIGRATION_12,
+        r"format\('alter role aprumo_worker(_[0-3])? in database %I reset all', current_database\(\)\)",
+        5,
+    ),
+    (
+        MIGRATION_12,
+        r"alter role aprumo_worker_[0-3] set (transaction_timeout|idle_in_transaction_session_timeout) = '5s';",
+        8,
     ),
 ];
 

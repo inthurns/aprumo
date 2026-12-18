@@ -231,6 +231,53 @@ fn the_role_permit_allows_and_says_so() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn a_request_says_how_it_came_and_says_direct_unless_told() -> Result<(), Box<dyn std::error::Error>>
+{
+    let authz = authorizer()?;
+    let policies = authz.root_policies(
+        ROOT_A,
+        r#"forbid(principal, action == Aprumo::Action::"transfer.make", resource)
+           when { context.via == "handler" };"#,
+    )?;
+    let teller = || caller(PrincipalKind::Person, ROOT_A, &["teller"]);
+    // Nothing said: `direct`, and the forbid does not hold.
+    let direct = authz.authorize(
+        &request(teller(), "transfer.make", target("Transfer", ROOT_A)),
+        &policies,
+    );
+    assert!(matches!(direct, Decision::Allow(_)), "{direct:?}");
+    // A handler's run: the forbid holds.
+    let mut by_handler = request(teller(), "transfer.make", target("Transfer", ROOT_A));
+    by_handler
+        .context
+        .insert("via".to_string(), Value::Text("handler".to_string()));
+    let decision = authz.authorize(&by_handler, &policies);
+    assert!(matches!(decision, Decision::Deny(_)), "{decision:?}");
+    Ok(())
+}
+
+#[test]
+fn no_operation_declares_the_bases_via() {
+    let mut catalog = catalog();
+    if let Some(transfer) = catalog
+        .operations
+        .iter_mut()
+        .find(|o| o.name == "transfer.make")
+    {
+        transfer.context.push(Attr {
+            name: "via",
+            ty: AttrType::Text,
+        });
+    }
+    let refused = Authorizer::new(catalog);
+    assert!(
+        matches!(&refused, Err(CatalogError::Reserved { name }) if name.contains("via")),
+        "{:?}",
+        refused.err()
+    );
+}
+
+#[test]
 fn a_root_policy_can_allow_and_the_explain_names_it() -> Result<(), Box<dyn std::error::Error>> {
     let authz = authorizer()?;
     let policies = authz.root_policies(

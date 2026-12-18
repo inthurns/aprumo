@@ -83,7 +83,7 @@ theirs, customers get grants, not roles.
 
 ### What does not exist yet
 
-- handlers and triggers (and `base fix`);
+- handlers and triggers in a release (they are on `main`, unreleased: plan 0.3);
 - `define_agent!`;
 - feeds and real time;
 - personal data with per-subject keys (DEK) and crypto-shredding of values;
@@ -208,6 +208,16 @@ is a whole `main`, compiled in CI. In order:
    `axum::serve(listener, router(api, &app::DECLARATIONS))`.
 5. **Sweep** expired idempotency keys of each root, as `aprumo_shredder`,
    on a timer: `sweep_idempotency(&mut shredder, root)`.
+6. **Run the worker** (unreleased, plan 0.3), one process per partition:
+   log in as `aprumo_worker_<n>` (roles of migration 0012; give each a
+   password yourself) and call `aprumo_postgres::worker::run(&mut client,
+   &executor, &WorkerSettings::new(batch, interval, lease, max_attempts,
+   n)?)` with the app's own `Executor` (a handler's `do` is the app's
+   code). `worker::partition_of(root)` says which `n` serves a root, and
+   `sweep_outbox(&mut shredder, root)` (as `aprumo_shredder`) deletes
+   finished rows older than `OUTBOX_RETENTION`.
+   [`examples/sales/examples/worker.rs`](examples/sales/examples/worker.rs)
+   runs it end to end in CI.
 
 Then read, with a token of someone allowed
 ([`examples/sales`](https://github.com/inthurns/aprumo/tree/v0.2.0/examples/sales)

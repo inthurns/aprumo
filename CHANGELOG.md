@@ -54,6 +54,58 @@ and the worker come in R1b.
   `triggers`; `LinkMeta` gains `structural`; `Declarations` gains
   `handlers`. Code that builds them by hand adds the fields.
 
+Handlers, run (0.3, milestone R1b).
+
+- **Migration 0012** (`aprumo.outbox`, `aprumo.work_index`,
+  `aprumo.partition_of`, roles `aprumo_worker` and `aprumo_worker_0` to
+  `aprumo_worker_3`, a restrictive partition policy on every root table).
+  **Give each `aprumo_worker_<n>` a password out of band**, as for
+  `aprumo_app`, and run one worker per partition.
+- **The outbox:** an Operation writes, in its own transaction, one row per
+  (Event, handler) it wakes. A root with `MAX_PENDING_PER_ROOT` (10 000)
+  rows waiting refuses the Operation whole: `ExecError::TooManyPending`, a
+  fixed 429 `{"error":"too_many_pending"}` over HTTP. Rows deeper than
+  `MAX_HANDLER_DEPTH` (8), of a `causer` handler woken by the base, or
+  whose snapshot passes `MAX_SNAPSHOT_GRANTS` are born `dead`.
+- **The worker** is a library: `aprumo_postgres::worker::{run, run_round,
+  run_pending, lag, sweep_outbox}` with `WorkerSettings::new(batch,
+  interval, lease, max_attempts, partition)` (every value written, checked
+  against its ceiling). It logs in as `aprumo_worker_<partition>`, re-reads
+  `uses` with the authority of now, runs the `do` under `DO_TIME_LIMIT`,
+  re-checks every call against the declaration and runs them all or none,
+  with Events `aprumo.handler.skipped`/`aprumo.handler.dead`.
+- **`Idempotency-Key` starting with `aprumo/`** is the base's own: refused
+  (`BadIdempotencyKey`, HTTP 400). Its keys live `OUTBOX_RETENTION` (30
+  days); `sweep_idempotency` keeps them that long, `sweep_outbox` deletes
+  finished rows older than that.
+- `catalog!` refuses a `system` handler that calls an Operation waking a
+  `causer` handler (the base has no authority of its own to lend).
+- **`Executor::retry_handler`** (`aprumo.handler.retry`): a person of
+  `role_admin`, stepped up, puts one `dead` row back to `pending`; a row
+  born dead is refused (`Conflict`).
+- **`Executor::dead_handler_rows`**: the newest `MAX_DEAD_ROWS` (100)
+  `dead` rows, with why each died and whether it was born dead; same gate
+  as the retry (`role_admin`, stepped up).
+- **`context.via`** in every Cedar request: `"handler"` when the worker
+  runs a handler's Operation, `"direct"` otherwise. A root policy may test
+  it (`forbid ... when { context.via == "handler" }`). An Operation can no
+  longer declare a `context` attribute named `via` (compile error;
+  `CatalogError::Reserved` for a hand-built catalog).
+  The generated Cedar schema changes with it: every action's `context`
+  now has a required `via: String` (existing policies keep working).
+- The Event of an Operation a handler runs carries `aprumo.handler` and
+  `aprumo.cause` (the `seq` of the Event that woke it).
+- At `MAX_STUCK_RUNS` stuck `do` runs the worker stops (`TooManyStuck`)
+  and leases nothing more; a row of a handler this binary does not know
+  goes back to wait. At most `MAX_CALLS_PER_RUN` (64) `op!` per run
+  (`HandlerStop::TooManyCalls`). `SettingsError` and `WrongLogin` say the
+  refused value.
+- `create_root` signs as the root's own `System` principal (the one
+  `system` handlers act as), not `System` id 0.
+- `examples/sales/examples/worker.rs` runs the worker end to end (in CI):
+  a large order and a reassignment, both handlers.
+- `ExecError` gains `TooManyPending`; `TRANSACTION_LIMIT_MS` is public.
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on

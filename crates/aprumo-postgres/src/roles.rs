@@ -64,6 +64,22 @@ pub const fn role_id(role: &str) -> u128 {
     ((name_key(role) as u128) << 64) | name_key("aprumo/role") as u128
 }
 
+/// The base's own principal, one per root with the same id in every root
+/// (plan 0.3, RV-25): what a `system` handler acts as. It holds no role and
+/// no grant; a handler's authority is computed from its `owner` each run.
+pub const fn system_principal() -> Principal {
+    Principal {
+        kind: PrincipalKind::System,
+        id: ((name_key("aprumo/system") as u128) << 64) | name_key("aprumo/principal") as u128,
+    }
+}
+
+/// Makes sure the root has the [`system_principal`] Object (roots created
+/// before 0.3 get it the first time a `system` handler runs there).
+pub(crate) async fn ensure_system(tx: &Transaction<'_>, root: RootId) -> Result<(), Error> {
+    ensure_principal(tx, root, system_principal()).await
+}
+
 /// Takes the root's membership lock: shared to read roles, exclusive to
 /// give or take one. It is the first command of the transaction after
 /// binding the root.
@@ -219,11 +235,11 @@ pub(crate) async fn create_root(
         )
         .await?;
     }
+    ensure_system(&tx, root).await?;
+    // The root's one System principal (RV-25): the same that `system`
+    // handlers act as.
     let system = Actor {
-        principal: Principal {
-            kind: PrincipalKind::System,
-            id: 0,
-        },
+        principal: system_principal(),
         on_behalf_of: None,
     };
     let created = chain::append(

@@ -1225,6 +1225,12 @@ fn parse_context(value: &TokenStream) -> syn::Result<Vec<(Ident, &'static str)>>
     let inner = group(value, Delimiter::Brace, "`context: { name: Type, ... }`")?;
     let mut out = Vec::new();
     for (name, ty) in parse_with(inner, entries)? {
+        if name == "via" {
+            return Err(syn::Error::new(
+                name.span(),
+                "`via` is the base's context attribute (`direct` or `handler`): name this one otherwise",
+            ));
+        }
         let ty: Ident = syn::parse2(ty)?;
         let Some((_, cedar)) = CONTEXT_TYPES.iter().find(|(dsl, _)| ty == dsl) else {
             return Err(syn::Error::new(

@@ -15,8 +15,31 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a no branch `r1a-handlers`.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a feito; R1b no branch `r1b-worker` (partes 1 e 2 e a correção da revisão 1 feitas; falta a rodada 2 da revisão e o PR).
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-17 — 0.3 R1b, revisão 1 (branch `r1b-worker`)
+- **Entrou:** `TooManyStuck` antes de arrendar e estado atômico das presas; toda falha da linha classificada (transitória volta, definitiva `dead` com código preciso, sem "pega tudo"); linha malformada morre sozinha; teto de `op!` no `Scope::call`; `context.via` (`direct`/`handler`) e campos `aprumo.handler`/`aprumo.cause`; `dead_handler_rows`; alvo só referenciado sem atributos; um `System` só; o exemplo do worker roda também `review_reassigned`.
+- **Decisões:** D-0058 a D-0060; D-0053 (divergência do S7) e D-0056 (prova por mutação corrigida).
+- **Testes de ataque:** `more_hand_written_runs_die_with_their_precise_reason` (`call_unlisted`, `call_creates`, `call_target`, `call_input`, `too_many_effects`, `target_shape` ×2, `do_panicked`), grant e cargo ganhos depois do Event, delegação mudada (agente), `skipped` (guard, alvo sumido, ilegível), `system` com `owner` sem o grupo, `context.via` (handler e direto), campos de causa, presas sem matar linha alheia, linha malformada, leitura das mortas; RLS forçado no teste de `app.root` alheio; `worker_partition` em toda tabela com `root_isolation`; `via` no `Authorizer` e no `Catalog::check`.
+- **Prova por mutação:** 20 guardas novas mutadas; 17 derrubam um teste sozinhas (o `via` padrão do `Authorizer` só pelo teste próprio no `aprumo`, porque no executor o `Scope` sempre diz); três sobrevivem sozinhas por serem camadas duplas (presa no meio da linha × antes do arrendamento; teto do `op!` × teto do worker) e caem com as duas desligadas.
+
+## 2026-12-17 — 0.3 R1b, revisão (PR #30)
+- **Rodada 1:** segurança e DX não aprovaram (presas matando linhas de outras raízes; testes de ataque da RV-25/RV-26 e do `skipped`; `context.via`; exemplo sem `system`; linhas mortas sem leitura). Corrigido em `fafde4e` (D-0058 a D-0060; D-0053 e D-0056 emendadas).
+- **Rodada 2:** as duas aprovaram. Menores feitos aqui: o exemplo confere `large` e diz quem é o causer; nota de um processo por partição em `MAX_STUCK_RUNS`; CHANGELOG avisa da mudança no schema Cedar gerado. O resto como pendência no plano.
+- **Pendências novas:** as menores da rodada 2, em `plan-0.3-reacoes.md`.
+- **Dono precisa:** nada.
+
+## 2026-12-17 — 0.3 R1b, parte 2: retry, exemplo do worker e policy por consulta (branch `r1b-worker`)
+- **Entrou:** `Executor::retry_handler` (`aprumo.handler.retry`), `examples/sales/examples/worker.rs` no job `test` da CI, passo "rodar o worker" no README; a policy de partição passa a conferir o `app.root` uma vez por consulta (a rodada de justiça caiu de ~10 s para ~2 s em debug).
+- **Decisões:** D-0057.
+- **Testes:** `an_admin_retries_a_dead_row_and_only_one_that_can_change`; mutações do `retry` (linha nascida morta, admin) e da policy nova derrubam seus testes.
+
+## 2026-12-17 — 0.3 R1b, parte 1: handlers executados (branch `r1b-worker`)
+- **Entrou:** migração 0012 (outbox, `work_index`, `partition_of`, papéis `aprumo_worker*`, policy de partição em toda tabela de raiz); passo 10 do executor (linhas do outbox, retrato, tetos de profundidade e de pendentes); `aprumo_postgres::worker` (arrendamento, uma transação por linha, autoridade `causer`/`system` na hora, `do` com limite de tempo, reconferência de cada `Call`, chaves da base, retenção); `catalog!` recusa `system` que acorda `causer`; HTTP recusa chave `aprumo/` (400) e responde 429 fixo no teto.
+- **Decisões:** D-0052 a D-0056.
+- **Testes de ataque** (`tests/worker.rs`, Postgres 17): perda de cargo ⇒ `dead`; repetição sem duplicar; raiz A nunca sob `app.root` de B; worker de outra partição com `app.root` lê zero e não escreve; sem `app.root` só a própria partição do índice; linha envenenada morre no teto sem atrasar as outras; falha transitória volta com espera; dois workers sem a mesma tentativa; `HandlerRun` à mão (fora de `calls`, trocada, `sensitive`, estrutural, fora de `ops`) ⇒ `dead` sem efeito; laço com três `op!`; vinte Links ⇒ vinte linhas; teto de profundidade; teto de pendentes (e 429 byte a byte no HTTP); causer `System` ⇒ `dead`; `do` sem fim ⇒ `dead` por tempo; chaves `aprumo/` recusadas; retenção; justiça (`#[ignore]`, release, teto 10 s). Mais um `compile_fail` (`handler_system_wakes_causer`).
+- **Prova por mutação:** 19 mutações; 17 derrubam um teste; duas sobrevivem sozinhas por serem camadas duplas (restritiva da `work_index` × `worker_discovery`; recusa de `aprumo/` no HTTP × no executor), e caem quando as duas camadas são desligadas juntas. O limite de tempo do `do` não foi mutado (o teste ficaria preso).
 
 ## 2026-12-17 — `perf` em release (PR `perf-forbid-evals`)
 - **Entrou:** o job `perf` compila em release. O teste das 5 000 avaliações Cedar passava do teto às vezes no `dev` (falhou na `main` depois do #26 e no #27 antes de repetir).

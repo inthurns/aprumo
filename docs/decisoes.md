@@ -467,4 +467,95 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Linha de base em release** (local, para uma regressão grande ficar visível): agregado de 50 000 linhas 245 ms, com `forbid` em cada linha 397 ms, 5 000 avaliações 272 ms, página no teto de varredura 449 ms. A folga até 1,5 s cresceu (antes ~955 ms no `dev`); um teto próprio mais apertado para release fica como pendência da revisão final da 0.3 (R14), não aqui.
 - **Muda:** `.github/workflows/ci.yml` (job `perf`).
 
-<!-- Próxima: D-0052 -->
+## D-0052 — R1b: outbox, `work_index` e papéis de worker por partição (2026-12-17)
+- **Dúvida:** como ligar a RV-20/RV-21 ao esquema e quanto do worker o banco garante sozinho.
+- **Escolha:**
+  - Migração 0012: `aprumo.outbox` com as colunas da RV-20 e mais `kind`, `subject` (o Object que vira `self`), `reason` (código, nunca valor) e `finished_at` (para a retenção); `CHECK` de `event_seq` xor `tick_at` e de `finished_at` só fora de `pending`. `aprumo.work_index(root, partition, next_due, pending)`, com `partition` gerada por `aprumo.partition_of(root)` (IMMUTABLE, 8 primeiros bytes de SHA-256 de `uuid_send(root)` sem sinal, big-endian, mod 4), vetor fixo conferido no fim da migração e em teste unitário do Rust.
+  - Papéis: `aprumo_worker` (NOLOGIN) membro de `aprumo_app` com `INHERIT TRUE, SET FALSE`; `aprumo_worker_0..3` (LOGIN) membros do grupo do mesmo jeito; nenhum `BYPASSRLS`; os mesmos 5 s por `ALTER ROLE`; `RESET ALL` e limpeza de associações soltas como na 0001. Policy restritiva `worker_partition` em toda tabela de raiz (e em `roots` pelo `id`); `worker_discovery` só `SELECT` na `work_index`, sem `app.root`.
+  - A justiça: `run_round` visita as raízes da partição por `next_due` e roda até `batch` (≤ `MAX_BATCH_PER_ROOT`) linhas de cada; o teste de desempenho (`#[ignore]`, release) mede uma linha da raiz C atrás de 10 000 na A, mesma partição, com teto escrito de 10 s.
+  - O contador `pending` sobe na `INSERT ... ON CONFLICT DO UPDATE ... WHERE pending + n <= MAX` (a trava da linha da `work_index` serializa as Operations que geram linhas numa raiz) e desce na transação que tira a linha de `pending`.
+- **Por quê:** RV-20/21/22; B1 ("fila global só com `(raiz, id)`", agora com `next_due` e contador, escrito no desenho, R30).
+- **Prova por mutação:** policy de partição em `objects` desligada derruba o teste de outra partição; `worker_discovery` desligada (`false`) derruba o de leitura sem `app.root`; a restritiva da `work_index` sozinha sobrevive porque a `worker_discovery` já filtra pela partição (duas camadas de propósito; as duas desligadas, o teste cai).
+- **Muda:** migração 0012, `lib.rs` (`BASE_GRANTS`, `WORKER_GROUP`), lint (`SANCTIONED` da 0012), harness de testes, desenho v26 B1.
+
+## D-0053 — R1b: o que a Operation grava no outbox e quando a linha nasce morta (2026-12-17)
+- **Escolha:**
+  - Passo 10 do executor, na mesma transação: uma linha por (Event, handler) cujo `on` casa com o `kind`; o `self` é o Object da Operation, o Object escrito ou a ponta `from` do Link.
+  - `depth` = do pai + 1 (1 para quem chama de fora). Nasce `dead`, com o Event `aprumo.handler.dead`, acima de `MAX_HANDLER_DEPTH`, para `causer` cujo causer é `System` (`system_causer`) e com retrato acima de `MAX_SNAPSHOT_GRANTS` (`snapshot_too_large`). Linhas mortas não contam no `pending`.
+  - Retrato v1: `{"v":1,"actor":{...},"groups":[...],"grants":[ids],"delegation":null|[...]}`; para `system`, só `v` e `actor`.
+  - Acima de `MAX_PENDING_PER_ROOT`, a Operation inteira é recusada (`ExecError::TooManyPending`, 429 `{"error":"too_many_pending"}` fixo, igual byte a byte); dentro de um handler, é falha definitiva.
+  - Compilação (S7): o `catalog!` recusa `system` que chama Operation que acorda `causer` (`system_wakes_causer`); o worker repete a recusa (a linha nasce `dead`).
+  - **Divergência do plano (revisão 1 do R1b, R1):** o plano pede recusar a ligação "Operation só chamada por `system`"; a recusa do `catalog!` vale para toda Operation chamada por um `system` que acorda um `causer`, mesmo que pessoas também a chamem. É mais larga (recusa catálogos que o plano aceitaria), e fica assim por ser a opção restritiva: a linha que um `system` acordaria nasceria `dead` de qualquer forma, e a recusa na compilação mostra isso antes. Afrouxar fica para quando a 0.4 der autoridade à base (confirmação).
+- **Por quê:** RV-22/23/26, S7.
+- **Prova por mutação:** teto de profundidade, teto de pendentes e `system_causer` desligados derrubam cada um o seu teste.
+- **Muda:** `executor.rs` (`run` → `run` + `run_in`, passo 10), `executor/handler.rs`, `handler.rs`, `catalog.rs`, desenho v26 §5.
+
+## D-0054 — R1b: arrendamento, uma transação por linha e falhas (2026-12-17)
+- **Escolha:**
+  - `lease` num commit próprio: CTE `FOR UPDATE SKIP LOCKED` da linha mais antiga vencida e sem arrendamento vivo; tentativa +1, `leased_until`, `lease_id` novo e `due_at` já com a espera `RETRY_BASE·2^(n−1)`. Passou de `max_attempts`, morre ali (`max_attempts`) com o Event.
+  - `work`: `begin_root`, a trava de associação como primeiro comando (exclusiva só quando alguma Operation de `calls` dá ou tira associação), a linha de novo só com o nosso `lease_id` e arrendamento vivo (`FOR UPDATE`); senão a rodada é `lost`.
+  - Falha transitória (40001, 40P01, 57014, 25P04): a linha volta (`leased_until` nulo) e espera o `due_at`. Conexão perdida: o worker para; o arrendamento acaba sozinho. Qualquer outra: rollback de tudo e `dead` numa transação própria, com o Event.
+  - `do` numa thread própria com `DO_TIME_LIMIT` (1 s): estouro ⇒ `dead` (`do_timeout`), pânico ⇒ `dead` (`do_panicked`), não transitórios (repetir não ajuda). A thread que não acaba fica contada; com `MAX_STUCK_RUNS` presas o worker para (`TooManyStuck`) para o processo ser reiniciado.
+  - `WorkerSettings::new(batch, interval, lease, max_attempts, partition) -> Result`, sem `Default`; `run_pending(client, executor, settings, root)` recebe as configurações (desvio da assinatura da RV-19, que não as tinha; R13) e `run_round` é pública.
+- **Prova por mutação:** `max_attempts` desligado e a reconferência do arrendamento (`lease_id`, `FOR UPDATE`) desligada derrubam seus testes.
+- **Muda:** `worker.rs`.
+
+## D-0055 — R1b: autoridade na hora do disparo (2026-12-17)
+- **Escolha:**
+  - `causer`: o principal do retrato; cargos de hoje cujos grupos estão todos no retrato; grants de hoje filtrados pelos ids do retrato (`Authority.grants`); delegação diferente da do retrato ⇒ `dead` (`delegation_changed`). As policies da raiz valem as de agora (o retrato cobre cargos, grants e delegação).
+  - `system`: o principal `System` próprio da raiz (`roles::system_principal`, criado no `create_root` e, nas raízes antigas, na primeira execução: `ensure_system`), agindo como agente do cargo `owner` (`on_behalf_of` = o cargo), com os grupos dele e nenhum grant.
+  - O `uses` é relido e travado (compartilhado, ordem canônica, ancestrais inclusos) e resolvido de novo; alvo inexistente ou ilegível ⇒ `skipped` (RV-3, um caso só); efeito recusado ⇒ `dead` (`denied`, `invariant`, ...). Alvos só `self` e Links estruturais (RV-36); outro formato num `HandlerRun` escrito à mão ⇒ `dead` (`target_shape`).
+- **Prova por mutação:** o teste de quem perdeu o cargo cai quando o efeito não é reautorizado (coberto pelo executor comum).
+- **Muda:** `executor/handler.rs`, `roles.rs`, `executor.rs` (`Authority.grants`).
+
+## D-0056 — R1b: reconferência de cada `Call` e chaves da base (2026-12-17)
+- **Escolha:**
+  - Antes de qualquer efeito, cada `Call` é conferida: índice dentro de `calls` (`call_outside_calls`), mesma Operation de `calls[index]` (`call_swapped`), listada (`call_unlisted`), dentro de `ops` (`call_outside_ops`), não estrutural para `system` (`call_structural`), não `sensitive` (`call_sensitive`), não `creates` (`call_creates`), alvo lido pelo handler (`call_target`) e entrada com exatamente os campos declarados e só ids de alvos lidos (`call_input`). Roda o `Runnable` do catálogo, nunca o da `Call`. Até `MAX_EFFECTS_PER_RUN`; tudo ou nada.
+  - Chave: `aprumo/handler/v1:` + hex(SHA-256 de raiz, `seq`, handler, índice, iteração, alvo, cada um com prefixo de tamanho), 82 caracteres; corpo: SHA-256 com domínio `aprumo/handler-input/v1`. O executor recusa chave `aprumo/...` de quem chama (`BadIdempotencyKey`); o HTTP também (400, mesmo corpo da chave malformada).
+  - As chaves `aprumo/` duram `OUTBOX_RETENTION` (30 dias): `claim` reusa só depois disso e `sweep_idempotency` só apaga depois disso; `sweep_outbox` (papel de shredding) apaga linhas `done`/`skipped` mais velhas que isso.
+  - Testes envelhecem e envenenam linhas pelo papel do app, com `app.root` (`begin_root`), sem nova exceção na lint.
+- **Prova por mutação:** (corrigida na revisão 1 do R1b: a primeira versão dizia "cada conferência", mas `call_unlisted`, `call_creates`, `call_target` e `call_input` não tinham teste; ganharam no `more_hand_written_runs_die_with_their_precise_reason`, e cada uma, desligada, derruba esse teste; ver D-0059) as conferências `call_outside_calls`, `call_swapped`, `call_sensitive`, `call_structural` e `call_outside_ops` desligadas derrubam o teste dos `HandlerRun` escritos à mão; a chave desligada (`None`) derruba o da repetição; a recusa de `aprumo/` no executor derruba o seu; a do HTTP sozinha sobrevive porque o executor também recusa (duas camadas; as duas desligadas, cai); a retenção das chaves desligada derruba o teste de retenção.
+- **Muda:** `worker.rs`, `executor.rs`, `routes.rs`, `openapi.rs`, desenho v26 §11.
+
+## D-0057 — R1b, parte 2: `aprumo.handler.retry`, o worker do exemplo e a policy de partição por consulta (2026-12-17)
+- **Escolha:**
+  - `Executor::retry_handler(client, root, caller, row)`: passo estrutural (pessoa no grupo `role_admin`, step-up, trava de associação exclusiva), uma linha `dead` por chamada de volta a `pending` (tentativas do zero, vence agora, contador +1 com o teto, Event `aprumo.handler.retry` com handler e id da linha). Linha nascida morta (`too_deep`, `system_causer`, `snapshot_too_large`, `snapshot_missing`) é recusada (`Conflict`): repetir não muda nada. Sem rota HTTP por enquanto (a API de admin dos handlers vem com o feed da 0.7).
+  - A policy restritiva de partição confere a partição do `app.root` (subselects que viram InitPlan, uma vez por consulta), não a de cada linha: a permissiva já exige `root = app.root`, então o efeito é o mesmo, e o SHA-256 por linha lida deixava a rodada de 51 linhas atrás de 10 000 em ~10 s (agora ~2 s em debug). Na `work_index`, a coluna gerada `partition`. Índice `outbox_pending` com `id` (a ordem do arrendamento).
+  - `examples/sales/examples/worker.rs`: cria e apaga um banco próprio com `APRUMO_TEST_DATABASE_URL`, migra, dá senha da execução ao app e ao worker da partição da raiz, faz um pedido grande e roda `run_pending`; falha se a linha não terminar `done`. Roda no job `test` da CI (sem segredo novo, sem permissão nova). README ganha o passo "rodar o worker".
+- **Prova por mutação:** recusa da linha nascida morta desligada e a conferência de admin trocada por `begin_root` derrubam o teste do `retry`; a policy de partição (forma nova) desligada derruba o teste de outra partição.
+- **Muda:** `executor/handler.rs`, migração 0012, `tests/worker.rs`, `examples/sales/examples/worker.rs`, `ci.yml`, README, desenho v26 §5.
+
+## D-0058 — Revisão 1 do R1b: `context.via` e o elo do efeito de um handler com a sua causa (2026-12-17)
+- **Dúvida:** a RV-26 pede que uma policy da raiz distinga a execução de um handler de uma chamada direta, e o Event da Operation que um handler roda saía com `origin = direct` e sem causa. O desenho não definia nem o atributo nem o elo.
+- **Escolha:**
+  - Todo pedido ao Cedar tem `context.via` (`String`, obrigatório no schema de toda action): `"handler"` quando o worker roda a Operation (o `Scope` do executor põe por último, por cima de qualquer atributo declarado), `"direct"` em qualquer outro caso (o `Authorizer` preenche quando falta). Assim uma policy com `context.via` nunca dá erro de avaliação numa chamada direta (D-0037 continua valendo: um erro de avaliação falharia fechado, mas aqui nem há erro). `via` é nome da base: `define_operation!` recusa um atributo de `context` com esse nome (trybuild `operation_context_via`), e `Catalog::check` recusa o mesmo num catálogo feito à mão (`CatalogError::Reserved`).
+  - Um `self` recusado por uma policy continua `NotFound` (desenho §12), também para o handler: a linha morre com `not_found`.
+  - O elo: a `cause` da cadeia (§B4) precisa apontar para um Event de Operation sem causa, então não serve para o efeito de um handler (que pode estar a vários níveis). O Event da Operation que um handler roda ganha dois campos da base, `aprumo.handler` (o nome) e `aprumo.cause` (o `seq` do Event que acordou a linha). Nenhum input tem ponto no nome, então não há colisão. `origin` continua `direct` (o enum não tem `handler`, e mudar o formato do Event é maior que este marco); fica como pendência do plano.
+- **Por quê:** RV-26; R1 (sempre presente e fixo é o mais restritivo: nada de atributo opcional que a policy precise testar com `has`).
+- **Prova por mutação:** o executor pondo sempre `"direct"` derruba `a_root_policy_tells_a_handler_run_from_a_direct_call`; o `Authorizer` preenchendo `"handler"` por padrão derruba `a_request_says_how_it_came_and_says_direct_unless_told` (só ele: no executor o `Scope` sempre diz, duas camadas); a recusa do `Catalog::check` desligada derruba `no_operation_declares_the_bases_via`; os campos desligados derrubam `a_handlers_effect_names_its_handler_and_its_cause`.
+- **Muda:** `authz.rs`, `catalog.rs`, `define_operation.rs`, `executor.rs`, `executor/handler.rs`, desenho v26 §5 e §7.
+
+## D-0059 — Revisão 1 do R1b: execuções presas, falhas do worker e motivos precisos (2026-12-17)
+- **Dúvida:** a revisão mostrou que `TooManyStuck` nunca era devolvido: depois de `MAX_STUCK_RUNS` presas, toda linha seguinte (de qualquer raiz da partição) morria `do_stuck`, uma negação de serviço entre raízes. E várias falhas do worker (no `finish`, no `commit`, linha malformada, handler desconhecido) paravam o worker ou matavam a linha sem motivo preciso.
+- **Escolha:**
+  - Antes de cada arrendamento, `STUCK >= MAX_STUCK_RUNS` ⇒ `Err(TooManyStuck)`, sem arrendar nem matar nada. Se o teto é atingido no meio de uma linha (outra rodada no mesmo processo), a linha é devolvida (`Release`: `leased_until` nulo, a tentativa já contada) e a rodada segue para a checagem seguinte. O contador e a thread disputam um estado atômico compartilhado (`RUNNING → FINISHED` pela thread, `RUNNING → ABANDONED` pelo worker no estouro, por `compare_exchange`): só quem vence conta ou desconta, sem corrida.
+  - Toda falha dentro da transação da linha, inclusive `finish`, `one_less_pending` e `commit`, passa pela mesma classificação: transitória ⇒ devolve; conexão ⇒ o worker para; definitiva ⇒ `dead` com o código dela.
+  - Códigos precisos: `storage_<SQLSTATE>`, um por variante de `ExecError`, sem "pega tudo"; `target_missing`, `target_changed`, `target_unreadable` (os três `skipped`) separados de `target_type`, `target_shape` e `too_many_reads` (`dead`); `do_wrong_target`, `do_not_an_operation`, `do_input`, `too_many_effects`. `WrongLogin` e os `SettingsError` dizem o valor recusado.
+  - Linha arrendada sem `event_seq` (só um `Tick`, que esta release não grava, ou dado corrompido): `dead` com `malformed_row` na própria transação do arrendamento, com Event e contador, e o worker segue.
+  - Handler que este binário não conhece (deploy em andamento) e falha ao criar a thread do `do`: a linha volta (transitório), não morre.
+  - Teto de `op!` por execução também no `Scope::call` (`MAX_CALLS_PER_RUN` = 64, `HandlerStop::TooManyCalls`): a 65ª chamada para o `do` na hora, sem acumular. O worker mantém a sua conferência (`MAX_EFFECTS_PER_RUN`, o mesmo número).
+- **Por quê:** R1 (a linha alheia nunca paga pela presa); R13 (o que o código faz é o que o relatório diz).
+- **Prova por mutação:** a checagem antes do arrendamento desligada derruba `too_many_stuck_runs_stop_the_worker_and_kill_no_other_row`; a do meio da linha sobrevive sozinha (a de antes a cobre) e cai com as duas desligadas; o teto do `op!` e o do worker sobrevivem cada um sozinho (duas camadas) e caem juntos; `call_unlisted`, `call_creates`, `call_target`, `call_input` e as duas formas de `target_shape` (origem e passo) desligadas derrubam `more_hand_written_runs_die_with_their_precise_reason`; a linha malformada aceita derruba `a_malformed_row_dies_alone`. A disputa do estado atômico não tem teste determinístico (precisaria parar a thread num ponto exato): fica justificada no código.
+- **Muda:** `worker.rs`, `handler.rs`, `executor/handler.rs`.
+
+## D-0060 — Revisão 1 do R1b: ler as linhas mortas, autoridade do handler e resíduos (2026-12-17)
+- **Escolha:**
+  - `Executor::dead_handler_rows(client, root, caller)`: as `MAX_DEAD_ROWS` (100) linhas `dead` mais novas (id, handler, `seq` do Event, motivo, tentativas, se nasceu morta), com o mesmo portão do `retry_handler`: pessoa de `role_admin` **com step-up**. A RV-12 dizia `role_admin` "sem `sensitive`"; o step-up é mais estrito (R1): as linhas dizem que handlers de quem falharam, e o `retry` muda o que a base faz por alguém. Sem rota HTTP (feed da 0.7).
+  - Alvo que o handler só referencia chega ao `do` sem atributos (`reference` nunca mostra valores), mesmo que a base os tenha lido para autorizar. Pela API tipada do `do` os atributos já não aparecem; isto é defesa em profundidade, sem teste que alcance.
+  - Um principal `System` só: o `create_root` passa a assinar como `roles::system_principal()` (o mesmo do handler `system`), não o `System` de id 0. Evita dois "a base" diferentes no histórico de uma raiz (RV-25).
+  - Testes novos da autoridade (RV-25/26): grant ganho depois do Event não vale (`authority.grants = Some(..)` trocado por `None` derruba o teste), cargo ganho depois não vale (o `retain` desligado derruba), delegação mudada mata a linha do agente (`delegation_changed`; a conferência desligada derruba), `system` com `owner` sem o grupo morre `denied` (o `owner` com um cargo a mais derruba), e alvo sumido, ilegível ou `guard!` falso dão `skipped`.
+  - Resíduos (R7, no plano): `aprumo_worker` herda tudo de `aprumo_app` (inclusive inserir em `identities` e `roots`), limitado só pela policy de partição; linhas que nascem mortas não têm teto próprio nem retenção (só `done`/`skipped` são varridas).
+- **Prova por mutação:** o portão trocado por `begin_root` derruba o teste do `retry` (que agora lê as linhas mortas); as demais na lista acima.
+- **Muda:** `executor/handler.rs`, `roles.rs`, `tests/worker.rs`, `examples/sales/examples/worker.rs`.
+
+<!-- Próxima: D-0061 -->

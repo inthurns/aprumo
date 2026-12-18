@@ -514,6 +514,10 @@ impl<'b> Scope<'b> {
         T: Write<K>,
         H: AsHandle<'b, Object = T> + ?Sized,
     {
+        // Counted before the call is built: a loop stops at the ceiling.
+        if self.calls.calls.borrow().len() >= MAX_CALLS_PER_RUN {
+            return Err(self.fail(HandlerStop::TooManyCalls));
+        }
         let object = target.as_handle().object.id;
         let effect = T::effect(object, input)
             .map_err(|error| self.fail(HandlerStop::Input { index, error }))?;
@@ -529,6 +533,11 @@ impl<'b> Scope<'b> {
         Ok(())
     }
 }
+
+/// Most `op!` calls one run of a `do` may record (plan 0.3, RV-22): the
+/// next one fails the run ([`HandlerStop::TooManyCalls`]), so a loop never
+/// grows the list past it. The worker marks the row `dead`.
+pub const MAX_CALLS_PER_RUN: usize = 64;
 
 /// Why a handler's `do` stopped without asking for anything more.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -567,6 +576,9 @@ pub enum HandlerStop {
         /// Its index in the `do`.
         index: usize,
     },
+    /// The run asked for more than [`MAX_CALLS_PER_RUN`] Operations.
+    #[error("more than {MAX_CALLS_PER_RUN} op! calls in one run")]
+    TooManyCalls,
     /// The input of an `op!` did not fit its Operation.
     #[error("op! #{index}: {error}")]
     Input {
@@ -923,6 +935,53 @@ pub const fn structural_in_ops(
             .push("`, which is structural"),
     };
     message.push("; in 0.3 a `system` handler never changes who may do what; remove it")
+}
+
+/// When handler `index` acts as `system` and calls an Operation that wakes
+/// an `as: causer` handler: the message. That handler's causer would be
+/// the base itself, which has no authority of its own (plan 0.3, S7); the
+/// worker refuses it too (the row is `dead`), this says it when the app
+/// compiles. A chain through other `system` handlers is caught at each of
+/// them, as every Event they cause is the base's.
+pub const fn system_wakes_causer(
+    ops: &[OperationMeta],
+    handlers: &[HandlerMeta],
+    index: usize,
+) -> Option<Message> {
+    let handler = &handlers[index];
+    if !matches!(handler.authority, Authority::System { .. }) {
+        return None;
+    }
+    let mut c = 0;
+    while c < handler.calls.len() {
+        let Some(op) = operation_index(ops, handler.calls[c]) else {
+            c += 1;
+            continue;
+        };
+        let mut h = 0;
+        while h < handlers.len() {
+            let woken = &handlers[h];
+            if matches!(woken.authority, Authority::Causer) && generates(ops, op, &woken.on) {
+                let message = Message::new()
+                    .push("catalog!: handler `")
+                    .push(handler.name)
+                    .push("` acts as `system` and calls `")
+                    .push(ops[op].name)
+                    .push("`, which wakes handler `")
+                    .push(woken.name)
+                    .push("` (on `");
+                return Some(
+                    push_kind(message, &woken.on)
+                        .push("`), which acts as `causer`: its causer would be the base itself, which has no authority of its own; make `")
+                        .push(woken.name)
+                        .push("` act as `system`, or call another Operation"),
+                );
+            }
+            h += 1;
+        }
+        c += 1;
+    }
+    None
 }
 
 /// When two listed handlers share a name (declared in two modules): the

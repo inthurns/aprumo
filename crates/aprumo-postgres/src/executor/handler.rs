@@ -1,0 +1,846 @@
+//! What the executor does for handlers (plan 0.3, R1b): the outbox rows an
+//! Operation writes (step 10 of [`Executor::run`]), and, for the worker,
+//! whose authority a handler runs with, what it reads again (`uses`) and
+//! the Operations it asks for, in the worker's open transaction.
+//!
+//! The worker (`crate::worker`) reads top to bottom one outbox row at a
+//! time; it calls what is here for the parts that need the executor's
+//! authorization.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aprumo::decl::{EventKind, same_name};
+use aprumo::event::{Draft, DraftField, Origin as EventOrigin};
+use aprumo::handler::{Authority as Acts, HandlerRun};
+use aprumo::id::RootId;
+use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
+use aprumo::run::{InputValues, Loaded, Origin, PathStep, Runnable, Target};
+use serde_json::{Value as Json, json};
+use tokio_postgres::Transaction;
+
+use super::{
+    Authority, Caller, ExecError, Executor, HandlerOrigin, Once, Outcome, Scope, Strength,
+    ancestors_of, lock_order, resolve, snake,
+};
+use crate::worker::{MAX_HANDLER_DEPTH, MAX_PENDING_PER_ROOT, MAX_SNAPSHOT_GRANTS};
+use crate::{chain, new_id, parse_uuid, roles, uuid_text};
+
+/// Version of the `authority_snapshot` format (plan 0.3, RV-17).
+const SNAPSHOT_VERSION: i64 = 1;
+
+/// Kind of the Event of a row that died (plan 0.3, D4).
+pub(crate) const DEAD_EVENT: &str = "aprumo.handler.dead";
+/// Kind of the Event of a row that ended with no effect (D6, RV-27).
+pub(crate) const SKIPPED_EVENT: &str = "aprumo.handler.skipped";
+/// Most `dead` rows [`Executor::dead_handler_rows`] returns at once.
+pub const MAX_DEAD_ROWS: i64 = 100;
+
+/// A `dead` outbox row, as an admin sees it: references and a reason code,
+/// never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadRow {
+    /// The row (what [`Executor::retry_handler`] takes).
+    pub id: u128,
+    /// The handler.
+    pub handler: String,
+    /// The seq of the Event that woke it (`None`: a malformed row).
+    pub event: Option<u64>,
+    /// Why it died (`denied`, `do_timeout`, `max_attempts`, ...).
+    pub reason: String,
+    /// Its attempts.
+    pub attempts: i32,
+    /// Born dead (too deep, caused by the base, snapshot too large): a
+    /// retry is refused.
+    pub born_dead: bool,
+}
+
+/// The Event of [`Executor::retry_handler`].
+pub(crate) const RETRY_EVENT: &str = "aprumo.handler.retry";
+/// Why a row was born `dead`: retrying it changes nothing, so it is
+/// refused.
+const BORN_DEAD: [&str; 4] = [
+    "too_deep",
+    "system_causer",
+    "snapshot_too_large",
+    "snapshot_missing",
+];
+
+/// Whose authority a handler runs with, established in the worker's
+/// transaction.
+#[derive(Clone, Debug)]
+pub(crate) struct HandlerAs {
+    caller: Caller,
+    authority: Authority,
+}
+
+/// What reading a handler's `uses` again found.
+#[derive(Debug)]
+pub(crate) enum TargetsRead {
+    /// Every target, in `uses` order.
+    Loaded(Vec<Vec<Loaded>>),
+    /// A target is missing, changed under the read, or the handler may
+    /// not read it: `skipped` (plan 0.3, RV-3, RV-27), with this reason.
+    Skipped(&'static str),
+    /// The `uses` is not one a handler may declare (a `HandlerRun` written
+    /// by hand): `dead`, with this reason.
+    Refused(&'static str),
+}
+
+/// The causer, as the snapshot of its outbox row holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// Who caused the Event.
+    pub(crate) actor: Actor,
+    /// The groups of its roles then (`as: causer` rows only).
+    groups: Option<BTreeSet<String>>,
+    /// Its grant Links then, by id (`as: causer` rows only).
+    grants: Option<BTreeSet<u128>>,
+    /// An agent's delegated groups then.
+    delegation: Option<BTreeSet<String>>,
+}
+
+impl Snapshot {
+    /// Reads a stored `authority_snapshot` (v1). Anything else: `None`.
+    pub(crate) fn parse(json: &Json) -> Option<Self> {
+        if json.get("v").and_then(Json::as_i64) != Some(SNAPSHOT_VERSION) {
+            return None;
+        }
+        let actor = actor_from(json.get("actor")?)?;
+        let texts = |value: &Json| -> Option<BTreeSet<String>> {
+            value
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        let groups = match json.get("groups") {
+            None => None,
+            Some(value) => Some(texts(value)?),
+        };
+        let grants = match json.get("grants") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_array()?
+                    .iter()
+                    .map(|v| v.as_str().and_then(parse_uuid))
+                    .collect::<Option<BTreeSet<u128>>>()?,
+            ),
+        };
+        let delegation = match json.get("delegation") {
+            None | Some(Json::Null) => None,
+            Some(value) => Some(texts(value)?),
+        };
+        Some(Self {
+            actor,
+            groups,
+            grants,
+            delegation,
+        })
+    }
+}
+
+fn principal_json(principal: Principal) -> Json {
+    json!({ "kind": principal.kind.as_str(), "id": uuid_text(principal.id) })
+}
+
+fn actor_json(actor: Actor) -> Json {
+    let behalf = match actor.on_behalf_of {
+        None => Json::Null,
+        Some(delegator) => {
+            json!({ "kind": delegator.kind_str(), "id": uuid_text(delegator.id()) })
+        }
+    };
+    json!({ "principal": principal_json(actor.principal), "on_behalf_of": behalf })
+}
+
+fn actor_from(json: &Json) -> Option<Actor> {
+    let principal = json.get("principal")?;
+    let kind = PrincipalKind::parse(principal.get("kind")?.as_str()?)?;
+    let id = parse_uuid(principal.get("id")?.as_str()?)?;
+    let on_behalf_of = match json.get("on_behalf_of")? {
+        Json::Null => None,
+        behalf => Some(Delegator::parse(
+            behalf.get("kind")?.as_str()?,
+            parse_uuid(behalf.get("id")?.as_str()?)?,
+        )?),
+    };
+    Some(Actor {
+        principal: Principal { kind, id },
+        on_behalf_of,
+    })
+}
+
+/// Whether an Event of `kind` wakes a handler listening to `on`
+/// (case-sensitive, design §5).
+fn wakes(kind: &str, on: &EventKind) -> bool {
+    kind.split_once('.')
+        .is_some_and(|(subject, change)| subject == on.subject && change == on.change)
+}
+
+/// An Event of the base about a handler run: its name, the Event it ran
+/// for and a reason code, never a value (D4).
+pub(crate) fn handler_draft(kind: &str, handler: &str, event: Option<u64>, code: &str) -> Draft {
+    let actor = Actor {
+        principal: roles::system_principal(),
+        on_behalf_of: None,
+    };
+    let authors = BTreeSet::from([actor.principal]);
+    let field = |value: Vec<u8>| DraftField {
+        value,
+        authors: authors.clone(),
+    };
+    let mut fields = BTreeMap::from([
+        ("handler".to_owned(), field(handler.as_bytes().to_vec())),
+        ("code".to_owned(), field(code.as_bytes().to_vec())),
+    ]);
+    if let Some(seq) = event {
+        fields.insert("event".to_owned(), field(seq.to_string().into_bytes()));
+    }
+    Draft {
+        kind: kind.to_owned(),
+        actor,
+        origin: EventOrigin::System,
+        cause: None,
+        fields,
+    }
+}
+
+/// One outbox row about to be written.
+struct NewRow<'a> {
+    seq: u64,
+    kind: &'a str,
+    subject: u128,
+    handler: &'static HandlerRun,
+    snapshot: Json,
+    dead: Option<&'static str>,
+}
+
+impl Executor {
+    /// The listed handler named `name`.
+    pub(crate) fn handler_run(&self, name: &str) -> Option<&'static HandlerRun> {
+        self.declarations
+            .handlers
+            .iter()
+            .find(|h| h.meta.name == name)
+    }
+
+    /// The listed Operation `(type path, short)`: what runs it.
+    pub(crate) fn runnable(&self, op: (&str, &str)) -> Option<&'static Runnable> {
+        let operations = self.declarations.operations;
+        let index = operations
+            .iter()
+            .position(|o| same_name(o.on, op.0) && same_name(o.short, op.1))?;
+        self.declarations.runnables.get(index).copied().flatten()
+    }
+
+    /// Whether some Operation handler `run` declares (its `calls`) gives or
+    /// takes a membership: its transaction takes the membership lock
+    /// exclusive.
+    pub(crate) fn handler_gives_membership(&self, run: &HandlerRun) -> bool {
+        run.meta
+            .calls
+            .iter()
+            .filter_map(|op| self.runnable(*op))
+            .any(super::gives_membership)
+    }
+
+    /// Step 10 of [`Executor::run`]: one outbox row per (Event, handler)
+    /// whose `on` matches (plan 0.3, RV-23), `depth` deep, with the snapshot
+    /// of the causer's authority (RV-26). A row is born `dead`, with its
+    /// Event, past [`MAX_HANDLER_DEPTH`], for a `causer` handler whose
+    /// causer is the base itself (it has no authority of its own, S7), or
+    /// past [`MAX_SNAPSHOT_GRANTS`]. Past [`MAX_PENDING_PER_ROOT`] pending
+    /// rows in the root, the whole Operation is refused (`TooManyPending`).
+    pub(super) async fn write_outbox(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        actor: Actor,
+        authority: &Authority,
+        depth: i32,
+        events: &[(u64, String, u128)],
+    ) -> Result<(), ExecError> {
+        let mut rows: Vec<NewRow<'_>> = Vec::new();
+        let system_snapshot = json!({ "v": SNAPSHOT_VERSION, "actor": actor_json(actor) });
+        let mut causer_snapshot: Option<Result<Json, &'static str>> = None;
+        for (seq, kind, subject) in events {
+            for handler in self.declarations.handlers {
+                if !wakes(kind, &handler.meta.on) {
+                    continue;
+                }
+                let (snapshot, refused) = match handler.meta.authority {
+                    Acts::System { .. } => (system_snapshot.clone(), None),
+                    Acts::Causer => {
+                        if causer_snapshot.is_none() {
+                            causer_snapshot =
+                                Some(self.causer_snapshot(tx, root, actor, authority).await?);
+                        }
+                        match &causer_snapshot {
+                            Some(Ok(snapshot)) => (snapshot.clone(), None),
+                            Some(Err(code)) => (system_snapshot.clone(), Some(*code)),
+                            None => (system_snapshot.clone(), Some("snapshot_missing")),
+                        }
+                    }
+                };
+                let dead = match depth > MAX_HANDLER_DEPTH {
+                    true => Some("too_deep"),
+                    false => refused,
+                };
+                rows.push(NewRow {
+                    seq: *seq,
+                    kind,
+                    subject: *subject,
+                    handler,
+                    snapshot,
+                    dead,
+                });
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let root_text = uuid_text(root.raw());
+        let pending = rows.iter().filter(|r| r.dead.is_none()).count();
+        let pending = i64::try_from(pending).map_err(|_| ExecError::TooManyPending)?;
+        if pending > MAX_PENDING_PER_ROOT {
+            return Err(ExecError::TooManyPending);
+        }
+        if pending > 0 {
+            // The counter, not count(*) (RV-22): it goes up here and down
+            // where a row stops being pending.
+            let counted = tx
+                .query_opt(
+                    "INSERT INTO aprumo.work_index AS w (root, pending, next_due)
+                     VALUES ($1::text::uuid, $2, statement_timestamp())
+                     ON CONFLICT (root) DO UPDATE
+                         SET pending = w.pending + EXCLUDED.pending,
+                             next_due = CASE WHEN w.pending = 0 THEN EXCLUDED.next_due
+                                             ELSE least(w.next_due, EXCLUDED.next_due) END
+                         WHERE w.pending + EXCLUDED.pending <= $3
+                     RETURNING pending",
+                    &[&root_text, &pending, &MAX_PENDING_PER_ROOT],
+                )
+                .await?;
+            if counted.is_none() {
+                return Err(ExecError::TooManyPending);
+            }
+        }
+        let mut dead_events = Vec::new();
+        for row in &rows {
+            let seq = i64::try_from(row.seq).map_err(|_| ExecError::Conflict)?;
+            let state = match row.dead {
+                Some(_) => "dead",
+                None => "pending",
+            };
+            tx.execute(
+                "INSERT INTO aprumo.outbox
+                     (root, id, event_seq, kind, subject, handler, state, due_at, depth,
+                      authority_snapshot, reason, finished_at)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::text::uuid, $6, $7,
+                         statement_timestamp(), $8, $9, $10,
+                         CASE WHEN $7 = 'pending' THEN NULL ELSE statement_timestamp() END)",
+                &[
+                    &root_text,
+                    &uuid_text(new_id()?),
+                    &seq,
+                    &row.kind,
+                    &uuid_text(row.subject),
+                    &row.handler.meta.name,
+                    &state,
+                    &depth,
+                    &row.snapshot,
+                    &row.dead,
+                ],
+            )
+            .await?;
+            if let Some(code) = row.dead {
+                dead_events.push(handler_draft(
+                    DEAD_EVENT,
+                    row.handler.meta.name,
+                    Some(row.seq),
+                    code,
+                ));
+            }
+        }
+        chain::append_all(tx, root, dead_events).await?;
+        Ok(())
+    }
+
+    /// The v1 snapshot of whom an `as: causer` handler will act for: the
+    /// groups of its roles, its delegation (an agent), the ids of its grant
+    /// Links. Refused (the row is born `dead`) for the base itself, or past
+    /// [`MAX_SNAPSHOT_GRANTS`].
+    async fn causer_snapshot(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        actor: Actor,
+        authority: &Authority,
+    ) -> Result<Result<Json, &'static str>, ExecError> {
+        if actor.principal.kind == PrincipalKind::System {
+            return Ok(Err("system_causer"));
+        }
+        let groups: BTreeSet<&str> = authority
+            .roles
+            .iter()
+            .flat_map(|r| self.catalog.groups_of_role(r))
+            .collect();
+        let grant_links: Vec<&str> = self
+            .declarations
+            .links
+            .iter()
+            .filter(|l| l.kind == aprumo::catalog::LinkKind::Grant)
+            .map(|l| l.name)
+            .collect();
+        // One row past the ceiling tells it is passed.
+        let ceiling = i64::try_from(MAX_SNAPSHOT_GRANTS + 1).unwrap_or(i64::MAX);
+        let rows = tx
+            .query(
+                "SELECT l.id::text FROM aprumo.links l
+                 JOIN aprumo.objects p ON p.root = l.root AND p.id = l.to_id
+                 WHERE l.root = $1::text::uuid AND l.to_id = $2::text::uuid
+                   AND l.type = ANY($3::text[]) AND p.type = $4 AND p.attrs ->> 'kind' = $5
+                 ORDER BY l.id LIMIT $6",
+                &[
+                    &uuid_text(root.raw()),
+                    &uuid_text(authority.holder.id),
+                    &grant_links,
+                    &roles::PRINCIPAL_TYPE,
+                    &authority.holder.kind.as_str(),
+                    &ceiling,
+                ],
+            )
+            .await?;
+        if rows.len() > MAX_SNAPSHOT_GRANTS {
+            return Ok(Err("snapshot_too_large"));
+        }
+        let mut grants = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let text: String = row.try_get(0)?;
+            let Some(id) = parse_uuid(&text) else {
+                continue;
+            };
+            // A causer that is itself a handler run counts only the grants
+            // its own snapshot let through: never wider than that.
+            if authority
+                .grants
+                .as_ref()
+                .is_some_and(|only| !only.contains(&id))
+            {
+                continue;
+            }
+            grants.push(uuid_text(id));
+        }
+        let delegation = authority
+            .delegated
+            .as_ref()
+            .map(|groups| groups.iter().cloned().collect::<Vec<String>>());
+        Ok(Ok(json!({
+            "v": SNAPSHOT_VERSION,
+            "actor": actor_json(actor),
+            "groups": groups.into_iter().collect::<Vec<&str>>(),
+            "grants": grants,
+            "delegation": delegation,
+        })))
+    }
+
+    /// `as: causer` (plan 0.3, D7 and RV-26): the causer's authority now,
+    /// within its snapshot. A role counts only if all its groups were the
+    /// causer's then; a grant only if it is one of the snapshot's. Refused
+    /// (`dead`, with the reason): the base itself as causer (S7), a causer
+    /// who no longer authenticates, a delegation that changed.
+    pub(crate) async fn causer_as(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        snapshot: &Snapshot,
+    ) -> Result<Result<HandlerAs, &'static str>, ExecError> {
+        if snapshot.actor.principal.kind == PrincipalKind::System {
+            return Ok(Err("system_causer"));
+        }
+        let (Some(groups), Some(grants)) = (&snapshot.groups, &snapshot.grants) else {
+            return Ok(Err("snapshot_illegible"));
+        };
+        let caller = Caller {
+            root,
+            actor: snapshot.actor,
+            // Never a step-up (D7).
+            step_up_at: None,
+        };
+        let mut authority = match self.authority(tx, root, caller).await {
+            Ok(authority) => authority,
+            Err(ExecError::Unauthenticated) => return Ok(Err("causer_unauthenticated")),
+            Err(error) => return Err(error),
+        };
+        if authority.delegated != snapshot.delegation {
+            return Ok(Err("delegation_changed"));
+        }
+        let catalog = &self.catalog;
+        authority.roles.retain(|role| {
+            catalog
+                .groups_of_role(role)
+                .iter()
+                .all(|g| groups.contains(*g))
+        });
+        authority.grants = Some(grants.clone());
+        Ok(Ok(HandlerAs { caller, authority }))
+    }
+
+    /// `as: system(owner: ...)` (plan 0.3, D7 and RV-25): the root's
+    /// `System` principal with the groups of `owner`, no grant. The ceiling
+    /// `ops` is the worker's to check, call by call.
+    pub(crate) async fn system_as(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        owner: &str,
+    ) -> Result<Result<HandlerAs, &'static str>, ExecError> {
+        let Some(role) = self.catalog.roles.iter().find(|r| r.name == owner) else {
+            return Ok(Err("unknown_owner"));
+        };
+        roles::ensure_system(tx, root).await?;
+        let system = roles::system_principal();
+        let caller = Caller {
+            root,
+            actor: Actor {
+                principal: system,
+                on_behalf_of: Some(Delegator::Role(roles::role_id(role.name))),
+            },
+            step_up_at: None,
+        };
+        let authority = Authority {
+            holder: system,
+            roles: vec![role.name.to_owned()],
+            delegated: None,
+            agent: None,
+            grants: Some(BTreeSet::new()),
+        };
+        Ok(Ok(HandlerAs { caller, authority }))
+    }
+
+    /// Reads a handler's `uses` again, as it runs (plan 0.3, D6): `self`
+    /// (the Event's Object) and the Objects of structural Links from it,
+    /// each locked in canonical order and authorized for its mode (`read`
+    /// or `reference`) with the handler's authority. `self` must at least
+    /// be referenced, and every other Object a path goes through must be
+    /// read (design §12). Missing or unreadable: [`TargetsRead::Skipped`];
+    /// a shape or type the base does not run: [`TargetsRead::Refused`].
+    pub(crate) async fn handler_targets(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        acting: &HandlerAs,
+        targets: &'static [Target],
+        subject: u128,
+    ) -> Result<TargetsRead, ExecError> {
+        for target in targets {
+            if !matches!(target.origin, Origin::SelfObject) {
+                return Ok(TargetsRead::Refused("target_shape"));
+            }
+            let structural = target.steps.iter().all(|step| match step {
+                PathStep::Links(link) => link.structural,
+                PathStep::To => true,
+                PathStep::Parent | PathStep::Children(_) => false,
+            });
+            if !structural {
+                return Ok(TargetsRead::Refused("target_shape"));
+            }
+        }
+        let Some(row) = self.read_row(tx, root, subject, None).await? else {
+            return Ok(TargetsRead::Skipped("target_missing"));
+        };
+        let Some(self_type) = self.type_meta(&row.type_name) else {
+            return Ok(TargetsRead::Refused("target_type"));
+        };
+        let this = Loaded {
+            id: subject,
+            attrs: row.attrs,
+        };
+        let holder = acting.authority.holder;
+        let no_input = InputValues::new();
+        let mut found = Vec::with_capacity(targets.len());
+        for target in targets {
+            if target.type_name.is_some_and(|t| t != self_type.name) && target.steps.is_empty() {
+                return Ok(TargetsRead::Refused("target_type"));
+            }
+            found.push(resolve(tx, root, target, &this, false, holder, &no_input).await?);
+        }
+        // Lock in canonical order (reads share), then resolve again: a
+        // path that changed in between counts as missing.
+        let mut requests = vec![(subject, Strength::Share)];
+        for resolved in &found {
+            requests.extend(resolved.ids.iter().map(|id| (*id, Strength::Share)));
+            requests.extend(resolved.through.iter().map(|id| (*id, Strength::Share)));
+        }
+        let authorized: BTreeSet<u128> = requests.iter().map(|(id, _)| *id).collect();
+        let chains = ancestors_of(tx, root, &authorized).await?;
+        for chain in chains.values() {
+            requests.extend(chain.iter().skip(1).map(|a| (*a, Strength::Share)));
+        }
+        let order = lock_order(&requests);
+        if order.len() > super::MAX_READS {
+            return Ok(TargetsRead::Refused("too_many_reads"));
+        }
+        let mut rows = BTreeMap::new();
+        for (id, strength) in order {
+            let Some(row) = self.read_row(tx, root, id, Some(strength)).await? else {
+                return Ok(TargetsRead::Skipped("target_missing"));
+            };
+            rows.insert(id, row);
+        }
+        for (target, resolved) in targets.iter().zip(&found) {
+            let again = resolve(tx, root, target, &this, false, holder, &no_input).await?;
+            if again != *resolved {
+                return Ok(TargetsRead::Skipped("target_changed"));
+            }
+        }
+        let only = acting.authority.grants.clone();
+        let mut scope = Scope {
+            tx,
+            root,
+            caller: aprumo::authz::Caller {
+                principal: match acting.authority.agent {
+                    Some(_) => holder,
+                    None => acting.caller.actor.principal,
+                },
+                root,
+                roles: acting.authority.roles.clone(),
+                delegated: acting.authority.delegated.clone(),
+            },
+            agent: acting.authority.agent,
+            policies: self.policies(tx, root).await?,
+            held: BTreeMap::new(),
+            cedar_links: BTreeMap::new(),
+            via: super::VIA_HANDLER,
+        };
+        let everyone: Vec<u128> = chains
+            .values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<u128>>()
+            .into_iter()
+            .collect();
+        let all_held = self
+            .grants_on(tx, root, holder, only.as_ref(), &everyone)
+            .await?;
+        for (id, chain) in &chains {
+            let held = all_held
+                .iter()
+                .filter(|h| chain.contains(&h.at))
+                .copied()
+                .collect();
+            scope.held.insert(*id, held);
+        }
+        // `self`: referenced at least, whatever `uses` declares.
+        let reference = format!("{}.reference", snake(self_type.name));
+        let read = format!("{}.read", snake(self_type.name));
+        let this_seen = self
+            .allows(&scope, &reference, self_type, &this, &[], BTreeMap::new())
+            .await?
+            || self
+                .allows(&scope, &read, self_type, &this, &[], BTreeMap::new())
+                .await?;
+        if !this_seen {
+            return Ok(TargetsRead::Skipped("target_unreadable"));
+        }
+        let through: BTreeSet<u128> = found
+            .iter()
+            .flat_map(|r| r.through.iter().copied())
+            .filter(|id| *id != subject)
+            .collect();
+        for id in through {
+            let Some(row) = rows.get(&id) else {
+                return Ok(TargetsRead::Skipped("target_missing"));
+            };
+            let Some(meta) = self.type_meta(&row.type_name) else {
+                return Ok(TargetsRead::Refused("target_type"));
+            };
+            let object = Loaded {
+                id,
+                attrs: row.attrs.clone(),
+            };
+            let read = format!("{}.read", snake(&row.type_name));
+            if !self
+                .allows(&scope, &read, meta, &object, &[], BTreeMap::new())
+                .await?
+            {
+                return Ok(TargetsRead::Skipped("target_unreadable"));
+            }
+        }
+        let mut loaded = Vec::with_capacity(targets.len());
+        for (target, resolved) in targets.iter().zip(&found) {
+            let mut objects = Vec::with_capacity(resolved.ids.len());
+            for id in &resolved.ids {
+                let Some(row) = rows.get(id) else {
+                    return Ok(TargetsRead::Skipped("target_missing"));
+                };
+                let object = Loaded {
+                    id: *id,
+                    attrs: row.attrs.clone(),
+                };
+                if !self
+                    .modes_allowed(&scope, target, row, &object, &this, self_type)
+                    .await?
+                {
+                    return Ok(TargetsRead::Skipped("target_unreadable"));
+                }
+                // A target the handler only references reaches the `do`
+                // with no attribute: `reference` never shows values.
+                let object = if target.has_read() {
+                    object
+                } else {
+                    Loaded {
+                        id: object.id,
+                        attrs: BTreeMap::new(),
+                    }
+                };
+                objects.push(object);
+            }
+            loaded.push(objects);
+        }
+        drop(scope);
+        Ok(TargetsRead::Loaded(loaded))
+    }
+
+    /// Runs one Operation a handler asked for, in the worker's transaction
+    /// (bound to `root`, membership lock taken), with the handler's
+    /// authority. Its key is the base's own (`aprumo/handler/v1:...`,
+    /// RV-4): a second run of the same call answers the first outcome.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_handler_call(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        acting: &HandlerAs,
+        origin: HandlerOrigin,
+        this: u128,
+        run: &'static Runnable,
+        input: InputValues,
+        once: Once<'_>,
+    ) -> Result<Outcome, ExecError> {
+        self.run_in(
+            tx,
+            root,
+            acting.caller,
+            acting.authority.clone(),
+            Some(origin),
+            Some(this),
+            run,
+            input,
+            Some(once),
+        )
+        .await
+    }
+
+    /// `aprumo.handler.retry`: puts one `dead` outbox row back to `pending`
+    /// (attempts from zero, due now), for the worker to run it again with
+    /// the authority of then. A structural step: a person in the catalog's
+    /// `role_admin` group, stepped up. A row born `dead` (too deep, caused
+    /// by the base, a snapshot too large) is refused (`Conflict`): retrying
+    /// it changes nothing. Not a `dead` row of the root: `NotFound`. Past
+    /// [`MAX_PENDING_PER_ROOT`]: `TooManyPending`. Returns the seq of its
+    /// Event.
+    pub async fn retry_handler(
+        &self,
+        client: &mut tokio_postgres::Client,
+        root: RootId,
+        caller: Caller,
+        row: u128,
+    ) -> Result<u64, ExecError> {
+        super::same_root(root, caller)?;
+        let tx = self.structural(client, root, caller).await?;
+        let root_text = uuid_text(root.raw());
+        let found = tx
+            .query_opt(
+                "SELECT handler, coalesce(reason, '') FROM aprumo.outbox
+                 WHERE root = $1::text::uuid AND id = $2::text::uuid AND state = 'dead'
+                 FOR UPDATE",
+                &[&root_text, &uuid_text(row)],
+            )
+            .await?;
+        let Some(found) = found else {
+            return Err(ExecError::NotFound);
+        };
+        let handler: String = found.try_get(0)?;
+        let reason: String = found.try_get(1)?;
+        if BORN_DEAD.contains(&reason.as_str()) {
+            return Err(ExecError::Conflict);
+        }
+        let counted = tx
+            .query_opt(
+                "INSERT INTO aprumo.work_index AS w (root, pending, next_due)
+                 VALUES ($1::text::uuid, 1, statement_timestamp())
+                 ON CONFLICT (root) DO UPDATE
+                     SET pending = w.pending + 1,
+                         next_due = CASE WHEN w.pending = 0 THEN EXCLUDED.next_due
+                                         ELSE least(w.next_due, EXCLUDED.next_due) END
+                     WHERE w.pending + 1 <= $2
+                 RETURNING pending",
+                &[&root_text, &MAX_PENDING_PER_ROOT],
+            )
+            .await?;
+        if counted.is_none() {
+            return Err(ExecError::TooManyPending);
+        }
+        tx.execute(
+            "UPDATE aprumo.outbox
+             SET state = 'pending', attempts = 0, due_at = statement_timestamp(),
+                 leased_until = NULL, lease_id = NULL, reason = NULL, finished_at = NULL
+             WHERE root = $1::text::uuid AND id = $2::text::uuid",
+            &[&root_text, &uuid_text(row)],
+        )
+        .await?;
+        let fields = BTreeMap::from([
+            ("handler".to_owned(), handler.into_bytes()),
+            ("row".to_owned(), uuid_text(row).into_bytes()),
+        ]);
+        let event = chain::append(
+            &tx,
+            root,
+            roles::structural_draft(RETRY_EVENT, caller.actor, None, fields),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(event.header.seq)
+    }
+
+    /// The `dead` rows of `root`, newest first, up to [`MAX_DEAD_ROWS`]:
+    /// what an admin reads to decide a [`Executor::retry_handler`]. The
+    /// same gate as the retry (a person in `role_admin`, stepped up): the
+    /// rows tell which handlers of whom failed.
+    pub async fn dead_handler_rows(
+        &self,
+        client: &mut tokio_postgres::Client,
+        root: RootId,
+        caller: Caller,
+    ) -> Result<Vec<DeadRow>, ExecError> {
+        super::same_root(root, caller)?;
+        let tx = self.structural(client, root, caller).await?;
+        let rows = tx
+            .query(
+                "SELECT id::text, handler, event_seq, coalesce(reason, ''), attempts
+                 FROM aprumo.outbox
+                 WHERE root = $1::text::uuid AND state = 'dead'
+                 ORDER BY finished_at DESC, id LIMIT $2",
+                &[&uuid_text(root.raw()), &MAX_DEAD_ROWS],
+            )
+            .await?;
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get(0)?;
+            let event: Option<i64> = row.try_get(2)?;
+            let reason: String = row.try_get(3)?;
+            out.push(DeadRow {
+                id: parse_uuid(&id).ok_or(ExecError::Conflict)?,
+                handler: row.try_get(1)?,
+                event: event.and_then(|e| u64::try_from(e).ok()),
+                born_dead: BORN_DEAD.contains(&reason.as_str()),
+                reason,
+                attempts: row.try_get(4)?,
+            });
+        }
+        Ok(out)
+    }
+}

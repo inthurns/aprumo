@@ -84,7 +84,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -100,6 +100,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -197,7 +200,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -213,6 +216,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -288,7 +294,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -304,6 +310,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -379,7 +388,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -395,6 +404,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -497,7 +509,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -513,6 +525,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -595,7 +610,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -611,6 +626,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -693,7 +711,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -709,6 +727,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -784,7 +805,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -800,6 +821,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -1066,7 +1090,7 @@ expression: document
             }
           },
           "400": {
-            "description": "Malformed body or Idempotency-Key."
+            "description": "Malformed body or Idempotency-Key (one starting with `aprumo/` is the base's own)."
           },
           "401": {
             "description": "Not authenticated, or a step-up is required (WWW-Authenticate)."
@@ -1082,6 +1106,9 @@ expression: document
           },
           "422": {
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
+          },
+          "429": {
+            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."

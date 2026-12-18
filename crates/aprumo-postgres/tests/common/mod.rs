@@ -45,6 +45,8 @@ pub enum Role {
     Admin,
     App,
     Shredder,
+    /// `aprumo_worker_<n>`: the worker of partition `n`.
+    Worker(u32),
 }
 
 pub struct TestDb {
@@ -81,7 +83,11 @@ impl TestDb {
         client
             .batch_execute(&format!(
                 "ALTER ROLE aprumo_app PASSWORD '{TEST_PASSWORD}';
-                 ALTER ROLE aprumo_shredder PASSWORD '{TEST_PASSWORD}';"
+                 ALTER ROLE aprumo_shredder PASSWORD '{TEST_PASSWORD}';
+                 ALTER ROLE aprumo_worker_0 PASSWORD '{TEST_PASSWORD}';
+                 ALTER ROLE aprumo_worker_1 PASSWORD '{TEST_PASSWORD}';
+                 ALTER ROLE aprumo_worker_2 PASSWORD '{TEST_PASSWORD}';
+                 ALTER ROLE aprumo_worker_3 PASSWORD '{TEST_PASSWORD}';"
             ))
             .await?;
         lock_client
@@ -119,6 +125,11 @@ impl TestDb {
             }
             Role::Shredder => {
                 config.user("aprumo_shredder").password(TEST_PASSWORD);
+            }
+            Role::Worker(n) => {
+                config
+                    .user(format!("aprumo_worker_{n}"))
+                    .password(TEST_PASSWORD);
             }
         }
         connect(&config).await
@@ -258,6 +269,19 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         ]),
     };
     aprumo_postgres::chain::append(&tx, root, draft).await?;
+    tx.execute(
+        "INSERT INTO aprumo.outbox (root, id, event_seq, kind, subject, handler, state, due_at, depth,
+                                    authority_snapshot)
+         VALUES ($1::text::uuid, $2::text::uuid, 1, 'account.opened', $2::text::uuid, 'welcome',
+                 'pending', now(), 1, '{\"v\": 1}')",
+        &[&seed.root, &seed.object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.work_index (root, next_due, pending) VALUES ($1::text::uuid, now(), 1)",
+        &[&seed.root],
+    )
+    .await?;
     tx.commit().await?;
 
     let mut shredder = db.connect_as(Role::Shredder).await?;
@@ -271,7 +295,7 @@ pub fn seed_signer() -> SigningKey {
 }
 
 /// Every table that holds root data.
-pub const ROOT_TABLES: [&str; 11] = [
+pub const ROOT_TABLES: [&str; 13] = [
     "roots",
     "objects",
     "links",
@@ -283,6 +307,8 @@ pub const ROOT_TABLES: [&str; 11] = [
     "idempotency",
     "dimension_changes",
     "aggregate_queries",
+    "outbox",
+    "work_index",
 ];
 
 /// The SQLSTATE of a database error, if it is one.

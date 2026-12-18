@@ -339,6 +339,19 @@ impl Catalog {
         unique(self.groups.iter().map(|g| g.name))?;
         unique(self.roles.iter().map(|r| r.name))?;
         unique(self.links.iter().map(|l| l.name))?;
+        // Every request's context has the base's `via` (`direct` or
+        // `handler`, plan 0.3 RV-26): no Operation declares its own.
+        for operation in &self.operations {
+            if operation
+                .context
+                .iter()
+                .any(|a| a.name == crate::authz::VIA)
+            {
+                return Err(CatalogError::Reserved {
+                    name: format!("{}: context.{}", operation.name, crate::authz::VIA),
+                });
+            }
+        }
 
         // 2. Attributes of each type: access ones plus cedar_attr ones,
         //    unique and never a base attribute.

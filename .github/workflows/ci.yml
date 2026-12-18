@@ -44,6 +44,8 @@ jobs:
       # tests-guard.yml lists the tests with this same invocation: change both.
       - run: cargo nextest run --workspace --exclude aprumo-cli --locked
       - run: cargo test --workspace --doc --locked
+      # The worker of the sales app, end to end (plan 0.3, R1b).
+      - run: cargo run -p sales --example worker --locked
       - run: cargo llvm-cov nextest --workspace --exclude aprumo-cli --locked --lcov --output-path lcov.info
       - run: cargo llvm-cov report --summary-only
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -143,7 +145,7 @@ jobs:
             /.github/tests-guard.py /.github/tests-guard-test.py \
             /crates/aprumo-postgres/tests/lint.rs /crates/aprumo-postgres/tests/aggregates.rs \
             /crates/aprumo-postgres/tests/chain.rs /crates/aprumo-postgres/tests/isolation.rs \
-            /crates/aprumo-postgres/tests/schema.rs \
+            /crates/aprumo-postgres/tests/schema.rs /crates/aprumo-postgres/tests/worker.rs \
             /.config/ /.cargo/ /Cargo.toml /.github/CODEOWNERS; do
             grep -qE "^$(printf '%s' "$path" | sed 's/[.*]/\\&/g')[[:space:]]+@inthurns/maintainers\$" .github/CODEOWNERS \
               || { echo "::error::CODEOWNERS does not cover $path"; exit 1; }
