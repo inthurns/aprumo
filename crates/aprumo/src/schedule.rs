@@ -33,7 +33,7 @@ pub const MAX_AFTER_DAYS: u32 = (MAX_AFTER.as_secs() / SECONDS_PER_DAY) as u32;
 /// Seconds in a day (of UTC; a local day across daylight saving is not).
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 // A whole number of days, and the cast above loses nothing.
-const _: () = assert!(MAX_AFTER.as_secs() % SECONDS_PER_DAY == 0);
+const _: () = assert!(MAX_AFTER.as_secs().is_multiple_of(SECONDS_PER_DAY));
 const _: () = assert!(MAX_AFTER.as_secs() / SECONDS_PER_DAY <= u32::MAX as u64);
 /// Most business days an `after` may count (checked when the app
 /// compiles): with a weekend of two days and a few holidays, they end

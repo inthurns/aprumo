@@ -531,7 +531,7 @@ fn an_unknown_zone_is_named_before_the_worker_starts() -> TestResult {
         // The worker checks first, and stops.
         let executor = Executor::new(
             Declarations {
-                calendars: leak(vec![MWF, mars]),
+                calendars: leak(vec![MWF, SUNDAYS, mars]),
                 ..app::DECLARATIONS
             },
             app::catalog(),

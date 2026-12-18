@@ -283,8 +283,8 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
     )
     .await?;
     tx.execute(
-        "INSERT INTO aprumo.schedules (root, handler, next_at)
-         VALUES ($1::text::uuid, 'nightly', now())",
+        "INSERT INTO aprumo.schedules (root, handler, spec, next_at)
+         VALUES ($1::text::uuid, 'nightly', repeat('0', 64), now())",
         &[&seed.root],
     )
     .await?;

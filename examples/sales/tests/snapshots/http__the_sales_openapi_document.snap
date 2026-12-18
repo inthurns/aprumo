@@ -97,7 +97,7 @@ expression: document
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
           },
           "429": {
-            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
+            "description": "`too_many_pending`: the root holds 10000 handler runs due; `too_many_waiting`: it holds 100000 runs of an `after` waiting for their time. Nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -198,7 +198,7 @@ expression: document
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
           },
           "429": {
-            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
+            "description": "`too_many_pending`: the root holds 10000 handler runs due; `too_many_waiting`: it holds 100000 runs of an `after` waiting for their time. Nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -324,7 +324,7 @@ expression: document
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
           },
           "429": {
-            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
+            "description": "`too_many_pending`: the root holds 10000 handler runs due; `too_many_waiting`: it holds 100000 runs of an `after` waiting for their time. Nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -430,7 +430,7 @@ expression: document
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
           },
           "429": {
-            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
+            "description": "`too_many_pending`: the root holds 10000 handler runs due; `too_many_waiting`: it holds 100000 runs of an `after` waiting for their time. Nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -531,7 +531,7 @@ expression: document
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
           },
           "429": {
-            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
+            "description": "`too_many_pending`: the root holds 10000 handler runs due; `too_many_waiting`: it holds 100000 runs of an `after` waiting for their time. Nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."
@@ -1006,7 +1006,7 @@ expression: document
             "description": "An invariant or a limit, or an Idempotency-Key reused for another call."
           },
           "429": {
-            "description": "`too_many_pending`: the root holds 10000 handler runs waiting; nothing was written."
+            "description": "`too_many_pending`: the root holds 10000 handler runs due; `too_many_waiting`: it holds 100000 runs of an `after` waiting for their time. Nothing was written."
           },
           "500": {
             "description": "An internal error (nothing was written)."

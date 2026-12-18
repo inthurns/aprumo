@@ -6,7 +6,7 @@ use aprumo::decl::{
 };
 use aprumo::run::{InputField, InputKind, Runnable};
 use aprumo::wire::MAX_JSON_INT;
-use aprumo_postgres::worker::MAX_PENDING_PER_ROOT;
+use aprumo_postgres::worker::{MAX_PENDING_PER_ROOT, MAX_WAITING_PER_ROOT};
 use serde_json::{Map, Value, json};
 
 /// The OpenAPI document of `declarations`' exposed Operations.
@@ -397,7 +397,7 @@ fn responses(creates: bool) -> Value {
         "404": error("No such Object, or not allowed on it (the same answer)."),
         "409": error("A target is missing, not readable, or in conflict (the same answer)."),
         "422": error("An invariant or a limit, or an Idempotency-Key reused for another call."),
-        "429": error(&format!("`too_many_pending`: the root holds {MAX_PENDING_PER_ROOT} handler runs waiting; nothing was written.")),
+        "429": error(&format!("`too_many_pending`: the root holds {MAX_PENDING_PER_ROOT} handler runs due; `too_many_waiting`: it holds {MAX_WAITING_PER_ROOT} runs of an `after` waiting for their time. Nothing was written.")),
         "500": error("An internal error (nothing was written)."),
     })
 }

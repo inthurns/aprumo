@@ -51,7 +51,8 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, Transaction};
 
 use crate::executor::handler::{
-    DEAD_EVENT, SKIPPED_EVENT, Snapshot, TargetsRead, handler_draft, next_tick, system_snapshot,
+    DEAD_EVENT, SKIPPED_EVENT, Snapshot, TargetsRead, handler_draft, refresh_index_tick,
+    sync_schedules, system_snapshot,
 };
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
 use crate::schedule::{self, ZoneError};
@@ -83,9 +84,17 @@ pub const MAX_HANDLER_DEPTH: i32 = 8;
 /// Most Operations one run asks for (RV-22): the `do` stops at the next
 /// `op!` ([`aprumo::handler::MAX_CALLS_PER_RUN`]) and the row is `dead`.
 pub const MAX_EFFECTS_PER_RUN: usize = aprumo::handler::MAX_CALLS_PER_RUN;
-/// Most `pending` rows a root may have (RV-22): an Operation that would
-/// add more is refused with a fixed 429.
+/// Most `pending` rows due now a root may have (RV-22, the queue): an
+/// Operation that would add more is refused with a fixed 429. Rows of an
+/// `after` count in [`MAX_WAITING_PER_ROOT`] instead.
 pub const MAX_PENDING_PER_ROOT: i64 = 10_000;
+/// Most rows of a handler with `after` a root may have waiting for their
+/// time (D-0068): counted apart from [`MAX_PENDING_PER_ROOT`], so that
+/// `too_many_pending` keeps meaning a full queue. An Operation that would
+/// add more is refused with a fixed 429 (`too_many_waiting`). Each one
+/// waits up to `aprumo::schedule::MAX_AFTER`: a root writing one a minute
+/// for 30 days holds about 43 000.
+pub const MAX_WAITING_PER_ROOT: i64 = 100_000;
 /// Most grant Links an `as: causer` snapshot holds (RV-26): past it, the
 /// row is born `dead`.
 pub const MAX_SNAPSHOT_GRANTS: usize = 1_000;
@@ -322,7 +331,8 @@ pub async fn run(
 }
 
 /// One round: the roots of the partition with rows or `Tick`s due (oldest
-/// first, up to [`MAX_ROOTS_PER_ROUND`]), each for one batch
+/// first, up to [`MAX_ROOTS_PER_ROUND`]), and those whose schedules a
+/// process started before this one wrote, each for one batch
 /// ([`run_pending`]). A
 /// root with many rows waits for the next round after its batch, so it
 /// never delays the others by more than a round (D4).
@@ -334,16 +344,23 @@ pub async fn run_round(
     check_login(client, settings).await?;
     // Without app.root: the worker sees only its partition's rows of the
     // index, and nothing else (RV-21).
+    // Also the roots whose schedules a process started before this one
+    // wrote (D-0067): once each, to schedule a new `Tick` or reschedule a
+    // changed one; then the root remembers this process.
     let rows = client
         .query(
             "SELECT root::text FROM aprumo.work_index
              WHERE partition = $1
-               AND ((pending > 0 AND next_due <= now()) OR next_tick <= now())
-             ORDER BY least(CASE WHEN pending > 0 THEN next_due END, next_tick), root
+               AND (((pending > 0 OR waiting > 0) AND next_due <= now())
+                    OR next_tick <= now()
+                    OR ticks_since IS NULL OR ticks_since < $3)
+             ORDER BY least(CASE WHEN pending > 0 OR waiting > 0 THEN next_due END, next_tick)
+                      NULLS LAST, root
              LIMIT $2",
             &[
                 &i32::try_from(settings.partition).unwrap_or(-1),
                 &MAX_ROOTS_PER_ROUND,
+                &executor.tick_set().since,
             ],
         )
         .await?;
@@ -409,7 +426,8 @@ pub async fn lag(client: &mut Client, root: RootId) -> Result<Option<Duration>, 
     let row = tx
         .query_opt(
             "SELECT greatest(0, extract(epoch FROM now() - next_due))::float8
-             FROM aprumo.work_index WHERE root = $1::text::uuid AND pending > 0",
+             FROM aprumo.work_index
+             WHERE root = $1::text::uuid AND pending + waiting > 0",
             &[&uuid_text(root.raw())],
         )
         .await?;
@@ -438,36 +456,41 @@ pub async fn sweep_outbox(shredder: &mut Client, root: RootId) -> Result<u64, Er
     Ok(deleted)
 }
 
-/// Fires the due `Tick`s of `root` this binary knows (plan 0.3, D5, RV-4),
-/// in one transaction: for each, an outbox row for the firing it was due
-/// at (`tick_at`), due now, as the root's `System`; and its `next_at`
-/// moved to its first firing after now. Firings missed while no worker ran
-/// are one firing. Past [`MAX_PENDING_PER_ROOT`] a firing waits (its
-/// `next_at` stays). The schedule row is locked (`SKIP LOCKED`) and the
-/// outbox takes one row per (handler, `tick_at`): two workers never fire
-/// one firing twice. A schedule of a handler this binary does not know
-/// waits for a worker that knows it (a deploy rolling out). Returns how
+/// Fires the due `Tick`s of `root` this binary fires (plan 0.3, D5, RV-4),
+/// in one transaction. First the root's schedules are brought in line
+/// with this binary's `Tick`s, if its process started after the one that
+/// last did ([`sync_schedules`], D-0067): a new `Tick` is scheduled, a
+/// changed cron or zone rescheduled from now. Then, for each due schedule
+/// of one of its handlers, read the same way (the same identity): an
+/// outbox row for the firing it was due at (`tick_at`), due now, as the
+/// root's `System`; and its `next_at` moved to its first firing after now.
+/// Firings missed while no worker ran are one firing. Past
+/// [`MAX_PENDING_PER_ROOT`] a firing waits (its `next_at` stays). The
+/// schedule row is locked (`SKIP LOCKED`) and the outbox takes one row per
+/// (handler, `tick_at`): two workers never fire one firing twice. A
+/// schedule of a handler this binary does not know, or reads differently,
+/// waits for a worker that fires it (a deploy rolling out). Returns how
 /// many it fired.
 async fn fire_ticks(
     client: &mut Client,
     executor: &Executor,
     root: RootId,
 ) -> Result<u32, WorkerError> {
-    let known = executor.tick_names();
-    if known.is_empty() {
-        return Ok(0);
-    }
+    let set = executor.tick_set();
     let root_text = uuid_text(root.raw());
     let tx = begin_root(client, root).await?;
+    sync_schedules(&tx, root, &set).await?;
     let due = tx
         .query(
-            "SELECT handler, (extract(epoch FROM next_at) * 1000000)::bigint,
+            "SELECT s.handler, s.spec, (extract(epoch FROM s.next_at) * 1000000)::bigint,
                     (extract(epoch FROM now()) * 1000000)::bigint
-             FROM aprumo.schedules
-             WHERE root = $1::text::uuid AND handler = ANY($2::text[]) AND next_at <= now()
-             ORDER BY next_at, handler
-             FOR UPDATE SKIP LOCKED",
-            &[&root_text, &known],
+             FROM aprumo.schedules s
+             JOIN unnest($2::text[], $3::text[]) AS k (handler, spec)
+               ON s.handler = k.handler AND s.spec = k.spec
+             WHERE s.root = $1::text::uuid AND s.next_at <= now()
+             ORDER BY s.next_at, s.handler
+             FOR UPDATE OF s SKIP LOCKED",
+            &[&root_text, &set.names, &set.specs],
         )
         .await?;
     if due.is_empty() {
@@ -489,18 +512,20 @@ async fn fire_ticks(
             break;
         }
         let handler: String = row.try_get(0)?;
-        let tick_at: i64 = row.try_get(1)?;
-        let now: i64 = row.try_get(2)?;
-        let Some(tick) = executor.tick(&handler) else {
+        let spec: String = row.try_get(1)?;
+        let tick_at: i64 = row.try_get(2)?;
+        let now: i64 = row.try_get(3)?;
+        let Some(tick) = set.find(&handler, &spec) else {
             continue;
         };
         let inserted = tx
             .execute(
                 "INSERT INTO aprumo.outbox
-                     (root, id, tick_at, kind, handler, state, due_at, depth, authority_snapshot)
+                     (root, id, tick_at, kind, handler, state, due_at, depth, authority_snapshot,
+                      waits)
                  VALUES ($1::text::uuid, $2::text::uuid,
                          timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
-                         'Tick', $4, 'pending', now(), 1, $5)
+                         'Tick', $4, 'pending', now(), 1, $5, false)
                  ON CONFLICT (root, handler, tick_at) WHERE tick_at IS NOT NULL DO NOTHING",
                 &[
                     &root_text,
@@ -530,7 +555,7 @@ async fn fire_ticks(
     )
     .await?;
     next_due(&tx, root).await?;
-    next_tick(&tx, root, &known).await?;
+    refresh_index_tick(&tx, root, &set).await?;
     tx.commit().await?;
     Ok(fired)
 }
@@ -658,7 +683,7 @@ async fn lease(
             "malformed_row"
         };
         chain::append(&tx, root, handler_draft(DEAD_EVENT, &handler, None, code)).await?;
-        one_less_pending(&tx, root).await?;
+        one_less_pending(&tx, root, id).await?;
         tx.commit().await?;
         return Ok(Some(Lease {
             state: Leased::Dead,
@@ -684,7 +709,7 @@ async fn lease(
             handler_draft(DEAD_EVENT, &handler, Some(at), "max_attempts"),
         )
         .await?;
-        one_less_pending(&tx, root).await?;
+        one_less_pending(&tx, root, id).await?;
     } else {
         next_due(&tx, root).await?;
     }
@@ -714,12 +739,17 @@ pub(crate) async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), E
     Ok(())
 }
 
-/// One row of `root` stopped being `pending` (RV-22: the counter goes down
-/// in the transaction that marks it).
-async fn one_less_pending(tx: &Transaction<'_>, root: RootId) -> Result<(), Error> {
+/// Row `id` of `root` stopped being `pending` (RV-22: its counter goes
+/// down in the transaction that marks it): `waiting` for a row of an
+/// `after`, `pending` for any other (D-0068), as the row says.
+async fn one_less_pending(tx: &Transaction<'_>, root: RootId, id: u128) -> Result<(), Error> {
     tx.execute(
-        "UPDATE aprumo.work_index SET pending = pending - 1 WHERE root = $1::text::uuid",
-        &[&uuid_text(root.raw())],
+        "UPDATE aprumo.work_index w
+         SET pending = w.pending - (NOT o.waits)::int,
+             waiting = w.waiting - o.waits::int
+         FROM aprumo.outbox o
+         WHERE w.root = $1::text::uuid AND o.root = $1::text::uuid AND o.id = $2::text::uuid",
+        &[&uuid_text(root.raw()), &uuid_text(id)],
     )
     .await?;
     next_due(tx, root).await
@@ -1164,6 +1194,7 @@ fn classify(error: ExecError) -> Failure {
         ExecError::Storage(Error::Database { code, .. }) => {
             return Failure::Definitive(format!("storage_{code}"));
         }
+        ExecError::Storage(Error::UnknownZone { .. }) => "unknown_zone",
         ExecError::Storage(_) => "storage",
         ExecError::Denied => "denied",
         ExecError::NotFound => "not_found",
@@ -1174,6 +1205,7 @@ fn classify(error: ExecError) -> Failure {
         ExecError::StepUpRequired => "step_up",
         // 429 inside a handler is definitive (RV-22).
         ExecError::TooManyPending => "too_many_pending",
+        ExecError::TooManyWaiting => "too_many_waiting",
         ExecError::RateLimited => "rate_limited",
         ExecError::IdempotencyMismatch => "idempotency_mismatch",
         ExecError::BadIdempotencyKey => "idempotency_key",
@@ -1214,7 +1246,7 @@ async fn finish(
         ],
     )
     .await?;
-    one_less_pending(tx, root).await?;
+    one_less_pending(tx, root, leased.id).await?;
     Ok(())
 }
 
@@ -1251,7 +1283,7 @@ async fn mark_dead(
         handler_draft(DEAD_EVENT, &leased.handler, Some(leased.at), code),
     )
     .await?;
-    one_less_pending(&tx, root).await?;
+    one_less_pending(&tx, root, leased.id).await?;
     tx.commit().await?;
     Ok(Ended::Dead)
 }
