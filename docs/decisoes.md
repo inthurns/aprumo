@@ -1364,4 +1364,82 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
 - **Muda:** plano 0.4 (C2a, C2b, C2c, C6).
 
-<!-- Próxima: D-0162 -->
+## D-0162 — `writes_access` só para agentes; barreiras em execução (RV4-1) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** a D-0152 aplicava `writes_access` a handlers `system`, o que muda o §5 e trybuild sob CODEOWNERS (parada 5).
+- **Opções:** (a) só para agentes, `system` com o critério de hoje, mais barreiras; (b) para todos (D-0152).
+- **Escolha:** (a). Em execução, `access_writes` sem `writes_access` que cubra o campo recusa qualquer ator (num handler, `dead` `call_structural`; teste com `HandlerRun` à mão e mutação); `creates: true` com `access` no input exige `writes_access` (trybuild); action sobre `access` não compila; o `init` segue do app. Revê a D-0152.
+- **Por quê:** parada 5, R1, R13, R16, R20.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D2, C2a, C6).
+
+## D-0163 — Confirm síncrono compara o conjunto inteiro de efeitos (RV4-2) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** a D-0156 comparava só os efeitos que pediram confirmação também no confirm síncrono.
+- **Opções:** (a) só os que pediram confirmação; (b) o conjunto inteiro resolvido no síncrono, o relaxamento só no worker.
+- **Escolha:** (b): escritas, Links, aninhadas, ids de destino e argumentos. Teste do filho novo de `T` depois do GET (409) e controle.
+- **Por quê:** desenho §4.1, R1.
+- **Muda:** plano 0.4 (D3, C2a).
+
+## D-0164 — Taxa de toda proposta antes da execução (RV4-3) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** propostas recusadas não contavam em nenhum teto: sonda grátis.
+- **Opções:** (a) só as criadas; (b) `MAX_PROPOSALS_PER_PERSON_PER_HOUR` contando toda proposta, antes da execução desfeita.
+- **Escolha:** (b), 120 por pessoa (agentes somados), transação curta separada, 429 `too_many_proposals` antes dos erros da Operation; tabela da RV2-13 corrigida; OpenAPI e Known limits.
+- **Por quê:** R7, R14, R2, regra do roteiro.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D3, C2a, C2b, C6); API HTTP.
+
+## D-0165 — `step_up_clients` e `client_claim` por `Issuer` (RV4-4) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** a D-0160 fixava só `client_id`; há IdPs que só emitem `azp`.
+- **Opções:** (a) só `client_id`; (b) `client_claim: ClientId | Azp` por `Issuer`, explícito, sem `Default`.
+- **Escolha:** (b), com `HttpSettings::step_up_clients`; claim ausente = fora; passo numerado no CHANGELOG; `sensitive` com cliente fora da lista dá 401. Revê a D-0160 nesse ponto.
+- **Por quê:** R13, R18, R1, desenho §12.1.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2b, C6); `HttpSettings`.
+
+## D-0166 — Retrato v1 e v2; workers 0.3 parados (RV4-5) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** como tratar linhas v1 e processos misturados.
+- **Opções:** (a) matar toda v1 `by_agent`; (b) aceitar v1 e v2, matar só a v1 posta em marcha por agente (`by_agent` ou ator agente), sem misturar processos.
+- **Escolha:** (b): `dead` `snapshot_outdated` só para v1 de agente; v1 de pessoa ou `System` normal; `after` antigo vale; parar todos os workers 0.3 antes da migração; consulta no CHANGELOG; o teste `a_row_that_does_not_say_by_agent_still_knows_its_agent` mantém o nome, sobre linha v2.
+- **Por quê:** R1, R10, parada 5, parada 6.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2c, C6); formato do outbox.
+
+## D-0167 — `no_confirmer` (RV4-6) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** confirmação de worker sem ninguém que possa confirmar.
+- **Opções:** (a) esperar o teto; (b) `dead` `no_confirmer` na hora, retentável.
+- **Escolha:** (b); README avisa do 403 para pessoa só com grant.
+- **Por quê:** R1, R13.
+- **Muda:** plano 0.4 (C2c, C6).
+
+## D-0168 — Primeira e última vista (RV4-7) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** "vista por último" e a primeira linha de step-up tinham corridas e casos falsos.
+- **Opções:** (a) uma coluna; (b) `shown_at` (piso) e `last_shown_at` (ordem) por pessoa, e INSERT inicial antes do UPDATE.
+- **Escolha:** (b); testes C1/C2/C1 (passa) e A/B/A (401), 10 concorrentes na primeira vez; `shown_at` em `ConfirmationView`; README e Known limits (script hostil na UI, relógio do IdP, sem tolerância).
+- **Por quê:** desenho §12.1, R1, R7, R13.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2b, C6); formato e API.
+
+## D-0169 — AP012 para todo papel e ciclo de vida da linha (RV4-8) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** imutabilidade, INSERT, DELETE e retenção das confirmações.
+- **Opções:** (a) AP012 com exceção do dono e CHECKs; (b) para todo papel, regras no gatilho, DELETE por papel de limpeza
+- **Escolha:** AP012 vale para todo papel, inclusive o dono (migração que o desligue pede entrada sancionada na lint, do dono: possível parada futura); INSERT pelos papéis do app e do worker só `pending` e sem `confirmed_*`/`rejected_by`; `created_at <= now()` no gatilho; DELETE só pelo papel de limpeza, nunca de `pending` ou mais nova que a retenção; vistas e step-ups em cascata; na 0.6, apagar dado de titular = apagar a linha (plano 0.6); restore B4 traz linhas finais (resíduo, como AP010).
+- **Por quê:** R9, R11, D-0024, desenho B4.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2a, C6), plano 0.6.
+
+## D-0170 — Fila do worker com `awaiting` em `work_index` (RV4-9) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** como o worker acha as linhas em espera sem varrer, e o confirm de worker com fila cheia.
+- **Opções:** (a) varrer o outbox; (b) contador e prazo em `work_index`
+- **Escolha:** `work_index.awaiting` e `next_due` = menor `expires_at` em espera (D-0107); confirm de tipo `worker` com fila cheia: 429 `too_many_pending`, confirmação `pending`; Known limits do grupo pequeno que enche o teto.
+- **Por quê:** B1, R7, R14.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2c, C6); formato.
+
+## D-0171 — Menores finais (RV4-10 a RV4-16) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** identidades na vista, retorno do `confirm`, erro da RV3-10, escopo do 403, `objects.version`, CHANGELOG e PR do marco.
+- **Opções:** as indicadas pelos revisores, cada uma a mais restritiva ou a mais explícita
+- **Escolha:** `sub` de terceiros só com `role_admin` (senão `iss` e rótulo do app; se aparecer, a vista entra no `SHRED_INVENTORY`); `confirm` devolve `Outcome` (no tipo `worker`, o `seq` do `confirmed`, `created = None`); erro da RV3-10 com porquê e conserto, no `personal` do input já na 0.4, atributos de tipo na 0.6; o 403 da RV3-8 só em `agents: confirm`; `objects.version` ignora tipos `aprumo.*` e o `revoked` do C5 não a muda; CHANGELOG com "Upgrading from 0.3, in order" (sete passos); o PR de cada marco lista os fixtures e `.stderr` sob CODEOWNERS editados, com o motivo.
+- **Por quê:** R1, R5, R13, R16, R29, parada 5, parada 6.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2a, C2b, C5, C6), plano 0.6; `confirm` (API).
+
+<!-- Próxima: D-0172 -->
