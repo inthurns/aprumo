@@ -1,6 +1,6 @@
 // An `Id` in an `op!` input comes only from `.id()` of a target: a number
 // would let a `causer` handler give the `cedar_attr` Link `Seller` to any
-// principal (until `Tainted` values, 0.3 milestone R4).
+// principal.
 use aprumo::{catalog, define_handler, define_link, define_operation, define_role, define_type};
 
 define_type! { Order {

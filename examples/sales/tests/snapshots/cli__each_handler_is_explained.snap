@@ -20,6 +20,43 @@ handler review_reassigned
   woken by: order.reassign
   a guard! that does not hold ends it with no effect (skipped, not an error)
 
+handler tell_new_seller
+  on: order.reassign (an Operation's Event; kinds are case-sensitive)
+  as: causer (who caused the Event, with the authority it holds when the handler runs; never a step-up, so no sensitive Operation)
+  reads (again, when it runs):
+    o: self => read
+    s: self.links(Seller).to => reference
+  calls (op!, in order): none
+  delivers (to each person who may read what it reads): fields [total, region], channel inbox; only to a person, never by an agent's run in 0.3
+  woken by: order.reassign
+  a guard! that does not hold ends it with no effect (skipped, not an error)
+
+handler review_stale_orders
+  on: order.place (an Operation's Event; kinds are case-sensitive)
+  after: 2 business days of calendar br_business after its Event, at the same local time (America/Sao_Paulo); its holidays end at 2027-12-25: after that every day outside its weekend is a business day
+  as: system, with the groups of role director; ops (the exact ceiling): order.flag_review
+  reads (again, when it runs):
+    o: self => read
+  calls (op!, in order): order.flag_review
+  woken by: order.place
+  a guard! that does not hold ends it with no effect (skipped, not an error)
+
+handler morning_round
+  on: Tick("0 6 * * 1-5", tz: br_business) (a schedule, not an Event)
+  next firing: the first minute of its cron after now in America/Sao_Paulo (local time; the worker reads the zone from the database; missed firings fire once); its holidays end at 2027-12-25: after that every day outside its weekend is a business day
+  as: system, with the groups of role director; ops (the exact ceiling): none
+  reads (again, when it runs):
+    (none)
+  calls (op!, in order): none
+  woken by: none
+  a guard! that does not hold ends it with no effect (skipped, not an error)
+
+calendar br_business
+  weekend: sat, sun
+  zone: America/Sao_Paulo (checked against the database when a worker starts)
+  holidays: 20; its holidays end at 2027-12-25: after that every day outside its weekend is a business day
+  used by: review_stale_orders, morning_round
+
 operation order.place on Order
   group: sales
   roles with it: seller, regional_manager, director
@@ -58,4 +95,4 @@ operation order.place on Order
     Seller to me: created
     Events: order.place; then one per Object written (`<Type>.<change>` for one change, `<Type>.updated` for several, `<Type>.created`) and one per Link (`<Link>.created`/`.removed`), all caused by it
   kinds handlers may listen to (an over-approximation): order.place (Operation), Order.created (Object), Seller.created (Link)
-  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): mark_large_orders (on Order.created, as causer)
+  handlers it wakes (its `triggers`; each runs after the commit, in a transaction of its own): mark_large_orders (on Order.created, as causer), review_stale_orders (on order.place, as system for director)

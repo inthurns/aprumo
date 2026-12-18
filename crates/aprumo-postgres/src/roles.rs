@@ -64,9 +64,10 @@ pub const fn role_id(role: &str) -> u128 {
     ((name_key(role) as u128) << 64) | name_key("aprumo/role") as u128
 }
 
-/// The base's own principal, one per root with the same id in every root
-/// (plan 0.3, RV-25): what a `system` handler acts as. It holds no role and
+/// The base's own principal, one per root with the same id in every root:
+/// what a `system` handler acts as. It holds no role and
 /// no grant; a handler's authority is computed from its `owner` each run.
+// Refs: plan 0.3; RV-25.
 pub const fn system_principal() -> Principal {
     Principal {
         kind: PrincipalKind::System,

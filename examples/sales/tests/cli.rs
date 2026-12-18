@@ -76,7 +76,15 @@ fn explain_shows_the_reports_scopes_suppression_and_residues()
 fn each_handler_is_explained() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = sales::catalog();
     let mut text = String::new();
-    for name in ["mark_large_orders", "review_reassigned", "order.place"] {
+    for name in [
+        "mark_large_orders",
+        "review_reassigned",
+        "tell_new_seller",
+        "review_stale_orders",
+        "morning_round",
+        "br_business",
+        "order.place",
+    ] {
         text.push_str(
             &aprumo_cli::explain::explain(name, &sales::DECLARATIONS, &catalog, None)
                 .ok_or("not explained")?,

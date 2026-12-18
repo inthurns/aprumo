@@ -1,5 +1,5 @@
 //! `base fix`: rewrites the `triggers` of each `define_operation!` from
-//! the sources alone (plan 0.3, D8 and RV-34).
+//! the sources alone.
 //!
 //! The app need not compile: a stale `triggers` is exactly what stops it.
 //! So this reads the sources with `syn` and works out, by the same rules as
@@ -18,6 +18,7 @@
 //! `check`/`apply`); comments and code elsewhere stay as they are. It runs
 //! from the app's `base` command (`base fix`), or, when the app does not
 //! compile, from the `base-fix` binary of this crate.
+// Refs: plan 0.3; D8; RV-34.
 
 use std::fmt;
 
@@ -333,7 +334,30 @@ fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>> {
         let key: Ident = syn::ext::IdentExt::parse_any(input)?;
         let _optional: Option<Token![?]> = input.parse()?;
         input.parse::<Token![:]>()?;
-        if key == "check" || key == "apply" || key == "do" {
+        if key == "do" {
+            // A handler's `do` may hold `deliver(p, fields: [..], channel:
+            // inbox)`, which is not a Rust expression: its arguments are
+            // blanked, then the `do` is read as an expression (a comma
+            // inside `<...>` or a closure's body is not its end), as
+            // `define_handler!` reads it.
+            let rest: TokenStream = input.parse()?;
+            let (_expr, tail) = (|input: ParseStream<'_>| {
+                let expr: syn::Expr = input.parse()?;
+                let tail: TokenStream = input.parse()?;
+                Ok((expr, tail))
+            })
+            .parse2(blank_deliver(rest))?;
+            out.push((key, TokenStream::new()));
+            let more = (|input: ParseStream<'_>| {
+                if !input.is_empty() {
+                    input.parse::<Token![,]>()?;
+                }
+                entries(input)
+            })
+            .parse2(tail)?;
+            out.extend(more);
+            return Ok(out);
+        } else if key == "check" || key == "apply" {
             // Only its position counts (where `triggers` goes before it).
             let _expr: syn::Expr = input.parse()?;
             out.push((key, TokenStream::new()));
@@ -350,6 +374,34 @@ fn entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStream)>> {
         }
     }
     Ok(out)
+}
+
+/// `tokens` with the arguments of every `deliver(...)` left out
+/// (`deliver()`), at any depth: what is left is a Rust expression.
+fn blank_deliver(tokens: TokenStream) -> TokenStream {
+    let mut out = Vec::new();
+    let mut after_deliver = false;
+    for token in tokens {
+        let next = match token {
+            TokenTree::Group(group)
+                if after_deliver && group.delimiter() == Delimiter::Parenthesis =>
+            {
+                let mut blank = proc_macro2::Group::new(Delimiter::Parenthesis, TokenStream::new());
+                blank.set_span(group.span());
+                TokenTree::Group(blank)
+            }
+            TokenTree::Group(group) => {
+                let mut inner =
+                    proc_macro2::Group::new(group.delimiter(), blank_deliver(group.stream()));
+                inner.set_span(group.span());
+                TokenTree::Group(inner)
+            }
+            other => other,
+        };
+        after_deliver = matches!(&next, TokenTree::Ident(word) if word == "deliver");
+        out.push(next);
+    }
+    out.into_iter().collect()
 }
 
 fn read_operation(file: usize, text: &str, tokens: &TokenStream) -> Result<Operation, String> {

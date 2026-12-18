@@ -1,5 +1,5 @@
-//! `Executor::aggregate`: a read model `scope: aggregate(...)`
-//! (plan-leitura L4), whole in this file.
+//! `Executor::aggregate`: a read model `scope: aggregate(...)`, whole in
+//! this file.
 //!
 //! In order: who may ask (403 before anything is read), what is asked (the
 //! same 400 for anything malformed), the use ceiling (429), then per scope
@@ -7,6 +7,7 @@
 //! where they changed since, the groups, the suppression and the
 //! truncation. Every accepted query, and the first refused by the ceiling
 //! in its hour, writes one Event; the answer leaves after the commit.
+// Refs: plan-leitura L4.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -126,7 +127,8 @@ struct Row {
 }
 
 /// The rows of a scope as they count, and whether a row of it was sealed
-/// within the grace (then the whole block is hidden, D-0040).
+/// within the grace (then the whole block is hidden).
+// Refs: D-0040.
 struct Counted {
     rows: Vec<Row>,
     sealed: bool,
@@ -881,7 +883,8 @@ impl Executor {
     /// `access` attributes as canonical jsonb text, with `access_then`
     /// written over them), for the caller or for the agent as itself. A row
     /// that does not read, two owners (old data), or a check that does not
-    /// build: forbidden (R1, as `Executor::forbids`).
+    /// build: forbidden (as `Executor::forbids`).
+    // Refs: R1.
     #[allow(clippy::too_many_arguments)]
     async fn row_forbidden(
         &self,
@@ -1006,7 +1009,8 @@ impl Executor {
 
     /// Whether Link `link` from the type at `type_path` waits the grace: the
     /// subject, or any `cedar_attr` Link of a type with an aggregate (a root
-    /// `forbid` may read it, D-0030).
+    /// `forbid` may read it).
+    // Refs: D-0030.
     pub(super) fn is_graced_link(&self, type_path: &str, link: &str) -> bool {
         let on = self
             .declarations

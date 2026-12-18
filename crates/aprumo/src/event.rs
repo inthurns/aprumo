@@ -1,4 +1,4 @@
-//! The Event chain (design §1.4, B4).
+//! The Event chain (design §1.4).
 //!
 //! Events of a root form a hash chain:
 //!
@@ -13,6 +13,7 @@
 //! Everything is encoded canonically (fixed-width integers, length-prefixed
 //! strings, fields and authors in sorted order), so a given Event has exactly
 //! one encoding.
+// Refs: B4.
 
 use std::collections::{BTreeMap, BTreeSet};
 

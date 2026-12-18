@@ -1,4 +1,4 @@
-//! Messages of `deliver` and the inbox (plan 0.3, R3: D9, RV-33).
+//! Messages of `deliver` and the inbox.
 //!
 //! A message is an Object of the base (`aprumo.Message`, no parent) with a
 //! Link to its person (`aprumo.MessageTo`) and one to the Object it is
@@ -7,6 +7,7 @@
 //! only when its person may read the Object then. Only the worker writes
 //! one (migration 0016); its person reads it, marks it read and archives
 //! it, and nobody else learns it exists.
+// Refs: plan 0.3; R3: D9; RV-33.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,7 +114,8 @@ pub struct InboxPage {
     pub next: Option<u128>,
 }
 
-/// Whether a delivery's person may receive it (plan 0.3, RV-33).
+/// Whether a delivery's person may receive it.
+// Refs: plan 0.3; RV-33.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Recipient {
     /// A person who may read every Object the handler read and reference
@@ -138,16 +140,20 @@ pub(crate) struct MessageDraft<'a> {
     /// Who acts (the causer, or the base for the handler's owner).
     pub(crate) actor: Actor,
     /// The authors of what the message holds: who acts and the authors of
-    /// everything the handler read (plan 0.3, D12).
+    /// everything the handler read.
+    // Refs: plan 0.3; D12.
     pub(crate) authors: &'a Authors,
     /// The authors of the Link its person was reached by: who chose whom
-    /// it goes to (review R4-1).
+    /// it goes to.
+    // Refs: review R4-1.
     pub(crate) to_authors: Authors,
-    /// The base's idempotency key of this delivery (D3).
+    /// The base's idempotency key of this delivery.
+    // Refs: D3.
     pub(crate) once: Once<'a>,
 }
 
-/// The one Event of a run's deliveries (final review of 0.3, B1).
+/// The one Event of a run's deliveries.
+// Refs: final review of 0.3, B1.
 pub(crate) struct Delivered<'a> {
     /// The handler.
     pub(crate) handler: &'static str,
@@ -160,7 +166,8 @@ pub(crate) struct Delivered<'a> {
     /// Each message written: its id, its person, its key.
     pub(crate) written: &'a [(u128, u128, Once<'a>)],
     /// The run's own key: the Event is written once per run, however many
-    /// times the run comes back (round 1 of the review of PR #35, DX 2).
+    /// times the run comes back.
+    // Refs: round 1 of the review of PR #35; DX 2.
     pub(crate) once: Once<'a>,
 }
 
@@ -168,7 +175,7 @@ impl Executor {
     /// Whether `to` is a person of the root who may read each Object in
     /// `read` (what the handler read), reference (or read) `subject`, and
     /// reference every other Object in `taken` (what the handler took only
-    /// to reference, final review of 0.3, M2), by its own roles, grants
+    /// to reference), by its own roles, grants
     /// and the root policies, now. A person (`aprumo.Principal`) the
     /// handler took has no permissions of a type: none is asked of it.
     pub(crate) async fn recipient_reads(
@@ -232,8 +239,8 @@ impl Executor {
     /// second run of the same delivery writes nothing (`None`). No Event:
     /// the worker writes one per run that asked for deliveries
     /// ([`Executor::deliveries_event`]), whoever got a message, so the
-    /// count of the root's Events never depends on who may read (final
-    /// review of 0.3, B1).
+    /// count of the root's Events never depends on who may read.
+    // Refs: final review of 0.3, B1; M2 (recipient_reads).
     pub(crate) async fn write_message(
         &self,
         tx: &Transaction<'_>,
@@ -313,9 +320,10 @@ impl Executor {
     /// with their persons (ids, `,`-separated, in the same order; none
     /// when nobody could read). Then each message written keeps this
     /// Event's seq under its key. A run that comes back after its Event
-    /// was written (its key already claimed) writes none: whether a run
-    /// writes the Event depends on the run's key, never on who got a
-    /// message. Returns the Event's seq, if written.
+    /// was written (its key already claimed) writes none, and keeps the
+    /// messages it wrote now under that Event's seq: whether a run writes
+    /// the Event depends on the run's key, never on who got a message.
+    /// Returns the Event's seq, if written.
     pub(crate) async fn deliveries_event(
         &self,
         tx: &Transaction<'_>,
@@ -330,10 +338,24 @@ impl Executor {
             written,
             once,
         } = delivered;
-        if claim(tx, root, actor, DELIVERED_RUN, Some(subject), once)
-            .await?
-            .is_some()
-        {
+        if let Some(first) = claim(tx, root, actor, DELIVERED_RUN, Some(subject), once).await? {
+            // The run came back: its Event is written. A message it wrote
+            // now (to someone who could not read the first time) is kept
+            // under that Event, and no Event is added.
+            for (id, _, once) in written {
+                remember(
+                    tx,
+                    root,
+                    actor,
+                    DELIVER_OPERATION,
+                    *once,
+                    Outcome {
+                        event: first.event,
+                        created: Some(*id),
+                    },
+                )
+                .await?;
+            }
             return Ok(None);
         }
         let cause = match at {

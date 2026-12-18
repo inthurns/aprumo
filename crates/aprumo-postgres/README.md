@@ -9,7 +9,8 @@ Postgres enforces it, not application code:
 
 - Every root table (`roots`, `objects`, `links`, `events`,
   `event_commitments`, `event_values`, `erasures`, `identities`,
-  `idempotency`, `dimension_changes`, `aggregate_queries`) is
+  `idempotency`, `dimension_changes`, `aggregate_queries`, `outbox`,
+  `work_index`, `schedules`) is
   owned by `aprumo_owner` and has `FORCE ROW LEVEL SECURITY`. Its policy
   compares the row's root with `nullif(current_setting('app.root', true), '')`
   in both `USING` and `WITH CHECK`. Without `app.root`, nothing is visible or
@@ -62,8 +63,11 @@ code that deliberately subverts them while holding `aprumo_app`:
 - The 5 s limits are role defaults, checked when the transaction opens. A
   session can still lift them inside the transaction; again the lint forbids
   it in code.
-- To limit the impact of a compromised process, run workers per group of
-  roots (design B1).
+- To limit the impact of a compromised process, the worker that runs
+  handlers is split by partition of the roots (design B1): each
+  `aprumo_worker_<n>` reaches only the roots of its partition, by a
+  restrictive policy on every root table, even with another root's
+  `app.root`.
 
 ## Event chain
 
@@ -132,13 +136,16 @@ never migrate two databases of one server at the same time.
 | `aprumo_owner` | no | Owns every table. Nobody logs in as it. |
 | `aprumo_app` | yes | The application. No `BYPASSRLS`; owns nothing. |
 | `aprumo_shredder` | yes | The only role that deletes redactable Event values. |
+| `aprumo_worker` | no | The group of the workers: a member of `aprumo_app` that can never switch to it. |
+| `aprumo_worker_0` to `aprumo_worker_3` | yes | One worker per partition of the roots (`aprumo_postgres::worker`). |
 
-Log in as `aprumo_app` or `aprumo_shredder`, or as a role that is a member
+Log in as `aprumo_app` or `aprumo_shredder` (the worker as its
+`aprumo_worker_<n>`), or as a role that is a member
 of one of them and reaches nothing above: `begin_root` refuses any other login
 (see above), a superuser that switched to `aprumo_app` included. Migrate
 with a separate login.
 
-`aprumo_app` and `aprumo_shredder` get `transaction_timeout = 5s` and
+`aprumo_app`, `aprumo_shredder` and the workers get `transaction_timeout = 5s` and
 `idle_in_transaction_session_timeout = 5s` through `ALTER ROLE`. Credentials
 are not part of the migration: set them out of band (password, certificate or
 IAM). Use a dedicated database.

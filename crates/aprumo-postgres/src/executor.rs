@@ -1,7 +1,6 @@
 //! The executor: runs one Operation, in a fixed order, in one transaction.
 //!
-//! Read `Executor::run` top to bottom; each numbered step is the plan's
-//! (M4b):
+//! Read `Executor::run` top to bottom; each numbered step is one of these:
 //!
 //! 1. Open the root's transaction (the membership lock first), establish
 //!    whose authority the caller uses (an agent: its delegation), and claim
@@ -26,6 +25,7 @@
 //! on a target (missing, of another type, not authorized, breaking an
 //! invariant the actor cannot read) is [`ExecError::Conflict`];
 //! [`ExecError::Denied`] only when no Object is involved.
+// Refs: M4b.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
@@ -55,7 +55,7 @@ mod backfill;
 pub(crate) mod handler;
 pub(crate) mod inbox;
 pub use backfill::{BACKFILL_BATCH, Backfill};
-pub use handler::{DeadCursor, DeadRow, MAX_DEAD_ROWS};
+pub use handler::{BORN_DEAD, DeadCursor, DeadRow, MAX_DEAD_ROWS};
 pub use inbox::{
     ARCHIVE_EVENT, DELIVERED_EVENT, INBOX, INBOX_MAX_PAGE, InboxPage, MESSAGE_ABOUT, MESSAGE_TO,
     MESSAGE_TYPE, Message, MessageSubject, READ_EVENT,
@@ -83,8 +83,8 @@ pub const IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest `Idempotency-Key`, in characters (printable ASCII).
 pub const IDEMPOTENCY_KEY_MAX: usize = 255;
 
-/// Keys that start with this are the base's own (a handler's `op!`, plan
-/// 0.3 RV-28): a call from outside never uses one (`BadIdempotencyKey`).
+/// Keys that start with this are the base's own (a handler's `op!`):
+/// a call from outside never uses one (`BadIdempotencyKey`).
 pub const RESERVED_KEY_PREFIX: &str = "aprumo/";
 
 /// Longest validity of a delegation to an agent. Renewing is delegating
@@ -157,11 +157,12 @@ pub enum ExecError {
     /// context): checked after the `view` and the filters.
     #[error("bad cursor")]
     BadCursor,
-    /// An aggregate query past a ceiling (plan-leitura L4): a scope with
+    /// An aggregate query past a ceiling: a scope with
     /// more than `max_rows` rows, more than `MAX_AGG_SCOPES_PER_QUERY`
     /// scopes, more than `MAX_AGG_ROWS_CEILING` rows or
     /// `MAX_AGG_FORBID_EVALUATIONS` Cedar evaluations in all, or a shown
     /// group's sum past what `i128` holds: a fixed 422.
+    // Refs: plan-leitura L4.
     #[error("aggregate too large")]
     AggregateTooLarge,
     /// Past `MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR` in the hour.
@@ -169,13 +170,15 @@ pub enum ExecError {
     RateLimited,
     /// The root already has [`crate::worker::MAX_PENDING_PER_ROOT`]
     /// handler runs waiting: the Operation that would add more is refused
-    /// whole (plan 0.3, RV-22). A fixed 429.
+    /// whole. A fixed 429.
+    // Refs: plan 0.3; RV-22.
     #[error("too many pending handler runs")]
     TooManyPending,
     /// The root already has [`crate::worker::MAX_WAITING_PER_ROOT`]
     /// handler runs of an `after` waiting for their time: the Operation
-    /// that would add more is refused whole (D-0068). A fixed 429, apart
+    /// that would add more is refused whole. A fixed 429, apart
     /// from [`ExecError::TooManyPending`].
+    // Refs: D-0068.
     #[error("too many handler runs waiting for their time")]
     TooManyWaiting,
     /// A stored value an aggregate sums or groups by does not read as the
@@ -271,6 +274,7 @@ impl From<tokio_postgres::Error> for ExecError {
 
 /// Why the executor would not start, or a root could not be created.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StartError {
     /// An Operation resolves a Link other than the listed one.
     #[error(transparent)]
@@ -282,7 +286,8 @@ pub enum StartError {
     #[error(transparent)]
     Policy(#[from] authz::PolicyError),
     /// A calendar written by hand that `define_calendar!` would refuse,
-    /// or one a handler uses that is not the listed one (D-0069).
+    /// or one a handler uses that is not the listed one.
+    // Refs: D-0069.
     #[error(transparent)]
     Calendar(#[from] CalendarRefused),
     /// Storage failed.
@@ -327,7 +332,8 @@ fn gives_membership(run: &Runnable) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct HandlerOrigin {
     /// The authors of the Operation's input: the acting principal and the
-    /// authors of everything the `do` read (plan 0.3, D12).
+    /// authors of everything the `do` read.
+    // Refs: plan 0.3; D12.
     pub(crate) input_authors: Authors,
     /// An agent set the run off (its row says so): the rows the Operation
     /// writes say so too (design §4.1).
@@ -341,8 +347,8 @@ pub(crate) struct HandlerOrigin {
     pub(crate) event: aprumo::handler::EventAt,
 }
 
-/// The Cedar `context.via` of a request made for a handler run (plan 0.3,
-/// RV-26): fixed, never from an input.
+/// The Cedar `context.via` of a request made for a handler run:
+/// fixed, never from an input.
 pub(crate) const VIA_HANDLER: &str = "handler";
 /// The `context.via` of every other request.
 pub(crate) const VIA_DIRECT: &str = "direct";
@@ -350,7 +356,8 @@ pub(crate) const VIA_DIRECT: &str = "direct";
 /// input field can be named so).
 pub const HANDLER_FIELD: &str = "aprumo.handler";
 /// Field of a handler-run Operation's Event with the seq of the Event that
-/// woke the handler (its cause, plan 0.3, R1b).
+/// woke the handler (its cause).
+// Refs: plan 0.3; R1b.
 pub const CAUSE_FIELD: &str = "aprumo.cause";
 
 /// Runs Operations of one app.
@@ -359,7 +366,8 @@ pub struct Executor {
     catalog: Catalog,
     authorizer: Authorizer,
     /// When it was made, in µs since 1970: the start of its process, which
-    /// orders binaries as writers of schedules (D-0067).
+    /// orders binaries as writers of schedules.
+    // Refs: D-0067.
     started: i64,
 }
 
@@ -434,7 +442,7 @@ struct Authority {
     agent: Option<Principal>,
     /// The grant Links that count, by id: `None`, every grant the holder
     /// has now; `Some`, only these (a `causer` handler: the grants of the
-    /// snapshot that still exist, plan 0.3 RV-26).
+    /// snapshot that still exist).
     grants: Option<BTreeSet<u128>>,
 }
 
@@ -476,6 +484,19 @@ struct LinkWrite {
 impl Executor {
     /// Checks the declarations and builds the authorizer. Refuses to start
     /// when an Operation resolves a Link other than the listed one.
+    ///
+    /// **Build one `Executor` at process start** and share it (the HTTP
+    /// server and the worker of the same process take it by reference):
+    /// the moment it is built is the start of its process, which orders
+    /// binaries as writers of `Tick` schedules. A process started later
+    /// (a newer deploy) wins: an older one never rewrites what it wrote.
+    /// Building another `Executor` later in the same process would make
+    /// that process look newer than it is.
+    ///
+    /// The HTTP server writes schedules too: [`Executor::create_root`]
+    /// schedules the catalog's `Tick`s of each new root, as this process.
+    /// A root created before 0.3.0 needs [`Executor::schedule`] once.
+    // Refs: D-0067.
     pub fn new(declarations: Declarations, catalog: Catalog) -> Result<Self, StartError> {
         declarations.check_links()?;
         declarations.check_calendars()?;
@@ -524,7 +545,7 @@ impl Executor {
         Ok(())
     }
 
-    /// Reads Object `id` of type `type_name` as `caller` (plan-leitura L1):
+    /// Reads Object `id` of type `type_name` as `caller`:
     /// its attributes, if the caller may `<type>.read` it, by the same rules
     /// as a target read in an Operation (roles, grants on its ancestors,
     /// root policies, an agent within its delegation, a Contact on what is
@@ -535,8 +556,11 @@ impl Executor {
     /// A `Caller` signed in to another root is `Denied` first, before any
     /// Object is looked at (it depends on no Object).
     ///
-    /// Until `Tainted` exists (design §4.1), the result does not mark values
-    /// an agent wrote: whoever shows them must treat them as untrusted.
+    /// Each attribute comes with the provenance of its last write
+    /// ([`Loaded::provenance`], design §4): one an agent wrote, a copy or a
+    /// value derived from what others wrote is marked so, and whoever shows
+    /// a marked value (or one with no provenance) treats it as untrusted.
+    // Refs: plan-leitura L1.
     pub async fn read(
         &self,
         client: &mut Client,
@@ -606,7 +630,7 @@ impl Executor {
         Ok(object)
     }
 
-    /// One page of read model `read_model` as `caller` (plan-leitura L2):
+    /// One page of read model `read_model` as `caller`:
     /// calling needs `<name>.view`; each row needs `<name>.view` and
     /// `<type>.read` on it (Cedar, row by row), so a `view` from a grant
     /// lists the grant's subtree only. Rows go in id order after `after`;
@@ -618,11 +642,12 @@ impl Executor {
     /// filters or `after`. A filter not declared, repeated or malformed:
     /// `BadFilter`.
     ///
-    /// A read model `scope: owner(<Link>)` (plan-leitura L3) shows a row
+    /// A read model `scope: owner(<Link>)` shows a row
     /// to its owner by `<name>.view_own` (its `own_group`) or to a manager
     /// by `<name>.view` (its `group`, by a role or a grant), and never by
     /// `<type>.read`'s permits; any `forbid` on `<type>.read` still hides
     /// the row.
+    // Refs: plan-leitura L2; plan-leitura L3.
     pub async fn list(
         &self,
         client: &mut Client,
@@ -1243,7 +1268,7 @@ impl Executor {
 
     /// Opens what only an admin reads (the `dead` rows): the gate of a
     /// structural step, with the membership lock taken shared, as an
-    /// Operation takes it (0.3 R5: reading never holds up the root).
+    /// Operation takes it (reading never holds up the root).
     async fn admin_read<'c>(
         &self,
         client: &'c mut Client,
@@ -2419,8 +2444,8 @@ impl Executor {
             })
     }
 
-    /// What `check` and `apply` of `run` are handed of each target (0.3 R5
-    /// review): all of an Object loaded with `read`; of one without, its
+    /// What `check` and `apply` of `run` are handed of each target:
+    /// all of an Object loaded with `read`; of one without, its
     /// id and only the attribute a declared action with `reveals` answers
     /// from (`available`), never the rest. `self` is handed with no
     /// attributes: reading it needs a target `self => read`.
@@ -2807,7 +2832,7 @@ impl Executor {
     }
 
     /// Creating or removing an owner Link other than for oneself on an
-    /// Object this Operation creates (plan-leitura L3: becoming the owner of
+    /// Object this Operation creates (becoming the owner of
     /// someone else's row, giving a row away, renouncing it): whoever does
     /// it holds, valid on that Object (by a role, or by a grant on it or on
     /// an ancestor), the manager group of every read model
@@ -3077,7 +3102,8 @@ impl Executor {
     /// Whether some `forbid` (of the base or of the root) denies `action` on
     /// `object`, whatever any `permit` says; for an agent, as its person and
     /// as itself. A read model `scope: owner(...)` keeps `<type>.read`'s
-    /// forbids this way, without its permits (plan-leitura L3).
+    /// forbids this way, without its permits.
+    // Refs: plan-leitura L3.
     async fn forbids(
         &self,
         scope: &Scope<'_, '_>,
@@ -3780,12 +3806,13 @@ fn readable<'a>(run: &'a Runnable, targets: &'a [Vec<Loaded>]) -> impl Iterator<
         .flat_map(|(_, objects)| objects)
 }
 
-/// `effect` with its claim held to the value it names (0.3 R5): an input
+/// `effect` with its claim held to the value it names: an input
 /// field only when the value is the one the input has in that field (a
 /// derived claim, held or not, stays derived), a read value only
 /// when it is the attribute it names of an Object loaded with `read`, as
 /// loaded. Anything else (a wrapper the app made up, around another value
 /// or another Object) is derived: never cleaner than what was read.
+// Refs: 0.3 R5.
 fn held_to_its_value(
     effect: Effect,
     run: &Runnable,
@@ -4224,7 +4251,8 @@ pub enum ListFrom {
     BadCursor,
 }
 
-/// A page of a read model's list (plan-leitura L2).
+/// A page of a read model's list.
+// Refs: plan-leitura L2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     /// The rows the caller may see, in the declared order, each with the

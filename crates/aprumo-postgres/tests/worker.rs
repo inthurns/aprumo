@@ -918,7 +918,8 @@ fn a_transient_failure_gives_the_row_back_to_wait_its_backoff() -> TestResult {
                 let n = canceller
                     .execute(
                         "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-                         WHERE usename = 'aprumo_worker_3' AND wait_event_type = 'Lock'",
+                         WHERE usename = 'aprumo_worker_3' AND wait_event_type = 'Lock'
+                           AND datname = current_database()",
                         &[],
                     )
                     .await?;
@@ -2466,7 +2467,8 @@ async fn end_holders_after(
         let rows = monitor
             .query(
                 "SELECT b FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) b
-                 WHERE a.usename = $1 AND a.wait_event_type = 'Lock'",
+                 WHERE a.usename = $1 AND a.wait_event_type = 'Lock'
+                   AND a.datname = current_database()",
                 &[&worker::worker_role(PARTITION)],
             )
             .await?;
@@ -2621,7 +2623,8 @@ fn a_root_that_lost_the_connection_is_not_first_again() -> TestResult {
                 killer
                     .execute(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-                         WHERE usename = $1 AND wait_event_type = 'Lock'",
+                         WHERE usename = $1 AND wait_event_type = 'Lock'
+                           AND datname = current_database()",
                         &[&worker::worker_role(PARTITION)],
                     )
                     .await?;
@@ -2678,6 +2681,123 @@ fn a_root_whose_rows_ended_is_not_kept_last() -> TestResult {
         let c: i64 = tx.query_one(ended, &[]).await?.try_get(1)?;
         tx.commit().await?;
         assert!(a < c, "A ended at {a}, after C began at {c}");
+        s.db.drop().await
+    })
+}
+
+/// A TLS connector that never connects: a cancel through it is never sent.
+#[derive(Clone)]
+struct NoConnector;
+
+impl tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> for NoConnector {
+    type Stream = tokio_postgres::tls::NoTlsStream;
+    type TlsConnect = tokio_postgres::NoTls;
+    type Error = std::io::Error;
+
+    fn make_tls_connect(&mut self, _domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        Err(std::io::Error::other("no TLS connector here"))
+    }
+}
+
+/// A worker whose [`QueryCancel`] cannot cancel its connection's
+/// statements refuses to start, naming `QueryCancel` (preparation of
+/// 0.3.0, review of PR #35): otherwise it would learn only at a row's
+/// deadline, and every row past it would run to the transaction's limit,
+/// which closes the session.
+#[test]
+fn a_worker_that_cannot_cancel_refuses_to_start() -> TestResult {
+    run(async {
+        let mut s = shop().await?;
+        s.place(ROOT_A, &[]).await?;
+        let settings = WorkerSettings::new(
+            MAX_BATCH_PER_ROOT,
+            Duration::from_millis(50),
+            MIN_LEASE,
+            MAX_ATTEMPTS,
+            PARTITION,
+            QueryCancel::new(NoConnector),
+        )?;
+        let started = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker::run(&mut s.worker, &s.executor, &settings, |_| {}),
+        )
+        .await;
+        let Ok(Err(error)) = started else {
+            return Err("the worker started without a way to cancel".into());
+        };
+        let said = error.to_string();
+        assert!(said.contains("QueryCancel"), "{said}");
+        // Nothing ran: the row waits for a worker that can cancel.
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        s.db.drop().await
+    })
+}
+
+/// A row that dies at its last attempt after a transient failure says
+/// which (`max_attempts:<SQLSTATE>`, preparation of 0.3.0): here the
+/// attempt before was cancelled while it waited for a lock (`57014`).
+#[test]
+fn a_row_that_dies_of_its_attempts_names_its_last_transient_failure() -> TestResult {
+    run(async {
+        let mut s = shop().await?;
+        let order = s.place(ROOT_A, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid AND id = $2::text::uuid
+             FOR UPDATE",
+            &[&uuid(ROOT_A.raw()), &uuid(order)],
+        )
+        .await?;
+        let canceller = s.db.connect_as(Role::Admin).await?;
+        let cancel = async {
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let n = canceller
+                    .execute(
+                        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                         WHERE usename = $1 AND wait_event_type = 'Lock'
+                           AND datname = current_database()",
+                        &[&worker::worker_role(PARTITION)],
+                    )
+                    .await?;
+                if n > 0 {
+                    return Ok::<(), Box<dyn Error>>(());
+                }
+            }
+            Err("the worker never waited".into())
+        };
+        let one = WorkerSettings::new(
+            1,
+            Duration::from_millis(50),
+            MIN_LEASE,
+            MAX_ATTEMPTS,
+            PARTITION,
+            QueryCancel::new(tokio_postgres::NoTls),
+        )?;
+        let executor = &s.executor;
+        let worker = &mut s.worker;
+        let (report, cancelled) =
+            tokio::join!(worker::run_pending(worker, executor, &one, ROOT_A), cancel);
+        cancelled?;
+        hold.rollback().await?;
+        assert_eq!(report?.retried, 1);
+        // That was its last attempt.
+        let max = i32::try_from(MAX_ATTEMPTS)?;
+        s.as_app(
+            ROOT_A,
+            &format!(
+                "UPDATE aprumo.outbox SET attempts = {max}, due_at = now() - interval '1 hour'
+                 WHERE root = $1::text::uuid AND state = 'pending' AND attempts = 1"
+            ),
+        )
+        .await?;
+        s.work(ROOT_A).await?;
+        let rows = s.rows(ROOT_A).await?;
+        let died: Vec<_> = rows.iter().filter(|r| r.state == "dead").collect();
+        assert_eq!(died.len(), 1, "{rows:?}");
+        assert_eq!(died[0].reason, "max_attempts:57014", "{rows:?}");
         s.db.drop().await
     })
 }

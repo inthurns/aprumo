@@ -7,7 +7,7 @@
 //!
 //! A group no Operation is in is a compile error, raised by `catalog!`.
 //! The one group of the base a role may name is `aprumo.inbox_own` (one's
-//! own inbox, plan 0.3 R3).
+//! own inbox).
 
 use proc_macro2::TokenStream;
 use quote::quote;

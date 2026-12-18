@@ -12,7 +12,7 @@ define_calendar! { br, weekend: [sat, sun], holidays: "calendars/br.txt",
 - **`holidays`** (required): a file, read with `include_str!` relative to
   the file that declares the calendar, of one `YYYY-MM-DD` per line, in
   increasing order, each date once (at most
-  [`MAX_HOLIDAYS`](../aprumo/schedule/constant.MAX_HOLIDAYS.html)). The
+  `aprumo::schedule::MAX_HOLIDAYS`, 4 096). The
   file may be empty. It is the whole truth: a holiday it does not list is
   a business day. `base explain <calendar>` shows its last holiday.
 - **`tz`** (required): the IANA zone of the calendar (`"UTC"` is written

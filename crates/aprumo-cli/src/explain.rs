@@ -342,8 +342,8 @@ fn generated_kinds(ops: &[OperationMeta], index: usize) -> Vec<EventKind> {
     kinds
 }
 
-/// Whether `kind` is an Operation's own Event, a Link's or an Object's
-/// (plan 0.3, RV-2).
+/// Whether `kind` is an Operation's own Event, a Link's or an Object's.
+// Refs: plan 0.3; RV-2.
 fn kind_source(
     kind: &EventKind,
     ops: &[OperationMeta],
@@ -427,6 +427,17 @@ fn explain_handler(name: &str, declarations: &Declarations, now: i64) -> Option<
     }
     let calls: Vec<String> = meta.calls.iter().map(|op| op_name(*op)).collect();
     out.push_str(&format!("  calls (op!, in order): {}\n", list(&calls)));
+    // Each `deliver`: a message to a person's inbox, read again (as she may
+    // see it then) whenever she opens it.
+    for deliver in meta.delivers {
+        let channel = match deliver.channel {
+            handler::Channel::Inbox => "inbox",
+        };
+        out.push_str(&format!(
+            "  delivers (to each person who may read what it reads): fields [{}], channel {channel}; only to a person, never by an agent's run in 0.3\n",
+            deliver.fields.join(", ")
+        ));
+    }
     let woken_by: Vec<&str> = (0..ops.len())
         .filter(|i| handler::wakes(ops, *i, &meta.on))
         .map(|i| ops[i].name)
@@ -437,8 +448,9 @@ fn explain_handler(name: &str, declarations: &Declarations, now: i64) -> Option<
 }
 
 /// The next firing of `tick` after `now` (seconds since 1970), as the
-/// worker would count it (D5, RV-35). In a calendar's zone, only the local
+/// worker would count it. In a calendar's zone, only the local
 /// time: the instant is the database's to tell.
+// Refs: D5; RV-35.
 fn next_firing(tick: &TickMeta, now: i64) -> String {
     let day = now.div_euclid(86_400);
     let minute = u16::try_from(now.rem_euclid(86_400) / 60).unwrap_or(0);
@@ -471,7 +483,8 @@ fn last_holiday(calendar: &CalendarMeta) -> String {
     }
 }
 
-/// `base explain <calendar>`: its weekend, zone and holidays (D5).
+/// `base explain <calendar>`: its weekend, zone and holidays.
+// Refs: D5.
 fn explain_calendar(name: &str, declarations: &Declarations) -> Option<String> {
     let calendar = declarations.calendars.iter().find(|c| c.name == name)?;
     let weekend: Vec<String> = (0..7u8)
@@ -753,8 +766,8 @@ pub(crate) fn snake(name: &str) -> String {
     out
 }
 
-/// `base explain <type>.read`: who reads one Object, and its `GET` route
-/// (plan-leitura L1).
+/// `base explain <type>.read`: who reads one Object, and its `GET` route.
+// Refs: plan-leitura L1.
 fn explain_read(
     action: &str,
     declarations: &Declarations,
@@ -820,7 +833,8 @@ fn explain_read(
 }
 
 /// `base explain <read model>` (or `<read model>.view`): who lists it, what
-/// each row needs, its route, filters and ceilings (plan-leitura L2).
+/// each row needs, its route, filters and ceilings.
+// Refs: plan-leitura L2.
 fn explain_list(
     name: &str,
     declarations: &Declarations,
@@ -959,8 +973,7 @@ fn explain_list(
     Some(out)
 }
 
-/// `base explain` of a read model `scope: aggregate(...)` (plan-leitura
-/// L4): who asks and over which scopes, what is asked, what hides a group,
+/// `base explain` of a read model `scope: aggregate(...)`: who asks and over which scopes, what is asked, what hides a group,
 /// the ceilings, what each query writes, and the residues it accepts.
 fn explain_aggregate(
     model: &ReadModelMeta,
@@ -1105,9 +1118,10 @@ struct Owned {
     view_own: &'static str,
 }
 
-/// `base explain` of a read model `scope: owner(<Link>)` (plan-leitura L3):
+/// `base explain` of a read model `scope: owner(<Link>)`:
 /// its two actions, who reaches each, what each row needs, who may move
 /// the owner, and its route, filters and ceilings.
+// Refs: plan-leitura L3.
 fn explain_owned_list(
     model: &ReadModelMeta,
     owned: &Owned,

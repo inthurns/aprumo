@@ -1,4 +1,4 @@
-//! `define_read_model!`: a list of one type's Objects (plan-leitura L2).
+//! `define_read_model!`: a list of one type's Objects.
 //!
 //! ```text
 //! define_read_model! { accounts on Account, scope: read, group: listing,
@@ -9,6 +9,7 @@
 //! Calling it needs `<name>.view` (in `group`, by a role, a grant or a root
 //! policy); each row needs `<type>.read`. Every key is required: nothing is
 //! implicit.
+// Refs: plan-leitura L2.
 
 use proc_macro2::TokenStream;
 use quote::quote;

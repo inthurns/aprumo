@@ -317,8 +317,7 @@ pub const fn write_mode(
 }
 
 /// Whether `run` can be written through another Operation: it acts on an
-/// existing `self` only, with no targets of its own and no creation (see
-/// the plan).
+/// existing `self` only, with no targets of its own and no creation.
 pub const fn nestable(run: Option<&'static Runnable>) -> bool {
     match run {
         Some(run) => run.targets.is_empty() && !run.creates,

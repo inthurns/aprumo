@@ -192,6 +192,8 @@ Mesmo formato do L5 da leitura:
 - versão 0.3.0;
 - parada da tag.
 
+**Feito até a parada da tag** (branch `r5-release-0.3`, D-0118 a D-0128): versão 0.3.0, CHANGELOG `## 0.3.0` para quem conhece só a 0.2.0 (passos de atualização em ordem, lista de quebras), README da 0.3 (exemplo de handler, caixa de entrada, passos de operação), exemplo de ponta a ponta com `after`, calendário e `Tick` em `examples/sales`, menores da revisão do PR #35 (cancelamento conferido na partida, cancelamento em curso esperado, `max_attempts:<código>`, reexecução que arquiva, `#[non_exhaustive]`), rustdoc sem referências ao plano. Falta: merge, a tag `v0.3.0` (parada) e a data no CHANGELOG depois da publicação (D-0118). A RV-35 (read model `aprumo.dead_handlers`) foi substituída por `dead_handler_rows` (D-0124); o feed fica no plano 0.7.
+
 ---
 
 ## Pendências que este plano deixa

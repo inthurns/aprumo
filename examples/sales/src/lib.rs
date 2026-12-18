@@ -8,13 +8,17 @@
 //! - the report "sales by region and month" (`sales_report`): counts and
 //!   sums of groups of at least five sellers, for a director over the root
 //!   and for a regional manager store by store;
-//! - reactions (handlers): a large order is marked as such, as the seller
-//!   who placed it; a reassigned order goes back to review, as the base
-//!   with the director's groups.
+//! - reactions (handlers): a large order is marked as such, as whoever
+//!   placed it (a seller, or a director who sells); a reassigned order goes
+//!   back to review, as the base with the director's groups, and the new
+//!   seller finds it in her inbox; two business days after an order is
+//!   placed (São Paulo time, with the holidays of `calendars/br.txt`), an
+//!   order not yet in review goes to review; a `Tick` runs every weekday
+//!   morning.
 
 use aprumo::{
-    catalog, define_handler, define_link, define_operation, define_read_model, define_role,
-    define_type,
+    catalog, define_calendar, define_handler, define_link, define_operation, define_read_model,
+    define_role, define_type,
 };
 
 define_type! { Store {
@@ -60,7 +64,7 @@ define_operation! { assign_manager on Store, group: stores,
 define_operation! { place on Order, group: sales, creates: true,
     input: { store: Id, total: Money(BRL), region: Text max 20, channel: Text max 20 },
     uses: { store: input.store => create, me: actor => reference + link(Seller) },
-    triggers: [mark_large_orders],
+    triggers: [mark_large_orders, review_stale_orders],
     apply: |order, input, _store, me| {
         order.set_total(input.total);
         order.set_region(input.region.clone());
@@ -75,7 +79,7 @@ define_operation! { reassign on Order, group: sales_admin,
         from: input.from => reference + unlink(Seller),
         to: input.to => reference + link(Seller),
     },
-    triggers: [review_reassigned],
+    triggers: [review_reassigned, tell_new_seller],
     apply: |_order, _input, from, to| {
         from.unlink_seller();
         to.link_seller();
@@ -98,8 +102,9 @@ define_operation! { flag_review on Order, group: sales_admin, callers: [Person, 
 /// An order at or above this total (in centavos) is large.
 pub const LARGE_ORDER_MINOR: i128 = 1_000_000;
 
-// As the seller who placed it, with her authority when it runs (plan 0.3,
-// D7): `order.mark_large` is in `sales`, which she holds.
+// As whoever placed it, with her authority when it runs: `order.mark_large`
+// is in `sales`, which a seller and a director hold. The `guard!` passes
+// over a small order (its run ends `skipped`).
 define_handler! { mark_large_orders, on: Order.created, as: causer,
     uses: { o: self => read },
     do: |_ev, o| {
@@ -113,6 +118,47 @@ define_handler! { review_reassigned, on: order.reassign,
     as: system(owner: director, ops: [order.flag_review]),
     uses: { o: self => reference },
     do: |_ev, o| op!(order.flag_review, o),
+}
+
+// As the director who reassigned it: the new seller gets a message in her
+// inbox (`GET /r/{root}/views/aprumo.inbox`, through `aprumo.inbox_own` of
+// the role `seller`). `Seller` is a `cedar_attr` Link (structural), so
+// its target is clean; along a `ref` Link it would arrive `Tainted`, and
+// `person.if_authored_by_causer()?` would clean it.
+define_handler! { tell_new_seller, on: order.reassign, as: causer,
+    uses: { o: self => read, s: o.links(Seller).to => reference },
+    do: |_ev, _o, s| {
+        for person in s.iter() {
+            deliver(person, fields: [total, region], channel: inbox)?;
+        }
+        Ok(())
+    },
+}
+
+// Business days: no Saturday, no Sunday, none of the holidays the file
+// lists (it is the whole truth: past its last date every weekday counts),
+// days starting at midnight in São Paulo.
+define_calendar! { br_business, weekend: [sat, sun], holidays: "calendars/br.txt",
+tz: "America/Sao_Paulo" }
+
+// Two business days after an order is placed, at the same local time, an
+// order not yet in review goes to review: as the base, with the director's
+// groups.
+define_handler! { review_stale_orders, on: order.place, after: 2 business_days(br_business),
+    as: system(owner: director, ops: [order.flag_review]),
+    uses: { o: self => read },
+    do: |_ev, o| {
+        guard!(o.view().needs_review() == Some(false))?;
+        op!(order.flag_review, o)
+    },
+}
+
+// Every weekday at 06:00 in São Paulo. In 0.3 a `Tick` has no `self` and
+// reads no Object, so it calls nothing: its firing shows in the worker's
+// `Report::ticks` and in its outbox row.
+define_handler! { morning_round, on: Tick("0 6 * * 1-5", tz: br_business),
+    as: system(owner: director, ops: []),
+    do: |_ev| Ok(()),
 }
 
 // The sales a caller may see (`GET /r/{root}/views/my_sales`): her own (by
@@ -157,12 +203,15 @@ define_read_model! { sales_report on Order,
     agents: allow,
 }
 
-define_role! { seller: [sales, selling, store_view] }
+// A seller reads her inbox (`aprumo.inbox_own`).
+define_role! { seller: [sales, selling, store_view, aprumo.inbox_own] }
 // No group of views: what a regional manager sees and moves comes from
 // `Manages`.
 define_role! { regional_manager: [sales, store_view] }
 // A director who also sells sees every order (by `sales_view`).
-define_role! { director: [sales, selling, sales_view, sales_admin, sales_report, stores, store_view, staff] }
+// She gives the role `seller`, so she holds every group of it (inbox
+// included): no one gives what she does not have.
+define_role! { director: [sales, selling, sales_view, sales_admin, sales_report, stores, store_view, staff, aprumo.inbox_own] }
 
 catalog! {
     types: [Store, Order],
@@ -178,6 +227,13 @@ catalog! {
     ],
     roles: [seller, regional_manager, director],
     read_models: [my_sales, sales_report],
-    handlers: [mark_large_orders, review_reassigned],
+    handlers: [
+        mark_large_orders,
+        review_reassigned,
+        tell_new_seller,
+        review_stale_orders,
+        morning_round,
+    ],
+    calendars: [br_business],
     role_admin: staff,
 }

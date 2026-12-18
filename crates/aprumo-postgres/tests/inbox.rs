@@ -1951,3 +1951,55 @@ fn a_rerun_writes_no_second_delivered_event() -> TestResult {
         Ok(())
     })
 }
+
+/// A run that comes back and delivers to someone who could not read the
+/// first time (Carla, given a role since) keeps her message under the
+/// `aprumo.message.delivered` Event already written: no second Event, and
+/// no message of the base's idempotency left without its Event
+/// (preparation of 0.3.0, review of PR #35).
+#[test]
+fn a_rerun_files_its_new_messages_under_the_event_already_written() -> TestResult {
+    run(async {
+        let delivered = "SELECT count(*) FROM aprumo.events
+                         WHERE root = $1::text::uuid AND kind = 'aprumo.message.delivered'";
+        let mut office = office().await?;
+        let note = office.open("hello", "s3cret").await?;
+        office.mention(note, CARLA).await?;
+        office.work().await?;
+        assert_eq!(office.count(delivered).await?, 1);
+        assert!(office.inbox(CARLA).await?.is_empty());
+        // Carla may read notes now; the run comes back.
+        office
+            .executor
+            .give_role(&mut office.app, ROOT_A, caller(ANA), "writer", CARLA)
+            .await?;
+        let n = office
+            .as_app(
+                "UPDATE aprumo.outbox SET state = 'pending', finished_at = NULL, reason = NULL,
+                        due_at = now(), leased_until = NULL
+                 WHERE root = $1::text::uuid AND handler = 'notify'",
+            )
+            .await??;
+        assert_eq!(n, 1);
+        office
+            .as_app(
+                "UPDATE aprumo.work_index SET pending = pending + 1, next_due = now()
+                 WHERE root = $1::text::uuid",
+            )
+            .await??;
+        office.work().await?;
+        assert_eq!(office.inbox(CARLA).await?.len(), 1);
+        assert_eq!(office.count(delivered).await?, 1);
+        let filed = "SELECT count(*) FROM aprumo.idempotency
+                     WHERE root = $1::text::uuid AND operation = 'aprumo.message.deliver'
+                       AND event = (SELECT seq FROM aprumo.events
+                                    WHERE root = $1::text::uuid
+                                      AND kind = 'aprumo.message.delivered')";
+        assert_eq!(office.count(filed).await?, 1);
+        let unfiled = "SELECT count(*) FROM aprumo.idempotency
+                       WHERE root = $1::text::uuid AND operation = 'aprumo.message.deliver'
+                         AND event IS NULL";
+        assert_eq!(office.count(unfiled).await?, 0);
+        office.db.drop().await
+    })
+}

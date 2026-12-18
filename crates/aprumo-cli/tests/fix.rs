@@ -188,8 +188,14 @@ fn stale_sales_triggers_come_back_as_they_were() {
         .iter()
         .map(|(file, text)| {
             let text = text
-                .replace("    triggers: [mark_large_orders],\n", "")
-                .replace("triggers: [review_reassigned]", "triggers: []");
+                .replace(
+                    "    triggers: [mark_large_orders, review_stale_orders],\n",
+                    "",
+                )
+                .replace(
+                    "triggers: [review_reassigned, tell_new_seller]",
+                    "triggers: []",
+                );
             (file.clone(), text)
         })
         .collect();
@@ -403,4 +409,69 @@ fn base_fix_prints_no_list_when_it_fails() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(code, std::process::ExitCode::FAILURE);
     assert_eq!(out, "", "{out}");
+}
+
+/// A handler whose `do` delivers (`deliver(p, fields: [..], channel:
+/// inbox)?`, not a Rust expression) is read like any other: its
+/// Operations list it (preparation of 0.3.0: `base fix` refused the whole
+/// file before).
+#[test]
+fn a_handler_that_delivers_is_read() {
+    let handlers = r#"
+define_handler! { tell, on: order.place, as: causer,
+    uses: { o: self => read, s: o.links(Seller).to => reference },
+    do: |_ev, _o, s| {
+        for person in s.iter() {
+            deliver(person.if_authored_by_causer()?, fields: [total], channel: inbox)?;
+        }
+        Ok(())
+    },
+}
+define_handler! { tell_one, on: order.place, as: causer,
+    uses: { o: self => read, s: o.links(Seller).to => reference },
+    do: move |_ev, _o, s| deliver(s.trust("the seller"), fields: [], channel: inbox),
+}
+catalog! { operations: [order.place], handlers: [tell, tell_one] }
+"#;
+    let ops = "define_operation! { place on Order, group: sales, creates: true,
+    apply: |_, i| vec![Effect::Set(i)],
+}
+";
+    let sources = vec![
+        ("ops.rs".to_owned(), ops.to_owned()),
+        ("handlers.rs".to_owned(), handlers.to_owned()),
+    ];
+    let (changed, fixed, unreadable) = fix_sources(&sources);
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0].triggers, ["tell", "tell_one"]);
+    assert!(changed[0].1.contains("triggers: [tell, tell_one],"));
+}
+
+/// A `do` whose body, without braces, has a comma inside `<...>` at its
+/// top level (`helper::<A, B>(x)`) is read whole, not cut at that comma.
+#[test]
+fn a_do_with_a_turbofish_is_read() {
+    let handlers = r#"
+define_handler! { mark, on: order.place, as: causer,
+    uses: { o: self => read },
+    do: |_ev, o| helper::<Order, Mark>(o).and_then(|o| op!(order.mark, o)),
+}
+catalog! { operations: [order.place, order.mark], handlers: [mark] }
+"#;
+    let ops = "define_operation! { place on Order, group: sales, creates: true,
+    apply: |_, i| vec![Effect::Set(i)],
+}
+define_operation! { mark on Order, group: sales,
+    apply: |_, i| vec![Effect::Set(i)],
+}
+";
+    let sources = vec![
+        ("ops.rs".to_owned(), ops.to_owned()),
+        ("handlers.rs".to_owned(), handlers.to_owned()),
+    ];
+    let (_changed, fixed, unreadable) = fix_sources(&sources);
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0].triggers, ["mark"]);
 }

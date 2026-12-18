@@ -53,8 +53,9 @@ const NEVER_SENSITIVE: [PrincipalKind; 3] = [
 ];
 
 /// The context attribute every request has: how it came, [`VIA_DIRECT`]
-/// or `"handler"` (a handler run, plan 0.3 RV-26). An Operation cannot
+/// or `"handler"` (a handler run). An Operation cannot
 /// declare a context attribute so named.
+// Refs: plan 0.3 RV-26.
 pub const VIA: &str = "via";
 /// `context.via` of a request that is not a handler run.
 pub const VIA_DIRECT: &str = "direct";
@@ -272,7 +273,8 @@ pub enum PolicyError {
         missing: String,
     },
     /// The policy permits an aggregate's `view`: an aggregate is reached
-    /// by its group only (plan-leitura L4).
+    /// by its group only.
+    // Refs: plan-leitura L4.
     #[error("policy {policy} permits `{action}`: an aggregate is reached by its group only")]
     PermitOnAggregate {
         /// Position in the text.
@@ -439,7 +441,8 @@ pub struct Naming {
 
 impl RootPolicies {
     /// Whether some root `forbid` names `action` (an aggregate then checks
-    /// each row against `<type>.read`'s forbids, plan-leitura L4).
+    /// each row against `<type>.read`'s forbids).
+    // Refs: plan-leitura L4.
     pub fn forbid_names(&self, action: &str) -> bool {
         self.effects
             .iter()
@@ -718,8 +721,7 @@ impl Authorizer {
 
     /// Whether some `forbid`, of the base or of the root, denies `request`,
     /// leaving out every `permit`: a read model `scope: owner(...)` replaces
-    /// `<type>.read`'s permits, never its forbids (plan-leitura L3, the
-    /// owner's decision 10). Anything malformed, or a policy that fails to
+    /// `<type>.read`'s permits, never its forbids. Anything malformed, or a policy that fails to
     /// evaluate, counts as forbidden.
     pub fn forbidden(&self, request: &Request, policies: &RootPolicies) -> bool {
         self.forbidden_by(request, policies, policies.forbids.as_ref())
@@ -727,9 +729,10 @@ impl Authorizer {
 
     /// Like [`Authorizer::forbidden`], leaving out the base owner forbids
     /// (`base:owner:*`): only for an agent acting for a person, weighed as
-    /// itself (design §12.1, D-0037), whose person was weighed apart (the
+    /// itself (design §12.1), whose person was weighed apart (the
     /// owner of a row is the person). Any other principal is forbidden
     /// here: use [`Authorizer::forbidden`]. An error counts as forbidden.
+    // Refs: D-0037.
     pub fn forbidden_for_agent(&self, request: &Request, policies: &RootPolicies) -> bool {
         if request.caller.principal.kind != PrincipalKind::Agent {
             return true;

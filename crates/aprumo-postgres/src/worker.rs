@@ -1,43 +1,88 @@
-//! The worker (plan 0.3, R1b): runs the handlers the outbox holds.
+//! The worker: runs the handlers the outbox holds.
 //!
-//! A library, not a binary (RV-19): the `do` of a handler is the app's
-//! code, so the app runs the worker with its own [`Executor`]. Read
-//! [`run_pending`] top to bottom; for each outbox row, in order:
+//! A library, not a binary: the `do` of a handler is the app's code, so
+//! the app runs the worker with its own [`Executor`], one process per
+//! partition, on a Tokio runtime with timers enabled (`rt` and `time`:
+//! [`run`] sleeps between idle rounds and keeps each row to its deadline).
+//! Read [`run_pending`] top to bottom; for each outbox row, in order:
 //!
-//! 1. **Lease** the row, in a commit of its own (RV-20): the oldest due
-//!    `pending` row nobody holds (`FOR UPDATE SKIP LOCKED`) gets one more
-//!    attempt, a lease (`leased_until`, a new `lease_id`) and its next due
-//!    time already backed off (`RETRY_BASE · 2^(attempts − 1)`). A row past
-//!    its attempts dies here instead, with its Event. Two workers never
-//!    count the same attempt; a process that dies holding a lease only
-//!    delays the row until the lease ends.
-//! 2. **Work**, in one transaction (≤ 5 s, B1): the row again, only with
-//!    our `lease_id` and an unexpired lease; whose authority the handler
-//!    has (`causer`: snapshot ∩ now; `system`: the `owner`'s groups); its
-//!    `uses` read again (missing or unreadable: `skipped`); its `do`, on a
-//!    thread of its own, under [`DO_TIME_LIMIT`] (too slow or panicking:
-//!    `dead`); every call checked against the handler's declaration
-//!    ([`check_call`]); then every Operation, all or none, and the row
-//!    `done`.
-//! 3. A failure: transient (a closed list of SQLSTATEs) puts the row back
-//!    to wait for its due time; anything else rolls everything back and
-//!    marks the row `dead`, with its Event, in a transaction of its own.
+//! 1. **Lease** the row, in a commit of its own: the oldest due `pending`
+//!    row nobody holds (`FOR UPDATE SKIP LOCKED`) gets one more attempt, a
+//!    lease (`leased_until`, a new `lease_id`) and its next due time
+//!    already backed off (`RETRY_BASE · 2^(attempts − 1)`). A row past its
+//!    attempts dies here instead, with its Event. Two workers never count
+//!    the same attempt; a process that dies holding a lease only delays the
+//!    row until the lease ends.
+//! 2. **Work**, in one transaction of at most [`ROW_DEADLINE`]: the row
+//!    again, only with our `lease_id` and an unexpired lease; whose
+//!    authority the handler has (`causer`: snapshot ∩ now; `system`: the
+//!    `owner`'s groups); its `uses` read again (missing or unreadable:
+//!    `skipped`); its `do`, on a thread of its own, under [`DO_TIME_LIMIT`]
+//!    (too slow or panicking: `dead`); every call checked against the
+//!    handler's declaration; then every Operation, all or none, the
+//!    deliveries, and the row `done`. An Operation a handler calls runs in
+//!    this transaction: it has the row's [`ROW_DEADLINE`] (3 s), not the
+//!    5 s of a direct call.
+//! 3. A failure: transient (one of [`TRANSIENT_SQLSTATES`]) puts the row
+//!    back to wait for its due time, keeping the SQLSTATE; anything else
+//!    rolls everything back and marks the row `dead`, with its Event, in a
+//!    transaction of its own.
 //!
-//! Before its rows, [`run_pending`] fires the root's due `Tick`s
-//! ([`fire_ticks`], plan 0.3 D5): one outbox row per firing, in the
-//! transaction that moves the schedule to its next firing after now, so
-//! firings missed while no worker ran are one firing. A row of a handler
-//! with `after` is due when its `after` says; the lease waits for it.
+//! Before its rows, [`run_pending`] fires the root's due `Tick`s: one
+//! outbox row per firing, in the transaction that moves the schedule to its
+//! next firing after now, so firings missed while no worker ran are one
+//! firing. A row of a handler with `after` is due when its `after` says;
+//! the lease waits for it.
 //!
-//! Workers are partitioned by root (B1, RV-21): `aprumo_worker_<n>` logs
-//! in for partition `n`, reads only its roots and, even with `app.root` of
-//! another root, sees and writes nothing there.
+//! Workers are partitioned by root: `aprumo_worker_<n>` logs in for
+//! partition `n`, reads only its roots and, even with `app.root` of another
+//! root, sees and writes nothing there.
+//!
+//! # Why a row ended so
+//!
+//! Each row that does not end `done` keeps a code (never a value) in the
+//! outbox and in its Event (`aprumo.handler.skipped` or
+//! `aprumo.handler.dead`, fields `handler`, `code`, and `event` or
+//! `tick`). In 0.3 only a person of `role_admin`, stepped up, reads them
+//! (`Executor::dead_handler_rows`, `Executor::dead_handler_rows_after`);
+//! no route reads the Events, and the feed of 0.7 will show others only
+//! that a run failed, never its code.
+//!
+//! | State | Code | Why | Comes back |
+//! |---|---|---|---|
+//! | `skipped` | `guard` | a `guard!` did not hold | no (not an error) |
+//! | `skipped` | `target_missing` | `self` or a target no longer exists | no |
+//! | `skipped` | `target_unreadable` | the handler's authority cannot read or reference a target now | no |
+//! | `skipped` | `target_changed` | a target resolved again to another Object | no |
+//! | `skipped` | `untrusted` | a target is not trusted (`if_trusted()?`, `if_authored_by_causer()?`, a structural Link written by an agent, imported or by an unknown writer); the Event names the target | no |
+//! | `dead` | `causer_unauthenticated` | the causer (`as: causer`) has no identity left | `retry_handler` |
+//! | `dead` | `delegation_changed` | the causer's delegation (an agent's) changed since the Event | `retry_handler` |
+//! | `dead` | `system_causer` | an `as: causer` row whose causer is the base | `retry_handler` (also born so: see below) |
+//! | `dead` | `unknown_owner`, `snapshot_illegible` | the `owner` role is not in the catalog; the stored snapshot does not read | `retry_handler` |
+//! | `dead` | `provenance_unknown` | a Link the handler judged has no provenance stored yet | by itself, once, when `Executor::backfill_provenance` ends the root; else `retry_handler` |
+//! | `dead` | `target_shape`, `target_type`, `too_many_reads` | a target not of the shape or type declared, or too many to read | `retry_handler` |
+//! | `dead` | `do_timeout`, `do_panicked` | the `do` ran past [`DO_TIME_LIMIT`], or panicked | `retry_handler` |
+//! | `dead` | `do_input`, `do_wrong_target`, `do_not_an_operation`, `too_many_effects` | the `do` built a bad input, used a target of another type, named no Operation, or asked past `MAX_CALLS_PER_RUN` | `retry_handler` |
+//! | `dead` | `call_outside_calls`, `call_swapped`, `call_unlisted`, `call_outside_ops`, `call_sensitive`, `call_structural`, `call_creates`, `call_target`, `call_input` | a call that breaks the handler's declaration (a hand-written `HandlerRun`) | `retry_handler` |
+//! | `dead` | `call_untrusted`, `trust_undeclared` | a call with a target or key field not clean nor trusted at that `op!`; a `.trust` the handler does not declare | `retry_handler` |
+//! | `dead` | `deliver_by_agent` | a run an agent set off asked for a `deliver` (refused until the confirmations of 0.4) | `retry_handler` (dies again) |
+//! | `dead` | `deliver_undeclared`, `deliver_untrusted`, `deliver_not_a_person`, `deliver_without_self` | a `deliver` the handler does not declare, to a person not clean, to someone not a person, or without `self` | `retry_handler` |
+//! | `dead` | `tick_causer`, `tick_targets` | a `Tick` row with a causer or targets (a hand-written `HandlerRun`) | `retry_handler` |
+//! | `dead` | `max_attempts`, `max_attempts:<SQLSTATE>` | the lease found it past its attempts; with the SQLSTATE of the last transient failure (`57014`: a statement cancelled at [`ROW_DEADLINE`]; `55P03`: a lock not had in time) | `retry_handler` |
+//! | `dead` | `denied`, `not_found`, `unauthenticated`, `conflict`, `invariant`, `check_failed`, `step_up`, `input`, `apply`, `too_many_writes`, `too_deep_object`, `undeclared_effect`, `check_wrote`, `no_such_role`, `too_many_pending`, `too_many_waiting`, ... | an Operation the `do` called refused (the `ExecError`'s name in snake case) | `retry_handler` |
+//! | `dead` | `storage_<SQLSTATE>`, `unknown_zone`, `storage` | a database error that is not transient (`storage_23505`), a calendar's zone unknown, another storage error | `retry_handler` |
+//! | `dead`, born so | one of [`BORN_DEAD`]: `too_deep`, `system_causer`, `snapshot_too_large`, `snapshot_missing`, `after_too_far`, `malformed_row` | written dead by the Operation that woke it, or by the lease (`malformed_row`) | never (`retry_handler` answers `Conflict`) |
+//!
+//! A row of a handler this binary does not know (a deploy under way) is
+//! given back, not marked: it spends an attempt each time, and dies
+//! `max_attempts` if the deploy never ends.
 
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::task::Poll;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,11 +98,13 @@ use aprumo::provenance::{Authors, system_author};
 use aprumo::run::{InputValue, InputValues, Loaded, Origin, Runnable, check_field};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{CancelToken, Client, Socket, Transaction};
 
 use std::collections::BTreeMap;
 
+pub use crate::executor::BORN_DEAD;
 use crate::executor::handler::{
     DEAD_EVENT, Found, SKIPPED_EVENT, Snapshot, TargetsRead, TrustBy, acts_as_agent, handler_draft,
     refresh_index_tick, sync_schedules, system_snapshot,
@@ -67,62 +114,76 @@ use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
 use crate::schedule::{self, ZoneError};
 use crate::{Error, TRANSACTION_LIMIT_MS, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
 
-/// How many partitions the roots are spread over (B1, RV-21): the worker
+/// How many partitions the roots are spread over: the worker
 /// roles are `aprumo_worker_0` to `aprumo_worker_3`. Migration 0012 writes
 /// the same number in `aprumo.partition_of`; both change together, in a new
 /// migration.
+// Refs: B1; RV-21.
 pub const PARTITION_COUNT: u32 = 4;
-/// Most rows of one root a worker runs per round (plan 0.3, D4): the
+/// Most rows of one root a worker runs per round: the
 /// fairness between roots.
+// Refs: plan 0.3; D4.
 pub const MAX_BATCH_PER_ROOT: u32 = 50;
-/// Most attempts of a row (D4): the lease that would pass it marks the row
+/// Most attempts of a row: the lease that would pass it marks the row
 /// `dead`.
+// Refs: D4.
 pub const MAX_ATTEMPTS: u32 = 10;
-/// The wait after the first attempt; it doubles with each (D4).
+/// The wait after the first attempt; it doubles with each.
+// Refs: D4.
 pub const RETRY_BASE: Duration = Duration::from_secs(10);
-/// The shortest lease: twice the 5 s a transaction may last (RV-19), so a
+/// The shortest lease: twice the 5 s a transaction may last, so a
 /// lease never ends while its work may still commit.
+// Refs: RV-19.
 pub const MIN_LEASE: Duration = Duration::from_millis(2 * TRANSACTION_LIMIT_MS as u64);
 /// The longest lease a worker may ask for.
 pub const MAX_LEASE: Duration = Duration::from_secs(10 * 60);
 /// How far ahead of the database's clock a process's start may be and
-/// still order it among the writers of schedules (D-0070). A start further
+/// still order it among the writers of schedules. A start further
 /// ahead aligns nothing, and a `ticks_since` written that far ahead stops
 /// no one.
+// Refs: D-0070.
 pub const MAX_CLOCK_AHEAD: Duration = Duration::from_secs(60);
 /// How far back a round puts a root for a schedule this binary reads
-/// differently (D-0072): its index's next firing is never before this
+/// differently: its index's next firing is never before this
 /// long from now, so such roots come after every root with work due and
-/// never starve them (D4); each visit still reports the skip.
+/// never starve them; each visit still reports the skip.
+// Refs: D-0072; D4.
 pub const SKIPPED_TICK_BACKOFF: Duration = Duration::from_secs(10 * 60);
 /// The longest pause between rounds with nothing to do.
 pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
-/// Deepest chain of handler runs (RV-22): a row deeper than this is born
+/// Deepest chain of handler runs: a row deeper than this is born
 /// `dead`. The `catalog!` refuses cycles; this contains what escapes it.
+// Refs: RV-22.
 pub const MAX_HANDLER_DEPTH: i32 = 8;
-/// Most Operations one run asks for (RV-22): the `do` stops at the next
+/// Most Operations one run asks for: the `do` stops at the next
 /// `op!` ([`aprumo::handler::MAX_CALLS_PER_RUN`]) and the row is `dead`.
+// Refs: RV-22.
 pub const MAX_EFFECTS_PER_RUN: usize = aprumo::handler::MAX_CALLS_PER_RUN;
-/// Most rows a root may have in its queue (RV-22): every row that can be
+/// Most rows a root may have in its queue: every row that can be
 /// leased counts, a row of an `after` too once it enters the queue (when
-/// it is due and there is room, D-0068). An Operation that would add more
+/// it is due and there is room). An Operation that would add more
 /// is refused with a fixed 429 (`too_many_pending`).
+// Refs: RV-22.
 pub const MAX_PENDING_PER_ROOT: i64 = 10_000;
 /// Most rows of a handler with `after` a root may have outside the queue,
-/// not yet in it (D-0068): an Operation that would add more is refused
+/// not yet in it: an Operation that would add more is refused
 /// with a fixed 429 (`too_many_waiting`). Due, such a row enters the queue
 /// only while [`MAX_PENDING_PER_ROOT`] leaves room; otherwise it waits.
 /// Each one waits up to `aprumo::schedule::MAX_AFTER`: a root writing one
 /// a minute for 30 days holds about 43 000.
+// Refs: D-0068.
 pub const MAX_WAITING_PER_ROOT: i64 = 100_000;
-/// Most grant Links an `as: causer` snapshot holds (RV-26): past it, the
+/// Most grant Links an `as: causer` snapshot holds: past it, the
 /// row is born `dead`.
+// Refs: RV-26.
 pub const MAX_SNAPSHOT_GRANTS: usize = 1_000;
-/// How long `done` and `skipped` rows are kept ([`sweep_outbox`], RV-20).
-/// The base's idempotency keys of a handler live as long (RV-28).
+/// How long `done` and `skipped` rows are kept ([`sweep_outbox`]).
+/// The base's idempotency keys of a handler live as long.
+// Refs: RV-20; RV-28.
 pub const OUTBOX_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The longest a handler's `do` may run (it only records calls; the
-/// Operations run after it). Past it the row is `dead` (S4).
+/// Operations run after it). Past it the row is `dead`.
+// Refs: S4.
 pub const DO_TIME_LIMIT: Duration = Duration::from_secs(1);
 /// Most `do` runs left behind past [`DO_TIME_LIMIT`] (a thread cannot be
 /// stopped from outside): at it the worker leases nothing more and stops
@@ -139,7 +200,7 @@ pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
 /// (`lock_timeout`): past it the root is passed over for this round
 /// ([`Report::failed_roots`]) and the round goes on to the next root, so
 /// a root whose row its own Operations (or anything else) hold never
-/// stops its partition (final review of 0.3, isolation 1).
+/// stops its partition.
 pub const WORK_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// The longest the work transaction of a row waits for one lock (the
 /// memberships, an Object's row, the index; `lock_timeout`): past it, the
@@ -154,25 +215,61 @@ pub const ROW_LOCK_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// so the row is given back and the root's batch ends for this round.
 /// Well under [`TRANSACTION_LIMIT_MS`], whose end closes the session
 /// (FATAL in Postgres 17): a root never closes the worker's session by
-/// what its row waits for or runs (round 2 of the review of PR #35). Its
+/// what its row waits for or runs. Its
 /// `do` (at most [`DO_TIME_LIMIT`]) runs no statement: the cancel is sent
 /// again every [`ROW_CANCEL_EVERY`] until the work ends.
+// Refs: round 2 of the review of PR #35.
 pub const ROW_DEADLINE: Duration = Duration::from_millis(3_000);
 /// How often, past [`ROW_DEADLINE`], the worker cancels again the
-/// statement a row runs (the first cancel may land between statements),
-/// and the longest it waits for the server to take one cancel.
+/// statement a row runs (the first cancel may land between statements).
 pub const ROW_CANCEL_EVERY: Duration = Duration::from_millis(250);
-/// The SQLSTATEs of a transient failure (RV-20): serialization, deadlock,
+/// The longest the worker waits for one cancel request to end (its own
+/// connection to the server, the request written) once the row it was
+/// sent for ended. A cancel is never dropped on its way before that: one
+/// dropped half sent could still reach the session later.
+pub const CANCEL_SEND_LIMIT: Duration = Duration::from_millis(2_000);
+/// How long each statement that absorbs a late cancel waits (`pg_sleep`):
+/// after a row the worker cancelled, a cancel whose signal reaches the
+/// session late lands in one of these statements, of no root, rather
+/// than in the next row's (see [`MAX_SETTLES`] for what it bounds).
+pub const CANCEL_SETTLE: Duration = Duration::from_millis(50);
+/// Most statements the worker runs to absorb late cancels after a row it
+/// cancelled, each of [`CANCEL_SETTLE`]: it runs them while they are
+/// cancelled (`57014`), and fails the root if the last one still is.
+///
+/// What it bounds, not rules out: a signal later than
+/// [`CANCEL_SEND_LIMIT`] and these statements can still cancel a
+/// statement of the next row, possibly of another root; that row fails
+/// transiently and comes back, never a change made by half. When the
+/// last one is still cancelled, the row's outcome is recorded first (its
+/// `dead` mark or its return to `pending`; a row that ended is already
+/// committed), then the root fails with the `57014`; a recording that is
+/// itself cancelled leaves the row leased until its lease ends, and it
+/// comes back then. A row that ended before such a failure is not
+/// counted in that round's [`Report`].
+pub const MAX_SETTLES: u32 = 8;
+/// How long the statement [`run`] cancels when it starts may run (a
+/// `pg_sleep`): the cancel it sends must stop it before this, or the
+/// worker refuses to start ([`WorkerError::CancelNotTaken`]).
+pub const CANCEL_PROBE: Duration = Duration::from_millis(2_000);
+/// When, after that statement starts, [`run`] sends its first cancel
+/// (then one every [`ROW_CANCEL_EVERY`]).
+pub const CANCEL_PROBE_FIRST: Duration = Duration::from_millis(50);
+/// The SQLSTATEs of a transient failure: serialization, deadlock,
 /// cancel, `transaction_timeout`, a lock not
 /// had in time (`lock_timeout`). Everything else is definitive.
+// Refs: RV-20.
 pub const TRANSIENT_SQLSTATES: [&str; 5] = ["40001", "40P01", "57014", "25P04", "55P03"];
 
-/// Domain of the hash of a handler call's input (RV-28).
+/// Domain of the hash of a handler call's input.
+// Refs: RV-28.
 const INPUT_DOMAIN: &[u8] = b"aprumo/handler-input/v1";
-/// Prefix of the idempotency key of a handler call (RV-4), and of a
-/// delivery (D3: the same scheme, in the domain [`DELIVER_DOMAIN`]).
+/// Prefix of the idempotency key of a handler call, and of a
+/// delivery (the same scheme, in the domain [`DELIVER_DOMAIN`]).
+// Refs: RV-4; D3.
 const KEY_PREFIX: &str = "aprumo/handler/v1:";
-/// Domain of the key and body hash of a delivery (plan 0.3, R3).
+/// Domain of the key and body hash of a delivery.
+// Refs: plan 0.3; R3.
 const DELIVER_DOMAIN: &[u8] = b"aprumo/deliver/v1";
 
 /// The reason of a run skipped because an Object it needed is not trusted.
@@ -244,7 +341,8 @@ impl fmt::Debug for QueryCancel {
     }
 }
 
-/// How a worker runs: every value written by the app (no `Default`, R18).
+/// How a worker runs: every value written by the app (no `Default`).
+// Refs: R18.
 #[derive(Clone, Debug)]
 pub struct WorkerSettings {
     batch: u32,
@@ -257,6 +355,7 @@ pub struct WorkerSettings {
 
 /// Why [`WorkerSettings::new`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SettingsError {
     /// The batch is 0 or above [`MAX_BATCH_PER_ROOT`].
     #[error("batch must be 1 to {MAX_BATCH_PER_ROOT}, not {0}")]
@@ -322,6 +421,7 @@ impl WorkerSettings {
 
 /// Why the worker stopped.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WorkerError {
     /// The login is not `aprumo_worker_<partition>` of the settings.
     #[error(
@@ -355,13 +455,31 @@ pub enum WorkerError {
         zone: String,
     },
     /// The process started more than [`MAX_CLOCK_AHEAD`] ahead of the
-    /// database's clock: it would align no schedule (D-0072). Fix the
+    /// database's clock: it would align no schedule. Fix the
     /// clock.
+    // Refs: D-0072.
     #[error("the process clock is {micros} µs ahead of the database's")]
     ClockAhead {
         /// How far ahead, in µs.
         micros: i64,
     },
+    /// [`run`] could not send the cancel it tries when it starts: the
+    /// settings' [`QueryCancel`] cannot reach the server (build it with the
+    /// TLS connector the worker's connection was made with). Without it, a
+    /// row past [`ROW_DEADLINE`] would run to the transaction's limit,
+    /// which closes the session.
+    #[error(
+        "QueryCancel could not send a cancel to the server (build it with the TLS connector of the worker's connection): {0}"
+    )]
+    CancelNotSent(#[source] tokio_postgres::Error),
+    /// The cancel [`run`] tries when it starts was sent but did not stop
+    /// the worker's statement within [`CANCEL_PROBE`]: the cancel reaches
+    /// another server or session (a pooler or proxy that does not pass
+    /// cancels on), so the settings' [`QueryCancel`] cannot cancel a row.
+    #[error(
+        "a cancel sent with QueryCancel did not stop the worker's statement: does the connection go through a pooler or proxy that does not pass cancels on?"
+    )]
+    CancelNotTaken,
     /// Storage failed outside a row (the connection, the lease).
     #[error(transparent)]
     Storage(#[from] Error),
@@ -401,8 +519,9 @@ pub struct Report {
     pub ticks: u32,
     /// Due schedules of a `Tick` this binary knows but reads differently
     /// (another cron or zone, aligned by a process that started later):
-    /// not fired, not rewritten (D-0070). Not counted in [`Report::rows`]:
+    /// not fired, not rewritten. Not counted in [`Report::rows`]:
     /// it is a signal to restart this process, not work done.
+    // Refs: D-0070.
     pub skipped_ticks: u32,
     /// Roots of the round passed over after a failure of their own (a
     /// lock not had in [`WORK_INDEX_LOCK_TIMEOUT`], any other error the
@@ -477,11 +596,60 @@ pub async fn run(
     if ahead > limit {
         return Err(WorkerError::ClockAhead { micros: ahead });
     }
+    check_cancel(client, settings).await?;
     loop {
         let round = run_round(client, executor, settings).await?;
         report(&round);
         if round.rows() == 0 {
             tokio::time::sleep(settings.interval).await;
+        }
+    }
+}
+
+/// Tries the settings' [`QueryCancel`] once, when [`run`] starts: cancels
+/// a statement of the worker's own session that waits up to
+/// [`CANCEL_PROBE`] (first after [`CANCEL_PROBE_FIRST`], then every
+/// [`ROW_CANCEL_EVERY`]). The statement must end cancelled (`57014`);
+/// else the worker refuses to start, naming why: a cancel it could not
+/// send ([`WorkerError::CancelNotSent`]) or one that did not stop it
+/// ([`WorkerError::CancelNotTaken`]). Late cancels are absorbed after it
+/// ([`settle`]).
+async fn check_cancel(client: &mut Client, settings: &WorkerSettings) -> Result<(), WorkerError> {
+    let token = client.cancel_token();
+    let failed: std::sync::Mutex<Option<tokio_postgres::Error>> = std::sync::Mutex::new(None);
+    let cancel = || {
+        let send = (settings.cancel.send)(token.clone());
+        let failed = &failed;
+        async move {
+            let Err(error) = send.await else {
+                return;
+            };
+            if let Ok(mut first) = failed.lock() {
+                first.get_or_insert(error);
+            }
+        }
+    };
+    let wait = CANCEL_PROBE.as_secs_f64();
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&wait];
+    let statement = client.query("SELECT pg_sleep($1::float8)", &params);
+    let (ended, _sent) = within_deadline(
+        statement,
+        CANCEL_PROBE_FIRST,
+        ROW_CANCEL_EVERY,
+        CANCEL_SEND_LIMIT,
+        cancel,
+    )
+    .await;
+    settle(client).await?;
+    match ended {
+        Err(error) if error.code() == Some(&SqlState::QUERY_CANCELED) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => {
+            let first = failed.into_inner().ok().flatten();
+            match first {
+                Some(error) => Err(WorkerError::CancelNotSent(error)),
+                None => Err(WorkerError::CancelNotTaken),
+            }
         }
     }
 }
@@ -492,9 +660,13 @@ pub async fn run(
 /// ([`run_pending`]). A root that still has a row in work under a lease
 /// (the connection was lost during its row) comes after the others, until
 /// that lease ends: a restarted worker serves the rest of the partition
-/// first (round 2 of the review of PR #35). A
-/// root with many rows waits for the next round after its batch, so it
-/// never delays the others by more than a round (D4). A root that fails
+/// first. So does a root whose row was given back (a transient failure,
+/// or the row's deadline): `busy_until` is cleared only when a row ends
+/// (`done`, `skipped`, `dead`), so such a root waits behind the others
+/// until the lease would have ended, a residue of ordering, never of
+/// correctness: its rows run in a later round as due. A root with many
+/// rows waits for the next round after its batch, so it
+/// never delays the others by more than a round. A root that fails
 /// on its own (a lock it waited for past [`WORK_INDEX_LOCK_TIMEOUT`], any
 /// error the database gives about it alone) is counted in
 /// [`Report::failed_roots`] and [`Report::failed`], and the round goes on.
@@ -502,8 +674,8 @@ pub async fn run(
 /// root when they can be seen first: the session ([`crate::begin_root`]'s
 /// checks, once at the start), the login, a privilege (`42501`) or an
 /// authentication (class `28`) refused, a calendar's zone, the clock,
-/// [`WorkerError::TooManyStuck`], a lost connection (final review of 0.3,
-/// isolation 1; round 1 of the review of PR #35).
+/// [`WorkerError::TooManyStuck`], a lost connection.
+// Refs: final review of 0.3, isolation 1; rounds 1 and 2 of the review of PR #35; D4.
 pub async fn run_round(
     client: &mut Client,
     executor: &Executor,
@@ -574,6 +746,8 @@ fn ends_the_round(error: &WorkerError, closed: bool) -> bool {
         WorkerError::TooManyStuck
         | WorkerError::WrongLogin { .. }
         | WorkerError::ClockAhead { .. }
+        | WorkerError::CancelNotSent(_)
+        | WorkerError::CancelNotTaken
         | WorkerError::UnknownZone { .. } => true,
         WorkerError::WrongPartition { .. } => false,
     }
@@ -599,6 +773,8 @@ fn failure_code(error: &WorkerError) -> String {
         WorkerError::TooManyStuck => "too_many_stuck",
         WorkerError::UnknownZone { .. } => "unknown_zone",
         WorkerError::ClockAhead { .. } => "clock_ahead",
+        WorkerError::CancelNotSent(_) => "cancel_not_sent",
+        WorkerError::CancelNotTaken => "cancel_not_taken",
     };
     code.to_owned()
 }
@@ -664,7 +840,8 @@ async fn begin_short(client: &mut Client, root: RootId) -> Result<Transaction<'_
 
 /// Runs up to the settings' batch of the due rows of `root`, one at a time
 /// (see the module). No loop beyond the batch, no sleep: for tests and
-/// tools (R23), and for [`run_round`].
+/// tools, and for [`run_round`].
+// Refs: R23.
 pub async fn run_pending(
     client: &mut Client,
     executor: &Executor,
@@ -715,7 +892,8 @@ pub async fn run_pending(
 }
 
 /// How long the oldest due `pending` row of `root` has waited (for a
-/// metric, D4); `None` when nothing is pending.
+/// metric); `None` when nothing is pending.
+// Refs: D4.
 pub async fn lag(client: &mut Client, root: RootId) -> Result<Option<Duration>, Error> {
     let tx = begin_root(client, root).await?;
     let row = tx
@@ -736,7 +914,7 @@ pub async fn lag(client: &mut Client, root: RootId) -> Result<Option<Duration>, 
 
 /// The due schedules of `root` this binary does not fire because it reads
 /// them differently (another cron or zone, aligned by a process that
-/// started later, D-0070): the names of their handlers. For the operator
+/// started later): the names of their handlers. For the operator
 /// to poll, as [`lag`]: a non-empty answer means this process should be
 /// restarted after the last process of the other version exits. `run`
 /// keeps running either way (a process that stopped would be restarted
@@ -782,10 +960,10 @@ pub async fn sweep_outbox(shredder: &mut Client, root: RootId) -> Result<u64, Er
     Ok(deleted)
 }
 
-/// Fires the due `Tick`s of `root` this binary fires (plan 0.3, D5, RV-4),
+/// Fires the due `Tick`s of `root` this binary fires,
 /// in one transaction. First the root's schedules are brought in line
 /// with this binary's `Tick`s, if its process started after the one that
-/// last did ([`sync_schedules`], D-0067): a new `Tick` is scheduled, a
+/// last did ([`sync_schedules`]): a new `Tick` is scheduled, a
 /// changed cron or zone rescheduled from now. Then, for each due schedule
 /// of one of its handlers, read the same way (the same identity): an
 /// outbox row for the firing it was due at (`tick_at`), due now, as the
@@ -797,6 +975,7 @@ pub async fn sweep_outbox(shredder: &mut Client, root: RootId) -> Result<u64, Er
 /// schedule of a handler this binary does not know, or reads differently,
 /// waits for a worker that fires it (a deploy rolling out). Returns how
 /// many it fired.
+// Refs: plan 0.3; D5; RV-4; D-0067.
 async fn fire_ticks(
     client: &mut Client,
     executor: &Executor,
@@ -984,13 +1163,16 @@ async fn lease(
                  lease_id = $3::text::uuid,
                  due_at = now() + make_interval(secs => $4 * power(2, least(o.attempts, 30))),
                  state = CASE WHEN o.attempts >= $5 THEN 'dead' ELSE 'pending' END,
-                 reason = CASE WHEN o.attempts >= $5 THEN 'max_attempts' ELSE o.reason END,
+                 reason = CASE WHEN o.attempts >= $5
+                               THEN 'max_attempts' || coalesce(':' || o.reason, '')
+                               ELSE o.reason END,
                  finished_at = CASE WHEN o.attempts >= $5 THEN now() ELSE NULL END
              FROM next
              WHERE o.root = $1::text::uuid AND o.id = next.id
              RETURNING o.id::text, o.state, o.handler, o.event_seq, o.subject::text, o.depth,
                        o.authority_snapshot,
-                       (extract(epoch FROM o.tick_at) * 1000000)::bigint, next.waits",
+                       (extract(epoch FROM o.tick_at) * 1000000)::bigint, next.waits,
+                       coalesce(o.reason, '')",
             &[
                 &root_text,
                 &lease_secs,
@@ -1022,6 +1204,9 @@ async fn lease(
     let depth: i32 = row.try_get(5)?;
     let snapshot: Option<Json> = row.try_get(6)?;
     let tick_at: Option<i64> = row.try_get(7)?;
+    // Past its attempts: `max_attempts`, with the SQLSTATE of the last
+    // transient failure when there was one (`max_attempts:57014`).
+    let reason: String = row.try_get(9)?;
     let id = parse_uuid(&id).ok_or(Error::Malformed { seq: 0 })?;
     let at = match (event_seq.and_then(|s| u64::try_from(s).ok()), tick_at) {
         (Some(seq), None) => Some(EventAt::Seq(seq)),
@@ -1042,7 +1227,7 @@ async fn lease(
         .await?;
         // Past its attempts, the lease already marked it.
         let code = if state == "dead" {
-            "max_attempts"
+            reason.as_str()
         } else {
             "malformed_row"
         };
@@ -1070,7 +1255,7 @@ async fn lease(
         chain::append(
             &tx,
             root,
-            handler_draft(DEAD_EVENT, &handler, Some(at), "max_attempts"),
+            handler_draft(DEAD_EVENT, &handler, Some(at), &reason),
         )
         .await?;
         one_less_pending(&tx, root, id).await?;
@@ -1112,10 +1297,11 @@ pub(crate) async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), E
     Ok(())
 }
 
-/// Row `id` of `root` stopped being `pending` (RV-22: its counter goes
+/// Row `id` of `root` stopped being `pending` (its counter goes
 /// down in the transaction that marks it): `pending` for a row in the
-/// queue, `waiting` for a row of an `after` that never entered it (D-0068),
+/// queue, `waiting` for a row of an `after` that never entered it,
 /// as the row says. The root has no row in work any more (`busy_until`).
+// Refs: D-0068.
 async fn one_less_pending(tx: &Transaction<'_>, root: RootId, id: u128) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index w
@@ -1135,7 +1321,8 @@ enum Verdict {
     Done,
     Skipped(&'static str),
     /// Skipped, `untrusted`: an Object of this target is not trusted. Its
-    /// Event names the target (review R4-4).
+    /// Event names the target.
+    // Refs: review R4-4.
     Untrusted(&'static str),
     Dead(&'static str),
     /// Not this row's fault (an unknown handler during a rolling deploy, no
@@ -1161,20 +1348,51 @@ async fn work(
     let token = client.cancel_token();
     let row = run_row(client, executor, root, leased);
     let cancel = || (settings.cancel.send)(token.clone());
-    let step = within_deadline(row, ROW_DEADLINE, ROW_CANCEL_EVERY, cancel).await;
+    let (step, sent) = within_deadline(
+        row,
+        ROW_DEADLINE,
+        ROW_CANCEL_EVERY,
+        CANCEL_SEND_LIMIT,
+        cancel,
+    )
+    .await;
+    // A cancel that reaches the server after the row's last statement
+    // should not cancel a statement of the next one (here or in another
+    // root): it lands now, on statements of no root. If it keeps landing
+    // past MAX_SETTLES, the row's outcome is still recorded before the
+    // root fails with it.
+    let settled = if sent > 0 {
+        settle(client).await
+    } else {
+        Ok(())
+    };
+    let ended = record(client, root, leased, step).await?;
+    settled?;
+    Ok(ended)
+}
+
+/// Records how a row's work ended: `Ended` as it is (committed), `dead`
+/// marked, or the row given back (with the SQLSTATE of a transient
+/// failure).
+async fn record(
+    client: &mut Client,
+    root: RootId,
+    leased: &Lease,
+    step: Result<Step, ExecError>,
+) -> Result<Ended, WorkerError> {
     match step {
         Ok(Step::Ended(ended)) => Ok(ended),
         // All or nothing: what ran was rolled back with the transaction.
         Ok(Step::Dead(code)) => mark_dead(client, root, leased, code).await,
         Ok(Step::Release) => {
-            release(client, root, leased).await?;
+            release(client, root, leased, None).await?;
             Ok(Ended::Retried)
         }
         // Whatever failed, the row's transaction, its finish or its commit
         // included, counts the same way (RV-20).
         Err(error) => match classify(error) {
-            Failure::Transient => {
-                release(client, root, leased).await?;
+            Failure::Transient(code) => {
+                release(client, root, leased, Some(&code)).await?;
                 Ok(Ended::Retried)
             }
             Failure::Connection(error) => Err(WorkerError::Storage(error)),
@@ -1186,32 +1404,92 @@ async fn work(
 /// Runs a row's work transaction (`row`) under `deadline` ([`ROW_DEADLINE`]),
 /// counted from its start: past it, `cancel`s the statement running
 /// (`57014`, transient), again `every` ([`ROW_CANCEL_EVERY`]) until the
-/// work ends. The work always ends: at the latest, the server ends the
+/// work ends, and returns what the work gave with how many cancels it
+/// sent. The work always ends: at the latest, the server ends the
 /// transaction at its limit.
+///
+/// A cancel is never dropped on its way: the cancels run beside the work
+/// (one may still be on its way when the next is due), and every one is
+/// waited for to its end, up to `send_limit` ([`CANCEL_SEND_LIMIT`]),
+/// before this returns. Its result says nothing of the statement: the
+/// server does not answer whether it cancelled, and its signal may still
+/// reach the session after the cancel request ended. So a cancel that
+/// lands between statements (during the `do`) is followed by the next
+/// one, and one that lands after the work ended is absorbed by the
+/// caller ([`settle`]) before the session runs anything else.
 async fn within_deadline<F, C, S>(
     row: F,
     deadline: Duration,
     every: Duration,
+    send_limit: Duration,
     cancel: C,
-) -> F::Output
+) -> (F::Output, usize)
 where
     F: Future,
     C: Fn() -> S,
     S: Future,
 {
     let mut row = core::pin::pin!(row);
-    let mut wait = deadline;
-    loop {
-        if let Ok(ended) = tokio::time::timeout(wait, &mut row).await {
-            return ended;
+    let mut sending: Vec<Pin<Box<S>>> = Vec::new();
+    let mut sent = 0;
+    let mut next = tokio::time::Instant::now() + deadline;
+    let output = loop {
+        let tick = tokio::time::sleep_until(next);
+        let mut tick = core::pin::pin!(tick);
+        let woke = core::future::poll_fn(|cx| {
+            sending.retain_mut(|s| s.as_mut().poll(cx).is_pending());
+            if let Poll::Ready(output) = row.as_mut().poll(cx) {
+                return Poll::Ready(Some(output));
+            }
+            match tick.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        if let Some(output) = woke {
+            break output;
         }
-        wait = every;
-        // Waited for, so the server took it before the row's next
-        // statement. Its result says nothing of the statement (the server
-        // does not answer whether it cancelled): a cancel not taken in
-        // time, or that landed between statements (during the `do`), is
-        // sent again on the next turn.
-        let _sent = tokio::time::timeout(every, cancel()).await;
+        sending.push(Box::pin(cancel()));
+        sent += 1;
+        next += every;
+    };
+    // Every cancel sent ends before the session is used again; one past
+    // `send_limit` (a server that does not answer) is let go, and the
+    // caller's settle absorbs it if it still lands.
+    let _ended = tokio::time::timeout(
+        send_limit,
+        core::future::poll_fn(|cx| {
+            sending.retain_mut(|s| s.as_mut().poll(cx).is_pending());
+            if sending.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await;
+    (output, sent)
+}
+
+/// Absorbs a cancel that reaches the session after the work it was sent
+/// for ended: runs a statement of no root that waits [`CANCEL_SETTLE`],
+/// again while it is cancelled (`57014`), at most [`MAX_SETTLES`] times.
+/// A cancel still on its way lands in one of them, never in a statement
+/// of the next row or of another root (preparation of 0.3.0).
+async fn settle(client: &Client) -> Result<(), WorkerError> {
+    let wait = CANCEL_SETTLE.as_secs_f64();
+    let mut last = None;
+    for _ in 0..MAX_SETTLES {
+        match client.query("SELECT pg_sleep($1::float8)", &[&wait]).await {
+            Ok(_) => return Ok(()),
+            Err(error) if error.code() == Some(&SqlState::QUERY_CANCELED) => last = Some(error),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match last {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
@@ -1625,11 +1903,10 @@ async fn attempt(
     Ok(Verdict::Done)
 }
 
-/// The base's idempotency key of a delivery (D3: as a call's, in its own
+/// The base's idempotency key of a delivery (as a call's, in its own
 /// domain), and the hash of what it shows: the root, the Event, the
 /// handler, the `deliver`'s index, its iteration and the person.
-/// The key of a run's one `aprumo.message.delivered` (round 1 of the
-/// review of PR #35): the run (root, what woke it, handler), nothing of
+/// The key of a run's one `aprumo.message.delivered`: the run (root, what woke it, handler), nothing of
 /// its recipients.
 fn delivered_key(root: RootId, at: EventAt, handler: &str) -> (String, [u8; 32]) {
     let mut hasher = Sha256::new();
@@ -1699,12 +1976,13 @@ fn deliver_key(
 }
 
 /// Checks a call the `do` recorded against the handler's declaration, as
-/// the worker is what runs (S1): the `op!` at its index names this very
+/// the worker is what runs: the `op!` at its index names this very
 /// Operation (`calls[index]`), it is listed, a `system` handler has it in
 /// `ops`, it is not `sensitive` (nor structural, for `system`), it does
 /// not create, it acts on a target the handler read, and its input is
 /// exactly its declared fields, with only ids of those targets. Returns
 /// the catalog's Runnable (never the call's own).
+// Refs: S1.
 fn check_call(
     executor: &Executor,
     handler: &HandlerRun,
@@ -1747,7 +2025,8 @@ fn check_call(
 }
 
 /// Whether a call acts only on clean Objects: its `self` and every id of
-/// its input are in `held_clean` (S1, again where the calls are run).
+/// its input are in `held_clean` (again where the calls are run).
+// Refs: S1.
 fn clean_call(call: &Call, held_clean: &BTreeSet<u128>) -> bool {
     let ids_clean = call.input.values().all(|value| match value {
         InputValue::Id(id) => held_clean.contains(id),
@@ -1760,9 +2039,10 @@ fn clean_call(call: &Call, held_clean: &BTreeSet<u128>) -> bool {
 /// Whether every key field of the call (the input a `Lookup` target finds
 /// its Object by) that holds a value, not an id, was trusted by name at
 /// this `op!` (`.trust`): the `do` cannot find an Object by a value it
-/// read from an Object it was not told to trust (review R4-2). Each key
+/// read from an Object it was not told to trust. Each key
 /// takes one of the `.trust`s left at its place, so a `.trust` covers one
-/// call only (0.3 R5).
+/// call only.
+// Refs: review R4-2; 0.3 R5.
 fn keys_trusted(
     call: &Call,
     run: &Runnable,
@@ -1841,10 +2121,11 @@ fn part(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// The idempotency key of a call (RV-4, S4): `aprumo/handler/v1:` and the
+/// The idempotency key of a call: `aprumo/handler/v1:` and the
 /// hex SHA-256 of the root, the Event (`seq`) or the `Tick` (`tick`, when
 /// it was due), the handler, the `op!`'s static index, its iteration in
 /// this run and its target, each length-prefixed. 82 characters.
+// Refs: RV-4; S4.
 fn call_key(root: RootId, at: EventAt, handler: &str, call: &Call, iteration: usize) -> String {
     let mut hasher = Sha256::new();
     part(&mut hasher, &root.raw().to_be_bytes());
@@ -1871,8 +2152,9 @@ fn call_key(root: RootId, at: EventAt, handler: &str, call: &Call, iteration: us
     key
 }
 
-/// SHA-256 of the canonical input, in the domain `aprumo/handler-input/v1`
-/// (RV-28): each field, in name order, length-prefixed name and value.
+/// SHA-256 of the canonical input, in the domain `aprumo/handler-input/v1`:
+/// each field, in name order, length-prefixed name and value.
+// Refs: RV-28.
 fn input_hash(input: &InputValues) -> [u8; 32] {
     let mut hasher = Sha256::new();
     part(&mut hasher, INPUT_DOMAIN);
@@ -1977,8 +2259,9 @@ async fn run_do(
 
 /// How a failure of storage or of an Operation counts.
 enum Failure {
-    /// A SQLSTATE of [`TRANSIENT_SQLSTATES`]: the row waits its due time.
-    Transient,
+    /// A SQLSTATE of [`TRANSIENT_SQLSTATES`] (this one): the row waits its
+    /// due time.
+    Transient(String),
     /// The connection itself failed: the lease will end by itself.
     Connection(Error),
     /// Anything else: `dead`, with this reason (a code, never a value).
@@ -1990,7 +2273,7 @@ fn classify(error: ExecError) -> Failure {
         ExecError::Storage(Error::Database { code, .. })
             if TRANSIENT_SQLSTATES.contains(&code.as_str()) =>
         {
-            return Failure::Transient;
+            return Failure::Transient(code);
         }
         ExecError::Storage(error @ Error::Client(_)) => return Failure::Connection(error),
         // The SQLSTATE says what failed (five characters, never a value).
@@ -2094,17 +2377,26 @@ async fn mark_dead(
 }
 
 /// Gives a row back after a transient failure: it waits for the due time
-/// its lease already set.
-async fn release(client: &mut Client, root: RootId, leased: &Lease) -> Result<(), WorkerError> {
+/// its lease already set. The row keeps the failure's SQLSTATE (`code`;
+/// none for a row given back for no fault of its own) as its reason while
+/// it waits: if its next lease finds it past its attempts, it dies
+/// `max_attempts:<code>`.
+async fn release(
+    client: &mut Client,
+    root: RootId,
+    leased: &Lease,
+    code: Option<&str>,
+) -> Result<(), WorkerError> {
     let tx = begin_short(client, root).await?;
     tx.execute(
-        "UPDATE aprumo.outbox SET leased_until = NULL
+        "UPDATE aprumo.outbox SET leased_until = NULL, reason = $4
          WHERE root = $1::text::uuid AND id = $2::text::uuid AND lease_id = $3::text::uuid
            AND state = 'pending'",
         &[
             &uuid_text(root.raw()),
             &uuid_text(leased.id),
             &uuid_text(leased.lease_id),
+            &code,
         ],
     )
     .await?;
@@ -2193,14 +2485,42 @@ mod tests {
             tokio::time::sleep(ms(150)).await;
             7
         };
-        assert_eq!(within_deadline(slow, ms(20), ms(25), cancel).await, 7);
+        let (ended, counted) = within_deadline(slow, ms(20), ms(25), ms(100), cancel).await;
+        assert_eq!(ended, 7);
         assert!(sent.load(Ordering::SeqCst) >= 3, "{sent:?}");
+        assert_eq!(counted, sent.load(Ordering::SeqCst));
         sent.store(0, Ordering::SeqCst);
         assert_eq!(
-            within_deadline(async { 8 }, ms(20), ms(25), cancel).await,
-            8
+            within_deadline(async { 8 }, ms(20), ms(25), ms(100), cancel).await,
+            (8, 0)
         );
         assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+
+    /// A cancel slower than [`ROW_CANCEL_EVERY`] is waited for to its end,
+    /// never dropped half sent (preparation of 0.3.0): a cancel dropped
+    /// in flight may still reach the server later, on another statement.
+    #[tokio::test]
+    async fn a_cancel_on_its_way_is_never_dropped() {
+        let ms = Duration::from_millis;
+        let started = AtomicUsize::new(0);
+        let ended = AtomicUsize::new(0);
+        let cancel = || {
+            started.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(ms(60)).await;
+                ended.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let slow = async {
+            tokio::time::sleep(ms(100)).await;
+            9
+        };
+        let (output, _sent) = within_deadline(slow, ms(20), ms(25), ms(500), cancel).await;
+        assert_eq!(output, 9);
+        let started = started.load(Ordering::SeqCst);
+        assert!(started >= 1, "no cancel was sent");
+        assert_eq!(ended.load(Ordering::SeqCst), started);
     }
 
     /// A root's failure is named by a code, never by a value.
@@ -2238,7 +2558,7 @@ mod tests {
             })
         };
         for code in TRANSIENT_SQLSTATES {
-            assert!(matches!(classify(db(code)), Failure::Transient));
+            assert!(matches!(classify(db(code)), Failure::Transient(c) if c == code));
         }
         for code in ["23505", "42501", "AP001", "53300"] {
             assert!(matches!(classify(db(code)), Failure::Definitive(_)));

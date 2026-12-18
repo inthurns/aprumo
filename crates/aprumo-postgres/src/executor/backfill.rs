@@ -1,5 +1,5 @@
-//! The backfill of provenance for what was written before it existed (plan
-//! 0.3, R4: D11, RV-6, RV-31; D-0073).
+//! The backfill of provenance for what was written before it existed: Objects
+//! and Links written before 0.3.0.
 //!
 //! Migration 0015 adds `objects.attr_meta` and `links.provenance` empty: a
 //! migration cannot enter a root without turning the root triggers off.
@@ -13,7 +13,7 @@
 //! and what a newer write gave a value is never replaced).
 //!
 //! - An attribute gets the origin, authors and actor of the last Event of
-//!   its Object that holds it (an agent's Event: `by_agent`, RV-6); with
+//!   its Object that holds it (an agent's Event: `by_agent`); with
 //!   none (its Object's `id` erased, say), `"many"`.
 //! - A Link gets the origin and actor of the last Event that created it;
 //!   its authors are that actor when the `to` came from the input of the
@@ -33,6 +33,7 @@
 //! until a later call of the backfill finds room (or an admin retries it).
 //! The batch's Event names the rows it put back. No other dead row is
 //! touched.
+// Refs: RV-6.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -72,7 +73,7 @@ pub struct Backfill {
 
 impl Executor {
     /// Fills the provenance of one batch of `root`'s Objects and Links
-    /// written before 0.3 R4 (see the module docs). `client` logs in as the
+    /// written before 0.3.0 (see the module docs). `client` logs in as the
     /// app role. Call it again until `done`.
     pub async fn backfill_provenance(
         &self,

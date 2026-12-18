@@ -1,4 +1,4 @@
-//! `define_calendar!` (design §5, plan 0.3 D5).
+//! `define_calendar!` (design §5).
 //!
 //! ```text
 //! define_calendar! { br, weekend: [sat, sun], holidays: "calendars/br.txt", tz: "America/Sao_Paulo" }
@@ -12,6 +12,7 @@
 //! of one `YYYY-MM-DD` per line, in increasing order.
 //!
 //! [`Calendar`]: ::aprumo::schedule::Calendar
+// Refs: plan 0.3 D5.
 
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};

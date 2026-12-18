@@ -1,4 +1,4 @@
-//! `define_handler!` (design §5, plan 0.3 RV-1).
+//! `define_handler!` (design §5).
 //!
 //! ```text
 //! define_handler! { flag_large, on: Order.created, as: causer,
@@ -22,12 +22,12 @@
 //!   is sensitive, structural, or without `System` among its callers;
 //! - targets are `self` and `self.links(L).to` along a Link from `self`'s
 //!   type, read or referenced; along a Link that is not structural, the
-//!   Objects arrive `Tainted` (plan 0.3, D12, RV-29): never an `op!`
+//!   Objects arrive `Tainted`: never an `op!`
 //!   target nor an `Id` until cleared (`if_authored_by_causer()?`,
 //!   `if_trusted()?`, or `.trust("reason")` as a whole `op!` argument);
 //! - an `op!` input field the called Operation finds Objects by takes only
 //!   a clean `Id` or a `.trust`ed value;
-//! - `deliver(to, fields: [...], channel: inbox)` (plan 0.3, D9, RV-33)
+//! - `deliver(to, fields: [...], channel: inbox)`
 //!   goes to a person (a target along a Link `-> Person`, cleared like an
 //!   `op!` target), names attributes of `self` (read by the handler) and
 //!   only the `inbox` channel; a `Tick` delivers nothing;
@@ -36,6 +36,7 @@
 //!
 //! [`Handler`]: ::aprumo::handler::Handler
 //! [`Calls`]: ::aprumo::handler::Calls
+// Refs: plan 0.3 RV-1; plan 0.3; D12; RV-29; D9; RV-33.
 
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote, quote_spanned};
@@ -492,7 +493,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     })
 }
 
-/// A `Tick` has no causer, no `self` and no `after` (plan 0.3, RV-25).
+/// A `Tick` has no causer, no `self` and no `after`.
+// Refs: plan 0.3; RV-25.
 fn check_tick(
     name: &Ident,
     word: &Ident,
