@@ -553,7 +553,7 @@ fn an_unknown_zone_is_named_before_the_worker_starts() -> TestResult {
         // Bounded: a worker that did not check would run forever.
         let ran = tokio::time::timeout(
             Duration::from_secs(10),
-            worker::run(&mut worker, &executor, &settings(PARTITION)?),
+            worker::run(&mut worker, &executor, &settings(PARTITION)?, |_| {}),
         )
         .await
         .map_err(|_| "the worker started with an unknown zone")?;

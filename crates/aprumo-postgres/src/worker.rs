@@ -137,9 +137,24 @@ pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
 /// a root whose row its own Operations (or anything else) hold never
 /// stops its partition (final review of 0.3, isolation 1).
 pub const WORK_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+/// The longest the work transaction of a row waits for a lock (the
+/// memberships, an Object's row, the index; `lock_timeout`): past it, the
+/// row is given back (`55P03`, transient) and the root's batch ends for
+/// this round. Well under [`TRANSACTION_LIMIT_MS`], whose end closes the
+/// session (FATAL in Postgres 17): a root whose locks someone holds
+/// (its users' Operations on one Object, a handler that gives a role)
+/// never closes the worker's session (round 1 of the review of PR #35).
+///
+/// No `statement_timeout` is set here: it is a setting only the base's
+/// sanctioned places change (lint, B1). What is left: a row's own work
+/// (its statements, its `do` under [`DO_TIME_LIMIT`]) longer than the
+/// transaction's limit still closes the session and ends the round; it
+/// is bounded by the ceilings of an Operation, not by anyone's locks.
+pub const ROW_LOCK_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// The SQLSTATEs of a transient failure (RV-20): serialization, deadlock,
-/// cancel, `transaction_timeout`. Everything else is definitive.
-pub const TRANSIENT_SQLSTATES: [&str; 4] = ["40001", "40P01", "57014", "25P04"];
+/// cancel, `transaction_timeout`, a lock not
+/// had in time (`lock_timeout`). Everything else is definitive.
+pub const TRANSIENT_SQLSTATES: [&str; 5] = ["40001", "40P01", "57014", "25P04", "55P03"];
 
 /// Domain of the hash of a handler call's input (RV-28).
 const INPUT_DOMAIN: &[u8] = b"aprumo/handler-input/v1";
@@ -316,7 +331,7 @@ impl From<tokio_postgres::Error> for WorkerError {
 }
 
 /// What a call of [`run_pending`] or [`run_round`] did, row by row.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// Rows run to `done`.
     pub done: u32,
@@ -338,11 +353,19 @@ pub struct Report {
     /// it is a signal to restart this process, not work done.
     pub skipped_ticks: u32,
     /// Roots of the round passed over after a failure of their own (a
-    /// lock not had in [`WORK_INDEX_LOCK_TIMEOUT`], a transaction past its
-    /// limit, any error of the database about that root): the round went
-    /// on to the next root, and the root comes back in a later round. Not
-    /// counted in [`Report::rows`]. Only [`run_round`] counts them.
+    /// lock not had in [`WORK_INDEX_LOCK_TIMEOUT`], any other error the
+    /// database gave about that root alone): the round went on to the next
+    /// root, and the root comes back in a later round. A failure of the
+    /// worker itself (its session, login, privileges, catalog, clock, a
+    /// lost connection) is never counted here: it ends the round with the
+    /// error. Not counted in [`Report::rows`]. Only [`run_round`] counts
+    /// them; [`Report::failed`] says which and why.
     pub failed_roots: u32,
+    /// Each root of [`Report::failed_roots`] with the code of its failure:
+    /// the SQLSTATE the database gave (`55P03`: a lock not had in time),
+    /// or `client`/`storage` (a code, never a value). [`run`] hands every
+    /// round's report to its caller, so an operator sees them.
+    pub failed: Vec<(RootId, String)>,
 }
 
 impl Report {
@@ -360,6 +383,7 @@ impl Report {
         self.ticks += other.ticks;
         self.skipped_ticks += other.skipped_ticks;
         self.failed_roots += other.failed_roots;
+        self.failed.extend(other.failed);
     }
 }
 
@@ -371,11 +395,15 @@ impl Report {
 /// row), and the process clock may not be more than [`MAX_CLOCK_AHEAD`]
 /// ahead of the database's ([`WorkerError::ClockAhead`]). Schedules it
 /// skips do not stop it: poll [`skipped_ticks`]. A lost connection ends
-/// it: restart it (the leases it held end by themselves).
+/// it: restart it (the leases it held end by themselves). Each round's
+/// [`Report`] goes to `report` (to log or count; [`Report::failed`] names
+/// the roots that failed on their own, with a code): a failure of the
+/// worker itself ends `run` with the error instead.
 pub async fn run(
     client: &mut Client,
     executor: &Executor,
     settings: &WorkerSettings,
+    mut report: impl FnMut(&Report),
 ) -> Result<Infallible, WorkerError> {
     check_login(client, settings).await?;
     schedule::check_zones(&*client, executor.calendars()).await?;
@@ -394,8 +422,9 @@ pub async fn run(
         return Err(WorkerError::ClockAhead { micros: ahead });
     }
     loop {
-        let report = run_round(client, executor, settings).await?;
-        if report.rows() == 0 {
+        let round = run_round(client, executor, settings).await?;
+        report(&round);
+        if round.rows() == 0 {
             tokio::time::sleep(settings.interval).await;
         }
     }
@@ -407,17 +436,22 @@ pub async fn run(
 /// ([`run_pending`]). A
 /// root with many rows waits for the next round after its batch, so it
 /// never delays the others by more than a round (D4). A root that fails
-/// on its own (a lock it waited for past [`WORK_INDEX_LOCK_TIMEOUT`], a
-/// transaction past its limit, any error the database gives about it) is
-/// counted in [`Report::failed_roots`] and the round goes on: only a lost
-/// connection, the login, or [`WorkerError::TooManyStuck`] ends the round
-/// (final review of 0.3, isolation 1).
+/// on its own (a lock it waited for past [`WORK_INDEX_LOCK_TIMEOUT`], any
+/// error the database gives about it alone) is counted in
+/// [`Report::failed_roots`] and [`Report::failed`], and the round goes on.
+/// The worker's own failures end the round with the error, before any
+/// root when they can be seen first: the session ([`crate::begin_root`]'s
+/// checks, once at the start), the login, a privilege (`42501`) or an
+/// authentication (class `28`) refused, a calendar's zone, the clock,
+/// [`WorkerError::TooManyStuck`], a lost connection (final review of 0.3,
+/// isolation 1; round 1 of the review of PR #35).
 pub async fn run_round(
     client: &mut Client,
     executor: &Executor,
     settings: &WorkerSettings,
 ) -> Result<Report, WorkerError> {
     check_login(client, settings).await?;
+    check_session(client).await?;
     // Without app.root: the worker sees only its partition's rows of the
     // index, and nothing else (RV-21).
     let set = executor.tick_set();
@@ -453,28 +487,78 @@ pub async fn run_round(
         let Some(raw) = parse_uuid(&text) else {
             continue;
         };
-        match run_pending(client, executor, settings, RootId::from_raw(raw)).await {
+        let root = RootId::from_raw(raw);
+        match run_pending(client, executor, settings, root).await {
             Ok(done) => report.add(done),
-            Err(error) if ends_the_round(&error) => return Err(error),
+            Err(error) if ends_the_round(&error, client.is_closed()) => return Err(error),
             // This root's failure: the others of the partition go on.
-            Err(_) => report.failed_roots += 1,
+            Err(error) => {
+                report.failed_roots += 1;
+                report.failed.push((root, failure_code(&error)));
+            }
         }
     }
     Ok(report)
 }
 
 /// Whether a failure of [`run_pending`] is the worker's, not one root's:
-/// the connection, the login, the process's stuck runs, its clock.
-fn ends_the_round(error: &WorkerError) -> bool {
-    match error {
-        WorkerError::Storage(Error::Client(_))
-        | WorkerError::TooManyStuck
-        | WorkerError::WrongLogin { .. }
-        | WorkerError::ClockAhead { .. } => true,
-        WorkerError::Storage(_)
-        | WorkerError::WrongPartition { .. }
-        | WorkerError::UnknownZone { .. } => false,
+/// a connection really lost (`closed`, never only the kind of the error),
+/// the session, the login, a privilege or an authentication refused, the
+/// catalog's zones, the process's stuck runs, its clock.
+fn ends_the_round(error: &WorkerError, closed: bool) -> bool {
+    if closed {
+        return true;
     }
+    match error {
+        WorkerError::Storage(error) => the_workers(error),
+        WorkerError::TooManyStuck
+        | WorkerError::WrongLogin { .. }
+        | WorkerError::ClockAhead { .. }
+        | WorkerError::UnknownZone { .. } => true,
+        WorkerError::WrongPartition { .. } => false,
+    }
+}
+
+/// A storage error that is the worker's whatever the root: its session
+/// refused, a privilege (`42501`) or an authentication (class `28`).
+fn the_workers(error: &Error) -> bool {
+    match error {
+        Error::UnsafeSession { .. } | Error::RootNotApplied => true,
+        Error::Database { code, .. } => code == "42501" || code.starts_with("28"),
+        _ => false,
+    }
+}
+
+/// The code of a root's failure in [`Report::failed`]: the SQLSTATE, or
+/// the kind of the error (never a value).
+fn failure_code(error: &WorkerError) -> String {
+    match error {
+        WorkerError::Storage(Error::Database { code, .. }) => code.clone(),
+        WorkerError::Storage(Error::Client(_)) => "client".to_owned(),
+        _ => "storage".to_owned(),
+    }
+}
+
+/// The session would be refused by [`crate::begin_root`] (a login that
+/// can get around row-level security, a worker login that can switch to
+/// another base role, triggers off, no time limits): checked once, on no
+/// root's rows, so the round ends with the culprit instead of counting
+/// every root as failed.
+async fn check_session(client: &mut Client) -> Result<(), WorkerError> {
+    let tx = begin_root(client, RootId::from_raw(0)).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// Opens the work transaction of a row on `root`: it waits for a lock at
+/// most [`ROW_LOCK_TIMEOUT`], then fails (`55P03`, transient) instead of
+/// reaching the transaction's limit, which would close the session.
+async fn begin_row(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
+    let tx = begin_root(client, root).await?;
+    let millis = ROW_LOCK_TIMEOUT.as_millis();
+    tx.batch_execute(&format!("SET LOCAL lock_timeout = {millis}"))
+        .await?;
+    Ok(tx)
 }
 
 /// Opens one of the worker's short transactions on `root`: it waits for
@@ -528,8 +612,14 @@ pub async fn run_pending(
             Ended::Done => report.done += 1,
             Ended::Skipped => report.skipped += 1,
             Ended::Dead => report.dead += 1,
-            Ended::Retried => report.retried += 1,
             Ended::Lost => report.lost += 1,
+            // A lock not had in time, a statement too long, a conflict:
+            // the root is busy, and the rest of its batch waits for the
+            // next round instead of waiting again on every row.
+            Ended::Retried => {
+                report.retried += 1;
+                break;
+            }
         }
     }
     Ok(report)
@@ -1000,8 +1090,9 @@ async fn run_row(
 ) -> Result<Step, ExecError> {
     let handler = executor.handler_run(&leased.handler);
     let exclusive = handler.is_some_and(|h| executor.handler_gives_membership(h));
-    let tx = begin_root(client, root).await?;
-    // The membership lock is the first command (B1).
+    let tx = begin_row(client, root).await?;
+    // The membership lock is the first command that reads (B1); the
+    // limits of begin_row only set this transaction's timeouts.
     roles::lock_memberships(&tx, root, exclusive).await?;
     // Still ours: our lease, not ended.
     let ours = tx
@@ -1377,6 +1468,7 @@ async fn attempt(
                 )
             })
             .collect();
+        let (run_key, run_hash) = delivered_key(root, leased.at, handler.meta.name);
         executor
             .deliveries_event(
                 tx,
@@ -1387,6 +1479,10 @@ async fn attempt(
                     subject,
                     actor,
                     written: &written,
+                    once: Once {
+                        key: &run_key,
+                        body_hash: run_hash,
+                    },
                 },
             )
             .await?;
@@ -1397,6 +1493,37 @@ async fn attempt(
 /// The base's idempotency key of a delivery (D3: as a call's, in its own
 /// domain), and the hash of what it shows: the root, the Event, the
 /// handler, the `deliver`'s index, its iteration and the person.
+/// The key of a run's one `aprumo.message.delivered` (round 1 of the
+/// review of PR #35): the run (root, what woke it, handler), nothing of
+/// its recipients.
+fn delivered_key(root: RootId, at: EventAt, handler: &str) -> (String, [u8; 32]) {
+    let mut hasher = Sha256::new();
+    part(&mut hasher, DELIVER_DOMAIN);
+    part(&mut hasher, b"delivered");
+    part(&mut hasher, &root.raw().to_be_bytes());
+    match at {
+        EventAt::Seq(seq) => {
+            part(&mut hasher, b"seq");
+            part(&mut hasher, &seq.to_be_bytes());
+        }
+        EventAt::Tick(micros) => {
+            part(&mut hasher, b"tick");
+            part(&mut hasher, &micros.to_be_bytes());
+        }
+    }
+    part(&mut hasher, handler.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(KEY_PREFIX.len() + 64);
+    key.push_str(KEY_PREFIX);
+    for byte in digest {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    let mut body = Sha256::new();
+    part(&mut body, DELIVER_DOMAIN);
+    part(&mut body, b"delivered");
+    (key, body.finalize().into())
+}
+
 fn deliver_key(
     root: RootId,
     at: EventAt,
@@ -1834,7 +1961,7 @@ async fn mark_dead(
 /// Gives a row back after a transient failure: it waits for the due time
 /// its lease already set.
 async fn release(client: &mut Client, root: RootId, leased: &Lease) -> Result<(), WorkerError> {
-    let tx = begin_root(client, root).await?;
+    let tx = begin_short(client, root).await?;
     tx.execute(
         "UPDATE aprumo.outbox SET leased_until = NULL
          WHERE root = $1::text::uuid AND id = $2::text::uuid AND lease_id = $3::text::uuid
@@ -1882,6 +2009,15 @@ mod tests {
             WorkerSettings::new(1, Duration::ZERO, MIN_LEASE, 1, 0),
             Err(SettingsError::Interval(Duration::ZERO))
         );
+    }
+
+    /// A row's work transaction gives up on a lock well
+    /// before the transaction's limit, whose end closes the session.
+    #[test]
+    fn a_row_gives_up_before_the_transaction_limit() {
+        let limit = Duration::from_millis(TRANSACTION_LIMIT_MS as u64);
+        assert!(ROW_LOCK_TIMEOUT * 4 < limit);
+        assert!(WORK_INDEX_LOCK_TIMEOUT < ROW_LOCK_TIMEOUT);
     }
 
     #[test]

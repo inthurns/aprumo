@@ -2227,6 +2227,8 @@ fn a_root_held_locked_never_stops_its_partitions_round() -> TestResult {
         assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
         // ...and the round says so, in a counter of its own.
         assert_eq!(round.failed_roots, 1, "{round:?}");
+        // ...and which, and why (a code, never a value).
+        assert_eq!(round.failed, [(ROOT_A, "55P03".to_owned())]);
         // It gave up on A's lock well before a transaction's limit: the
         // round does not wait out the limit on a root it cannot take.
         let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
@@ -2270,6 +2272,9 @@ fn a_root_whose_objects_are_held_never_stops_its_partitions_round() -> TestResul
         );
         let rows = s.rows(ROOT_A).await?;
         assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        // A's first row gave up on the lock and went back; the rest of A's
+        // batch waits for a later round instead of waiting again.
+        assert_eq!(round.retried, 1, "{round:?}");
         let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
         assert!(took < limit, "the round took {took:?}");
         s.db.drop().await

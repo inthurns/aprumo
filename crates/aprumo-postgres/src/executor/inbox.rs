@@ -46,6 +46,8 @@ pub const READ_EVENT: &str = "aprumo.message.read";
 pub const ARCHIVE_EVENT: &str = "aprumo.message.archive";
 /// The operation a delivery's idempotency key is kept under.
 const DELIVER_OPERATION: &str = "aprumo.message.deliver";
+/// The operation of a run's key for its `aprumo.message.delivered`.
+const DELIVERED_RUN: &str = "aprumo.message.delivered";
 
 /// A message, as its person reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +159,9 @@ pub(crate) struct Delivered<'a> {
     pub(crate) actor: Actor,
     /// Each message written: its id, its person, its key.
     pub(crate) written: &'a [(u128, u128, Once<'a>)],
+    /// The run's own key: the Event is written once per run, however many
+    /// times the run comes back (round 1 of the review of PR #35, DX 2).
+    pub(crate) once: Once<'a>,
 }
 
 impl Executor {
@@ -307,20 +312,30 @@ impl Executor {
     /// handler, what the messages are about, and the messages written
     /// with their persons (ids, `,`-separated, in the same order; none
     /// when nobody could read). Then each message written keeps this
-    /// Event's seq under its key. Returns the Event's seq.
+    /// Event's seq under its key. A run that comes back after its Event
+    /// was written (its key already claimed) writes none: whether a run
+    /// writes the Event depends on the run's key, never on who got a
+    /// message. Returns the Event's seq, if written.
     pub(crate) async fn deliveries_event(
         &self,
         tx: &Transaction<'_>,
         root: RootId,
         delivered: Delivered<'_>,
-    ) -> Result<u64, ExecError> {
+    ) -> Result<Option<u64>, ExecError> {
         let Delivered {
             handler,
             at,
             subject,
             actor,
             written,
+            once,
         } = delivered;
+        if claim(tx, root, actor, DELIVERED_RUN, Some(subject), once)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
         let cause = match at {
             EventAt::Seq(seq) => Some(seq),
             EventAt::Tick(_) => None,
@@ -344,6 +359,18 @@ impl Executor {
             roles::structural_draft(DELIVERED_EVENT, actor, cause, fields_text),
         )
         .await?;
+        remember(
+            tx,
+            root,
+            actor,
+            DELIVERED_RUN,
+            once,
+            Outcome {
+                event: event.header.seq,
+                created: None,
+            },
+        )
+        .await?;
         for (id, _, once) in written {
             remember(
                 tx,
@@ -358,7 +385,7 @@ impl Executor {
             )
             .await?;
         }
-        Ok(event.header.seq)
+        Ok(Some(event.header.seq))
     }
 
     /// One page of the caller's own inbox (`aprumo.inbox`): its messages

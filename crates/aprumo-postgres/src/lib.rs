@@ -261,12 +261,33 @@ pub enum Error {
     /// The client failed without a server error (connection, protocol, types).
     #[error("database client error")]
     Client(#[source] tokio_postgres::Error),
-    /// An index [`migrate`] builds after the migrations is still not valid
-    /// after a second build: run [`migrate`] again.
-    #[error("the index {name} could not be built; run migrate again")]
+    /// An index [`migrate`] builds after the migrations (`CONCURRENTLY`)
+    /// could not be built, twice. The migrations are applied and
+    /// recorded; run [`migrate`] again (it drops an invalid index and
+    /// builds it anew). Until then the inbox only reads more slowly.
+    #[error(
+        "the migrations are applied, but the index aprumo.{name} could not be built; run migrate() again"
+    )]
     IndexNotBuilt {
         /// The index, in schema `aprumo`.
         name: &'static str,
+        /// Why the last build failed (none: it ended without an error but
+        /// left the index invalid).
+        #[source]
+        source: Option<Box<Error>>,
+    },
+    /// A `CHECK` the migrations added `NOT VALID` could not be validated
+    /// after them. The migrations are applied and recorded, and the
+    /// `CHECK` already holds for every new write; run [`migrate`] again.
+    #[error(
+        "the migrations are applied, but the check {name} could not be validated; run migrate() again"
+    )]
+    CheckNotValidated {
+        /// The constraint.
+        name: &'static str,
+        /// Why.
+        #[source]
+        source: Box<Error>,
     },
 }
 
@@ -304,7 +325,12 @@ impl From<tokio_postgres::Error> for Error {
 /// (it waits for the transactions already open on them). A build cut short
 /// leaves an invalid index, which the next call drops and builds again;
 /// while another call is building it, this one returns without waiting
-/// (the inbox reads without the index until it is done).
+/// (the inbox reads without the index until it is done). Both steps wait,
+/// with no limit, for the transactions already open on those tables to
+/// end (close the long ones), and hold a snapshot while they read them.
+/// If one fails, the migrations stay applied and recorded:
+/// [`Error::IndexNotBuilt`] or [`Error::CheckNotValidated`] names what,
+/// and running `migrate` again is the fix.
 pub async fn migrate(client: &mut Client) -> Result<(), Error> {
     migrate_in_one_transaction(client).await?;
     build_concurrent_indexes(client).await?;
@@ -342,24 +368,36 @@ async fn migrate_in_one_transaction(client: &mut Client) -> Result<(), Error> {
 }
 
 /// Builds [`CONCURRENT_INDEXES`] outside any transaction (see [`migrate`]).
+/// Every failure names the index and says the migrations are applied
+/// ([`Error::IndexNotBuilt`]).
 async fn build_concurrent_indexes(client: &Client) -> Result<(), Error> {
     for (name, create) in CONCURRENT_INDEXES {
+        let not_built = |source: Option<Error>| Error::IndexNotBuilt {
+            name,
+            source: source.map(Box::new),
+        };
         if index_valid(client, name).await? {
             continue;
         }
         // Two calls at once: one builds, the other skips the name (or
-        // fails on it); the state is read again either way.
-        let _ = client.batch_execute(create).await;
+        // fails on it); the state is read again either way, and the
+        // failure is kept, to name it if the second build fails too.
+        let first = client.batch_execute(create).await.err().map(Error::from);
         if index_valid(client, name).await? || index_being_built(client, name).await? {
             continue;
         }
         // A build cut short left the index invalid: drop it, build again.
-        client
-            .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS aprumo.{name}"))
-            .await?;
-        client.batch_execute(create).await?;
+        let again = async {
+            client
+                .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS aprumo.{name}"))
+                .await?;
+            client.batch_execute(create).await
+        };
+        if let Err(error) = again.await {
+            return Err(not_built(Some(error.into())));
+        }
         if !index_valid(client, name).await? {
-            return Err(Error::IndexNotBuilt { name });
+            return Err(not_built(first));
         }
     }
     Ok(())
@@ -381,6 +419,8 @@ async fn index_being_built(client: &Client, name: &str) -> Result<bool, Error> {
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p
                             WHERE p.pid <> pg_catalog.pg_backend_pid()
+                              AND p.datid = (SELECT d.oid FROM pg_catalog.pg_database d
+                                             WHERE d.datname = pg_catalog.current_database())
                               AND p.index_relid = pg_catalog.to_regclass('aprumo.' || $1))",
             &[&name],
         )
@@ -402,11 +442,17 @@ async fn validate_late_checks(client: &Client) -> Result<(), Error> {
         if !row.try_get::<_, bool>(0)? {
             continue;
         }
-        client
+        let validated = client
             .batch_execute(&format!(
                 "ALTER TABLE aprumo.{table} VALIDATE CONSTRAINT {constraint}"
             ))
-            .await?;
+            .await;
+        if let Err(error) = validated {
+            return Err(Error::CheckNotValidated {
+                name: constraint,
+                source: Box::new(error.into()),
+            });
+        }
     }
     Ok(())
 }
