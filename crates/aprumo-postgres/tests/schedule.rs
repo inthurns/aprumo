@@ -16,7 +16,7 @@ use aprumo::handler::{
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Principal, PrincipalKind};
-use aprumo::schedule::{CalendarMeta, Cron, Date, TickMeta};
+use aprumo::schedule::{After, CalendarMeta, Cron, Date, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use aprumo_postgres::begin_root;
 use aprumo_postgres::executor::{Caller, Executor};
 use aprumo_postgres::roles::Identity;
@@ -943,6 +943,51 @@ fn hand_written_ticks_with_a_causer_or_targets_die_with_their_reason() -> TestRe
         assert_eq!((report.ticks, report.dead), (2, 2), "{report:?}");
         assert_eq!(s.rows(ROOT_A, "tick_targeted").await?[0].1, "tick_targets");
         assert_eq!(s.rows(ROOT_A, "tick_causer").await?[0].1, "tick_causer");
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn hand_written_afters_past_their_ceilings_are_born_dead() -> TestResult {
+    run(async {
+        let base = <app::remind_later as Handler>::RUN;
+        let with = |name: &'static str, after: After| HandlerRun {
+            meta: HandlerMeta {
+                name,
+                path: name,
+                after: Some(after),
+                ..base.meta
+            },
+            ..base
+        };
+        let too_long = with(
+            "too_long",
+            After::Duration {
+                secs: MAX_AFTER.as_secs() + 1,
+            },
+        );
+        let too_many = with(
+            "too_many",
+            After::BusinessDays {
+                days: MAX_BUSINESS_DAYS + 1,
+                calendar: &MWF,
+            },
+        );
+        let mut handlers = app::DECLARATIONS.handlers.to_vec();
+        handlers.extend([too_long, too_many]);
+        let declarations = Declarations {
+            handlers: leak(handlers),
+            ..app::DECLARATIONS
+        };
+        let mut s = office_with(declarations, &[ROOT_A]).await?;
+        s.request(ROOT_A).await?;
+        for handler in ["too_long", "too_many"] {
+            let rows = s.rows(ROOT_A, handler).await?;
+            let [(state, reason, None, _)] = rows.as_slice() else {
+                return Err(format!("{handler}: {rows:?}").into());
+            };
+            assert_eq!((state.as_str(), reason.as_str()), ("dead", "after_too_far"));
+        }
         s.db.drop().await
     })
 }
