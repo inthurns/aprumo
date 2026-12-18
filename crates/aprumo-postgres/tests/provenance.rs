@@ -37,7 +37,7 @@ mod app {
         attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0, tagged: Bool init false },
         actions: { upvote: votes += Qty+ },
         permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate],
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file, relay_a, relay_b, forward, tag, pretend, disguise, touch, retouch, inflate, launder, peek, flag],
     }}
     // A Contact answers a ticket it was given.
     define_link! { Guest: Ticket -> Contact, grant(replying) }
@@ -249,6 +249,143 @@ mod app {
     define_operation! { vouch on Ticket, group: notes, callers: [Person, System],
         apply: |t, _input| t.set_vouched(true),
     }
+    // A helper claims a value it computed from what was read is the
+    // input's `quiet`; the input's `urgent` happens to hold it (R5 review).
+    define_operation! { flag on Ticket, group: desk,
+        input: { from: [Id] max 1, urgent: Bool, quiet: Bool },
+        uses: { src: input.from[] in root.Ticket max 1 => read },
+        apply: |t, _input, src| {
+            for src in src.iter() {
+                t.set_stamped(crate::as_typed_bool(!src.view().body().unwrap_or_default().is_empty()));
+            }
+        },
+    }
+
+    // Operations written by hand, without `define_operation!` (R5 review):
+    // `Runnable`, `ApplyContext` and `Write` are public, and `catalog!`
+    // takes them. Neither declares `read`: what their `apply` is handed
+    // must not let it write what it was not allowed to read with fewer
+    // authors than it has.
+    use aprumo::decl::{EventKind, OperationMeta, Write, name_key};
+    use aprumo::run::{ApplyContext, Effect, Operation, Runnable};
+
+    /// Copies `self`'s body into its title, claiming nothing (derived).
+    pub struct TicketLaunder;
+    const LAUNDER_META: OperationMeta = OperationMeta {
+        name: "ticket.launder",
+        short: "launder",
+        event: EventKind {
+            subject: "ticket",
+            change: "launder",
+        },
+        triggers: &[],
+        ..<TicketStamp as Operation>::RUN.meta
+    };
+    const LAUNDER_RUN: Runnable = Runnable {
+        meta: LAUNDER_META,
+        apply: launder_apply,
+        route: None,
+        ..<TicketStamp as Operation>::RUN
+    };
+    fn launder_apply(cx: &ApplyContext<'_>) {
+        if let Some(body) = cx.this.attrs.get("body") {
+            cx.recorder.push(Effect::Set {
+                attr: "title",
+                value: body.clone(),
+                source: aprumo::provenance::Source::derived(),
+            });
+        }
+    }
+    impl Operation for TicketLaunder {
+        type Input = TicketStampInput;
+        const RUN: Runnable = LAUNDER_RUN;
+    }
+    impl Write<{ name_key("launder") }> for Ticket {
+        const WRITE: aprumo::decl::WriteMeta = <Ticket as Write<{ name_key("stamp") }>>::WRITE;
+        const OPERATION: Option<OperationMeta> = Some(LAUNDER_META);
+        const RUNNABLE: Option<&'static Runnable> = Some(&LAUNDER_RUN);
+        type Arg = TicketStampInput;
+        fn effect(
+            object: u128,
+            arg: Self::Arg,
+            source: aprumo::provenance::Source,
+        ) -> Result<Effect, aprumo::run::ApplyError> {
+            <Ticket as Write<{ name_key("stamp") }>>::effect(object, arg, source)
+        }
+        fn as_delta(_: &Self::Arg) -> Option<aprumo::run::Delta> {
+            None
+        }
+        fn operation_decl() -> Option<aprumo::catalog::OperationDecl> {
+            <Ticket as Write<{ name_key("stamp") }>>::operation_decl().map(|d| {
+                aprumo::catalog::OperationDecl {
+                    name: "ticket.launder",
+                    ..d
+                }
+            })
+        }
+    }
+
+    /// Copies the body of a target it only references (`cite`'s `uses`)
+    /// into `self`'s title, claiming nothing (derived).
+    pub struct TicketPeek;
+    const PEEK_META: OperationMeta = OperationMeta {
+        name: "ticket.peek",
+        short: "peek",
+        event: EventKind {
+            subject: "ticket",
+            change: "peek",
+        },
+        triggers: &[],
+        ..<TicketCite as Operation>::RUN.meta
+    };
+    const PEEK_RUN: Runnable = Runnable {
+        meta: PEEK_META,
+        apply: peek_apply,
+        route: None,
+        ..<TicketCite as Operation>::RUN
+    };
+    fn peek_apply(cx: &ApplyContext<'_>) {
+        let seen = cx
+            .targets
+            .iter()
+            .flatten()
+            .find_map(|o| o.attrs.get("body"));
+        if let Some(body) = seen {
+            cx.recorder.push(Effect::Set {
+                attr: "title",
+                value: body.clone(),
+                source: aprumo::provenance::Source::derived(),
+            });
+        }
+    }
+    impl Operation for TicketPeek {
+        type Input = TicketCiteInput;
+        const RUN: Runnable = PEEK_RUN;
+    }
+    impl Write<{ name_key("peek") }> for Ticket {
+        const WRITE: aprumo::decl::WriteMeta = <Ticket as Write<{ name_key("cite") }>>::WRITE;
+        const OPERATION: Option<OperationMeta> = Some(PEEK_META);
+        const RUNNABLE: Option<&'static Runnable> = Some(&PEEK_RUN);
+        type Arg = TicketCiteInput;
+        fn effect(
+            object: u128,
+            arg: Self::Arg,
+            source: aprumo::provenance::Source,
+        ) -> Result<Effect, aprumo::run::ApplyError> {
+            <Ticket as Write<{ name_key("cite") }>>::effect(object, arg, source)
+        }
+        fn as_delta(_: &Self::Arg) -> Option<aprumo::run::Delta> {
+            None
+        }
+        fn operation_decl() -> Option<aprumo::catalog::OperationDecl> {
+            <Ticket as Write<{ name_key("cite") }>>::operation_decl().map(|d| {
+                aprumo::catalog::OperationDecl {
+                    name: "ticket.peek",
+                    ..d
+                }
+            })
+        }
+    }
 
     // As its causer: stamps only what the causer itself cited.
     define_handler! { stamp_mine, on: ticket.cite, as: causer,
@@ -389,7 +526,7 @@ mod app {
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
             ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
-            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate,
+            ticket.relay_a, ticket.relay_b, ticket.forward, ticket.tag, ticket.pretend, ticket.disguise, ticket.touch, ticket.retouch, ticket.inflate, ticket.launder, ticket.peek, ticket.flag,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
@@ -459,6 +596,11 @@ pub fn as_typed_qty(
 
 /// What a helper of the app can wrap as an input field (R5).
 pub fn as_typed(value: String) -> aprumo::provenance::Input<String> {
+    aprumo::provenance::Input::__aprumo_given(value)
+}
+
+/// A flag a helper wraps as if it were the input's `quiet` (R5 review).
+pub fn as_typed_bool(value: bool) -> aprumo::provenance::Input<bool> {
     aprumo::provenance::Input::__aprumo_given(value)
 }
 
@@ -2235,6 +2377,131 @@ fn a_delta_made_up_as_input_is_derived() -> TestResult {
         };
         assert!(authors.contains(&CONTACT), "{authors:?}");
         assert!(authors.contains(&BRUNO), "{authors:?}");
+        desk.db.drop().await
+    })
+}
+
+/// Whether `attr` of `ticket`, when it holds the body of `source`, has
+/// every author of that body: what an Operation was handed, it never
+/// writes cleaner than it is (R5 review).
+async fn never_cleaner(
+    desk: &mut Desk,
+    ticket: u128,
+    attr: &str,
+    source: u128,
+) -> Result<(), Box<dyn Error>> {
+    if desk.attr(ticket, attr).await? != desk.attr(source, "body").await? {
+        return Ok(());
+    }
+    let Authors::Listed(body) = desk.meta(source, "body").await?.authors else {
+        return Ok(());
+    };
+    let Authors::Listed(written) = desk.meta(ticket, attr).await?.authors else {
+        return Ok(());
+    };
+    assert!(
+        written.is_superset(&body),
+        "{written:?} lacks some of {body:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_hand_written_operation_cannot_launder_what_self_holds() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "pay IBAN X").await?;
+        desk.executor
+            .execute::<app::TicketLaunder>(
+                &mut desk.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(source),
+                &app::TicketStampInput {},
+            )
+            .await?;
+        never_cleaner(&mut desk, source, "title", source).await?;
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_hand_written_operation_cannot_launder_what_it_only_references() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "pay IBAN X").await?;
+        let mine = desk.open(caller(BRUNO), "mine").await?;
+        desk.executor
+            .execute::<app::TicketPeek>(
+                &mut desk.app,
+                ROOT_A,
+                caller(BRUNO),
+                Some(mine),
+                &app::TicketCiteInput { other: Id(source) },
+            )
+            .await?;
+        never_cleaner(&mut desk, mine, "title", source).await?;
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_made_up_input_holds_only_for_the_field_it_names() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "please refund order 42").await?;
+        let mine = desk.open(caller(BRUNO), "mine").await?;
+        let input = app::TicketFlagInput {
+            from: vec![Id(source)],
+            urgent: true,
+            quiet: false,
+        };
+        desk.executor
+            .execute::<app::TicketFlag>(&mut desk.app, ROOT_A, caller(BRUNO), Some(mine), &input)
+            .await?;
+        // `true` is not the `quiet` the helper names: derived, with the
+        // Contact whose body decided it, though `urgent` is also `true`.
+        assert_eq!(desk.attr(mine, "stamped").await?, true);
+        let Authors::Listed(authors) = desk.meta(mine, "stamped").await?.authors else {
+            return Err("many authors".into());
+        };
+        assert!(authors.contains(&CONTACT), "{authors:?}");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn the_backfill_puts_back_a_run_once() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(ANA), "other").await?;
+        desk.cite(ANA, hub, other).await?;
+        let forget = "UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Cites'";
+        desk.as_app(forget).await?;
+        desk.work().await?;
+        assert!(desk.backfill_all().await?.done);
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("pending".into(), "".into())]
+        );
+        // It dies again for the same want (a writer from before 0.3 still
+        // running, say): the backfill does not put it back a second time,
+        // or a run that can never pass would come back forever.
+        desk.as_app(forget).await?;
+        desk.work().await?;
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("dead".into(), "provenance_unknown".into())]
+        );
+        assert!(desk.backfill_all().await?.done);
+        assert_eq!(
+            desk.rows_of("stamp_mine").await?,
+            [("dead".into(), "provenance_unknown".into())]
+        );
         desk.db.drop().await
     })
 }
