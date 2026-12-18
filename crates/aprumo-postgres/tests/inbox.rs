@@ -1356,3 +1356,52 @@ fn the_database_checks_what_a_message_is_made_of() -> TestResult {
         office.db.drop().await
     })
 }
+
+/// `notify` of [`posts`] written by hand: its `op!`, then as many
+/// `deliver`s as the ceiling allows alone. Together they are one too many
+/// (RV-22: `op!` and `deliver` count together).
+fn run_op_and_deliveries(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
+    let targets = <posts::notify as Handler>::RUN.targets;
+    cx.enter(calls, targets, |scope| {
+        let post = scope.one::<posts::Post, aprumo::handler::Read>(0, "p")?;
+        scope.call::<posts::Post, { aprumo::decl::name_key("stamp") }, _>(
+            0,
+            &post,
+            posts::PostStampInput {},
+        )?;
+        let to = scope.all_along::<PersonPrincipal, Reference, false>(1, "to")?;
+        for person in to.iter() {
+            let person = person.if_authored_by_causer()?;
+            for _ in 0..MAX_EFFECTS_PER_RUN {
+                scope.deliver(0, &person)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn an_op_and_the_deliveries_count_together() -> TestResult {
+    run(async {
+        let handlers: Vec<HandlerRun> = posts::DECLARATIONS
+            .handlers
+            .iter()
+            .map(|h| HandlerRun {
+                run: run_op_and_deliveries,
+                ..*h
+            })
+            .collect();
+        let declarations = Declarations {
+            handlers: Box::leak(handlers.into_boxed_slice()),
+            ..posts::DECLARATIONS
+        };
+        let mut office = office_of(declarations, posts::catalog()).await?;
+        office.post(&[BRUNO]).await?;
+        assert_eq!(
+            office.rows_of("notify").await?,
+            [("dead".into(), "too_many_effects".into())]
+        );
+        assert_eq!(office.inbox(BRUNO).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
