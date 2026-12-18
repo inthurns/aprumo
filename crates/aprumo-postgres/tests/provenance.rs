@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::time::{Duration, Instant, SystemTime};
 
+use aprumo::decl::{Declarations, name_key};
+use aprumo::handler::{Calls, Handler, HandlerContext, HandlerRun, HandlerStop, Reference};
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::provenance::{Authors, MAX_AUTHORS, Provenance};
 use aprumo::run::Id;
@@ -35,12 +37,14 @@ mod app {
         attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0 },
         actions: { upvote: votes += Qty+ },
         permissions: { read: desk, reference: desk, create: desk, upvote: replying },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump],
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump, file],
     }}
     // A Contact answers a ticket it was given.
     define_link! { Guest: Ticket -> Contact, grant(replying) }
     // Who cites what: written by whoever calls, so not clean (RV-29).
     define_link! { Cites: Ticket -> Ticket, ref }
+    // Where a ticket is filed: structural, so clean when a person wrote it.
+    define_link! { Under: Ticket -> Ticket, member_of, requires: [] }
 
     define_operation! { open on Ticket, group: desk, creates: true, agents: allow,
         input: { title: Text max 50 },
@@ -150,6 +154,13 @@ mod app {
         uses: { me: self => ticket.upvote },
         apply: |_t, input, me| me.upvote(input.n),
     }
+    // Writing a `member_of` Link is sensitive (the callers stepped up).
+    define_operation! { file on Ticket, group: desk, sensitive: true,
+        input: { hub: Id },
+        uses: { hub: input.hub => reference + link(Under) },
+        triggers: [stamp_hubs],
+        apply: |_t, _input, hub| hub.link_under(),
+    }
     define_operation! { vouch on Ticket, group: notes, callers: [Person, System],
         apply: |t, _input| t.set_vouched(true),
     }
@@ -189,6 +200,17 @@ mod app {
             Ok(())
         },
     }
+    // Stamps where the ticket is filed: a structural Link, clean as it
+    // arrives, unless its provenance is not known.
+    define_handler! { stamp_hubs, on: ticket.file, as: causer,
+        uses: { t: self => reference, hubs: t.links(Under).to => reference },
+        do: |_ev, _t, hubs| {
+            for hub in hubs.iter() {
+                op!(ticket.stamp, hub)?;
+            }
+            Ok(())
+        },
+    }
     // Copies what a Contact replied into a note: the Contact stays an
     // author of the note (RV-30, "levando os autores junto").
     define_handler! { copy_up, on: ticket.reply,
@@ -208,15 +230,15 @@ mod app {
 
     catalog! {
         types: [Ticket],
-        links: [Guest, Cites],
+        links: [Guest, Cites, Under],
         operations: [
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
-            ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump,
+            ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump, ticket.file,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
-        handlers: [stamp_mine, stamp_trusted, stamp_vouched, copy_up],
+        handlers: [stamp_mine, stamp_trusted, stamp_vouched, stamp_hubs, copy_up],
         role_admin: admin,
     }
 }
@@ -273,8 +295,12 @@ struct Desk {
 }
 
 async fn desk() -> Result<Desk, Box<dyn Error>> {
+    desk_with(app::DECLARATIONS).await
+}
+
+async fn desk_with(declarations: Declarations) -> Result<Desk, Box<dyn Error>> {
     let db = TestDb::fresh().await?;
-    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    let executor = Executor::new(declarations, app::catalog())?;
     let mut app = db.connect_as(Role::App).await?;
     executor
         .create_root(
@@ -1228,6 +1254,90 @@ fn a_link_whose_target_was_not_in_the_input_is_backfilled_as_many() -> TestResul
         let link = Provenance::from_json(&json).ok_or("link provenance does not read")?;
         assert_eq!(link.authors, Authors::Many);
         assert_eq!(link.by, Some(BRUNO));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_structural_link_of_unknown_provenance_is_not_clean() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let known = desk.open(caller(ANA), "known hub").await?;
+        let unknown = desk.open(caller(ANA), "unknown hub").await?;
+        for hub in [known, unknown] {
+            let ticket = desk.open(caller(ANA), "filed").await?;
+            let input = app::TicketFileInput { hub: Id(hub) };
+            desk.executor
+                .execute::<app::TicketFile>(
+                    &mut desk.app,
+                    ROOT_A,
+                    caller(ANA),
+                    Some(ticket),
+                    &input,
+                )
+                .await?;
+        }
+        // The second Link as before 0.3 R4 (not backfilled).
+        let sql = format!(
+            "UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Under' AND to_id = '{}'",
+            uuid(unknown)
+        );
+        assert_eq!(desk.as_app(&sql).await?, 1);
+        desk.work().await?;
+        let rows = desk.rows().await?;
+        let states: Vec<(&str, &str)> = rows
+            .iter()
+            .filter(|r| r.0 == "stamp_hubs")
+            .map(|r| (r.1.as_str(), r.2.as_str()))
+            .collect();
+        assert_eq!(states, [("done", ""), ("skipped", "untrusted")]);
+        assert_eq!(desk.attr(known, "stamped").await?, true);
+        assert_eq!(desk.attr(unknown, "stamped").await?, false);
+        desk.db.drop().await
+    })
+}
+
+/// `stamp_mine` written by hand around its `Tainted` target: takes the
+/// cited ticket as a plain handle (target 1) and stamps it, with no
+/// `if_authored_by_causer`. What `define_handler!` never generates; the
+/// worker refuses it all the same.
+fn run_untrusted(cx: &HandlerContext<'_>, calls: &Calls) -> Result<(), HandlerStop> {
+    let targets = <app::stamp_mine as Handler>::RUN.targets;
+    cx.enter(calls, targets, |scope| {
+        let cited = scope.one::<app::Ticket, Reference>(1, "cited")?;
+        scope.call::<app::Ticket, { name_key("stamp") }, _>(0, &cited, app::TicketStampInput {})
+    })
+}
+
+#[test]
+fn a_hand_written_call_on_a_tainted_target_dies_with_no_effect() -> TestResult {
+    run(async {
+        let handlers: Vec<HandlerRun> = app::DECLARATIONS
+            .handlers
+            .iter()
+            .map(|h| match h.meta.name {
+                "stamp_mine" => HandlerRun {
+                    run: run_untrusted,
+                    ..*h
+                },
+                _ => *h,
+            })
+            .collect();
+        let declarations = Declarations {
+            handlers: Box::leak(handlers.into_boxed_slice()),
+            ..app::DECLARATIONS
+        };
+        let mut desk = desk_with(declarations).await?;
+        let hub = desk.open(caller(ANA), "hub").await?;
+        let other = desk.open(caller(CARLA), "other").await?;
+        // The run never cleared the cited ticket (`if_authored_by_causer`):
+        // it is not clean, whoever wrote the Link.
+        desk.cite(BRUNO, hub, other).await?;
+        desk.work().await?;
+        let rows = desk.rows().await?;
+        let row = rows.iter().find(|r| r.0 == "stamp_mine").ok_or("no row")?;
+        assert_eq!((row.1.as_str(), row.2.as_str()), ("dead", "call_untrusted"));
+        assert_eq!(desk.attr(other, "stamped").await?, false);
         desk.db.drop().await
     })
 }
