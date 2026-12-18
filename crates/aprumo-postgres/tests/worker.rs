@@ -2448,3 +2448,205 @@ fn giving_a_row_back_never_stops_its_partitions_round() -> TestResult {
         s.db.drop().await
     })
 }
+
+/// Ends, every 25 ms, the sessions that hold what a worker of [`PARTITION`]
+/// waits for, once they have held it `after`; stops when `done` is set.
+/// How many it ended.
+async fn end_holders_after(
+    monitor: Client,
+    after: Duration,
+    done: &AtomicBool,
+) -> Result<u32, Box<dyn Error>> {
+    let mut seen: BTreeMap<i32, Instant> = BTreeMap::new();
+    let mut ended = 0;
+    while !done.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let rows = monitor
+            .query(
+                "SELECT b FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) b
+                 WHERE a.usename = $1 AND a.wait_event_type = 'Lock'",
+                &[&worker::worker_role(PARTITION)],
+            )
+            .await?;
+        for row in rows {
+            let pid: i32 = row.try_get(0)?;
+            let since = *seen.entry(pid).or_insert_with(Instant::now);
+            if since.elapsed() < after {
+                continue;
+            }
+            monitor
+                .execute("SELECT pg_terminate_backend($1)", &[&pid])
+                .await?;
+            ended += 1;
+        }
+    }
+    Ok(ended)
+}
+
+/// Lock waits each under [`worker::ROW_LOCK_TIMEOUT`] never add up to a
+/// transaction's limit, whose end closes the worker's session (round 2
+/// of the review of PR #35, reviewer's probe): a handler with one `op!`
+/// per shop of an order, ten shops each held by a session of its own for
+/// 0.9 s. The row gives up at its deadline, keeps the session open, and
+/// the round serves root C.
+#[test]
+fn lock_waits_that_add_up_past_the_limit_never_stop_the_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        let mut shops = Vec::new();
+        for i in 0..10 {
+            shops.push(s.open_shop(ROOT_A, &format!("s{i}")).await?);
+        }
+        s.place(ROOT_A, &shops).await?;
+        s.place(ROOT_C, &[]).await?;
+        let mut holders = Vec::new();
+        for shop in &shops {
+            let holder = s.db.connect_as(Role::Admin).await?;
+            holder
+                .batch_execute(&format!(
+                    "BEGIN; SELECT 1 FROM aprumo.objects WHERE root = '{}' AND id = '{}' FOR UPDATE",
+                    uuid(ROOT_A.raw()),
+                    uuid(*shop)
+                ))
+                .await?;
+            holders.push(holder);
+        }
+        let monitor = s.db.connect_as(Role::Admin).await?;
+        let done = AtomicBool::new(false);
+        let settings = settings(PARTITION)?;
+        let started = Instant::now();
+        let (round, ended) = tokio::join!(
+            async {
+                let round = worker::run_round(&mut s.worker, &s.executor, &settings).await;
+                done.store(true, Ordering::SeqCst);
+                (round, started.elapsed())
+            },
+            end_holders_after(monitor, Duration::from_millis(900), &done)
+        );
+        drop(holders);
+        ended?;
+        let (round, took) = round;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        assert!(!s.worker.is_closed(), "a root closed the worker's session");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        // A's row went back, to wait for its due time.
+        let rows = s.rows(ROOT_A).await?;
+        let ping = of(&rows, "ping_shops");
+        assert_eq!(ping[0].state, "pending", "{rows:?}");
+        assert_eq!(round.retried, 1, "{round:?}");
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A row whose own work (no one's lock: a statement that runs long) passes
+/// its deadline is cancelled and given back before a transaction's limit:
+/// the session stays open and the round serves root C (round 2 of the
+/// review of PR #35). The long statement is a trigger an admin put on A's
+/// Objects.
+#[test]
+fn a_rows_own_work_past_its_deadline_never_stops_the_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let admin = s.db.connect_as(Role::Admin).await?;
+        let sleep_ms = TRANSACTION_LIMIT_MS + 1_000;
+        admin
+            .batch_execute(&format!(
+                "CREATE FUNCTION public.slow_update() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM pg_sleep({sleep_ms} / 1000.0); RETURN NEW; END $$;
+                 CREATE TRIGGER slow_update BEFORE UPDATE ON aprumo.objects FOR EACH ROW
+                 WHEN (NEW.root = '{}') EXECUTE FUNCTION public.slow_update();",
+                uuid(ROOT_A.raw())
+            ))
+            .await?;
+        let started = Instant::now();
+        let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
+        admin
+            .batch_execute(
+                "DROP TRIGGER slow_update ON aprumo.objects; DROP FUNCTION public.slow_update()",
+            )
+            .await?;
+        let round = round.map_err(|e| format!("the round stopped after {took:?}: {e}"))?;
+        assert!(!s.worker.is_closed(), "a root closed the worker's session");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served: {rows:?} ({round:?})"
+        );
+        let rows = s.rows(ROOT_A).await?;
+        assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        assert_eq!(round.retried, 1, "{round:?}");
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
+        s.db.drop().await
+    })
+}
+
+/// A root during whose row the connection is lost is not the first root
+/// of the next round (round 2 of the review of PR #35): a restarted
+/// worker serves the partition's other roots before it, so a root that
+/// keeps losing the connection never stops the others. Here every wait of
+/// the worker for a lock on A's Objects ends its session.
+#[test]
+fn a_root_that_lost_the_connection_is_not_first_again() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        for _ in 0..4 {
+            s.place(ROOT_A, &[]).await?;
+        }
+        s.place(ROOT_C, &[]).await?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.objects WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let killer = s.db.connect_as(Role::Admin).await?;
+        let done = AtomicBool::new(false);
+        let settings = settings(PARTITION)?;
+        let kill_waiting_workers = async {
+            while !done.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                killer
+                    .execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE usename = $1 AND wait_event_type = 'Lock'",
+                        &[&worker::worker_role(PARTITION)],
+                    )
+                    .await?;
+            }
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let rounds = async {
+            // The first round loses the connection on A, its oldest root.
+            let first = worker::run_round(&mut s.worker, &s.executor, &settings).await;
+            // A restarted worker.
+            let second = match s.db.connect_as(Role::Worker(PARTITION)).await {
+                Ok(mut again) => Ok(worker::run_round(&mut again, &s.executor, &settings).await),
+                Err(error) => Err(error),
+            };
+            done.store(true, Ordering::SeqCst);
+            Ok::<_, Box<dyn Error>>((first, second?))
+        };
+        let (rounds, killed) = tokio::join!(rounds, kill_waiting_workers);
+        hold.rollback().await?;
+        killed?;
+        let (first, second) = rounds?;
+        assert!(first.is_err(), "{first:?}");
+        let rows = s.rows(ROOT_C).await?;
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.state == "done"),
+            "C was not served before A: {rows:?} ({second:?})"
+        );
+        s.db.drop().await
+    })
+}
