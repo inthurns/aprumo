@@ -1745,9 +1745,15 @@ mod agents {
 }
 
 impl Office {
-    /// Ana opens a memo, mentions Bruno, and the memo is rewritten by
-    /// `by` (Ana, or her agent).
+    /// [`Office::rewrite_by`], then the worker's turn.
     async fn rewritten_by(&mut self, agent: bool) -> Result<(), Box<dyn Error>> {
+        self.rewrite_by(agent).await?;
+        self.work().await
+    }
+
+    /// Ana opens a memo, mentions Bruno, and the memo is rewritten by Ana
+    /// or, with `agent`, by her agent; nothing runs yet.
+    async fn rewrite_by(&mut self, agent: bool) -> Result<(), Box<dyn Error>> {
         let memo = self
             .executor
             .execute::<agents::MemoOpen>(
@@ -1818,7 +1824,7 @@ impl Office {
                 },
             )
             .await?;
-        self.work().await
+        Ok(())
     }
 }
 
@@ -1832,6 +1838,29 @@ fn a_deliver_an_agent_set_off_as_its_causer_dies() -> TestResult {
             [("dead".into(), "deliver_by_agent".into())]
         );
         assert_eq!(office.inbox(BRUNO).await?, Vec::<u128>::new());
+        office.db.drop().await
+    })
+}
+
+/// A row whose snapshot does not say `by_agent` (written before it did)
+/// still dies when its causer is an agent: the worker reads the actor too.
+#[test]
+fn a_row_that_does_not_say_by_agent_still_knows_its_agent() -> TestResult {
+    run(async {
+        let mut office = office_of(agents::DECLARATIONS, agents::catalog()).await?;
+        office.rewrite_by(true).await?;
+        let changed = office
+            .as_app(
+                "UPDATE aprumo.outbox SET authority_snapshot = authority_snapshot - 'by_agent'
+                 WHERE root = $1::text::uuid AND handler = 'relay'",
+            )
+            .await??;
+        assert_eq!(changed, 1);
+        office.work().await?;
+        assert_eq!(
+            office.rows_of("relay").await?,
+            [("dead".into(), "deliver_by_agent".into())]
+        );
         office.db.drop().await
     })
 }
