@@ -655,7 +655,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
   - Nada mais em silêncio: a agenda vencida de um handler que o binário conhece, mas lê diferente, não é disparada nem reescrita, e conta em `Report::skipped_ticks` a cada visita (fora de `Report::rows`, para o worker não girar sem pausa). O `next_tick` do índice volta a contar todo handler conhecido, qualquer identidade, então a rodada continua achando a raiz e continua dizendo.
   - `MAX_CLOCK_AHEAD` = 60 s: um processo cujo início está mais adiantado que isso em relação ao relógio do banco não alinha nada; um `ticks_since` gravado adiantado assim não segura ninguém (é tratado como velho, e a rodada acha a raiz).
   - CHANGELOG e desenho §5: o deploy que muda um `Tick` reinicia os processos novos depois que o último antigo saiu.
-  - Pendência: a ordem declarada (versão de agenda), o `skipped_ticks` no `lag`.
+  - Pendência: a ordem declarada (versão de agenda). (O pulo ganhou leitura própria na D-0072.)
 - **Por quê:** R1 e R13 (nada silencioso); R29 (a versão declarada é maior que esta rodada).
 - **Prova por mutação:** sem contar o pulo, `a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it` e `an_older_process_that_wins_and_exits_leaves_the_skip_visible` caem; o índice voltando a filtrar por identidade derruba os mesmos dois; o `ticks_since` adiantado aceito (na conferência do alinhamento ou na descoberta) derruba `a_since_ahead_of_the_database_clock_is_ignored`. O lado do próprio processo adiantado não tem teste (o relógio do processo e o do banco são o mesmo na máquina de teste) e sobrevive à mutação: registrado como não provado.
 - **Muda:** `worker.rs` (`MAX_CLOCK_AHEAD`, `Report::skipped_ticks`, `fire_ticks`, `run_round`), `executor/handler.rs` (`sync_schedules`, `refresh_index_tick`), desenho §5, CHANGELOG.
@@ -669,4 +669,15 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Prova por mutação:** sem a linha do índice no alinhamento caem 23 testes, entre eles `a_root_from_before_0_3_is_scheduled_by_executor_schedule_not_by_the_worker` e `create_root_writes_the_index_row_even_without_a_tick`. A saída antecipada sem `Tick` é desempenho (o resultado é o mesmo): sem teste de comportamento, com a pendência de perf do R5.
 - **Muda:** `executor/handler.rs` (doc de `Executor::schedule`), `worker.rs`, CHANGELOG, `define_handler.md`, desenho §5.
 
-<!-- Próxima: D-0072 -->
+## D-0072 — Depois da revisão 3 do R2: o pulo chega ao operador e vai para o fim da rodada (2026-12-18)
+- **Dúvida:** (P1) `worker::run` descarta o `Report`, então o `skipped_ticks` da D-0070 não chegava a quem roda o worker pela API recomendada; (P2) a agenda pulada prendia o `next_tick` num instante vencido antigo, e com mais de `MAX_ROOTS_PER_ROUND` raízes assim a rodada (ordem por `least(next_due, next_tick)`, com limite) nunca chegava às linhas vencidas da partição (quebra o D4). Sem nova rodada de revisão: R1.
+- **Escolha:**
+  - Leitura `worker::skipped_ticks(client, executor, root)`: os handlers cujas agendas vencidas este binário lê diferente, para o operador consultar como o `lag` (traz para o R2 a pendência "skipped_ticks no lag"). O `run` **não** para por isso (um processo parado seria reiniciado antigo e venceria de novo). Um observador em `WorkerSettings` mudaria todo `WorkerSettings::new`; fica de fora.
+  - `worker::run` recusa partir com o início do processo mais de `MAX_CLOCK_AHEAD` à frente do relógio do banco (`WorkerError::ClockAhead`): o que antes era um alinhamento que não acontecia, em silêncio, vira erro na partida (não há reinício que vença: o relógio é o mesmo).
+  - `refresh_index_tick`: a agenda de identidade diferente entra no `next_tick` como `greatest(next_at, now() + SKIPPED_TICK_BACKOFF)`, com `SKIPPED_TICK_BACKOFF` = 10 min (R14): a raiz continua achada e o pulo continua dito, no fim da rodada. A agenda em si não muda (o binário que a lê igual dispara o disparo perdido).
+  - "Execução (0.3)" do desenho: "linhas pendentes na fila", sem "que vencem agora" (uma leitura só).
+- **Por quê:** R1, R13 (nada em silêncio pela API recomendada), D4.
+- **Prova por mutação:** o `greatest` trocado por `least` derruba `a_skipped_schedule_goes_to_the_back_of_the_round` e `a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it`; a leitura sem a condição de identidade derruba o segundo (o binário que lê igual diria que pula); a leitura sem a condição de vencida (nunca devolve nada) derruba esse e `an_older_process_that_wins_and_exits_leaves_the_skip_visible`. A recusa do `ClockAhead` sobrevive à mutação: o relógio do processo e o do banco são o mesmo na máquina de teste (registrado como não provado, como o lado do processo na D-0070).
+- **Muda:** `worker.rs` (`SKIPPED_TICK_BACKOFF`, `skipped_ticks`, `run`, `WorkerError::ClockAhead`), `executor/handler.rs` (`refresh_index_tick`), desenho v30 §5, CHANGELOG.
+
+<!-- Próxima: D-0073 -->

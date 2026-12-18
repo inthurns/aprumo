@@ -19,6 +19,15 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a e R1b feitos (#30); R2 no PR #31 (`r2-tick`; revisões 1 e 2 corrigidas, falta a conferência final); depois o R4.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 
+## 2026-12-18 — 0.3 R2, depois da revisão 3 (branch `r2-tick`, PR #31)
+- **Revisão 3:** segurança APROVADO; DX NÃO APROVADO com dois importantes. Rodadas esgotadas: corrigido pela opção mais restritiva (R1), sem nova rodada.
+  - **P1:** leitura `worker::skipped_ticks` para o operador (o `run` descartava o `Report`); `run` recusa partir com relógio adiantado (`ClockAhead`).
+  - **P2:** a agenda pulada vai para o fim da rodada (`SKIPPED_TICK_BACKOFF`, 10 min), sem prender linhas vencidas da partição.
+  - **P3:** a trava do `work_index` a cada arrendamento ficou na pendência de perf do R5. Desenho "Execução (0.3)" sem "que vencem agora".
+- **Decisões:** D-0072.
+- **Testes (antes):** `a_skipped_schedule_goes_to_the_back_of_the_round`; os testes do cron mudado e do processo antigo leem o pulo por `worker::skipped_ticks`.
+- **Prova por mutação:** 4 mutações; 3 derrubam testes; a recusa `ClockAhead` sobrevive (sem como testar, registrada).
+
 ## 2026-12-18 — 0.3 R2, revisão 2 (branch `r2-tick`, PR #31; última rodada)
 - **Revisão (dois focos, rodada 2):** os dois NÃO APROVADO. Corrigido:
   - **A (segurança):** a linha de `after` não contorna mais o teto da fila: fica em `waiting` até vencer e entra na fila no arrendamento só com vaga (índice travado); a fila nunca passa de `MAX_PENDING_PER_ROOT` (D-0068 revista).

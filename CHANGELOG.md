@@ -145,11 +145,16 @@ Handlers, run (0.3, milestone R1b).
   zone) from now, the first time a process started after the last one
   that did visits the root. During a deploy, a process started earlier
   neither fires nor rewrites a schedule it reads differently, and says so
-  in `Report::skipped_ticks` at every visit. **A deploy that changes a
+  in `Report::skipped_ticks` at every visit and in
+  **`worker::skipped_ticks(client, executor, root)`**, a read to poll like
+  `lag` (`run` keeps running). Such a schedule never puts its root ahead
+  of work due elsewhere: its index entry is at least
+  `SKIPPED_TICK_BACKOFF` (10 min) from now. **A deploy that changes a
   `Tick` restarts its new processes after the last old one exits** (an
   old process restarted in the middle wins, and once it exits nothing
   realigns by itself). A process whose start is more than
-  `MAX_CLOCK_AHEAD` (60 s) ahead of the database's clock aligns nothing.
+  `MAX_CLOCK_AHEAD` (60 s) ahead of the database's clock aligns nothing,
+  and `worker::run` refuses to start (`WorkerError::ClockAhead`).
   Missed firings fire once.
 - **API changes:** `HandlerMeta.on` is an `On` (`On::Event(kind)` or
   `On::Tick(..)`) and `HandlerMeta` gains `after`; `HandlerEvent.kind` is
