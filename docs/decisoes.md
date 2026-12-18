@@ -859,4 +859,11 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **RV-33 revista:** o plano marca a RV-33 como revista (sem o grupo de gestor `aprumo.inbox`, D-0090; por destinatário, D-0093).
 - **Muda:** desenho §5.1 e B1, plano.
 
-<!-- Próxima: D-0097 -->
+## D-0097 — Revisão 1 do R3: prova por mutação e desempenho (2026-12-18)
+- **Testes antes:** `814d610` (Postgres, HTTP, trybuild, CLI), depois `fcf4d82` (correção) e o teste de `op!` e `deliver` no mesmo teto.
+- **Mutações (uma por vez, restauradas):** derrubam teste: pular a execução inteira por quem não lê; entregar a quem não lê; 400 de parâmetro antes do portão; 404 de id malformado antes do portão; checagem de `kind`/`fields` na 0016 desligada; checagem de `id`/`parent`/`root` desligada (AP010 exato); `:` fora do `after_dot` da CLI; `<=` na paginação; teto de `fields` +1 (trybuild); contagens separadas de `op!` e `deliver` (no `Scope` e no worker); teto do `Scope` desligado com o worker só contando `op!`; checagem de `Tick` desligada; checagem de campo repetido desligada.
+- **Sobrevivem sozinhas (defesa em camadas, ficam):** tirar só o teto do `Scope` (o worker pega, `too_many_effects`) e fazer o worker contar só `op!` (o `Scope` pega). Tirar as duas derruba.
+- **Inalcançáveis por dado:** o `StoredValue` do `shown()` (os gatilhos garantem a forma) e o destinatário de outra raiz pelo executor (D-0094).
+- **Desempenho (job `perf` local, release com `overflow-checks` e `debug-assertions`, uma thread):** a rodada anterior levou 2 345 s; havia 295 bancos de teste esquecidos por mutações interrompidas (2,5 GB), removidos. Depois disso: 1 796 s. O teste de propriedade de agregados leva 589 s no fim do R4 (`7ee3c2d`) e 597 s com o R3, medidos em seguida na mesma máquina: o R3 não pesa (gatilhos da 0016 com `WHEN`, índice parcial). A diferença para os 1 156 s da medição da D-0030 vem de antes do R3 (R1a a R4) e da máquina; nenhum teste novo do R3 é `#[ignore]` nem lento (os da caixa levam de 1 a 3 s).
+
+<!-- Próxima: D-0098 -->
