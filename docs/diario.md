@@ -16,8 +16,16 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a e R1b feitos (#30); R2 no PR #31 (`r2-tick`; revisões 1 e 2 corrigidas, falta a conferência final); depois o R4.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30) e R2 (#31) feitos; R4 em andamento (branch `r4-tainted`, ainda sem PR nem revisão); depois o R3.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — 0.3 R4, proveniência e `Tainted` (branch `r4-tainted`, sem PR)
+- **Feito:** migração 0015 (`objects.attr_meta`, `links.provenance`) e `Executor::backfill_provenance` em lotes por raiz (passo de adoção no CHANGELOG); setters com `Input<T>`/`Authored<T>`/derivado; `provenance` na leitura só com origem e contagem; alvos por Link `ref` chegam `Tainted`, com `if_authored_by_causer()?`/`if_trusted()?`; Link estrutural sem proveniência ou de agente: `skipped` (`untrusted`); campos chave de `op!` exigem valor limpo ou `.trust`; worker reconfere (`call_untrusted`); `base check --trust-lock`.
+- **Decisões:** D-0073 a D-0079 (o literal também é derivado, mais restritivo que o §4.1, escrito no §4 do desenho v31; `Tick` segue sem leitura na 0.3).
+- **Testes (antes):** commit próprio com os testes de ataque do plano; depois, cinco testes a mais para mutações que sobreviveram.
+- **Prova por mutação:** 17 mutações, todas derrubam testes (D-0079).
+- **Quebras de API:** `apply`/`check` recebem `Input<T>`; setters `impl Given<T>`; `encode_object(&Loaded)`; `Effect` com `source`; `Scope::field` com `KEY` (CHANGELOG).
+- **Próximo:** revisão independente (dois focos) e PR; depois o R3.
 
 ## 2026-12-18 — 0.3 R2, depois da revisão 3 (branch `r2-tick`, PR #31)
 - **Revisão 3:** segurança APROVADO; DX NÃO APROVADO com dois importantes. Rodadas esgotadas: corrigido pela opção mais restritiva (R1), sem nova rodada.

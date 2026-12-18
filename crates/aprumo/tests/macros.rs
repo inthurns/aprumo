@@ -25,7 +25,7 @@ fn recipe_escalate_sla() {
 }
 
 #[test]
-#[ignore = "needs `deliver` (0.3, milestone R3) and `Tainted` targets (0.3, milestone R4)"]
+#[ignore = "needs `deliver` (0.3, milestone R3); `Tainted` targets came in milestone R4"]
 fn recipe_notify_mention() {
     trybuild::TestCases::new().pass("tests/macros/recipes/notify_mention.rs");
 }

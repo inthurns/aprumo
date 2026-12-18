@@ -680,4 +680,62 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Prova por mutação:** o `greatest` trocado por `least` derruba `a_skipped_schedule_goes_to_the_back_of_the_round` e `a_changed_cron_takes_effect_at_the_next_round_and_an_older_worker_leaves_it`; a leitura sem a condição de identidade derruba o segundo (o binário que lê igual diria que pula); a leitura sem a condição de vencida (nunca devolve nada) derruba esse e `an_older_process_that_wins_and_exits_leaves_the_skip_visible`. A recusa do `ClockAhead` sobrevive à mutação: o relógio do processo e o do banco são o mesmo na máquina de teste (registrado como não provado, como o lado do processo na D-0070).
 - **Muda:** `worker.rs` (`SKIPPED_TICK_BACKOFF`, `skipped_ticks`, `run`, `WorkerError::ClockAhead`), `executor/handler.rs` (`refresh_index_tick`), desenho v30 §5, CHANGELOG.
 
-<!-- Próxima: D-0073 -->
+## D-0073 — R4: onde mora a proveniência e como as raízes antigas a recebem (2026-12-18)
+- **Dúvida:** o D11 pede `attr_meta` com backfill (`origin = direct`, autores = o ator do último Event de cada atributo, ou `"many"`). Backfill dentro da migração esbarra nas travas de raiz (`one_root_per_transaction`, RLS por raiz): pediria exceção na lint ou papel de dono, que são do dono (parada 5, D-0024). E os Links precisam de proveniência para a RV-31.
+- **Opções:** backfill na migração com exceção; backfill lazy na leitura; função da base, por raiz, em lotes, pelo papel do app com `begin_root`.
+- **Escolha:**
+  - Migração 0015: `objects.attr_meta jsonb` e `links.provenance jsonb`, anuláveis, com `CHECK` de objeto. Nada mais (sem tabela nova, sem grant novo: `BASE_GRANTS`, `ROOT_TABLES` e o snapshot de policies não mudam). `NULL` (ou chave ausente) = proveniência desconhecida, lida como `many`.
+  - Formato guardado por atributo: `{"origin", "authors": ["<kind>:<uuid>", ...] | "many", "by": "<kind>:<uuid>" | null}`; `MAX_AUTHORS` = 16 (acima, `many`, que nunca volta a ser lista).
+  - `Executor::backfill_provenance(client, raiz) -> Backfill { objects, links, done }`: uma transação curta por chamada, pelo papel do app sob `begin_root`, no máximo `BACKFILL_BATCH` (200) Objects e 200 Links (`FOR NO KEY UPDATE`, ordem por id). Cada atributo sem entrada recebe origem e autores do compromisso do último Event do Object (achado pelo campo `id` do Event do Object), `by` = o ator; atributo cujo Event foi apagado (shredding) fica `many`. O que uma escrita nova já gravou nunca é trocado (`$3 || attr_meta`, a direita vence). Link: origem e ator do último `<Link>.created` com as mesmas pontas; autor = o ator só quando o `to` aparece no input da Operation causadora (ou é o próprio ator), senão `many`. Origem ilegível é erro (`StoredValue`), nunca `direct` por omissão.
+  - Objects e Links da base (cargos, membros) ficam sem proveniência.
+- **Por quê:** R1 e R13 (desconhecido = `many`, o mais restritivo, e escrito no CHANGELOG como passo de adoção); D-0024 (nenhuma exceção na lint); lotes ≤ 5 s do B1.
+- **Prova por mutação:** ver D-0079.
+- **Muda:** migração 0015, `executor.rs`, `executor/backfill.rs` (novo), desenho v31 §B4, CHANGELOG.
+
+## D-0074 — R4: o que um setter grava como autores (2026-12-18)
+- **Dúvida:** a RV-30 pede `Authored<T>` sem `From`, `clone` que mantém, setter que aceita `T`, `Input<T>` e `Authored<T>`, e `T` como a união de quem chama com todos os autores lidos, inclusive literais (o que diverge do §4.1).
+- **Escolha:**
+  - `aprumo::provenance`: `Input<T>` (o campo do input; `Deref`, compara com `T`, `Copy` quando `T` é), `Authored<T>` (só a base constrói: `__aprumo_read`; `Clone` mantém os autores; `to_string`/`format!` dão `T` comum) e o traço selado `Given<T>`, implementado para `T`, `Input<T>`, `Authored<T>` (e `&str` para `Text`). O setter é `set_x(value: impl Given<T>)`; o `apply`/`check` recebe `<Marker>Given` com campos `Input<T>`; `view().with_authors()` dá getters que devolvem `Authored<T>`. Escrita nomeada (`alvo.close(arg)`) recebe `impl WriteArg<Input>` (o input inteiro é derivado). Os efeitos levam `Source { Derived, Input, Authored(Authors) }`.
+  - Autores gravados: `Input` = os de quem chama (no `op!` de handler: quem age ∪ os autores de tudo o que o `do` leu); `Authored` = os dele; `Derived` = os do input ∪ todos os atributos de todo Object lido (`read`) pela Operation. `init` de atributo é derivado. Uma `action` grava os autores do valor antigo ∪ os da fonte do delta. Operation aninhada grava derivados (`Input` dela vira `Derived`). Link criado leva os autores do input; origem `by_agent` quando um agente escreve (RV-6), `system` para handler `system`.
+  - O §4 do desenho (v31) diz que o literal também é derivado, mais restritivo que o §4.1, que segue valendo só para a autoridade do agente.
+  - Um atributo de view chamado `id` ou `with_authors` não compila (o erro nomeia o atributo).
+- **Por quê:** RV-30, R1 (nunca mais limpo do que o lido).
+- **Muda:** `aprumo::provenance` (novo), `run.rs` (`Loaded.provenance`, `Effect::*::source`), `decl.rs` (`Write::effect`), macros `define_type!`/`define_operation!`, `executor.rs`; CHANGELOG (quebras com antes/depois).
+
+## D-0075 — R4: o que a leitura mostra (2026-12-18)
+- **Dúvida:** a resposta de leitura precisa mostrar proveniência (D11) sem nunca revelar id de autor (oráculo).
+- **Escolha:** `provenance` ao lado de `attrs`, só para atributos cuja origem não é `direct` ou cujos autores não são exatamente quem gravou; cada um `{"origin", "authors": "<n>" | "many"}` (contagem em texto, RV-6). Chave ausente quando nada a mostrar; desconhecido aparece como `many`. Vale para `read` e linhas de read model (mesmo `encode_object`, que passa a receber o `&Loaded`). O OpenAPI descreve a chave no `read`. Um `read` de Object inexistente continua `NotFound` (nenhuma diferença de forma).
+- **Por quê:** R7 (nada de id nem de ordem que o denuncie: só contagem); D11.
+- **Muda:** `aprumo::wire`, `aprumo-axum` (rotas e OpenAPI), snapshots OpenAPI de `bank` e `sales`.
+
+## D-0076 — R4: `Tainted` nos alvos de handler (2026-12-18)
+- **Dúvida:** a RV-29 pede `Tainted` estático: `self` e Links estruturais limpos, o resto `Tainted`, com `if_authored_by_causer()?`/`if_trusted()?` terminando como `skipped`.
+- **Escolha:**
+  - `define_handler!` liga cada alvo por Link com `Scope::all_along::<T, M, { L::META.structural }>`: estrutural chega como `Handles`, `ref` como `Tainted<Handles>` (`iter`, `len`, `view()` em cada um; sem `.id()`, não serve de alvo de `op!`). O R1b recusava Link `ref` na compilação; agora aceita.
+  - Confiança por alvo (`TargetTrust`) vem da proveniência do Link lida no worker: `by_causer` = origem `direct`/`system` e autores exatamente {causer}; `trusted` = `by_causer` para `causer`, e para `system` origem `direct`/`system` e todo autor é o `System` da raiz ou pessoa que tem hoje o cargo `owner` (RV-7). `if_*` devolvem o handle limpo ou `HandlerStop::Untrusted`, que termina a execução `skipped` (`untrusted`) e fica registrado como falha de `guard!`.
+  - Link **estrutural** escrito por agente, importado ou sem proveniência: a execução fica `skipped` (`untrusted`) antes do `do` (RV-16). Estrutural com autores `many` mas origem humana continua limpo (§5: estrutural é limpo).
+  - Um `Tick` continua sem ler Objects na 0.3 (decide a pendência do R2: ler por consulta pede autoridade e `Tainted` próprios; fica para depois da 0.3).
+- **Por quê:** RV-7, RV-16, RV-29; R1.
+- **Muda:** `aprumo::handler` (`Tainted`, `ByStructural`, `Taint`, `TargetTrust`, `HandlerContext::with_trust`), `define_handler!`, `executor/handler.rs` (`TrustBy`), `worker.rs`.
+
+## D-0077 — R4: chaves de busca, `.trust` e a reconferência no worker (2026-12-18)
+- **Dúvida:** "usá-lo como alvo, destinatário ou chave de busca exige `.trust`" (§5). Quais campos de input são chave, e o que o worker confere de novo?
+- **Escolha:**
+  - Chave = campo de input que acha um alvo da Operation chamada (`input.x`, `root.T[attr == input.x]`, `input.xs[] in ...`): `define_operation!` exporta `__APRUMO_KEYS`, e `define_handler!` expande cada campo como `Scope::field::<_, _, { contains(KEYS, "x") }>`. Campo chave só aceita id de handle limpo, `Trusted` (de `.trust`) ou `Option`/`Vec` deles; **literal não** (precisa de `.trust`); campo comum aceita qualquer valor.
+  - `.trust("motivo")` só no argumento inteiro de um `op!` (alvo ou valor de campo), motivo literal não vazio; em qualquer outro lugar não compila (para o `base check` ver todos). Em `Tainted<Handle>` devolve o handle e marca o id como limpo.
+  - O worker confere cada `Call`: alvo e todo id de input estão entre os limpos (self, alvos estruturais) ou liberados nesta execução (`if_*`, `.trust`); senão a linha morre `call_untrusted`, sem efeito (contra `do` escrito à mão, como as conferências do R1b).
+- **Por quê:** §5, RV-29, R1 (literal é o caso que mais facilmente aponta para o destinatário errado).
+- **Muda:** `define_operation!`, `define_handler!`, `aprumo::handler` (`IntoField`, `Trust`, `Calls::cleared`), `worker.rs`.
+
+## D-0078 — R4: `trust.lock` e `base check` (2026-12-18)
+- **Dúvida:** a RV-32 pede a chave da entrada: handler + índice do op + argumento + ocorrência + hash da expressão + motivo.
+- **Escolha:** `base check --trust-lock <arquivo>`; uma linha por `.trust`: `<handler> op<i>.<argumento> #<k> <hash> <motivo>`, `<i>` a ordem do `op!` no `do`, `<k>` a ordem do `.trust` no handler, `<hash>` 16 hex do SHA-256 (domínio `aprumo/trust-expr/v1`) dos tokens da expressão. Arquivo e linha aparecem no relatório, nunca na chave (mover código noutro lugar do arquivo não pede entrada nova). Falha: `.trust` sem entrada, entrada que não casa com nenhum, fontes com `.trust` e nenhum lock dado. A leitura é por tokens (o CLI não depende de o app compilar). `**/trust.lock` e os testes novos entram no CODEOWNERS e na conferência do CI.
+- **Por quê:** RV-32; R13 (nenhum `.trust` sem dono).
+- **Muda:** `aprumo-cli` (`trust.rs` novo, `check.rs`, `lib.rs`, dependência `sha2`, já na cadeia), CODEOWNERS, `ci.yml`.
+
+## D-0079 — R4: testes de ataque e prova por mutação (2026-12-18)
+- **Testes de ataque (antes da implementação, R19):** `crates/aprumo-postgres/tests/provenance.rs` (texto do Contact copiado mantém o Contact; `clone`/`to_string`/`format!` nunca saem limpos; agente escreve `by_agent`; teto vira `many`; leitura sem ids, nem em uuid, hex ou decimal; linha antiga lê `many`; backfill pelo último Event, em lotes e retomável; handler `causer` só age no que o causer citou; `system` só confia em Link de membro do `owner`; Link antigo não é confiável; cópia por handler mantém autores; proptest contra modelo puro de cópias), `crates/aprumo/tests/provenance.rs` (proptest de união e teto, formato guardado), `crates/aprumo-cli/tests/trust.rs` (`.trust` sem entrada, entrada velha, lock ausente, mover ou mudar pede entrada nova) e os casos `trybuild` (`handler_tainted_id_input`, `handler_key_input_untrusted`, `handler_system_ref_target`, `handler_trust_outside_op`, `handler_trust_no_reason`, `attr_named_with_authors`, `apply_authored_forged`, `apply_setter_foreign`, e `pass/handler_tainted.rs`). Os da lista do plano estão todos lá.
+- **Prova por mutação (R20), uma de cada vez, arquivo restaurado depois:** 17 mutações, todas derrubam testes. A primeira rodada achou cinco que sobreviviam, e cada uma ganhou teste em commit próprio antes de ser provada de novo: ação que perde os autores do valor antigo (`an_action_keeps_the_authors_of_the_old_value`), backfill que sobrescreve escrita nova (`a_write_before_the_backfill_keeps_what_it_was_given`), backfill de Link que dá o ator como autor sem o `to` no input (`a_link_whose_target_was_not_in_the_input_is_backfilled_as_many`), Link estrutural de proveniência desconhecida aceito (`a_structural_link_of_unknown_provenance_is_not_clean`) e `clean_call` do worker desligado (`a_hand_written_call_on_a_tainted_target_dies_with_no_effect`). As demais: `Authored` gravado como de quem copia (5 testes caem); derivado sem os autores lidos (3); sem teto de autores (`authors_past_the_ceiling_are_many`); leitura com ids (`a_read_never_shows_author_ids`); `by_causer` sem olhar autores; `owner_wrote` sempre verdadeiro; campo chave tratado como comum (`handler_key_input_untrusted`, `handler_forged_id`); `.trust` fora do `op!` aceito; motivo vazio aceito; Link `ref` sem `Tainted` (`handler_target_ref_link`, `handler_tainted_id_input`, `handler_system_ref_target`, `pass/handler_tainted`); `trust.lock` sem acusar `.trust` sem entrada (2 testes); atributo `with_authors` aceito.
+- **Não provado:** a origem ilegível no backfill (o `CHECK` da coluna impede o caso); o falso positivo do backfill de Link (pendência no plano).
+
+<!-- Próxima: D-0080 -->

@@ -171,6 +171,86 @@ Handlers, run (0.3, milestone R1b).
   shows as written (`Tick("0 3 * * *")`, `Tick("..", tz: <calendar>)`); `base check` finds a `define_calendar!` outside the
   catalog; `base fix` reads `Tick` handlers (no Operation lists them).
 
+
+Provenance and `Tainted` (0.3, milestone R4).
+
+- **Migration 0015** adds `objects.attr_meta` and `links.provenance`
+  (nullable `jsonb`). Every write from now on records, per attribute,
+  its origin (`direct`, `by_agent`, `system`, `imported`), its authors
+  (up to `MAX_AUTHORS`, 16, then `many`) and who wrote it; a new Link,
+  its origin and the authors of the input. **For each root created
+  before 0.3 R4, run `Executor::backfill_provenance(client, root)` until
+  it returns `done`:** each call is one short transaction of at most
+  `BACKFILL_BATCH` (200) Objects and as many Links, and it can stop and
+  start again anywhere. Until then, a value from before reads as `many`
+  authors, and **a handler whose target comes along a structural Link
+  without provenance is `skipped` (`untrusted`)**. Base objects (roles,
+  members) and Links the base writes keep no provenance.
+- **Reads show provenance, never who:** a read of an Object gains
+  `"provenance": { "<attr>": { "origin": "...", "authors": "<n>" | "many" } }`
+  for each attribute not written only by whoever wrote it (another
+  origin, or other authors); the key is absent when there is none. The
+  OpenAPI document describes it. `wire::encode_object` now takes the
+  `&Loaded` (was its attributes): **breaking** for code that calls it.
+- **Setters take what the value came from** (`set_x(value: impl Given<T>)`):
+  `input.x` (an `Input<T>`, the caller's), a value read with its authors
+  (`target.view().with_authors().x()`, an `Authored<T>`, theirs, kept by
+  `clone`) or any other `T`, which is *derived*: its authors are the
+  caller's together with those of every attribute of every Object the
+  Operation read. **A literal is derived too** (more restrictive than
+  "enums carry no authorship" in design §4.1). An action adds the
+  value's old authors to the new ones; `init` is derived. `Authored<T>`
+  cannot be built outside the base.
+- **Breaking: `apply` and `check` get `input` as `<Marker>Given`**, whose
+  fields are `Input<T>` (`Option<Input<T>>` for optional ones). It
+  derefs to `T`, compares with `T` and passes straight to setters,
+  actions and named writes, so most code compiles as it is. Where a
+  plain `T` is needed, dereference:
+  ```rust
+  // before
+  let total = input.amount + fee;
+  // after
+  let total = *input.amount + fee;
+  ```
+  A view can no longer have an attribute named `id` or `with_authors`
+  (compile error naming it). Named writes (`target.close(arg)`) take
+  `impl WriteArg<Input>`.
+- **`Tainted` in handlers:** `self` and structural Link targets are clean;
+  a target along a `ref` Link arrives as `Tainted<Handles>`: `iter()`,
+  `len()`, and `view()` on each, but no `.id()` and not an `op!` target.
+  `x.if_authored_by_causer()?` (the Link was written by the causer alone,
+  a person or the base) and `x.if_trusted()?` (for `causer` the same; for
+  `system`, every author is the root's `System` or a person holding the
+  `owner` role now) give the clean handle, or end the run `skipped`
+  (`untrusted`, `HandlerStop::Untrusted`) like a `guard!`. A structural
+  Link written by an agent, imported, or with no provenance: the run is
+  `skipped` (`untrusted`) before the `do`.
+- **Key input fields need a clean value:** an `op!` input field that
+  finds a target of the called Operation (`input.x`, `root.T[attr ==
+  input.x]`, `input.xs[] in ...`) takes only an id of a clean handle or
+  `value.trust("reason")`, never a literal; other fields take plain
+  values. `.trust("reason")` goes only on a whole `op!` argument, with a
+  non-empty literal reason. The worker checks again that every target
+  and input id of each call came from a clean or trusted handle (`dead`,
+  `call_untrusted`). The `HandlerOrigin` of a handler's Operation now
+  carries the authors of what the `do` read.
+- **`base check --trust-lock <file>`** lists every `.trust` (file, line,
+  handler, reason) and fails for one with no entry in the lock, for an
+  entry that matches none, and when the sources use `.trust` and no lock
+  is given. An entry is `<handler> op<i>.<argument> #<k> <hash> <reason>`
+  (see `aprumo_cli::trust`); keep `trust.lock` under CODEOWNERS.
+- **API changes:** `Loaded` gains `provenance` (build with
+  `Loaded::new`); `Effect::Action` and `Effect::Set` gain `source`;
+  `decl::Write::effect` takes a `Source`; `HandlerContext::new` keeps the
+  old meaning and `HandlerContext::with_trust` adds the targets' trust;
+  `Scope::field` takes a `const KEY: bool`; `HandlerStop` gains
+  `Untrusted`; `handler::Calls` gains `cleared()`. Code that builds these
+  by hand adds the fields. New: `aprumo::provenance` (`Authors`,
+  `Provenance`, `Source`, `Input`, `Authored`, `Given`, `WriteArg`,
+  `MAX_AUTHORS`), `aprumo_postgres::executor::{Backfill, BACKFILL_BATCH}`.
+- Not yet: the Event chain still lists the actor alone as each field's
+  author (format v1); a `Tick` still reads nothing.
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on
