@@ -76,6 +76,11 @@ pub const RETRY_BASE: Duration = Duration::from_secs(10);
 pub const MIN_LEASE: Duration = Duration::from_millis(2 * TRANSACTION_LIMIT_MS as u64);
 /// The longest lease a worker may ask for.
 pub const MAX_LEASE: Duration = Duration::from_secs(10 * 60);
+/// How far ahead of the database's clock a process's start may be and
+/// still order it among the writers of schedules (D-0070). A start further
+/// ahead aligns nothing, and a `ticks_since` written that far ahead stops
+/// no one.
+pub const MAX_CLOCK_AHEAD: Duration = Duration::from_secs(60);
 /// The longest pause between rounds with nothing to do.
 pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
 /// Deepest chain of handler runs (RV-22): a row deeper than this is born
@@ -84,16 +89,17 @@ pub const MAX_HANDLER_DEPTH: i32 = 8;
 /// Most Operations one run asks for (RV-22): the `do` stops at the next
 /// `op!` ([`aprumo::handler::MAX_CALLS_PER_RUN`]) and the row is `dead`.
 pub const MAX_EFFECTS_PER_RUN: usize = aprumo::handler::MAX_CALLS_PER_RUN;
-/// Most `pending` rows due now a root may have (RV-22, the queue): an
-/// Operation that would add more is refused with a fixed 429. Rows of an
-/// `after` count in [`MAX_WAITING_PER_ROOT`] instead.
+/// Most rows a root may have in its queue (RV-22): every row that can be
+/// leased counts, a row of an `after` too once it enters the queue (when
+/// it is due and there is room, D-0068). An Operation that would add more
+/// is refused with a fixed 429 (`too_many_pending`).
 pub const MAX_PENDING_PER_ROOT: i64 = 10_000;
-/// Most rows of a handler with `after` a root may have waiting for their
-/// time (D-0068): counted apart from [`MAX_PENDING_PER_ROOT`], so that
-/// `too_many_pending` keeps meaning a full queue. An Operation that would
-/// add more is refused with a fixed 429 (`too_many_waiting`). Each one
-/// waits up to `aprumo::schedule::MAX_AFTER`: a root writing one a minute
-/// for 30 days holds about 43 000.
+/// Most rows of a handler with `after` a root may have outside the queue,
+/// not yet in it (D-0068): an Operation that would add more is refused
+/// with a fixed 429 (`too_many_waiting`). Due, such a row enters the queue
+/// only while [`MAX_PENDING_PER_ROOT`] leaves room; otherwise it waits.
+/// Each one waits up to `aprumo::schedule::MAX_AFTER`: a root writing one
+/// a minute for 30 days holds about 43 000.
 pub const MAX_WAITING_PER_ROOT: i64 = 100_000;
 /// Most grant Links an `as: causer` snapshot holds (RV-26): past it, the
 /// row is born `dead`.
@@ -290,6 +296,11 @@ pub struct Report {
     /// `Tick` firings written to the outbox (their rows count above when
     /// they run).
     pub ticks: u32,
+    /// Due schedules of a `Tick` this binary knows but reads differently
+    /// (another cron or zone, aligned by a process that started later):
+    /// not fired, not rewritten (D-0070). Not counted in [`Report::rows`]:
+    /// it is a signal to restart this process, not work done.
+    pub skipped_ticks: u32,
 }
 
 impl Report {
@@ -305,6 +316,7 @@ impl Report {
         self.retried += other.retried;
         self.lost += other.lost;
         self.ticks += other.ticks;
+        self.skipped_ticks += other.skipped_ticks;
     }
 }
 
@@ -344,23 +356,30 @@ pub async fn run_round(
     check_login(client, settings).await?;
     // Without app.root: the worker sees only its partition's rows of the
     // index, and nothing else (RV-21).
-    // Also the roots whose schedules a process started before this one
-    // wrote (D-0067): once each, to schedule a new `Tick` or reschedule a
-    // changed one; then the root remembers this process.
+    let set = executor.tick_set();
+    // Also, if this binary has a `Tick`, the roots whose schedules a
+    // process started before this one wrote (D-0067), or one whose start
+    // is not believed (ahead of the database's clock, D-0070): once each,
+    // to schedule a new `Tick` or reschedule a changed one; then the root
+    // remembers this process.
     let rows = client
         .query(
             "SELECT root::text FROM aprumo.work_index
              WHERE partition = $1
                AND (((pending > 0 OR waiting > 0) AND next_due <= now())
                     OR next_tick <= now()
-                    OR ticks_since IS NULL OR ticks_since < $3)
+                    OR ($4 AND (ticks_since IS NULL OR ticks_since < $3
+                                OR ticks_since > (extract(epoch FROM now()) * 1000000)::bigint
+                                                 + $5)))
              ORDER BY least(CASE WHEN pending > 0 OR waiting > 0 THEN next_due END, next_tick)
                       NULLS LAST, root
              LIMIT $2",
             &[
                 &i32::try_from(settings.partition).unwrap_or(-1),
                 &MAX_ROOTS_PER_ROUND,
-                &executor.tick_set().since,
+                &set.since,
+                &!set.names.is_empty(),
+                &i64::try_from(MAX_CLOCK_AHEAD.as_micros()).unwrap_or(i64::MAX),
             ],
         )
         .await?;
@@ -391,8 +410,10 @@ pub async fn run_pending(
             partition: settings.partition,
         });
     }
+    let (ticks, skipped_ticks) = fire_ticks(client, executor, root).await?;
     let mut report = Report {
-        ticks: fire_ticks(client, executor, root).await?,
+        ticks,
+        skipped_ticks,
         ..Report::default()
     };
     for _ in 0..settings.batch {
@@ -475,29 +496,47 @@ async fn fire_ticks(
     client: &mut Client,
     executor: &Executor,
     root: RootId,
-) -> Result<u32, WorkerError> {
+) -> Result<(u32, u32), WorkerError> {
     let set = executor.tick_set();
+    // No `Tick`: nothing to align or fire, and no transaction (its rounds
+    // do not look for roots to align either).
+    if set.names.is_empty() {
+        return Ok((0, 0));
+    }
     let root_text = uuid_text(root.raw());
     let tx = begin_root(client, root).await?;
     sync_schedules(&tx, root, &set).await?;
     let due = tx
         .query(
-            "SELECT s.handler, s.spec, (extract(epoch FROM s.next_at) * 1000000)::bigint,
+            "SELECT handler, spec, (extract(epoch FROM next_at) * 1000000)::bigint,
                     (extract(epoch FROM now()) * 1000000)::bigint
-             FROM aprumo.schedules s
-             JOIN unnest($2::text[], $3::text[]) AS k (handler, spec)
-               ON s.handler = k.handler AND s.spec = k.spec
-             WHERE s.root = $1::text::uuid AND s.next_at <= now()
-             ORDER BY s.next_at, s.handler
-             FOR UPDATE OF s SKIP LOCKED",
-            &[&root_text, &set.names, &set.specs],
+             FROM aprumo.schedules
+             WHERE root = $1::text::uuid AND handler = ANY($2::text[]) AND next_at <= now()
+             ORDER BY next_at, handler
+             FOR UPDATE SKIP LOCKED",
+            &[&root_text, &set.names],
         )
         .await?;
-    if due.is_empty() {
-        // The index may point at a schedule this binary does not fire.
+    // A schedule read differently is skipped, and said (D-0070).
+    let mut skipped = 0u32;
+    let mut mine = Vec::new();
+    for row in &due {
+        let handler: String = row.try_get(0)?;
+        let spec: String = row.try_get(1)?;
+        match set.find(&handler, &spec) {
+            Some(tick) => mine.push((
+                handler,
+                tick,
+                row.try_get::<_, i64>(2)?,
+                row.try_get::<_, i64>(3)?,
+            )),
+            None => skipped += 1,
+        }
+    }
+    if mine.is_empty() {
         refresh_index_tick(&tx, root, &set).await?;
         tx.commit().await?;
-        return Ok(0);
+        return Ok((0, skipped));
     }
     // The counter (RV-22), locked: firings go up to the ceiling.
     let row = tx
@@ -509,17 +548,10 @@ async fn fire_ticks(
     let mut pending: i64 = row.try_get(0)?;
     let snapshot = system_snapshot();
     let mut fired = 0u32;
-    for row in &due {
+    for (handler, tick, tick_at, now) in &mine {
         if pending >= MAX_PENDING_PER_ROOT {
             break;
         }
-        let handler: String = row.try_get(0)?;
-        let spec: String = row.try_get(1)?;
-        let tick_at: i64 = row.try_get(2)?;
-        let now: i64 = row.try_get(3)?;
-        let Some(tick) = set.find(&handler, &spec) else {
-            continue;
-        };
         let inserted = tx
             .execute(
                 "INSERT INTO aprumo.outbox
@@ -532,8 +564,8 @@ async fn fire_ticks(
                 &[
                     &root_text,
                     &uuid_text(new_id()?),
-                    &tick_at,
-                    &handler,
+                    tick_at,
+                    handler,
                     &snapshot,
                 ],
             )
@@ -541,13 +573,13 @@ async fn fire_ticks(
         pending += i64::try_from(inserted).unwrap_or(0);
         fired += u32::try_from(inserted).unwrap_or(0);
         // A cron with no firing left stops (`infinity`).
-        let next = schedule::next_tick(&tx, now, tick).await?;
+        let next = schedule::next_tick(&tx, *now, tick).await?;
         tx.execute(
             "UPDATE aprumo.schedules
              SET next_at = coalesce(timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
                                     'infinity')
              WHERE root = $1::text::uuid AND handler = $2",
-            &[&root_text, &handler, &next],
+            &[&root_text, handler, &next],
         )
         .await?;
     }
@@ -559,7 +591,7 @@ async fn fire_ticks(
     next_due(&tx, root).await?;
     refresh_index_tick(&tx, root, &set).await?;
     tx.commit().await?;
-    Ok(fired)
+    Ok((fired, skipped))
 }
 
 /// The login is the worker of the settings' partition.
@@ -617,16 +649,31 @@ async fn lease(
     let base_secs = RETRY_BASE.as_secs_f64();
     let max_attempts = i32::try_from(settings.max_attempts).unwrap_or(1);
     let tx = begin_root(client, root).await?;
+    // The counters, locked (D-0068): a row of an `after` enters the queue
+    // (`waiting` → `pending`) only while the queue has room, so it never
+    // holds more than MAX_PENDING_PER_ROOT rows; without room it waits.
+    let counters = tx
+        .query_opt(
+            "SELECT pending < $2 FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&root_text, &MAX_PENDING_PER_ROOT],
+        )
+        .await?;
+    let room = match counters {
+        Some(row) => row.try_get::<_, bool>(0)?,
+        None => false,
+    };
     let row = tx
         .query_opt(
             "WITH next AS (
-                 SELECT id FROM aprumo.outbox
+                 SELECT id, waits FROM aprumo.outbox
                  WHERE root = $1::text::uuid AND state = 'pending' AND due_at <= now()
                    AND (leased_until IS NULL OR leased_until < now())
+                   AND (NOT waits OR $6)
                  ORDER BY due_at, id LIMIT 1
                  FOR UPDATE SKIP LOCKED)
              UPDATE aprumo.outbox o
-             SET attempts = CASE WHEN o.attempts >= $5 THEN o.attempts ELSE o.attempts + 1 END,
+             SET waits = false,
+                 attempts = CASE WHEN o.attempts >= $5 THEN o.attempts ELSE o.attempts + 1 END,
                  leased_until = CASE WHEN o.attempts >= $5 THEN NULL
                                      ELSE now() + make_interval(secs => $2) END,
                  lease_id = $3::text::uuid,
@@ -638,13 +685,14 @@ async fn lease(
              WHERE o.root = $1::text::uuid AND o.id = next.id
              RETURNING o.id::text, o.state, o.handler, o.event_seq, o.subject::text, o.depth,
                        o.authority_snapshot,
-                       (extract(epoch FROM o.tick_at) * 1000000)::bigint",
+                       (extract(epoch FROM o.tick_at) * 1000000)::bigint, next.waits",
             &[
                 &root_text,
                 &lease_secs,
                 &uuid_text(lease_id),
                 &base_secs,
                 &max_attempts,
+                &room,
             ],
         )
         .await?;
@@ -652,6 +700,15 @@ async fn lease(
         tx.commit().await?;
         return Ok(None);
     };
+    let entered: bool = row.try_get(8)?;
+    if entered {
+        tx.execute(
+            "UPDATE aprumo.work_index SET pending = pending + 1, waiting = waiting - 1
+             WHERE root = $1::text::uuid",
+            &[&root_text],
+        )
+        .await?;
+    }
     let id: String = row.try_get(0)?;
     let state: String = row.try_get(1)?;
     let handler: String = row.try_get(2)?;
@@ -742,8 +799,9 @@ pub(crate) async fn next_due(tx: &Transaction<'_>, root: RootId) -> Result<(), E
 }
 
 /// Row `id` of `root` stopped being `pending` (RV-22: its counter goes
-/// down in the transaction that marks it): `waiting` for a row of an
-/// `after`, `pending` for any other (D-0068), as the row says.
+/// down in the transaction that marks it): `pending` for a row in the
+/// queue, `waiting` for a row of an `after` that never entered it (D-0068),
+/// as the row says.
 async fn one_less_pending(tx: &Transaction<'_>, root: RootId, id: u128) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index w

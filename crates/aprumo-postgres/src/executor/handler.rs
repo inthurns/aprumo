@@ -293,6 +293,10 @@ pub(crate) fn ticks(
     })
 }
 
+/// How far ahead of the database's clock a process may have started and
+/// still be believed as a writer of schedules (D-0070), in µs.
+const MAX_CLOCK_AHEAD_MICROS: i64 = crate::worker::MAX_CLOCK_AHEAD.as_micros() as i64;
+
 /// Domain of a schedule's identity (D-0067).
 const SPEC_DOMAIN: &[u8] = b"aprumo/tick-spec/v1";
 
@@ -361,9 +365,6 @@ pub(crate) async fn sync_schedules(
         )
         .await?;
     let since: Option<i64> = row.try_get(0)?;
-    if since.is_some_and(|since| since >= set.since) {
-        return Ok(0);
-    }
     let row = tx
         .query_one(
             "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
@@ -371,6 +372,16 @@ pub(crate) async fn sync_schedules(
         )
         .await?;
     let now: i64 = row.try_get(0)?;
+    // A start ahead of the database's clock by more than MAX_CLOCK_AHEAD
+    // is not believed (D-0070): this process never aligns, and one written
+    // by such a process does not stop the others.
+    let ahead = |micros: i64| micros > now.saturating_add(MAX_CLOCK_AHEAD_MICROS);
+    if ahead(set.since) {
+        return Ok(0);
+    }
+    if since.is_some_and(|since| !ahead(since) && since >= set.since) {
+        return Ok(0);
+    }
     let mut written = 0;
     for ((name, spec), tick) in set.names.iter().zip(&set.specs).zip(&set.ticks) {
         let next = schedule::next_tick(tx, now, tick).await?;
@@ -397,8 +408,10 @@ pub(crate) async fn sync_schedules(
 }
 
 /// The index's next firing for `root`: the earliest `next_at` among the
-/// schedules this binary fires (its handlers, read the same way); the
-/// others wait for a binary that fires them.
+/// schedules of the handlers this binary knows, whatever their identity:
+/// one it reads differently keeps the root found, and each visit reports it
+/// skipped (`Report::skipped_ticks`, D-0070), never a silent stop. A
+/// handler it does not know waits for a binary that knows it.
 pub(crate) async fn refresh_index_tick(
     tx: &Transaction<'_>,
     root: RootId,
@@ -406,12 +419,10 @@ pub(crate) async fn refresh_index_tick(
 ) -> Result<(), Error> {
     tx.execute(
         "UPDATE aprumo.work_index
-         SET next_tick = (SELECT min(s.next_at) FROM aprumo.schedules s
-                          JOIN unnest($2::text[], $3::text[]) AS k (handler, spec)
-                            ON s.handler = k.handler AND s.spec = k.spec
-                          WHERE s.root = $1::text::uuid)
+         SET next_tick = (SELECT min(next_at) FROM aprumo.schedules
+                          WHERE root = $1::text::uuid AND handler = ANY($2::text[]))
          WHERE root = $1::text::uuid",
-        &[&uuid_text(root.raw()), &set.names, &set.specs],
+        &[&uuid_text(root.raw()), &set.names],
     )
     .await?;
     Ok(())
@@ -469,11 +480,15 @@ impl Executor {
     }
 
     /// Brings `root`'s schedules in line with the catalog's `Tick`s now,
-    /// as the worker does when it visits a root (D-0067): each missing
-    /// schedule starts at its first firing after now, one of another
-    /// identity (a changed cron or zone) is moved to it. Nothing changes
-    /// when a process started later already did it. `create_root` does
-    /// this for a new root. Returns how many schedules it wrote.
+    /// as the worker does when it visits a root (D-0067): writes the root's
+    /// row of the worker's index if it has none, each missing schedule
+    /// starts at its first firing after now, one of another identity (a
+    /// changed cron or zone) is moved to it. Nothing changes when a process
+    /// started later already did it. `create_root` does this for a new
+    /// root. **Call it once per root created before 0.3 milestone R2**
+    /// (D-0071): a root with no row in the worker's index (one that never
+    /// woke a handler) is invisible to the worker, which cannot schedule
+    /// its `Tick`s by itself. Returns how many schedules it wrote.
     pub async fn schedule(&self, client: &mut Client, root: RootId) -> Result<u64, ExecError> {
         let set = self.tick_set();
         let tx = begin_root(client, root).await?;
