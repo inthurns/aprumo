@@ -176,6 +176,10 @@ Depois:
 - versão 0.9.0;
 - parada da tag.
 
+## Pendências
+- Da 0.4 (RV2-1, D-0130; D-0096): agentes chegam à caixa de entrada só depois de modelar `aprumo.Message` no Cedar (`scope: owner(aprumo.MessageTo)`); até lá, 403 na caixa e nas rotas dela, e `aprumo.message.read`/`archive` sem agentes.
+- Da 0.4 (RV2-24, D-0149): token HTTP de agente por cargo (na 0.4, só pela biblioteca), aqui ou na 0.10.
+
 ---
 
 ## Decisões da revisão (rodada 1)

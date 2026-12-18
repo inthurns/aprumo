@@ -210,6 +210,7 @@ Formato do L5, com o revisor extra de rede: prompt fixo "cada caminho para fora;
 ## Pendências
 - Schemas curados de mais provedores: sob demanda, um PR por provedor.
 - Push e SMS: novos canais do `deliver`, depois da 1.0.
+- Da 0.4 (RV2-26, D-0150): `deliver` por e-mail posto em marcha por agente vira confirmação pela D2 da 0.4; os testes com `deliver(email)` das RV-1/RV-8 da 0.4 (reescritos lá com a caixa) entram aqui.
 
 ---
 

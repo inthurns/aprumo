@@ -1132,4 +1132,158 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R7, R18.
 - **Muda:** `CHANGELOG.md`, `README.md`, `define_read_model.md`, `worker.rs`, `fix.rs`, testes `fix.rs`, rustdoc em `crates/*/src`.
 
-<!-- Próxima: D-0130 -->
+## D-0130 — Caixa interna por agente vira confirmação (RV2-1) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a D2 do plano deixava a caixa interna fora da confirmação; a pendência D-0105 e o §4.1 do desenho pedem a troca da recusa `deliver_by_agent` pelo rascunho, "até para a caixa interna".
+- **Opções:** (a) caixa fora da confirmação (D2 do rascunho); (b) toda entrega posta em marcha por agente vira confirmação; (c) (b), menos quando o único destinatário pedido é a pessoa delegante.
+- **Escolha:** (c), escolhida pelo dono nesta revisão. Os testes `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o nome; a asserção vira "nada entregue e existe uma confirmação para X" (mais forte). Agentes seguem com 403 na própria caixa e nas rotas dela; a D-0096 passa a "bloqueia a chegada de agentes à caixa" (pendência no plano 0.9); `aprumo.message.read`/`archive` sem agentes; a caixa não ganha action de gestor no Cedar.
+- **Por quê:** desenho §4.1 e §5.1 (o desenho vence o plano), R1, parada 5 (renomear teste de ataque).
+- **Muda:** plano 0.4 (D2, C2c, pendências), plano 0.9 (pendência); desenho no C2c (R30).
+
+## D-0131 — Efeitos de handler confirmados no worker, `awaiting_confirmation` (RV2-2) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o 202 síncrono cobria a cadeia `causer`, que só roda no worker; como confirmar o efeito de um handler?
+- **Opções:** (a) 202 para a cadeia `causer` inteira, rodando os handlers na proposta; (b) 202 só para a Operation e as aninhadas, e cada efeito de handler vira confirmação própria no worker.
+- **Escolha:** (b), escolhida pelo dono. Estado novo `awaiting_confirmation` no outbox, com teto `MAX_AWAITING_CONFIRMATION` contado no balde de quem causou (nunca de quem confirma); no teto, a linha espera com recuo até `CONFIRMATION_WAIT_CEILING` sem gastar tentativa. Confirmada, volta a `pending`; o worker roda o `do` de novo e age só se o conjunto de efeitos for o confirmado (senão `skipped` `confirmation_changed`); vencida, `dead` `confirmation_expired` com Event. Execução confirmada: ator = agente (`on_behalf_of` P), autoridade = retrato ∩ agora ∩ quem confirma, `by_agent` em toda linha. Revogação do agente ou da delegação, ou P sem o grant, cancela; presa ao id do Link de delegação. GRANTs e policy de partição do worker nas tabelas novas.
+- **Por quê:** desenho §4.1 (reexecuta e reautoriza; a autoridade reduzida propaga), §5, R1, R8.
+- **Muda:** plano 0.4 (D2, D3, C2c); formato do outbox (dois revisores no C2c); desenho §4.1 e §5 no C2c.
+
+## D-0132 — Step-up preso à confirmação e clientes de UI humana (RV2-3) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** um step-up recente qualquer, de qualquer cliente, confirmava qualquer confirmação dentro da janela (achado B1 do atacante).
+- **Opções:** (a) só a janela de step-up; (b) `auth_time` posterior à criação e ao GET, um uso por `auth_time`, só clientes de UI listados; (c) (b) com RAR (RFC 9396).
+- **Escolha:** (b). O confirm exige `auth_time` > `created_at` e > `shown_at` do GET que gerou o `display_hash` (`aprumo.confirmation_views`); cada `(principal, auth_time)` confirma uma só (`aprumo.confirmation_step_ups`, exige maior que o último). `HttpSettings` ganha a lista explícita de clientes de UI humana (`azp`/`client_id`), sem `Default`, validada na partida: só eles usam as rotas de quem confirma. GET sem step-up. RAR fica pendência.
+- **Por quê:** desenho §12.1 (step-up só interativo do humano), R1, R13, R18. Completa o desenho (mais restritivo).
+- **Muda:** API pública (`HttpSettings`), formato (duas tabelas), desenho §12.1 no C2b.
+
+## D-0133 — A proposta roda a Operation inteira numa transação desfeita (RV2-4) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** até onde a chamada do agente vai antes do 202?
+- **Opções:** (a) só até o Cedar e a leitura dos alvos; (b) a Operation inteira com a autoridade do agente, desfeita no fim, ignorando só a recusa estrutural do que a confirmação cobre.
+- **Escolha:** (b): 403/404/409/422/429 saem iguais aos de sempre, nunca 202; versões lidas na proposta são conferidas de novo ao gravar a confirmação.
+- **Por quê:** R1, R2 ("nunca 202 para o proibido").
+- **Muda:** plano 0.4 (D3, C2a).
+
+## D-0134 — Versão do Object e hashes da confirmação (RV2-5, RV2-11) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que é a "versão" de um alvo e como calcular `op_hash`/`display_hash`.
+- **Opções:** (a) `seq` do último Event do Object (pede ler Events); (b) coluna `objects.version` por gatilho; (c) hash dos atributos.
+- **Escolha:** (b): `objects.version` incrementada por gatilho em todo UPDATE, nula até a primeira escrita, sem backfill (D-0107); criar ou remover Link incrementa as duas pontas; `target_versions`, `read_versions` e `display_hash` a usam. `op_hash` = SHA-256 de `aprumo/confirmation/v1` ‖ JCS de `{op, self, input, decl}`, com `decl` o hash da declaração (Operation, aninhadas, handler): catálogo mudado cancela. `display_hash` em `aprumo/confirmation/display/v1`, sobre tudo o que o GET mostrou, com o input canônico inteiro. JCS mínimo próprio (só inteiros), sem dependência nova. O C2a confere que AP005/AP010 não olham `version`.
+- **Por quê:** desenho §4.1, B1, R10, R12, R24, R27.
+- **Muda:** formato persistido (dois revisores no C2a), desenho §4.1 e B1 no C2a.
+
+## D-0135 — Recusa estrutural no executor; `confirmed_by` reservado (RV2-6) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a RV-3 do rascunho punha a recusa "agente não faz estrutural" num `forbid` Cedar lendo `context.confirmed_by`.
+- **Opções:** (a) `forbid` Cedar com `context.confirmed_by`; (b) recusa no executor, com entrada própria `propose`/`confirm`.
+- **Escolha:** (b). `execute` continua recusando o agente com o mesmo erro (testes antigos intactos, inclusive `an_agent_never_creates_structural_links`); `confirmed_by` é reservado como `via` (o `context:` do app não o declara; executor grava por último; trybuild).
+- **Por quê:** R1, R13, parada 5 (testes de ataque antigos), desenho §12.1.
+- **Muda:** plano 0.4 (RV-3 revista, D3, C2a); desenho §12.1 no C2a.
+
+## D-0136 — Confirmações em tabela, imutáveis, com retenção e lista da base (RV2-7) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** onde e como guardar as confirmações, e quem as lista.
+- **Opções:** (a) Objects da base; (b) tabela própria (precedente D-0096).
+- **Escolha:** (b), com as colunas da D3 do plano. Gatilho AP012 (padrão AP010): colunas de identidade e autoridade imutáveis, estado só de `pending` para um final, para todo papel menos o dono do banco (testes envelhecem por ele, R27). `SELECT ... FOR UPDATE` e troca de estado na transação da Operation; chave de idempotência do efeito derivada do id. Retenção `CONFIRMATION_RETENTION` (30 d); `input` no `SHRED_INVENTORY` (linha no plano 0.6). Lista: read model `aprumo.confirmations_pending`, decidido pela base; grupo `aprumo.confirmations_own` explícito num `define_role!` (exigido pelo `catalog!`); por cargo, membros atuais conferidos na hora; agentes 403; lista e GET concordam (proptest).
+- **Por quê:** R11, R13, R21, regra do roteiro (`SHRED_INVENTORY`), desenho §4.1.
+- **Muda:** formato (dois revisores no C2a), planos 0.4 e 0.6, desenho §5.1 (segundo nome `aprumo.*` num cargo) e B1 no C2a.
+
+## D-0137 — O que quem confirma vê e precisa ler (RV2-8, RV2-9) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** destinatários mostrados: os pedidos ou os filtrados? E o que quem confirma precisa ler?
+- **Opções:** (a) filtrados; (b) pedidos, com o filtro na entrega. Leitura: (a) só alvos e destinatários; (b) tudo o que a computação leu.
+- **Escolha:** destinatários pedidos (b), travados no hash; quem confirma lê todo Object que a computação leu (`uses` com `read`, aninhadas, caminhos), alvos e destinatários, senão 404 idêntico (inclusive campo de input que aponta para Object ilegível).
+- **Por quê:** R7 e D-0093 (os filtrados reabririam o oráculo de quem lê o quê), desenho §4.1 (conteúdo inteiro), R2.
+- **Muda:** plano 0.4 (D4).
+
+## D-0138 — Event da Operation confirmada e `granted_by` (RV2-10) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** como o Event e o `granted_by` registram agente e quem confirma.
+- **Opções:** (a) só o agente; (b) campos `aprumo.confirmation` e `aprumo.confirmed_by` no Event, `granted_by` = quem confirma, agente nos autores e no Event.
+- **Escolha:** (b), sem mudar o formato da cadeia.
+- **Por quê:** R6, R10, desenho §3.2 e §4.1.
+- **Muda:** plano 0.4 (D3).
+
+## D-0139 — `agents: confirm` explícito (RV2-12) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a Operation que pede confirmação declara isso, ou basta `agents: allow`?
+- **Opções:** (a) `agents: allow` e a base infere; (b) `agents: confirm` obrigatório quando a cadeia síncrona pede confirmação (e para marcar qualquer Operation).
+- **Escolha:** (b); `confirm: human` vira essa chave. Erro do `catalog!` com culpado e conserto, trybuild, CHANGELOG antes/depois (bank `open`, `appoint`, `dismiss`; `freeze` no C4).
+- **Por quê:** R13, R16, regra do roteiro.
+- **Muda:** API das macros (0.x, caminho no CHANGELOG), plano 0.4.
+
+## D-0140 — API Rust e HTTP das confirmações (RV2-13) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** assinaturas, rotas, corpos, status e Events não estavam fixados.
+- **Opções:** (a) deixar para o marco; (b) fixar no plano.
+- **Escolha:** (b): `Outcome` vira enum `#[non_exhaustive]` com `Done`/`Pending`; `ExecError` `#[non_exhaustive]`; `Executor::propose/confirm/reject/confirmation/pending_confirmations/confirmation_state`; tabela de rotas com ordem dos status (401 de step-up recente antes de olhar o id); rota de estado só para o agente que propôs (`pending|closed` e o `seq` quando confirmada); estado `failed` para 403/409/422 da reexecução; 409 `confirmation_stale`; corpos fixos dos 429; Events `requested/confirmed/rejected/cancelled/expired`; expiração calculada na consulta; OpenAPI com 202 só em `agents: confirm`.
+- **Por quê:** R2, R12, R13, R16, R17, desenho §12 e §13.
+- **Muda:** API pública (dois revisores no C2a e no C2b), plano 0.4.
+
+## D-0141 — Tetos da confirmação (RV2-14) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** quais tetos, onde contam e se o app muda o TTL.
+- **Opções:** (a) só o teto por hora; (b) tetos de pendentes, por hora, por cargo e de espera no worker, todos nomeados.
+- **Escolha:** (b): `MAX_PENDING_CONFIRMATIONS` 50, `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` 60 (criadas, por pessoa representada, agentes somam nela), `MAX_PENDING_CONFIRMATIONS_PER_ROLE` 200, `MAX_AWAITING_CONFIRMATION` 50, `CONFIRM_TTL` 24 h (o app não baixa na 0.4), `CONFIRMATION_RETENTION` 30 d, `CONFIRMATION_WAIT_CEILING` 1 h. Bucket `write`: 0.7. Valores no README e no OpenAPI.
+- **Por quê:** R14, desenho §0 e §4.1.
+- **Muda:** plano 0.4, plano 0.7 (pendência).
+
+## D-0142 — RV-9 e `owner` para si viram perguntas ao dono (RV2-15, RV2-21) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a RV-9 (handler `system` com estrutural em `ops`) e dispensar a confirmação do `owner` para si em Object criado pela mesma Operation, por agente.
+- **Opções:** (a) fazer na 0.4; (b) não fazer, perguntar ao dono, seguir pela opção mais restritiva.
+- **Escolha:** (b). A RV-9 relaxa o §5 e remove casos de trybuild sob CODEOWNERS; dispensar a confirmação relaxa o §12.1. Na 0.4: `system` sem estrutural nem `sensitive`; `owner` para si por agente pede confirmação a cada pedido (o `base explain` avisa).
+- **Por quê:** parada 5, R1.
+- **Muda:** plano 0.4, diário ("Para o dono").
+
+## D-0143 — `HandlerRun` escrito à mão: erro do `base check` (RV2-16, pendência D-0108) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** selar `HandlerRun` ou conferir no `base check`?
+- **Opções:** (a) selar (quebra testes de ataque que montam `HandlerRun` à mão); (b) erro do `base check` (R16b); (c) aviso.
+- **Escolha:** (b), no C2c.
+- **Por quê:** R16b, parada 5 (não mexer em teste de ataque), R1.
+- **Muda:** plano 0.4 (C2c), CLI.
+
+## D-0144 — `Tainted` por `by_agent` e o PR da R1 (RV2-17, RV2-18) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que chega `Tainted` e como fica a exceção da R1.
+- **Opções:** (a) só `origin = by_agent`; (b) `by_agent`, ou algum autor `Agent`, ou autores `many`/desconhecidos.
+- **Escolha:** (b) (falhar fechado); alvo por `unique(lookup)` sobre atributo de agente chega `Tainted` e a confirmação mostra a proveniência. Forma da API no C3 com os dois revisores. O C3 abre um PR separado que substitui a exceção da R1 pelo texto da D5; parada 5, aberto para o dono; não feito agora.
+- **Por quê:** R1, desenho §5, parada 5.
+- **Muda:** plano 0.4 (D5, C3).
+
+## D-0145 — Revogação de principal (RV2-19) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** forma, rotas, restaurar e o que a revogação cancela.
+- **Opções:** restaurar: (a) devolve tudo; (b) só tira o estado `revoked` e devolve só a quem já tinha identidade; (c) só tira o estado, nada volta, e a identidade seguinte pede outro humano.
+- **Escolha:** (c), a mais restritiva. Biblioteca (`revocation_effects`, não CLI); 409 para dar algo a revogado; destinatário revogado não recebe (como quem não lê) e a confirmação com destinatário revogado responde 409 e é cancelada; worker confere na hora (`principal_revoked`), sem varrer o outbox; lotes de `MAX_REVOKE_LINKS` (500); estado `revoked` com dois revisores; equipes na 0.5; rota futura com prefixo novo.
+- **Por quê:** R1, R6, R8, R14, R18, B1, desenho §7 e §12.1.
+- **Muda:** plano 0.4 (D7, C5), plano 0.5 (pendência); desenho §7 e §12.1 no C5.
+
+## D-0146 — Linhas `deliver_by_agent` da 0.3 ficam finais (RV2-20) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que fazer com as linhas `dead` `deliver_by_agent` gravadas pela 0.3.
+- **Opções:** (a) migração que as marca (lê o outbox dentro da transação, contra a D-0107); (b) o código as trata como finais (`retry_handler` recusa, como as `BORN_DEAD`).
+- **Escolha:** (b), e o CHANGELOG traz a consulta para o operador listá-las antes de atualizar.
+- **Por quê:** R1 (uma linha velha geraria confirmação de algo antigo), B1.
+- **Muda:** plano 0.4 (C2c, C6).
+
+## D-0147 — `confirm-access` no CI e com a feature desligada (RV2-22) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que vale com a feature desligada e como o CI a exercita.
+- **Opções:** (a) recusa em execução, como hoje; (b) erro de compilação do `catalog!`; (c) erro do `base check`.
+- **Escolha:** (b), com culpado e conserto; `explain` e OpenAPI descritos nos dois estados; passo novo no `ci.yml` com `--features confirm-access` (só acrescenta). `examples/bank` `freeze` passa a `agents: never`.
+- **Por quê:** R16b, R13, parada 5 (D6 atrás de feature).
+- **Muda:** plano 0.4 (D6, C4), `ci.yml` no C4.
+
+## D-0148 — `display` com efeito (RV2-23) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o marcador `display` é aceito e ignorado hoje; a confirmação de alvo `reference` mostra o quê?
+- **Opções:** (a) nada além do id; (b) os atributos `display`, e erro quando o tipo não tem nenhum.
+- **Escolha:** (b): erro do `catalog!` para Operation `agents: confirm` com alvo `reference` de tipo sem `display`; principal pelo id (a UI resolve; a doc diz).
+- **Por quê:** RV-4, R13, R16.
+- **Muda:** plano 0.4 (D4, C2a); desenho §3.1 no C2a.
+
+## D-0149 — Agente por cargo só pela biblioteca; Unicode; rejeitar (RV2-24, RV2-25) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** agente por cargo pela HTTP, texto enganoso na visão e quem rejeita.
+- **Opções:** (a) agente por cargo também pela HTTP, visão sem marca, qualquer pessoa da lista rejeita; (b) só biblioteca, marca de caracteres invisíveis, rejeitar só quem poderia confirmar
+- **Escolha:** agente por cargo só pela biblioteca na 0.4 (token HTTP na 0.9/0.10); a visão marca `Text` com caracteres bidi ou de largura zero (teste); `reject` só por quem poderia confirmar, com `rejected_by` gravado.
+- **Por quê:** R1, R6, R29.
+- **Muda:** plano 0.4, plano 0.9 (pendência).
+
+## D-0150 — Marcos: C1 de testes, "Pronto quando", exemplos, CHANGELOG (RV2-26, RV2-27) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** como os marcos provam que terminaram.
+- **Opções:** (a) marcos como no rascunho (C2 único, sem "Pronto quando"); (b) "Pronto quando" em todos, C2 dividido, exemplos de ponta a ponta
+- **Escolha:** C1 vira testes (proptest R21) e registro (a interseção já está na `main`); tabela "Pronto quando" em todos; C2 dividido em C2a (biblioteca), C2b (HTTP) e C2c (worker e caixa); roteiro de ponta a ponta no `examples/bank` (`tests/execution.rs`, `tests/http.rs`) e `curl` no README; testes com `deliver(email)` reescritos com efeitos da 0.4 (e-mail na 0.8); lista obrigatória do CHANGELOG no C6.
+- **Por quê:** `docs/autonomia.md` (ciclo, dividir marco grande), R19, R21, R29, parada 6.
+- **Muda:** plano 0.4, plano 0.8 (pendência).
+
+## D-0151 — Itens da D-0100, menores e nomes da base (RV2-28 a RV2-30) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** os itens da D-0100 sem marco, os menores da revisão e a inconsistência de nomes `aprumo.*`.
+- **Opções:** aviso do calendário: (a) no C6; (b) para a 0.5. Nomes: (a) renomear as estruturais antigas na 0.4; (b) só as novas com `aprumo.*`, renome na 1.0.
+- **Escolha:** `HOLIDAY_WARN_DAYS` = 90 no C6 (aviso, não brecha); `<Link>.created` só com o seu Link vai para a 0.5 (E4). Nomes (b). Menores: "duas na mesma requisição" fixa 404; `confirm` fora de `ops`/`op!` e recusado com `via == "handler"`; vencida e de outra raiz dão 404; retry nunca executa efeito direto; renovação com os mesmos grupos não cancela; objetivo sem "cliente MCP"; `explain` separa os dois momentos; 202 da idempotência relê `expires_at`; resíduo do `requested` no `seq` como no B1; visão mostra a proveniência dos alvos lidos.
+- **Por quê:** R14, R16b, R29, R10, parada 6, regra de decisão 3.4.
+- **Muda:** planos 0.4, 0.5 e 1.0 (pendências).
+
+<!-- Próxima: D-0152 -->

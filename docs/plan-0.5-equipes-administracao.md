@@ -184,6 +184,8 @@ Formato do L5:
 ## Pendências
 - Exclusão definitiva: 0.6, junto com o shredding.
 - Grupos `scim_managed` e equipes vindas de SCIM: 0.10.
+- Da 0.4 (RV2-28, D-0151; antes D-0100): handler de `<Link>.created` que alcance só o Link do seu Event (o `id` do Link no Event, um `uses` que o aponte), junto do E4.
+- Da 0.4 (RV2-19, D-0145): a revogação de um principal (`aprumo.principal.revoke`) remove também as participações dele em equipes.
 
 ---
 
