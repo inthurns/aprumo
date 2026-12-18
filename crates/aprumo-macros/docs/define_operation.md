@@ -37,6 +37,10 @@ define_operation! { make on Transfer, group: payments, creates: true,
   only the methods its modes allow (`debit`, `link_debit`, ...); `self` has
   typed setters (`set_<attr>`). **`check`** returns `false` to refuse
   (`CheckFailed`) and never writes.
+  Both receive only what `uses` lets them read: `self` comes with no
+  attributes (reading them takes a target `self => read`, e.g.
+  `uses { me: self => read }`), and a target without `read` comes with only
+  the attribute a `reveals` of its action answers for (`available(n)`).
 - **`triggers: [handler, ...]`** (since 0.3): every listed handler whose
   `on` this Operation can generate, and no other; `catalog!` names what is
   missing or extra, and `base fix` rewrites the list. It counts the kinds

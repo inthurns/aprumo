@@ -25,7 +25,15 @@
 --   SELECT root, count(*) FROM aprumo.objects o, jsonb_each(o.attr_meta) m
 --   WHERE m.value ->> 'origin' = 'by_agent' GROUP BY root;
 
-ALTER TABLE aprumo.objects ADD COLUMN attr_meta jsonb
-    CHECK (attr_meta IS NULL OR jsonb_typeof(attr_meta) = 'object');
-ALTER TABLE aprumo.links ADD COLUMN provenance jsonb
-    CHECK (provenance IS NULL OR jsonb_typeof(provenance) = 'object');
+-- As colunas entram sem CHECK e o CHECK entra NOT VALID: um CHECK
+-- validado na hora leria todas as linhas de uma tabela da 0.2 dentro da
+-- transação das migrações, segurando as escritas (I4 da revisão final da
+-- 0.3). NOT VALID vale para toda escrita nova; as linhas antigas (todas
+-- NULL nas colunas novas) são validadas por `migrate()` depois do commit,
+-- sem bloquear escritas (VALIDATE CONSTRAINT).
+ALTER TABLE aprumo.objects ADD COLUMN attr_meta jsonb;
+ALTER TABLE aprumo.objects ADD CONSTRAINT objects_attr_meta_check
+    CHECK (attr_meta IS NULL OR jsonb_typeof(attr_meta) = 'object') NOT VALID;
+ALTER TABLE aprumo.links ADD COLUMN provenance jsonb;
+ALTER TABLE aprumo.links ADD CONSTRAINT links_provenance_check
+    CHECK (provenance IS NULL OR jsonb_typeof(provenance) = 'object') NOT VALID;

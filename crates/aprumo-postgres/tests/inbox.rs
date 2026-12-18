@@ -285,9 +285,23 @@ async fn office_of(declarations: Declarations, catalog: Catalog) -> Result<Offic
             },
         )
         .await?;
-    for (role, who) in [("writer", BRUNO), ("reader", CARLA), ("plain", DIEGO)] {
+    for (role, who, sub) in [
+        ("writer", BRUNO, "bruno"),
+        ("reader", CARLA, "carla"),
+        ("plain", DIEGO, "diego"),
+    ] {
         executor
             .give_role(&mut app, ROOT_A, caller(ANA), role, who)
+            .await?;
+        // Each signs in: a causer with no identity acts for nobody (M1).
+        executor
+            .add_identity(
+                &mut app,
+                ROOT_A,
+                caller(ANA),
+                Identity { iss: ISSUER, sub },
+                IdentityOf::Existing(who),
+            )
             .await?;
     }
     let worker = db.connect_as(Role::Worker(PARTITION)).await?;
@@ -1463,14 +1477,19 @@ fn the_event_seq_tells_nothing_of_what_a_third_party_reads() -> TestResult {
 fn a_causer_with_no_identity_left_acts_for_nobody() -> TestResult {
     run(async {
         let mut office = office().await?;
-        // Bruno never had an identity linked.
+        // Eva writes notes but never had an identity linked.
+        let eva = person(0x600);
+        office
+            .executor
+            .give_role(&mut office.app, ROOT_A, caller(ANA), "writer", eva)
+            .await?;
         let input = app::NoteOpenInput {
             body: "hello".into(),
             secret: String::new(),
         };
         let note = office
             .executor
-            .execute::<app::NoteOpen>(&mut office.app, ROOT_A, caller(BRUNO), None, &input)
+            .execute::<app::NoteOpen>(&mut office.app, ROOT_A, caller(eva), None, &input)
             .await?
             .created
             .ok_or("no note")?;
@@ -1479,7 +1498,7 @@ fn a_causer_with_no_identity_left_acts_for_nobody() -> TestResult {
             .execute::<app::NoteMention>(
                 &mut office.app,
                 ROOT_A,
-                caller(BRUNO),
+                caller(eva),
                 Some(note),
                 &app::NoteMentionInput {
                     who: aprumo::run::Id(ANA.id),

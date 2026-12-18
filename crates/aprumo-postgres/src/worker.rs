@@ -55,10 +55,10 @@ use tokio_postgres::{Client, Transaction};
 use std::collections::BTreeMap;
 
 use crate::executor::handler::{
-    DEAD_EVENT, Found, SKIPPED_EVENT, Snapshot, TargetsRead, TrustBy, handler_draft,
+    DEAD_EVENT, Found, SKIPPED_EVENT, Snapshot, TargetsRead, TrustBy, acts_as_agent, handler_draft,
     refresh_index_tick, sync_schedules, system_snapshot,
 };
-use crate::executor::inbox::{MessageDraft, Recipient};
+use crate::executor::inbox::{Delivered, MessageDraft, Recipient};
 use crate::executor::{ExecError, Executor, HandlerOrigin, Once};
 use crate::schedule::{self, ZoneError};
 use crate::{Error, TRANSACTION_LIMIT_MS, begin_root, chain, new_id, parse_uuid, roles, uuid_text};
@@ -130,6 +130,13 @@ pub const DO_TIME_LIMIT: Duration = Duration::from_secs(1);
 pub const MAX_STUCK_RUNS: usize = 4;
 /// Most roots one round visits.
 pub const MAX_ROOTS_PER_ROUND: i64 = 1_000;
+/// The longest the worker's short transactions (the lease, the `Tick`
+/// firings, marking a row `dead`) wait for a root's row of the index
+/// (`lock_timeout`): past it the root is passed over for this round
+/// ([`Report::failed_roots`]) and the round goes on to the next root, so
+/// a root whose row its own Operations (or anything else) hold never
+/// stops its partition (final review of 0.3, isolation 1).
+pub const WORK_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// The SQLSTATEs of a transient failure (RV-20): serialization, deadlock,
 /// cancel, `transaction_timeout`. Everything else is definitive.
 pub const TRANSIENT_SQLSTATES: [&str; 4] = ["40001", "40P01", "57014", "25P04"];
@@ -330,6 +337,12 @@ pub struct Report {
     /// not fired, not rewritten (D-0070). Not counted in [`Report::rows`]:
     /// it is a signal to restart this process, not work done.
     pub skipped_ticks: u32,
+    /// Roots of the round passed over after a failure of their own (a
+    /// lock not had in [`WORK_INDEX_LOCK_TIMEOUT`], a transaction past its
+    /// limit, any error of the database about that root): the round went
+    /// on to the next root, and the root comes back in a later round. Not
+    /// counted in [`Report::rows`]. Only [`run_round`] counts them.
+    pub failed_roots: u32,
 }
 
 impl Report {
@@ -346,6 +359,7 @@ impl Report {
         self.lost += other.lost;
         self.ticks += other.ticks;
         self.skipped_ticks += other.skipped_ticks;
+        self.failed_roots += other.failed_roots;
     }
 }
 
@@ -392,7 +406,12 @@ pub async fn run(
 /// process started before this one wrote, each for one batch
 /// ([`run_pending`]). A
 /// root with many rows waits for the next round after its batch, so it
-/// never delays the others by more than a round (D4).
+/// never delays the others by more than a round (D4). A root that fails
+/// on its own (a lock it waited for past [`WORK_INDEX_LOCK_TIMEOUT`], a
+/// transaction past its limit, any error the database gives about it) is
+/// counted in [`Report::failed_roots`] and the round goes on: only a lost
+/// connection, the login, or [`WorkerError::TooManyStuck`] ends the round
+/// (final review of 0.3, isolation 1).
 pub async fn run_round(
     client: &mut Client,
     executor: &Executor,
@@ -434,9 +453,40 @@ pub async fn run_round(
         let Some(raw) = parse_uuid(&text) else {
             continue;
         };
-        report.add(run_pending(client, executor, settings, RootId::from_raw(raw)).await?);
+        match run_pending(client, executor, settings, RootId::from_raw(raw)).await {
+            Ok(done) => report.add(done),
+            Err(error) if ends_the_round(&error) => return Err(error),
+            // This root's failure: the others of the partition go on.
+            Err(_) => report.failed_roots += 1,
+        }
     }
     Ok(report)
+}
+
+/// Whether a failure of [`run_pending`] is the worker's, not one root's:
+/// the connection, the login, the process's stuck runs, its clock.
+fn ends_the_round(error: &WorkerError) -> bool {
+    match error {
+        WorkerError::Storage(Error::Client(_))
+        | WorkerError::TooManyStuck
+        | WorkerError::WrongLogin { .. }
+        | WorkerError::ClockAhead { .. } => true,
+        WorkerError::Storage(_)
+        | WorkerError::WrongPartition { .. }
+        | WorkerError::UnknownZone { .. } => false,
+    }
+}
+
+/// Opens one of the worker's short transactions on `root`: it waits for
+/// a lock (the root's row of the index) at most
+/// [`WORK_INDEX_LOCK_TIMEOUT`], then fails (`55P03`) instead of holding
+/// the round (isolation 1).
+async fn begin_short(client: &mut Client, root: RootId) -> Result<Transaction<'_>, Error> {
+    let tx = begin_root(client, root).await?;
+    let millis = WORK_INDEX_LOCK_TIMEOUT.as_millis();
+    tx.batch_execute(&format!("SET LOCAL lock_timeout = {millis}"))
+        .await?;
+    Ok(tx)
 }
 
 /// Runs up to the settings' batch of the due rows of `root`, one at a time
@@ -580,7 +630,7 @@ async fn fire_ticks(
         return Ok((0, 0));
     }
     let root_text = uuid_text(root.raw());
-    let tx = begin_root(client, root).await?;
+    let tx = begin_short(client, root).await?;
     sync_schedules(&tx, root, &set).await?;
     let due = tx
         .query(
@@ -724,7 +774,7 @@ async fn lease(
     let lease_secs = settings.lease.as_secs_f64();
     let base_secs = RETRY_BASE.as_secs_f64();
     let max_attempts = i32::try_from(settings.max_attempts).unwrap_or(1);
-    let tx = begin_root(client, root).await?;
+    let tx = begin_short(client, root).await?;
     // The counters, locked (D-0068): a row of an `after` enters the queue
     // (`waiting` → `pending`) only while the queue has room, so it never
     // holds more than MAX_PENDING_PER_ROOT rows; without room it waits.
@@ -1187,12 +1237,20 @@ async fn attempt(
     // Every delivery checked before anything runs, too: declared, to a
     // person the run holds clean (else the row dies and nothing is
     // written). Then each person on their own (plan 0.3, RV-33; review
-    // R3-1): one who may read what the handler read gets the message; one
+    // R3-1): one who may read what the handler read, and reference all
+    // else it took (final review, M2), gets the message; one
     // who may not is passed over, with no Event and no reason on the row.
     // Nothing else depends on it: not the `op!`s, not the others'
     // messages, not the row's state, so nobody learns from a run what a
     // third party may read, and nobody holds back a handler by naming
     // someone who cannot read.
+    // An agent set this run off (it acts, or it is up the chain of
+    // triggers): a `deliver` needs a person's confirmation (design §4.1),
+    // which comes in 0.4. Until then, refused before any effect (R1).
+    let by_agent = acts_as_agent(snapshot.actor) || snapshot.by_agent;
+    if by_agent && !deliveries.is_empty() {
+        return Ok(Verdict::Dead("deliver_by_agent"));
+    }
     let subject = match (deliveries.is_empty(), leased.subject) {
         (true, _) => None,
         (false, Some(subject)) if !tick => Some(subject),
@@ -1210,7 +1268,7 @@ async fn attempt(
             return Ok(Verdict::Dead("deliver_without_self"));
         };
         match executor
-            .recipient_reads(tx, root, delivery.to, subject, &read)
+            .recipient_reads(tx, root, delivery.to, subject, &read, &loaded)
             .await?
         {
             Recipient::Reads => to_deliver.push((*delivery, spec.fields, subject)),
@@ -1241,6 +1299,7 @@ async fn attempt(
         };
         let origin = HandlerOrigin {
             input_authors: call_authors(&call, &base_authors, &link_authors),
+            by_agent,
             depth: leased.depth,
             handler: handler.meta.name,
             event: leased.at,
@@ -1261,6 +1320,7 @@ async fn attempt(
     // The messages, after the calls, in the same transaction (RV-20).
     let actor = acting.caller.actor;
     let mut delivered: Vec<usize> = Vec::with_capacity(to_deliver.len());
+    let mut written: Vec<(String, [u8; 32], u128, u128)> = Vec::with_capacity(to_deliver.len());
     for (delivery, fields, subject) in to_deliver {
         let iteration = delivered.iter().filter(|i| **i == delivery.index).count();
         delivered.push(delivery.index);
@@ -1276,13 +1336,12 @@ async fn attempt(
             .get(&delivery.to)
             .cloned()
             .unwrap_or(Authors::Many);
-        executor
+        let message = executor
             .write_message(
                 tx,
                 root,
                 MessageDraft {
                     handler: handler.meta.name,
-                    at: leased.at,
                     fields,
                     to: delivery.to,
                     subject,
@@ -1293,6 +1352,41 @@ async fn attempt(
                         key: &key,
                         body_hash,
                     },
+                },
+            )
+            .await?;
+        if let Some(id) = message {
+            written.push((key, body_hash, id, delivery.to));
+        }
+    }
+    // One Event for the run's deliveries, whoever got a message (final
+    // review of 0.3, B1): how many Events a run writes depends on what
+    // its `do` asked for, never on who may read, so the `seq` of the
+    // root (in every answer) tells nothing of a third party.
+    if let Some(subject) = subject {
+        let written: Vec<(u128, u128, Once<'_>)> = written
+            .iter()
+            .map(|(key, body_hash, id, to)| {
+                (
+                    *id,
+                    *to,
+                    Once {
+                        key,
+                        body_hash: *body_hash,
+                    },
+                )
+            })
+            .collect();
+        executor
+            .deliveries_event(
+                tx,
+                root,
+                Delivered {
+                    handler: handler.meta.name,
+                    at: leased.at,
+                    subject,
+                    actor,
+                    written: &written,
                 },
             )
             .await?;
@@ -1707,7 +1801,7 @@ async fn mark_dead(
     leased: &Lease,
     code: &str,
 ) -> Result<Ended, WorkerError> {
-    let tx = begin_root(client, root).await?;
+    let tx = begin_short(client, root).await?;
     let marked = tx
         .execute(
             "UPDATE aprumo.outbox

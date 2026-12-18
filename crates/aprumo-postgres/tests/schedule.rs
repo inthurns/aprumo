@@ -18,7 +18,7 @@ use aprumo::id::RootId;
 use aprumo::principal::{Actor, Principal, PrincipalKind};
 use aprumo::schedule::{After, CalendarMeta, Cron, Date, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use aprumo_postgres::begin_root;
-use aprumo_postgres::executor::{Caller, ExecError, Executor};
+use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf};
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::schedule;
 use aprumo_postgres::worker::{
@@ -188,6 +188,19 @@ async fn office_with(
             .await?;
         executor
             .give_role(&mut app, *root, caller(*root, BOSS), "clerk", BRUNO)
+            .await?;
+        // Bruno signs in: a causer with no identity acts for nobody (M1).
+        executor
+            .add_identity(
+                &mut app,
+                *root,
+                caller(*root, BOSS),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno",
+                },
+                IdentityOf::Existing(BRUNO),
+            )
             .await?;
     }
     let worker = db.connect_as(Role::Worker(PARTITION)).await?;

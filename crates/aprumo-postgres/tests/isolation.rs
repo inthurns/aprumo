@@ -1134,19 +1134,19 @@ fn begin_root_refuses_a_worker_login_that_can_change_role() -> TestResult {
                 n("wk_app"),
                 "GRANT aprumo_app TO {login} WITH INHERIT FALSE, SET TRUE;".to_owned(),
                 "",
-                Some("can SET ROLE aprumo_app".to_owned()),
+                Some("can switch to aprumo_app".to_owned()),
             ),
             (
                 n("wk_group"),
                 "GRANT aprumo_worker TO {login} WITH SET TRUE;".to_owned(),
                 "",
-                Some("can SET ROLE aprumo_worker".to_owned()),
+                Some("can switch to aprumo_worker".to_owned()),
             ),
             (
                 n("wk_other"),
                 "GRANT aprumo_worker_0 TO {login} WITH INHERIT FALSE, SET TRUE;".to_owned(),
                 "",
-                Some("can SET ROLE aprumo_worker_0".to_owned()),
+                Some("can switch to aprumo_worker_0".to_owned()),
             ),
             (
                 n("wk_switched"),

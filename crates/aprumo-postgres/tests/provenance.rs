@@ -884,6 +884,19 @@ async fn desk_with(declarations: Declarations) -> Result<Desk, Box<dyn Error>> {
     executor
         .give_role(&mut app, ROOT_A, caller(ANA), "lead", CARLA)
         .await?;
+    // Bruno and Carla sign in: a causer with no identity acts for nobody
+    // (M1 of the final review of 0.3).
+    for (who, sub) in [(BRUNO, "bruno"), (CARLA, "carla")] {
+        executor
+            .add_identity(
+                &mut app,
+                ROOT_A,
+                caller(ANA),
+                Identity { iss: ISSUER, sub },
+                IdentityOf::Existing(who),
+            )
+            .await?;
+    }
     // The Contact's principal Object, as the base keeps it.
     let tx = begin_root(&mut app, ROOT_A).await?;
     tx.execute(

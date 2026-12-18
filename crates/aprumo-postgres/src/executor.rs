@@ -329,6 +329,9 @@ pub(crate) struct HandlerOrigin {
     /// The authors of the Operation's input: the acting principal and the
     /// authors of everything the `do` read (plan 0.3, D12).
     pub(crate) input_authors: Authors,
+    /// An agent set the run off (its row says so): the rows the Operation
+    /// writes say so too (design §4.1).
+    pub(crate) by_agent: bool,
     /// The depth of its outbox row: the rows the Operation writes are one
     /// deeper.
     pub(crate) depth: i32,
@@ -1757,7 +1760,7 @@ impl Executor {
         //    They are handed only what the declaration lets them read
         //    (0.3 R5 review): an Operation written by hand gets no more.
         let shown_this = Loaded::new(this_loaded.id, BTreeMap::new());
-        let shown_targets = self.handed(run, &targets);
+        let shown_targets = self.handed(run, &targets, &rows);
         let effects = check_and_apply(run, &shown_this, &input, &shown_targets, &rows)?;
         // Every effect must be one the declarations allow, whatever the
         // code that recorded it: an action, Operation or Link mode declared
@@ -2271,8 +2274,11 @@ impl Executor {
         for ((kind, subject), event) in subjects.into_iter().zip(&sealed) {
             events.push((event.header.seq, kind, subject));
         }
-        let depth = handler.as_ref().map_or(1, |origin| origin.depth + 1);
-        self.write_outbox(tx, root, caller.actor, &snapshot_of, depth, &events)
+        let chain = handler::Chain {
+            depth: handler.as_ref().map_or(1, |origin| origin.depth + 1),
+            by_agent: handler.as_ref().is_some_and(|origin| origin.by_agent),
+        };
+        self.write_outbox(tx, root, caller.actor, &snapshot_of, chain, &events)
             .await?;
         let outcome = Outcome {
             event: operation.header.seq,
@@ -2418,7 +2424,12 @@ impl Executor {
     /// id and only the attribute a declared action with `reveals` answers
     /// from (`available`), never the rest. `self` is handed with no
     /// attributes: reading it needs a target `self => read`.
-    fn handed(&self, run: &Runnable, targets: &[Vec<Loaded>]) -> Vec<Vec<Loaded>> {
+    fn handed(
+        &self,
+        run: &Runnable,
+        targets: &[Vec<Loaded>],
+        rows: &BTreeMap<u128, Row>,
+    ) -> Vec<Vec<Loaded>> {
         run.targets
             .iter()
             .zip(targets)
@@ -2426,35 +2437,44 @@ impl Executor {
                 if target.has_read() {
                     return objects.clone();
                 }
-                let revealed: BTreeSet<&str> = target
-                    .modes
-                    .iter()
-                    .filter_map(|mode| match mode {
-                        Mode::Action { type_name, action } => self
-                            .type_meta(type_name)?
-                            .actions
-                            .iter()
-                            .find(|a| a.name == *action && a.reveals_max.is_some())
-                            .map(|a| a.attr),
-                        _ => None,
-                    })
-                    .collect();
                 objects
                     .iter()
-                    .map(|object| Loaded {
-                        id: object.id,
-                        attrs: object
-                            .attrs
+                    .map(|object| {
+                        // What an action reveals follows the type of the
+                        // row, never the type the mode names: an action of
+                        // another type hands nothing (review of PR #34).
+                        let row_type = rows.get(&object.id).map(|row| row.type_name.as_str());
+                        let revealed: BTreeSet<&str> = target
+                            .modes
                             .iter()
-                            .filter(|(name, _)| revealed.contains(name.as_str()))
-                            .map(|(name, value)| (name.clone(), value.clone()))
-                            .collect(),
-                        provenance: object
-                            .provenance
-                            .iter()
-                            .filter(|(name, _)| revealed.contains(name.as_str()))
-                            .map(|(name, p)| (name.clone(), p.clone()))
-                            .collect(),
+                            .filter_map(|mode| match mode {
+                                Mode::Action { type_name, action }
+                                    if Some(*type_name) == row_type =>
+                                {
+                                    self.type_meta(type_name)?
+                                        .actions
+                                        .iter()
+                                        .find(|a| a.name == *action && a.reveals_max.is_some())
+                                        .map(|a| a.attr)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        Loaded {
+                            id: object.id,
+                            attrs: object
+                                .attrs
+                                .iter()
+                                .filter(|(name, _)| revealed.contains(name.as_str()))
+                                .map(|(name, value)| (name.clone(), value.clone()))
+                                .collect(),
+                            provenance: object
+                                .provenance
+                                .iter()
+                                .filter(|(name, _)| revealed.contains(name.as_str()))
+                                .map(|(name, p)| (name.clone(), p.clone()))
+                                .collect(),
+                        }
                     })
                     .collect()
             })

@@ -439,6 +439,53 @@ fn no_migration_after_0_2_scans_a_table_of_0_2() -> TestResult {
             .await?
             .ok_or("no index message_to")?;
         assert!(row.try_get::<_, bool>(0)?, "message_to is not valid");
+        // The CHECKs of 0015, added NOT VALID, are validated after it.
+        let rows = admin
+            .query(
+                "SELECT c.conname::text, c.convalidated FROM pg_constraint c
+                 WHERE c.conname IN ('objects_attr_meta_check', 'links_provenance_check')
+                 ORDER BY 1",
+                &[],
+            )
+            .await?;
+        let checks: Vec<(String, bool)> = rows
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect::<Result<_, tokio_postgres::Error>>()?;
+        assert_eq!(
+            checks,
+            [
+                ("links_provenance_check".to_owned(), true),
+                ("objects_attr_meta_check".to_owned(), true),
+            ]
+        );
+        db.drop().await
+    })
+}
+
+/// A build of the inbox's index cut short leaves it invalid (as
+/// `CREATE INDEX CONCURRENTLY` does when it fails): the next `migrate()`
+/// drops it and builds it again (I4 of the final review of 0.3).
+#[test]
+fn migrate_builds_again_an_index_left_invalid() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        let valid = "SELECT i.indisvalid FROM pg_index i
+                     WHERE i.indexrelid = 'aprumo.message_to'::regclass";
+        admin
+            .execute(
+                "UPDATE pg_catalog.pg_index SET indisvalid = false
+                 WHERE indexrelid = 'aprumo.message_to'::regclass",
+                &[],
+            )
+            .await?;
+        assert!(!admin.query_one(valid, &[]).await?.try_get::<_, bool>(0)?);
+        aprumo_postgres::migrate(&mut admin).await?;
+        assert!(
+            admin.query_one(valid, &[]).await?.try_get::<_, bool>(0)?,
+            "migrate left message_to invalid"
+        );
         db.drop().await
     })
 }

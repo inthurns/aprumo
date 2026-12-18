@@ -127,8 +127,6 @@ pub(crate) enum Recipient {
 pub(crate) struct MessageDraft<'a> {
     /// The handler.
     pub(crate) handler: &'static str,
-    /// The Event that woke it.
-    pub(crate) at: EventAt,
     /// The attributes it shows.
     pub(crate) fields: &'static [&'static str],
     /// Its person.
@@ -147,10 +145,27 @@ pub(crate) struct MessageDraft<'a> {
     pub(crate) once: Once<'a>,
 }
 
+/// The one Event of a run's deliveries (final review of 0.3, B1).
+pub(crate) struct Delivered<'a> {
+    /// The handler.
+    pub(crate) handler: &'static str,
+    /// The Event that woke it.
+    pub(crate) at: EventAt,
+    /// What the messages are about (the handler's `self`).
+    pub(crate) subject: u128,
+    /// Who acts.
+    pub(crate) actor: Actor,
+    /// Each message written: its id, its person, its key.
+    pub(crate) written: &'a [(u128, u128, Once<'a>)],
+}
+
 impl Executor {
     /// Whether `to` is a person of the root who may read each Object in
-    /// `read` (what the handler read) and reference (or read) `subject`,
-    /// by its own roles, grants and the root policies, now.
+    /// `read` (what the handler read), reference (or read) `subject`, and
+    /// reference every other Object in `taken` (what the handler took only
+    /// to reference, final review of 0.3, M2), by its own roles, grants
+    /// and the root policies, now. A person (`aprumo.Principal`) the
+    /// handler took has no permissions of a type: none is asked of it.
     pub(crate) async fn recipient_reads(
         &self,
         tx: &Transaction<'_>,
@@ -158,6 +173,7 @@ impl Executor {
         to: u128,
         subject: u128,
         read: &BTreeSet<u128>,
+        taken: &BTreeSet<u128>,
     ) -> Result<Recipient, ExecError> {
         let Some(row) = self.read_row(tx, root, to, None).await? else {
             return Ok(Recipient::NotAPerson);
@@ -173,7 +189,7 @@ impl Executor {
             id: to,
         };
         let mut scope = self.person_scope(tx, root, person).await?;
-        let mut ids: BTreeSet<u128> = read.clone();
+        let mut ids: BTreeSet<u128> = read.union(taken).copied().collect();
         ids.insert(subject);
         for id in ids {
             let needs = if read.contains(&id) {
@@ -181,8 +197,24 @@ impl Executor {
             } else {
                 Sees::Reference
             };
-            let Some((meta, object)) = self.object_of(tx, root, id).await? else {
+            let Some(row) = self.read_row(tx, root, id, None).await? else {
                 return Ok(Recipient::Unreadable);
+            };
+            let Some(meta) = self.type_meta(&row.type_name) else {
+                // Only a person taken to reference is passed over; any
+                // other Object of the base is never shown to a recipient.
+                let a_person = row.type_name == roles::PRINCIPAL_TYPE
+                    && needs == Sees::Reference
+                    && id != subject;
+                if a_person {
+                    continue;
+                }
+                return Ok(Recipient::Unreadable);
+            };
+            let object = Loaded {
+                id,
+                attrs: row.attrs,
+                provenance: row.provenance,
             };
             if !self.sees(&mut scope, person, meta, &object, needs).await? {
                 return Ok(Recipient::Unreadable);
@@ -191,17 +223,20 @@ impl Executor {
         Ok(Recipient::Reads)
     }
 
-    /// Writes one message (its Object, its two Links and its Event), once
-    /// per key: a second run of the same delivery writes nothing.
+    /// Writes one message (its Object and its two Links), once per key: a
+    /// second run of the same delivery writes nothing (`None`). No Event:
+    /// the worker writes one per run that asked for deliveries
+    /// ([`Executor::deliveries_event`]), whoever got a message, so the
+    /// count of the root's Events never depends on who may read (final
+    /// review of 0.3, B1).
     pub(crate) async fn write_message(
         &self,
         tx: &Transaction<'_>,
         root: RootId,
         draft: MessageDraft<'_>,
-    ) -> Result<(), ExecError> {
+    ) -> Result<Option<u128>, ExecError> {
         let MessageDraft {
             handler,
-            at,
             fields,
             to,
             subject,
@@ -214,7 +249,7 @@ impl Executor {
             .await?
             .is_some()
         {
-            return Ok(());
+            return Ok(None);
         }
         let id = new_id()?;
         let origin = roles::origin_of(actor);
@@ -264,15 +299,44 @@ impl Executor {
             )
             .await?;
         }
+        Ok(Some(id))
+    }
+
+    /// The one Event of a run that asked for deliveries
+    /// (`aprumo.message.delivered`), written whoever got a message: the
+    /// handler, what the messages are about, and the messages written
+    /// with their persons (ids, `,`-separated, in the same order; none
+    /// when nobody could read). Then each message written keeps this
+    /// Event's seq under its key. Returns the Event's seq.
+    pub(crate) async fn deliveries_event(
+        &self,
+        tx: &Transaction<'_>,
+        root: RootId,
+        delivered: Delivered<'_>,
+    ) -> Result<u64, ExecError> {
+        let Delivered {
+            handler,
+            at,
+            subject,
+            actor,
+            written,
+        } = delivered;
         let cause = match at {
             EventAt::Seq(seq) => Some(seq),
             EventAt::Tick(_) => None,
         };
+        let list = |pick: fn(&(u128, u128, Once<'_>)) -> u128| {
+            written
+                .iter()
+                .map(|w| uuid_text(pick(w)))
+                .collect::<Vec<String>>()
+                .join(",")
+        };
         let fields_text = BTreeMap::from([
             ("handler".to_owned(), handler.as_bytes().to_vec()),
-            ("message".to_owned(), uuid_text(id).into_bytes()),
-            ("to".to_owned(), uuid_text(to).into_bytes()),
             ("subject".to_owned(), uuid_text(subject).into_bytes()),
+            ("messages".to_owned(), list(|w| w.0).into_bytes()),
+            ("to".to_owned(), list(|w| w.1).into_bytes()),
         ]);
         let event = chain::append(
             tx,
@@ -280,19 +344,21 @@ impl Executor {
             roles::structural_draft(DELIVERED_EVENT, actor, cause, fields_text),
         )
         .await?;
-        remember(
-            tx,
-            root,
-            actor,
-            DELIVER_OPERATION,
-            once,
-            Outcome {
-                event: event.header.seq,
-                created: Some(id),
-            },
-        )
-        .await?;
-        Ok(())
+        for (id, _, once) in written {
+            remember(
+                tx,
+                root,
+                actor,
+                DELIVER_OPERATION,
+                *once,
+                Outcome {
+                    event: event.header.seq,
+                    created: Some(*id),
+                },
+            )
+            .await?;
+        }
+        Ok(event.header.seq)
     }
 
     /// One page of the caller's own inbox (`aprumo.inbox`): its messages

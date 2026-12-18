@@ -627,13 +627,24 @@ impl Recorder {
 
 /// What `check` and `apply` receive, before the generated code wraps it in
 /// typed handles.
+///
+/// They receive only what the declaration lets them read, whether the
+/// Operation came from `define_operation!` or was written by hand: `this`
+/// has no attributes, a target without `read` has only the attribute a
+/// `reveals` of its modes answers for, and an Operation written through
+/// another has no attributes at all.
 #[derive(Debug)]
 pub struct ApplyContext<'a> {
-    /// `self` (new, with `creates`).
+    /// `self` (new, with `creates`): its id, never its attributes. Reading
+    /// them takes a target `self => read` in `uses`, which hands `self`
+    /// among [`ApplyContext::targets`].
     pub this: &'a Loaded,
     /// The input.
     pub input: &'a InputValues,
-    /// The Objects of each target, in `uses` order.
+    /// The Objects of each target, in `uses` order: all their attributes
+    /// with `read`; without it, only the attribute a declared `reveals` of
+    /// the target's modes answers for (`available(n)`), and only on a row
+    /// of the type that names the action.
     pub targets: &'a [Vec<Loaded>],
     /// Where effects go.
     pub recorder: &'a Recorder,

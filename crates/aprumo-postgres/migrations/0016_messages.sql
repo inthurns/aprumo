@@ -17,7 +17,10 @@
 --   mensagem; nenhum dos dois muda nem é apagado (AP011).
 --
 -- Um índice parcial lê a caixa de uma pessoa em ordem, sem ordenar todas
--- as suas mensagens (revisão R3-5).
+-- as suas mensagens (revisão R3-5). Ele não é criado aqui: `CREATE INDEX`
+-- leria todo `aprumo.links` dentro da transação das migrações, segurando as
+-- escritas; `migrate()` o cria depois do commit, `CONCURRENTLY` (I4 da
+-- revisão final da 0.3).
 --
 -- Sem backfill: nenhuma linha antiga é mensagem.
 
@@ -110,5 +113,3 @@ CREATE TRIGGER message_link_kept BEFORE UPDATE ON aprumo.links
 CREATE TRIGGER message_link_kept_delete BEFORE DELETE ON aprumo.links
     FOR EACH ROW WHEN (OLD.type IN ('aprumo.MessageTo', 'aprumo.MessageAbout'))
     EXECUTE FUNCTION aprumo.message_link_written();
-
-CREATE INDEX message_to ON aprumo.links (root, to_id, from_id) WHERE type = 'aprumo.MessageTo';

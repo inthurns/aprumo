@@ -111,7 +111,7 @@ pub const BACKFILL_EVENT: &str = "aprumo.provenance.backfill";
 /// died as [`PROVENANCE_UNKNOWN`] and were never put back before, oldest
 /// first, within the room `MAX_PENDING_PER_ROOT` leaves (the root's
 /// counter row locked first, as every writer of the queue does). Returns
-/// their ids, in order.
+/// their ids sorted by id (as text), not in the order they died.
 async fn requeue_unknown(tx: &Transaction<'_>, root: RootId) -> Result<Vec<String>, ExecError> {
     let root_text = uuid_text(root.raw());
     tx.execute(

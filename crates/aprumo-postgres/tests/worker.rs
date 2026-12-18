@@ -19,13 +19,13 @@ use aprumo::handler::{
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::{Id, Loaded, Mode, Operation, Origin, PathStep, Target};
-use aprumo_postgres::begin_root;
 use aprumo_postgres::executor::{Caller, ExecError, Executor, IdentityOf, Once};
 use aprumo_postgres::roles::Identity;
 use aprumo_postgres::worker::{
     self, MAX_ATTEMPTS, MAX_BATCH_PER_ROOT, MAX_HANDLER_DEPTH, MAX_PENDING_PER_ROOT, MIN_LEASE,
     Report, WorkerError, WorkerSettings,
 };
+use aprumo_postgres::{TRANSACTION_LIMIT_MS, begin_root};
 use common::{ROOT_A, ROOT_B, ROOT_TABLES, Role, TestDb, TestResult, run, uuid};
 use tokio_postgres::Client;
 
@@ -224,6 +224,19 @@ async fn shop_with_policies(
                 .give_role(&mut app, *root, caller(*root, BOSS), role, BRUNO)
                 .await?;
         }
+        // Bruno signs in: a causer with no identity acts for nobody (M1).
+        executor
+            .add_identity(
+                &mut app,
+                *root,
+                caller(*root, BOSS),
+                Identity {
+                    iss: ISSUER,
+                    sub: "bruno",
+                },
+                IdentityOf::Existing(BRUNO),
+            )
+            .await?;
     }
     let worker = db.connect_as(Role::Worker(PARTITION)).await?;
     Ok(Shop {
@@ -1600,19 +1613,7 @@ fn a_changed_delegation_kills_an_agents_row() -> TestResult {
         let mut s = shop_with(declarations, &[ROOT_A]).await?;
         let order = s.place(ROOT_A, &[]).await?;
         s.work(ROOT_A).await?;
-        // A person who cannot sign in has no agents: Bruno gets an identity.
-        s.executor
-            .add_identity(
-                &mut s.app,
-                ROOT_A,
-                caller(ROOT_A, BOSS),
-                Identity {
-                    iss: ISSUER,
-                    sub: "bruno",
-                },
-                IdentityOf::Existing(BRUNO),
-            )
-            .await?;
+        // Bruno signs in (the shop gave him an identity): he may have agents.
         let (_, agent) = s
             .executor
             .add_identity(
@@ -2210,7 +2211,9 @@ fn a_root_held_locked_never_stops_its_partitions_round() -> TestResult {
             &[&uuid(ROOT_A.raw())],
         )
         .await?;
+        let started = Instant::now();
         let round = worker::run_round(&mut s.worker, &s.executor, &settings(PARTITION)?).await;
+        let took = started.elapsed();
         hold.rollback().await?;
         let round = round.map_err(|e| format!("the round stopped: {e}"))?;
         let rows = s.rows(ROOT_C).await?;
@@ -2222,6 +2225,12 @@ fn a_root_held_locked_never_stops_its_partitions_round() -> TestResult {
         // A waits for a later round: nothing of it ran.
         let rows = s.rows(ROOT_A).await?;
         assert!(rows.iter().all(|r| r.state == "pending"), "{rows:?}");
+        // ...and the round says so, in a counter of its own.
+        assert_eq!(round.failed_roots, 1, "{round:?}");
+        // It gave up on A's lock well before a transaction's limit: the
+        // round does not wait out the limit on a root it cannot take.
+        let limit = Duration::from_millis(u64::try_from(TRANSACTION_LIMIT_MS)?);
+        assert!(took < limit, "the round took {took:?}");
         s.db.drop().await
     })
 }
