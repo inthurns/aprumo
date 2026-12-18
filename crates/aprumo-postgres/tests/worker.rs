@@ -360,8 +360,9 @@ fn meta(
     HandlerMeta {
         name,
         path: name,
-        on,
+        on: aprumo::handler::On::Event(on),
         source: KindSource::Operation,
+        after: None,
         authority,
         calls,
     }
@@ -519,7 +520,7 @@ fn fake_event() -> aprumo::handler::HandlerEvent {
     aprumo::handler::HandlerEvent {
         root: ROOT_A,
         at: aprumo::handler::EventAt::Seq(1),
-        kind: PROBE,
+        kind: aprumo::handler::On::Event(PROBE),
         causer: BRUNO,
     }
 }
@@ -1905,8 +1906,8 @@ fn a_malformed_row_dies_alone() -> TestResult {
     run(async {
         let mut s = shop().await?;
         let order = s.place(ROOT_A, &[]).await?;
-        // A row with no Event (a `Tick` row, which this release never
-        // writes), due first.
+        // A `Tick`'s row (no Event) for `mark_big`, which listens to an
+        // Event, due first.
         s.as_app(
             ROOT_A,
             &format!(

@@ -150,7 +150,7 @@ fn event(subject: &'static str, change: &'static str) -> HandlerEvent {
     HandlerEvent {
         root: RootId::from_raw(1),
         at: EventAt::Seq(9),
-        kind: EventKind { subject, change },
+        kind: aprumo::handler::On::Event(EventKind { subject, change }),
         causer: Principal {
             kind: PrincipalKind::Person,
             id: 3,

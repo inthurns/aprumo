@@ -31,7 +31,7 @@
 //!   and prints the lines to add.
 //! - `base check [--src <dir>] [--policies <file>]`: see [`check`]; exits
 //!   with an error if anything is found.
-//! - `base explain <type.op | handler> [--policies <file>]`: see
+//! - `base explain <type.op | handler | calendar> [--policies <file>]`: see
 //!   [`explain`].
 //! - `base fix [--src <dir>]`: rewrites the `triggers` of each Operation
 //!   from the sources alone; see [`fix`]. When the app does not compile
@@ -69,7 +69,7 @@ pub fn main(declarations: Declarations, catalog: Catalog) -> ExitCode {
 /// What a usage error says.
 const USAGE: &str = "usage: base new type <Name> --group <g> | base new link <Name> <From> <To> | base new operation <type>.<op> --group <g> | base new read_model <name> <Type> --group <g> [--dir <src>]
        base check [--src <dir>] [--policies <file>]
-       base explain <type.op | type.read | read_model | handler> [--policies <file>]
+       base explain <type.op | type.read | read_model | handler | calendar> [--policies <file>]
        base fix [--src <dir>]
 ";
 

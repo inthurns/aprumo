@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: define_calendar!: calendar `br`: holidays line 2 is `2026-02-30`, not a date `YYYY-MM-DD` (one per line, nothing else)
+ --> tests/macros/fail/calendar_bad_holiday.rs:4:1
+  |
+4 | define_calendar! { br, weekend: [sat, sun], holidays: "calendars/bad_holiday.txt", tz: "America/Sao_Paulo" }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

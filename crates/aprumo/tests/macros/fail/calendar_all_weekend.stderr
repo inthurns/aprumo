@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: define_calendar!: calendar `never`: every day is in its weekend: leave at least one business day
+ --> tests/macros/fail/calendar_all_weekend.rs:4:1
+  |
+4 | define_calendar! { never, weekend: [mon, tue, wed, thu, fri, sat, sun], holidays: "calendars/br.txt", tz: "UTC" }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

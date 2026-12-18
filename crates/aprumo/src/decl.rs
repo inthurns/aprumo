@@ -877,6 +877,27 @@ impl Message {
         self
     }
 
+    /// Appends `number` in decimal.
+    pub const fn push_number(mut self, number: u64) -> Self {
+        let mut digits = [0u8; 20];
+        let mut len = 0;
+        let mut rest = number;
+        loop {
+            digits[len] = b'0' + (rest % 10) as u8;
+            len += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        while len > 0 && self.len < MESSAGE_BYTES {
+            len -= 1;
+            self.buf[self.len] = digits[len];
+            self.len += 1;
+        }
+        self
+    }
+
     /// The text (whole UTF-8 characters only).
     pub const fn as_str(&self) -> &str {
         let mut len = self.len;
@@ -961,6 +982,8 @@ pub struct Declarations {
     pub read_models: &'static [ReadModelMeta],
     /// Listed handlers (`define_handler!`).
     pub handlers: &'static [crate::handler::HandlerRun],
+    /// Listed calendars (`define_calendar!`).
+    pub calendars: &'static [crate::schedule::CalendarMeta],
 }
 
 /// A read model declared with `define_read_model!`, at
@@ -1705,6 +1728,13 @@ pub const fn base_name_taken(
         }
         i += 1;
     }
+    let mut i = 0;
+    while i < declarations.calendars.len() {
+        if base_name(declarations.calendars[i].name) {
+            return Some(declarations.calendars[i].name);
+        }
+        i += 1;
+    }
     if base_name(declarations.role_admin) {
         return Some(declarations.role_admin);
     }
@@ -1780,6 +1810,49 @@ impl Declarations {
                         link: view.name,
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A calendar the executor refuses to start with (plan 0.3, D-0069): one
+/// that `define_calendar!` would refuse (written by hand), or one a handler
+/// uses that is not exactly the listed calendar of its identity.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct CalendarRefused {
+    /// What is wrong, naming the calendar (and the handler, if one uses it).
+    pub message: String,
+}
+
+impl Declarations {
+    /// Checks every listed calendar as `define_calendar!` does
+    /// ([`crate::schedule::calendar_problem`]), and that every calendar a
+    /// handler uses (its `after` or its `Tick`'s `tz`) is exactly the
+    /// listed one of its identity. The executor refuses to start when this
+    /// fails, so a calendar written by hand meets the same rules, and the
+    /// zones the worker checks at its start are all the zones it uses.
+    pub fn check_calendars(&self) -> Result<(), CalendarRefused> {
+        for calendar in self.calendars {
+            if let Some(message) = crate::schedule::calendar_problem(calendar) {
+                return Err(CalendarRefused {
+                    message: message.as_str().to_owned(),
+                });
+            }
+        }
+        for handler in self.handlers {
+            let Some(used) = crate::handler::calendar_of(&handler.meta) else {
+                continue;
+            };
+            let listed = self.calendars.iter().find(|c| same_name(c.path, used.path));
+            if listed != Some(used) {
+                return Err(CalendarRefused {
+                    message: format!(
+                        "handler `{}` uses calendar `{}`, which is not the calendar the declarations list under that identity",
+                        handler.meta.name, used.name
+                    ),
+                });
             }
         }
         Ok(())

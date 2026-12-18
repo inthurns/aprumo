@@ -1,0 +1,5 @@
+error: handler `nightly`: a `Tick` runs when its cron says; `after` delays an Event's handler, so write the delay into the cron
+  --> tests/macros/fail/handler_tick_after.rs:16:88
+   |
+16 | define_handler! { nightly, on: Tick("0 3 * * *"), as: system(owner: manager, ops: []), after: 30m,
+   |                                                                                        ^^^^^

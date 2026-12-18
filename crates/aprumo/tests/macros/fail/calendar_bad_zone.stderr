@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: define_calendar!: calendar `br`: `tz: "America/Sao Paulo"` has a character no time zone name has (letters, digits, `/`, `_`, `-`, `+`)
+ --> tests/macros/fail/calendar_bad_zone.rs:4:1
+  |
+4 | define_calendar! { br, weekend: [sat, sun], holidays: "calendars/br.txt", tz: "America/Sao Paulo" }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

@@ -127,7 +127,12 @@ pub fn duration_secs(value: &TokenStream) -> syn::Result<u64> {
             ));
         }
     };
-    Ok(digits * unit)
+    digits.checked_mul(unit).ok_or_else(|| {
+        syn::Error::new(
+            lit.span(),
+            format!("the duration `{lit}` does not fit in 64 bits of seconds"),
+        )
+    })
 }
 
 trait ParseAnyIdent {

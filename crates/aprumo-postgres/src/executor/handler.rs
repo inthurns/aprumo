@@ -9,21 +9,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aprumo::decl::{EventKind, same_name};
+use aprumo::decl::same_name;
 use aprumo::event::{Draft, DraftField, Origin as EventOrigin};
-use aprumo::handler::{Authority as Acts, HandlerRun};
+use aprumo::handler::{Authority as Acts, EventAt, HandlerRun, On};
 use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::{InputValues, Loaded, Origin, PathStep, Runnable, Target};
+use aprumo::schedule::{After, MAX_AFTER, MAX_BUSINESS_DAYS, TickMeta};
 use serde_json::{Value as Json, json};
-use tokio_postgres::Transaction;
+use sha2::{Digest, Sha256};
+use tokio_postgres::{Client, Transaction};
 
 use super::{
     Authority, Caller, ExecError, Executor, HandlerOrigin, Once, Outcome, Scope, Strength,
     ancestors_of, lock_order, resolve, snake,
 };
-use crate::worker::{MAX_HANDLER_DEPTH, MAX_PENDING_PER_ROOT, MAX_SNAPSHOT_GRANTS};
-use crate::{chain, new_id, parse_uuid, roles, uuid_text};
+use crate::worker::{
+    MAX_HANDLER_DEPTH, MAX_PENDING_PER_ROOT, MAX_SNAPSHOT_GRANTS, MAX_WAITING_PER_ROOT,
+};
+use crate::{Error, begin_root, chain, new_id, parse_uuid, roles, schedule, uuid_text};
 
 /// Version of the `authority_snapshot` format (plan 0.3, RV-17).
 const SNAPSHOT_VERSION: i64 = 1;
@@ -43,8 +47,12 @@ pub struct DeadRow {
     pub id: u128,
     /// The handler.
     pub handler: String,
-    /// The seq of the Event that woke it (`None`: a malformed row).
+    /// The seq of the Event that woke it (`None`: a `Tick` row, or a
+    /// malformed one).
     pub event: Option<u64>,
+    /// When the `Tick` that woke it was due, in µs since 1970 (`None`: an
+    /// Event's row).
+    pub tick: Option<i64>,
     /// Why it died (`denied`, `do_timeout`, `max_attempts`, ...).
     pub reason: String,
     /// Its attempts.
@@ -58,11 +66,12 @@ pub struct DeadRow {
 pub(crate) const RETRY_EVENT: &str = "aprumo.handler.retry";
 /// Why a row was born `dead`: retrying it changes nothing, so it is
 /// refused.
-const BORN_DEAD: [&str; 4] = [
+const BORN_DEAD: [&str; 5] = [
     "too_deep",
     "system_causer",
     "snapshot_too_large",
     "snapshot_missing",
+    "after_too_far",
 ];
 
 /// Whose authority a handler runs with, established in the worker's
@@ -172,15 +181,19 @@ fn actor_from(json: &Json) -> Option<Actor> {
 }
 
 /// Whether an Event of `kind` wakes a handler listening to `on`
-/// (case-sensitive, design §5).
-fn wakes(kind: &str, on: &EventKind) -> bool {
+/// (case-sensitive, design §5). A `Tick` is woken by its schedule only.
+fn wakes(kind: &str, on: &On) -> bool {
+    let Some(on) = on.event() else {
+        return false;
+    };
     kind.split_once('.')
         .is_some_and(|(subject, change)| subject == on.subject && change == on.change)
 }
 
 /// An Event of the base about a handler run: its name, the Event it ran
-/// for and a reason code, never a value (D4).
-pub(crate) fn handler_draft(kind: &str, handler: &str, event: Option<u64>, code: &str) -> Draft {
+/// for (`event`, its seq) or the `Tick` (`tick`, when it was due, in µs)
+/// and a reason code, never a value (D4).
+pub(crate) fn handler_draft(kind: &str, handler: &str, at: Option<EventAt>, code: &str) -> Draft {
     let actor = Actor {
         principal: roles::system_principal(),
         on_behalf_of: None,
@@ -194,8 +207,14 @@ pub(crate) fn handler_draft(kind: &str, handler: &str, event: Option<u64>, code:
         ("handler".to_owned(), field(handler.as_bytes().to_vec())),
         ("code".to_owned(), field(code.as_bytes().to_vec())),
     ]);
-    if let Some(seq) = event {
-        fields.insert("event".to_owned(), field(seq.to_string().into_bytes()));
+    match at {
+        Some(EventAt::Seq(seq)) => {
+            fields.insert("event".to_owned(), field(seq.to_string().into_bytes()));
+        }
+        Some(EventAt::Tick(micros)) => {
+            fields.insert("tick".to_owned(), field(micros.to_string().into_bytes()));
+        }
+        None => {}
     }
     Draft {
         kind: kind.to_owned(),
@@ -206,6 +225,220 @@ pub(crate) fn handler_draft(kind: &str, handler: &str, event: Option<u64>, code:
     }
 }
 
+/// The statement's time, in µs since 1970, read once per write.
+async fn statement_micros(tx: &Transaction<'_>, base: &mut Option<i64>) -> Result<i64, Error> {
+    if let Some(now) = *base {
+        return Ok(now);
+    }
+    let row = tx
+        .query_one(
+            "SELECT (extract(epoch FROM statement_timestamp()) * 1000000)::bigint",
+            &[],
+        )
+        .await?;
+    let now: i64 = row.try_get(0)?;
+    *base = Some(now);
+    Ok(now)
+}
+
+/// When the row of a handler with `after` is due, in µs (D5): the
+/// statement's time plus the duration, or that many business days later
+/// at the same local time. `None` past the ceilings (`MAX_AFTER`,
+/// `MAX_BUSINESS_DAYS`, `MAX_AFTER_DAYS`): the row is born `dead`
+/// (`after_too_far`). The macros refuse those values; a `HandlerMeta`
+/// written by hand meets this.
+async fn after_due(
+    tx: &Transaction<'_>,
+    base: &mut Option<i64>,
+    after: After,
+) -> Result<Option<i64>, Error> {
+    let now = statement_micros(tx, base).await?;
+    match after {
+        After::Duration { secs } => {
+            if secs > MAX_AFTER.as_secs() {
+                return Ok(None);
+            }
+            let micros = i64::try_from(secs)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000))
+                .and_then(|m| now.checked_add(m));
+            Ok(micros)
+        }
+        After::BusinessDays { days, calendar } => {
+            if days > MAX_BUSINESS_DAYS {
+                return Ok(None);
+            }
+            schedule::business_days_due(tx, now, days, calendar).await
+        }
+    }
+}
+
+/// The snapshot of a `Tick` row: the root's `System`, which no one is
+/// (RV-25).
+pub(crate) fn system_snapshot() -> Json {
+    let actor = Actor {
+        principal: roles::system_principal(),
+        on_behalf_of: None,
+    };
+    json!({ "v": SNAPSHOT_VERSION, "actor": actor_json(actor) })
+}
+
+/// The `Tick` handlers of `handlers`, with their schedules.
+pub(crate) fn ticks(
+    handlers: &'static [HandlerRun],
+) -> impl Iterator<Item = (&'static str, &'static TickMeta)> {
+    handlers.iter().filter_map(|h| match &h.meta.on {
+        On::Tick(tick) => Some((h.meta.name, tick)),
+        On::Event(_) => None,
+    })
+}
+
+/// How far ahead of the database's clock a process may have started and
+/// still be believed as a writer of schedules (D-0070), in µs.
+const MAX_CLOCK_AHEAD_MICROS: i64 = crate::worker::MAX_CLOCK_AHEAD.as_micros() as i64;
+
+/// Domain of a schedule's identity (D-0067).
+const SPEC_DOMAIN: &[u8] = b"aprumo/tick-spec/v1";
+
+/// The identity of a `Tick`'s schedule (D-0067): SHA-256, in hex, of its
+/// cron as written and the zone it is read in, each with its length. Two
+/// binaries that read a schedule the same way give it the same identity.
+pub(crate) fn tick_spec(tick: &TickMeta) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(SPEC_DOMAIN);
+    for part in [tick.text, tick.zone_name()] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// This binary's `Tick`s as the writer of schedules: each one's name,
+/// identity and schedule, and when its process started (µs since 1970),
+/// which orders binaries (D-0067).
+pub(crate) struct TickSet {
+    pub(crate) names: Vec<&'static str>,
+    pub(crate) specs: Vec<String>,
+    pub(crate) ticks: Vec<&'static TickMeta>,
+    pub(crate) since: i64,
+}
+
+impl TickSet {
+    /// The `Tick` named `name` whose schedule has identity `spec`: one this
+    /// binary fires.
+    pub(crate) fn find(&self, name: &str, spec: &str) -> Option<&'static TickMeta> {
+        let index = self.names.iter().position(|n| *n == name)?;
+        let same = self.specs.get(index).is_some_and(|s| s == spec);
+        self.ticks.get(index).copied().filter(|_| same)
+    }
+}
+
+/// Brings `root`'s schedules in line with `set` when `set`'s process
+/// started after the one that last did (D-0067): a missing schedule is
+/// written, one of another identity is moved to its first firing after now
+/// (for this binary's cron), and the root remembers `set.since`. A process
+/// that started earlier (an old binary still running in a deploy) changes
+/// nothing, so two binaries never rewrite each other back and forth; the
+/// one started last wins. A cron with no firing left is scheduled at
+/// `infinity`. A schedule of a handler `set` does not know is left alone.
+/// Returns how many schedules it wrote.
+pub(crate) async fn sync_schedules(
+    tx: &Transaction<'_>,
+    root: RootId,
+    set: &TickSet,
+) -> Result<u64, Error> {
+    let root_text = uuid_text(root.raw());
+    tx.execute(
+        "INSERT INTO aprumo.work_index (root, pending) VALUES ($1::text::uuid, 0)
+         ON CONFLICT (root) DO NOTHING",
+        &[&root_text],
+    )
+    .await?;
+    let row = tx
+        .query_one(
+            "SELECT ticks_since FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&root_text],
+        )
+        .await?;
+    let since: Option<i64> = row.try_get(0)?;
+    let row = tx
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+            &[],
+        )
+        .await?;
+    let now: i64 = row.try_get(0)?;
+    // A start ahead of the database's clock by more than MAX_CLOCK_AHEAD
+    // is not believed (D-0070): this process never aligns, and one written
+    // by such a process does not stop the others.
+    let ahead = |micros: i64| micros > now.saturating_add(MAX_CLOCK_AHEAD_MICROS);
+    if ahead(set.since) {
+        return Ok(0);
+    }
+    if since.is_some_and(|since| !ahead(since) && since >= set.since) {
+        return Ok(0);
+    }
+    let mut written = 0;
+    for ((name, spec), tick) in set.names.iter().zip(&set.specs).zip(&set.ticks) {
+        let next = schedule::next_tick(tx, now, tick).await?;
+        written += tx
+            .execute(
+                "INSERT INTO aprumo.schedules AS s (root, handler, spec, next_at)
+                 VALUES ($1::text::uuid, $2, $3,
+                         coalesce(timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
+                                  'infinity'))
+                 ON CONFLICT (root, handler) DO UPDATE
+                     SET spec = EXCLUDED.spec, next_at = EXCLUDED.next_at
+                     WHERE s.spec <> EXCLUDED.spec",
+                &[&root_text, name, spec, &next],
+            )
+            .await?;
+    }
+    tx.execute(
+        "UPDATE aprumo.work_index SET ticks_since = $2 WHERE root = $1::text::uuid",
+        &[&root_text, &set.since],
+    )
+    .await?;
+    refresh_index_tick(tx, root, set).await?;
+    Ok(written)
+}
+
+/// The index's next firing for `root`: the earliest `next_at` among the
+/// schedules of the handlers this binary knows. One it reads differently
+/// counts too, but never before `SKIPPED_TICK_BACKOFF` from now (D-0072):
+/// the root is still found, and the skip reported
+/// (`Report::skipped_ticks`, `worker::skipped_ticks`, D-0070), at the back
+/// of the round, so such roots never starve the partition's rows (D4). A
+/// handler it does not know waits for a binary that knows it.
+pub(crate) async fn refresh_index_tick(
+    tx: &Transaction<'_>,
+    root: RootId,
+    set: &TickSet,
+) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE aprumo.work_index
+         SET next_tick = (
+             SELECT min(CASE WHEN s.spec = ($3::text[])[array_position($2::text[], s.handler)]
+                             THEN s.next_at
+                             ELSE greatest(s.next_at, now() + make_interval(secs => $4)) END)
+             FROM aprumo.schedules s
+             WHERE s.root = $1::text::uuid AND s.handler = ANY($2::text[]))
+         WHERE root = $1::text::uuid",
+        &[
+            &uuid_text(root.raw()),
+            &set.names,
+            &set.specs,
+            &crate::worker::SKIPPED_TICK_BACKOFF.as_secs_f64(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// One outbox row about to be written.
 struct NewRow<'a> {
     seq: u64,
@@ -213,6 +446,8 @@ struct NewRow<'a> {
     subject: u128,
     handler: &'static HandlerRun,
     snapshot: Json,
+    /// When it is due, in µs since 1970 (`after:`); `None`: now.
+    due: Option<i64>,
     dead: Option<&'static str>,
 }
 
@@ -234,6 +469,45 @@ impl Executor {
         self.declarations.runnables.get(index).copied().flatten()
     }
 
+    /// The catalog's calendars.
+    pub(crate) fn calendars(&self) -> &'static [aprumo::schedule::CalendarMeta] {
+        self.declarations.calendars
+    }
+
+    /// The catalog's `Tick`s as the writer of schedules (D-0067).
+    pub(crate) fn tick_set(&self) -> TickSet {
+        let mut set = TickSet {
+            names: Vec::new(),
+            specs: Vec::new(),
+            ticks: Vec::new(),
+            since: self.started,
+        };
+        for (name, tick) in ticks(self.declarations.handlers) {
+            set.names.push(name);
+            set.specs.push(tick_spec(tick));
+            set.ticks.push(tick);
+        }
+        set
+    }
+
+    /// Brings `root`'s schedules in line with the catalog's `Tick`s now,
+    /// as the worker does when it visits a root (D-0067): writes the root's
+    /// row of the worker's index if it has none, each missing schedule
+    /// starts at its first firing after now, one of another identity (a
+    /// changed cron or zone) is moved to it. Nothing changes when a process
+    /// started later already did it. `create_root` does this for a new
+    /// root. **Call it once per root created before 0.3 milestone R2**
+    /// (D-0071): a root with no row in the worker's index (one that never
+    /// woke a handler) is invisible to the worker, which cannot schedule
+    /// its `Tick`s by itself. Returns how many schedules it wrote.
+    pub async fn schedule(&self, client: &mut Client, root: RootId) -> Result<u64, ExecError> {
+        let set = self.tick_set();
+        let tx = begin_root(client, root).await?;
+        let written = sync_schedules(&tx, root, &set).await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
     /// Whether some Operation handler `run` declares (its `calls`) gives or
     /// takes a membership: its transaction takes the membership lock
     /// exclusive.
@@ -250,8 +524,10 @@ impl Executor {
     /// of the causer's authority (RV-26). A row is born `dead`, with its
     /// Event, past [`MAX_HANDLER_DEPTH`], for a `causer` handler whose
     /// causer is the base itself (it has no authority of its own, S7), or
-    /// past [`MAX_SNAPSHOT_GRANTS`]. Past [`MAX_PENDING_PER_ROOT`] pending
-    /// rows in the root, the whole Operation is refused (`TooManyPending`).
+    /// past [`MAX_SNAPSHOT_GRANTS`]. Past [`MAX_PENDING_PER_ROOT`] rows due
+    /// in the root, the whole Operation is refused (`TooManyPending`); past
+    /// [`MAX_WAITING_PER_ROOT`] rows of an `after` waiting, too
+    /// (`TooManyWaiting`, D-0068).
     pub(super) async fn write_outbox(
         &self,
         tx: &Transaction<'_>,
@@ -264,6 +540,8 @@ impl Executor {
         let mut rows: Vec<NewRow<'_>> = Vec::new();
         let system_snapshot = json!({ "v": SNAPSHOT_VERSION, "actor": actor_json(actor) });
         let mut causer_snapshot: Option<Result<Json, &'static str>> = None;
+        // The statement's time, in µs, read once if some handler waits.
+        let mut base: Option<i64> = None;
         for (seq, kind, subject) in events {
             for handler in self.declarations.handlers {
                 if !wakes(kind, &handler.meta.on) {
@@ -283,9 +561,17 @@ impl Executor {
                         }
                     }
                 };
+                // `after:` (D5): due later, or past MAX_AFTER_DAYS born dead.
+                let (due, far) = match handler.meta.after {
+                    None => (None, None),
+                    Some(after) => match after_due(tx, &mut base, after).await? {
+                        Some(due) => (Some(due), None),
+                        None => (None, Some("after_too_far")),
+                    },
+                };
                 let dead = match depth > MAX_HANDLER_DEPTH {
                     true => Some("too_deep"),
-                    false => refused,
+                    false => refused.or(far),
                 };
                 rows.push(NewRow {
                     seq: *seq,
@@ -293,6 +579,7 @@ impl Executor {
                     subject: *subject,
                     handler,
                     snapshot,
+                    due,
                     dead,
                 });
             }
@@ -301,29 +588,57 @@ impl Executor {
             return Ok(());
         }
         let root_text = uuid_text(root.raw());
-        let pending = rows.iter().filter(|r| r.dead.is_none()).count();
-        let pending = i64::try_from(pending).map_err(|_| ExecError::TooManyPending)?;
+        // Rows due now are the queue (`pending`); rows of an `after` wait
+        // apart (`waiting`, D-0068), each under its own ceiling.
+        let live = |waits: bool| {
+            rows.iter()
+                .filter(move |r| r.dead.is_none() && r.due.is_some() == waits)
+        };
+        let pending = i64::try_from(live(false).count()).map_err(|_| ExecError::TooManyPending)?;
+        let waiting = i64::try_from(live(true).count()).map_err(|_| ExecError::TooManyWaiting)?;
         if pending > MAX_PENDING_PER_ROOT {
             return Err(ExecError::TooManyPending);
         }
-        if pending > 0 {
-            // The counter, not count(*) (RV-22): it goes up here and down
+        if waiting > MAX_WAITING_PER_ROOT {
+            return Err(ExecError::TooManyWaiting);
+        }
+        if pending + waiting > 0 {
+            // The counters, not count(*) (RV-22): they go up here and down
             // where a row stops being pending.
             let counted = tx
                 .query_opt(
-                    "INSERT INTO aprumo.work_index AS w (root, pending, next_due)
-                     VALUES ($1::text::uuid, $2, statement_timestamp())
+                    "INSERT INTO aprumo.work_index AS w (root, pending, waiting, next_due)
+                     VALUES ($1::text::uuid, $2, $3, statement_timestamp())
                      ON CONFLICT (root) DO UPDATE
                          SET pending = w.pending + EXCLUDED.pending,
-                             next_due = CASE WHEN w.pending = 0 THEN EXCLUDED.next_due
+                             waiting = w.waiting + EXCLUDED.waiting,
+                             next_due = CASE WHEN w.pending + w.waiting = 0 THEN EXCLUDED.next_due
                                              ELSE least(w.next_due, EXCLUDED.next_due) END
-                         WHERE w.pending + EXCLUDED.pending <= $3
+                         WHERE w.pending + EXCLUDED.pending <= $4
+                           AND w.waiting + EXCLUDED.waiting <= $5
                      RETURNING pending",
-                    &[&root_text, &pending, &MAX_PENDING_PER_ROOT],
+                    &[
+                        &root_text,
+                        &pending,
+                        &waiting,
+                        &MAX_PENDING_PER_ROOT,
+                        &MAX_WAITING_PER_ROOT,
+                    ],
                 )
                 .await?;
             if counted.is_none() {
-                return Err(ExecError::TooManyPending);
+                // Which ceiling: the queue's first, as it was checked first.
+                let row = tx
+                    .query_one(
+                        "SELECT pending + $2 > $3 FROM aprumo.work_index WHERE root = $1::text::uuid",
+                        &[&root_text, &pending, &MAX_PENDING_PER_ROOT],
+                    )
+                    .await?;
+                let full: bool = row.try_get(0)?;
+                return Err(match full {
+                    true => ExecError::TooManyPending,
+                    false => ExecError::TooManyWaiting,
+                });
             }
         }
         let mut dead_events = Vec::new();
@@ -336,10 +651,13 @@ impl Executor {
             tx.execute(
                 "INSERT INTO aprumo.outbox
                      (root, id, event_seq, kind, subject, handler, state, due_at, depth,
-                      authority_snapshot, reason, finished_at)
+                      authority_snapshot, reason, finished_at, waits)
                  VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::text::uuid, $6, $7,
-                         statement_timestamp(), $8, $9, $10,
-                         CASE WHEN $7 = 'pending' THEN NULL ELSE statement_timestamp() END)",
+                         coalesce(timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
+                                  statement_timestamp()),
+                         $8, $9, $10,
+                         CASE WHEN $7 = 'pending' THEN NULL ELSE statement_timestamp() END,
+                         $12)",
                 &[
                     &root_text,
                     &uuid_text(new_id()?),
@@ -351,6 +669,8 @@ impl Executor {
                     &depth,
                     &row.snapshot,
                     &row.dead,
+                    &row.due,
+                    &(row.dead.is_none() && row.due.is_some()),
                 ],
             )
             .await?;
@@ -358,10 +678,14 @@ impl Executor {
                 dead_events.push(handler_draft(
                     DEAD_EVENT,
                     row.handler.meta.name,
-                    Some(row.seq),
+                    Some(EventAt::Seq(row.seq)),
                     code,
                 ));
             }
+        }
+        // Rows due later (`after`) move the index's next due time.
+        if pending + waiting > 0 {
+            crate::worker::next_due(tx, root).await?;
         }
         chain::append_all(tx, root, dead_events).await?;
         Ok(())
@@ -773,7 +1097,7 @@ impl Executor {
                  VALUES ($1::text::uuid, 1, statement_timestamp())
                  ON CONFLICT (root) DO UPDATE
                      SET pending = w.pending + 1,
-                         next_due = CASE WHEN w.pending = 0 THEN EXCLUDED.next_due
+                         next_due = CASE WHEN w.pending + w.waiting = 0 THEN EXCLUDED.next_due
                                          ELSE least(w.next_due, EXCLUDED.next_due) END
                      WHERE w.pending + 1 <= $2
                  RETURNING pending",
@@ -786,7 +1110,8 @@ impl Executor {
         tx.execute(
             "UPDATE aprumo.outbox
              SET state = 'pending', attempts = 0, due_at = statement_timestamp(),
-                 leased_until = NULL, lease_id = NULL, reason = NULL, finished_at = NULL
+                 leased_until = NULL, lease_id = NULL, reason = NULL, finished_at = NULL,
+                 waits = false
              WHERE root = $1::text::uuid AND id = $2::text::uuid",
             &[&root_text, &uuid_text(row)],
         )
@@ -819,7 +1144,8 @@ impl Executor {
         let tx = self.structural(client, root, caller).await?;
         let rows = tx
             .query(
-                "SELECT id::text, handler, event_seq, coalesce(reason, ''), attempts
+                "SELECT id::text, handler, event_seq, coalesce(reason, ''), attempts,
+                        (extract(epoch FROM tick_at) * 1000000)::bigint
                  FROM aprumo.outbox
                  WHERE root = $1::text::uuid AND state = 'dead'
                  ORDER BY finished_at DESC, id LIMIT $2",
@@ -836,6 +1162,7 @@ impl Executor {
                 id: parse_uuid(&id).ok_or(ExecError::Conflict)?,
                 handler: row.try_get(1)?,
                 event: event.and_then(|e| u64::try_from(e).ok()),
+                tick: row.try_get(5)?,
                 born_dead: BORN_DEAD.contains(&reason.as_str()),
                 reason,
                 attempts: row.try_get(4)?,

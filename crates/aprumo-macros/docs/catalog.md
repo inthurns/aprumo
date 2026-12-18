@@ -9,6 +9,7 @@ aprumo::catalog! {
     roles: [teller, manager],
     read_models: [accounts],     // define_read_model!, optional
     handlers: [notify_large],    // define_handler!, optional (since 0.3)
+    calendars: [br],             // define_calendar!, optional (since 0.3)
     role_admin: staff,
 }
 ```
@@ -31,7 +32,9 @@ aprumo::catalog! {
   Contacts may call.
 - Handlers, also at compile time: each listens to a kind some listed
   Operation generates (else the closest is named); each `op!` names a
-  listed Operation; a `system` owner is a listed role; each Operation's
+  listed Operation; a `system` owner is a listed role; a calendar a
+  handler uses (`after: N business_days(<cal>)`, `Tick(.., tz: <cal>)`) is
+  listed under `calendars`; each Operation's
   `triggers` is exact; and no handler leads back to an Operation that
   wakes it (the cycle is shown).
 - Read models, also at compile time:

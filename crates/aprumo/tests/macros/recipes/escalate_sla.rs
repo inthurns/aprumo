@@ -1,5 +1,5 @@
 // Design §5: the approval that escalates after two business days. Needs
-// `after` and `define_calendar!` (0.3, milestone R2).
+// `after` and `define_calendar!` (0.3, milestone R2, where it compiles).
 use aprumo::{catalog, define_calendar, define_handler, define_operation, define_role, define_type};
 
 define_calendar! { br, weekend: [sat, sun], holidays: "calendars/br.txt", tz: "America/Sao_Paulo" }

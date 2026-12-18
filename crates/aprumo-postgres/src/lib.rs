@@ -26,6 +26,7 @@ use tokio_postgres::{Client, Transaction};
 pub mod chain;
 pub mod executor;
 pub mod roles;
+pub mod schedule;
 pub mod worker;
 
 /// Role that owns every table of the base. Cannot log in.
@@ -87,6 +88,9 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
     (APP_ROLE, "outbox", "UPDATE"),
     (APP_ROLE, "roots", "INSERT"),
     (APP_ROLE, "roots", "SELECT"),
+    (APP_ROLE, "schedules", "INSERT"),
+    (APP_ROLE, "schedules", "SELECT"),
+    (APP_ROLE, "schedules", "UPDATE"),
     (APP_ROLE, "schema", "USAGE"),
     (APP_ROLE, "work_index", "INSERT"),
     (APP_ROLE, "work_index", "SELECT"),
@@ -107,7 +111,7 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
 pub const MAX_REPORTED_CULPRITS: i64 = 10;
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 12] = [
+const MIGRATIONS: [(i32, &str); 14] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
@@ -123,6 +127,8 @@ const MIGRATIONS: [(i32, &str); 12] = [
     (10, include_str!("../migrations/0010_owner_slot.sql")),
     (11, include_str!("../migrations/0011_aggregate.sql")),
     (12, include_str!("../migrations/0012_outbox_workers.sql")),
+    (13, include_str!("../migrations/0013_schedules.sql")),
+    (14, include_str!("../migrations/0014_schedule_identity.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.
@@ -204,6 +210,28 @@ pub enum Error {
     Malformed {
         /// Sequence of the Event.
         seq: i64,
+    },
+    /// A calendar names a time zone the database does not know (SQLSTATE
+    /// 22023 on its zone), met while computing an `after` or a `Tick`.
+    #[error("calendar `{calendar}`: the database does not know the time zone `{zone}`")]
+    UnknownZone {
+        /// The calendar.
+        calendar: String,
+        /// Its zone, as written.
+        zone: String,
+    },
+    /// The database gave a local date or time in a calendar's zone that
+    /// does not read as one (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM`).
+    #[error("calendar `{calendar}`: unreadable local time `{local}` in `{zone}` at {micros} µs")]
+    LocalTime {
+        /// The calendar.
+        calendar: String,
+        /// Its zone.
+        zone: String,
+        /// The instant, in µs since 1970.
+        micros: i64,
+        /// What the database gave.
+        local: String,
     },
     /// The operating system could not provide randomness for salts.
     #[error("no randomness available for salts")]

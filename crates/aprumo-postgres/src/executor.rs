@@ -33,8 +33,8 @@ use std::time::{Duration, SystemTime};
 use aprumo::authz::{self, Authorizer, Decision, Gift, Request, RootPolicies};
 use aprumo::catalog::{Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkSide};
 use aprumo::decl::{
-    Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ReadScope, ShadowedLink,
-    TypeMeta, ValueType, holds,
+    CalendarRefused, Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ReadScope,
+    ShadowedLink, TypeMeta, ValueType, holds,
 };
 use aprumo::event::{Draft, DraftField};
 use aprumo::id::RootId;
@@ -164,6 +164,12 @@ pub enum ExecError {
     /// whole (plan 0.3, RV-22). A fixed 429.
     #[error("too many pending handler runs")]
     TooManyPending,
+    /// The root already has [`crate::worker::MAX_WAITING_PER_ROOT`]
+    /// handler runs of an `after` waiting for their time: the Operation
+    /// that would add more is refused whole (D-0068). A fixed 429, apart
+    /// from [`ExecError::TooManyPending`].
+    #[error("too many handler runs waiting for their time")]
+    TooManyWaiting,
     /// A stored value an aggregate sums or groups by does not read as the
     /// attribute's type (a sum within `aprumo::money::REACHABLE`, an `Int`
     /// dimension within `MAX_JSON_INT`): never a zero nor a `null`.
@@ -251,6 +257,10 @@ pub enum StartError {
     /// The root policies are invalid.
     #[error(transparent)]
     Policy(#[from] authz::PolicyError),
+    /// A calendar written by hand that `define_calendar!` would refuse,
+    /// or one a handler uses that is not the listed one (D-0069).
+    #[error(transparent)]
+    Calendar(#[from] CalendarRefused),
     /// Storage failed.
     #[error(transparent)]
     Storage(#[from] Error),
@@ -297,8 +307,8 @@ pub(crate) struct HandlerOrigin {
     pub(crate) depth: i32,
     /// The handler.
     pub(crate) handler: &'static str,
-    /// The seq of the Event that woke it.
-    pub(crate) event: u64,
+    /// What woke it: an Event's seq, or when a `Tick` was due.
+    pub(crate) event: aprumo::handler::EventAt,
 }
 
 /// The Cedar `context.via` of a request made for a handler run (plan 0.3,
@@ -318,6 +328,9 @@ pub struct Executor {
     declarations: Declarations,
     catalog: Catalog,
     authorizer: Authorizer,
+    /// When it was made, in µs since 1970: the start of its process, which
+    /// orders binaries as writers of schedules (D-0067).
+    started: i64,
 }
 
 /// An Object as read: type and attributes.
@@ -432,11 +445,19 @@ impl Executor {
     /// when an Operation resolves a Link other than the listed one.
     pub fn new(declarations: Declarations, catalog: Catalog) -> Result<Self, StartError> {
         declarations.check_links()?;
+        declarations.check_calendars()?;
         let authorizer = Authorizer::new(catalog.clone())?;
+        // A clock before 1970 orders this process first: it wins nothing.
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_micros()).ok())
+            .unwrap_or(0);
         Ok(Self {
             declarations,
             catalog,
             authorizer,
+            started,
         })
     }
 
@@ -446,7 +467,8 @@ impl Executor {
     }
 
     /// Creates a root with its policies, its default roles, and `first`
-    /// holding `first_role`, signing in as `first_identity` (a system step).
+    /// holding `first_role`, signing in as `first_identity` (a system step),
+    /// and each `Tick` handler scheduled from its first firing after now.
     pub async fn create_root(
         &self,
         client: &mut Client,
@@ -462,9 +484,8 @@ impl Executor {
             root,
             policies,
             &self.catalog.roles,
-            first,
-            first_role,
-            first_identity,
+            (first, first_role, first_identity),
+            &self.tick_set(),
         )
         .await?;
         Ok(())
@@ -2004,10 +2025,13 @@ impl Executor {
                 HANDLER_FIELD.to_owned(),
                 field(origin.handler.as_bytes().to_vec()),
             );
-            operation_fields.insert(
-                CAUSE_FIELD.to_owned(),
-                field(origin.event.to_string().into_bytes()),
-            );
+            // An Event by its seq; a `Tick` (no Event) by `tick:` and when
+            // it was due, in µs.
+            let cause = match origin.event {
+                aprumo::handler::EventAt::Seq(seq) => seq.to_string(),
+                aprumo::handler::EventAt::Tick(micros) => format!("tick:{micros}"),
+            };
+            operation_fields.insert(CAUSE_FIELD.to_owned(), field(cause.into_bytes()));
         }
         let operation = chain::append(
             tx,

@@ -793,6 +793,7 @@ enum Answer {
     Unprocessable(&'static str),
     TooMany,
     TooManyPending,
+    TooManyWaiting,
     Internal,
 }
 
@@ -818,6 +819,7 @@ fn refusal(error: ExecError) -> Answer {
         ExecError::AggregateTooLarge => Answer::Unprocessable("aggregate_too_large"),
         ExecError::RateLimited => Answer::TooMany,
         ExecError::TooManyPending => Answer::TooManyPending,
+        ExecError::TooManyWaiting => Answer::TooManyWaiting,
         ExecError::NoSuchRole
         | ExecError::UndeclaredEffect
         | ExecError::CheckWrote
@@ -860,6 +862,12 @@ fn answer(answer: Answer) -> Response {
         Answer::TooManyPending => (
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":"too_many_pending"}"#.to_owned(),
+        ),
+        // Its ceiling of handler runs of an `after` waiting for their time
+        // (D-0068), apart from the queue: the same bytes always.
+        Answer::TooManyWaiting => (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"too_many_waiting"}"#.to_owned(),
         ),
         Answer::Internal => (
             StatusCode::INTERNAL_SERVER_ERROR,

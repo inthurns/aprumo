@@ -1,0 +1,41 @@
+error[E0080]: evaluation panicked: handler `nightly`: cron `0 9 * * mon`: field 5 (day of the week, 0-6): `mon` is not `*`, `a`, `a-b`, `*/step` or `a-b/step` (numbers only; lists with `,`)
+  --> tests/macros/fail/handler_tick_names.rs:16:37
+   |
+16 | define_handler! { nightly, on: Tick("0 9 * * mon"), as: system(owner: manager, ops: []),
+   |                                     ^^^^^^^^^^^^^ evaluation of `<nightly as aprumo::handler::Handler>::META` failed here
+
+note: erroneous constant encountered
+  --> tests/macros/fail/handler_tick_names.rs:16:1
+   |
+16 | / define_handler! { nightly, on: Tick("0 9 * * mon"), as: system(owner: manager, ops: []),
+17 | |     do: |_ev| Ok(()),
+18 | | }
+   | |_^
+   |
+   = note: this note originates in the macro `define_handler` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+note: erroneous constant encountered
+  --> tests/macros/fail/handler_tick_names.rs:19:1
+   |
+19 | / catalog! {
+20 | |     types: [Approval],
+21 | |     links: [],
+22 | |     operations: [approval.request, approval.escalate],
+...  |
+26 | |     role_admin: staff,
+27 | | }
+   | |_^
+   |
+   = note: this note originates in the macro `catalog` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+note: erroneous constant encountered
+  --> tests/macros/fail/handler_tick_names.rs:22:18
+   |
+22 |     operations: [approval.request, approval.escalate],
+   |                  ^^^^^^^^
+
+note: erroneous constant encountered
+  --> tests/macros/fail/handler_tick_names.rs:22:36
+   |
+22 |     operations: [approval.request, approval.escalate],
+   |                                    ^^^^^^^^

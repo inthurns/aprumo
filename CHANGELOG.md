@@ -106,6 +106,71 @@ Handlers, run (0.3, milestone R1b).
   a large order and a reassignment, both handlers.
 - `ExecError` gains `TooManyPending`; `TRANSACTION_LIMIT_MS` is public.
 
+`after`, calendars and `Tick` (0.3, milestone R2).
+
+- **Migrations 0013 and 0014** (`aprumo.schedules` with each schedule's
+  identity, `work_index.next_tick`, `ticks_since` and `waiting`,
+  `outbox.waits`, one outbox row per `Tick` firing). Nothing to do by
+  hand.
+- **`after:`** on `define_handler!`: a duration (`after: 30m`, 1 s to
+  `MAX_AFTER`, 365 days) or `after: N business_days(<calendar>)` (1 to
+  `MAX_BUSINESS_DAYS`, 200). The row is due then; a count that ends more
+  than `MAX_AFTER_DAYS` (365, derived from `MAX_AFTER`) days later is
+  born `dead` (`after_too_far`). **Every row in the queue counts in
+  `MAX_PENDING_PER_ROOT`.** A row of an `after` not yet due stays out of
+  it, in `MAX_WAITING_PER_ROOT` (100 000); past that the Operation is
+  refused whole with `ExecError::TooManyWaiting`, a fixed 429
+  `{"error":"too_many_waiting"}`. Due, it enters the queue when the worker
+  leases it, only if the queue has room; otherwise it waits.
+- **`define_calendar!`** (`weekend`, `holidays` file, `tz`, all required)
+  and **`catalog! { calendars: [...] }`**: a handler's calendar is listed.
+  The holidays file is the whole truth: past its last date every weekday
+  is a business day; `base explain <calendar>` shows the last one. Time
+  zones come from Postgres; **a worker refuses to start**
+  (`WorkerError::UnknownZone`) when a calendar's zone is unknown there,
+  and a zone unknown in the middle of `create_root` or an `after` is
+  `Error::UnknownZone`, naming the calendar. **`Executor::new` refuses**
+  (`StartError::Calendar`) a calendar written by hand that
+  `define_calendar!` would refuse, and a handler using a calendar that is
+  not exactly the listed one.
+- **`on: Tick("<cron>"[, tz: <calendar>])`**: five fields, compile-checked
+  (no seconds: `MIN_TICK` is one minute; not both day fields; a cron that
+  never fires is refused). A `Tick` handler acts as `system`, with no
+  `uses`, no `after`, no causer. `create_root` schedules each one and
+  writes the root's row of the worker's index. **For each root created
+  before 0.3, call `Executor::schedule(client, root)` once after
+  deploying:** a root that never woke a handler has no row in the
+  worker's index, and the worker cannot find it. In roots that have one,
+  the worker schedules a new `Tick` and reschedules a changed one (cron or
+  zone) from now, the first time a process started after the last one
+  that did visits the root. During a deploy, a process started earlier
+  neither fires nor rewrites a schedule it reads differently, and says so
+  in `Report::skipped_ticks` at every visit and in
+  **`worker::skipped_ticks(client, executor, root)`**, a read to poll like
+  `lag` (`run` keeps running). Such a schedule never puts its root ahead
+  of work due elsewhere: its index entry is at least
+  `SKIPPED_TICK_BACKOFF` (10 min) from now. **A deploy that changes a
+  `Tick` restarts its new processes after the last old one exits** (an
+  old process restarted in the middle wins, and once it exits nothing
+  realigns by itself). A process whose start is more than
+  `MAX_CLOCK_AHEAD` (60 s) ahead of the database's clock aligns nothing,
+  and `worker::run` refuses to start (`WorkerError::ClockAhead`).
+  Missed firings fire once.
+- **API changes:** `HandlerMeta.on` is an `On` (`On::Event(kind)` or
+  `On::Tick(..)`) and `HandlerMeta` gains `after`; `HandlerEvent.kind` is
+  an `On` (`ev.kind.event()` gives the `EventKind` of an Event);
+  `EventAt` gains `Tick(µs)` and is no longer `non_exhaustive`;
+  `Declarations` gains `calendars` (and `check_calendars`); `StartError`
+  gains `Calendar`; `Error` gains `UnknownZone` and `LocalTime`;
+  `ExecError` gains `TooManyWaiting`; `DeadRow` gains `tick`;
+  `worker::Report` gains `ticks` and `skipped_ticks`. Code that builds these by hand adds the
+  fields. `handler::wakes` replaces `generates` where an `On` is at hand.
+- `base explain` shows a handler's `after`, the next firing of a `Tick`
+  in UTC (for a `Tick` with `tz:`, only that it fires at local time
+  there: no instant, the CLI has no zone data) and a calendar; a `Tick`
+  shows as written (`Tick("0 3 * * *")`, `Tick("..", tz: <calendar>)`); `base check` finds a `define_calendar!` outside the
+  catalog; `base fix` reads `Tick` handlers (no Operation lists them).
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on

@@ -64,7 +64,8 @@ enum Placement {
 /// One `define_handler!` found: its name and kind.
 struct Handler {
     name: String,
-    on: Kind,
+    /// `None`: a `Tick`, which no Operation wakes.
+    on: Option<Kind>,
 }
 
 /// A `triggers` rewritten.
@@ -192,7 +193,7 @@ pub fn fix_sources(
         let kinds = kinds_of(op, &operations, MAX_NESTING_DEPTH, true);
         let expected: Vec<String> = handlers
             .iter()
-            .filter(|h| kinds.contains(&h.on))
+            .filter(|h| h.on.as_ref().is_some_and(|on| kinds.contains(on)))
             .map(|h| h.name.clone())
             .collect();
         let current: Vec<String> = op
@@ -481,6 +482,17 @@ fn read_handler(tokens: &TokenStream) -> Result<Handler, String> {
         .parse2(tokens.clone())
         .map_err(|e| format!("expected `<name>,` then `key: value` entries ({e})"))?;
     let (_, on) = body.iter().find(|(k, _)| k == "on").ok_or("no `on`")?;
+    // `Tick("<cron>"[, tz: <calendar>])`: woken by its schedule only.
+    let mut tokens = on.clone().into_iter();
+    if let (Some(TokenTree::Ident(word)), Some(TokenTree::Group(_))) =
+        (tokens.next(), tokens.next())
+        && word == "Tick"
+    {
+        return Ok(Handler {
+            name: name.to_string(),
+            on: None,
+        });
+    }
     let parts: Vec<String> = on
         .clone()
         .into_iter()
@@ -497,7 +509,7 @@ fn read_handler(tokens: &TokenStream) -> Result<Handler, String> {
     };
     Ok(Handler {
         name: name.to_string(),
-        on: (subject.clone(), change.clone()),
+        on: Some((subject.clone(), change.clone())),
     })
 }
 

@@ -1,0 +1,5 @@
+error: calendar `br` needs `tz: "<IANA zone>"` (every field is written: no default)
+ --> tests/macros/fail/calendar_no_zone.rs:4:20
+  |
+4 | define_calendar! { br, weekend: [sat, sun], holidays: "calendars/br.txt" }
+  |                    ^^

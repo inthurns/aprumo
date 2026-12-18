@@ -6,6 +6,7 @@
 - [ ] Ruleset da `main`: exigir revisão de CODEOWNERS (*Require review from Code Owners*), se ainda não estiver ligado. Sem isso um PR pode editar o próprio workflow do `tests-guard` (D-0011), e a isenção da D-0024 fica sem o dono no meio.
 - [ ] No crates.io, a 0.1.0 dos cinco crates está yanked e a 0.0.1 não, o contrário do que `docs/release.md` previa. Conferir se foi de propósito (yank é seu, parada 1).
 - [x] ~~**PR #27 (D-0030) espera você:**~~ feito: você autorizou e o renome foi declarado no corpo do PR. o `tests-guard` acusa dois testes removidos, `a_row_whose_seller_left_counts_for_nobody_during_the_grace` e `residue_sealing_a_row_or_editing_a_sum_counts_at_once`. Os dois fixavam o resíduo que a sua D-0030 manda fechar, e os testes novos afirmam a regra mais restritiva no mesmo cenário (lista no PR). Declarar o renome no corpo do PR é decisão sua (remover teste de ataque é parada): se concordar, acrescente ao corpo do #27 as duas linhas `tests-guard: rename aprumo-postgres::aggregates::a_row_whose_seller_left_counts_for_nobody_during_the_grace -> aprumo-postgres::aggregates::a_row_whose_seller_left_counts_for_her_during_the_grace` e `tests-guard: rename aprumo-postgres::aggregates::residue_sealing_a_row_or_editing_a_sum_counts_at_once -> aprumo-postgres::aggregates::sealing_a_row_hides_its_groups_during_the_grace`. O PR também explica como "carência ao selar" foi lida (escopo oculto, não `forbid` atrasado).
+- [ ] **R2 (D-0066): decidir a R27 do plano 0.3.** Ela pede envelhecer `due_at`/`next_at` "pelo papel dono do banco nos testes, nunca pelo papel do app"; para não abrir exceção na lint sem você (regra da D-0024), os testes do R2 envelhecem pelo papel do app com `begin_root`, como o R1b. **Até você decidir, a R27 não está sendo seguida.** Duas saídas, suas: uma exceção nomeada (como a D-0039) para `crates/aprumo-postgres/tests/schedule.rs`, ou rever a R27 para aceitar o app com `begin_root`.
 - [ ] Release 0.2.0: daqui não deu para rodar `gh attestation verify` (a rede da sessão não alcança `tuf-repo-cdn.sigstore.dev`). Se quiser a conferência completa: `gh attestation verify <nome>-0.2.0.crate --repo inthurns/aprumo` nos cinco `.crate`. (O docs.rs já foi conferido: a doc da 0.2.0 dos cinco crates compilou, `doc_status: true`.)
 
 ---
@@ -15,8 +16,46 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a feito; R1b no branch `r1b-worker` (partes 1 e 2 e a correção da revisão 1 feitas; falta a rodada 2 da revisão e o PR).
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a e R1b feitos (#30); R2 no PR #31 (`r2-tick`; revisões 1 e 2 corrigidas, falta a conferência final); depois o R4.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — 0.3 R2, depois da revisão 3 (branch `r2-tick`, PR #31)
+- **Revisão 3:** segurança APROVADO; DX NÃO APROVADO com dois importantes. Rodadas esgotadas: corrigido pela opção mais restritiva (R1), sem nova rodada.
+  - **P1:** leitura `worker::skipped_ticks` para o operador (o `run` descartava o `Report`); `run` recusa partir com relógio adiantado (`ClockAhead`).
+  - **P2:** a agenda pulada vai para o fim da rodada (`SKIPPED_TICK_BACKOFF`, 10 min), sem prender linhas vencidas da partição.
+  - **P3:** a trava do `work_index` a cada arrendamento ficou na pendência de perf do R5. Desenho "Execução (0.3)" sem "que vencem agora".
+- **Decisões:** D-0072.
+- **Testes (antes):** `a_skipped_schedule_goes_to_the_back_of_the_round`; os testes do cron mudado e do processo antigo leem o pulo por `worker::skipped_ticks`.
+- **Prova por mutação:** 4 mutações; 3 derrubam testes; a recusa `ClockAhead` sobrevive (sem como testar, registrada).
+
+## 2026-12-18 — 0.3 R2, revisão 2 (branch `r2-tick`, PR #31; última rodada)
+- **Revisão (dois focos, rodada 2):** os dois NÃO APROVADO. Corrigido:
+  - **A (segurança):** a linha de `after` não contorna mais o teto da fila: fica em `waiting` até vencer e entra na fila no arrendamento só com vaga (índice travado); a fila nunca passa de `MAX_PENDING_PER_ROOT` (D-0068 revista).
+  - **B:** a agenda que o binário lê diferente aparece em `Report::skipped_ticks` a cada visita (o índice continua apontando para ela); início de processo ou `ticks_since` adiantado mais de `MAX_CLOCK_AHEAD` não vale; a regra do deploy que muda um `Tick` está escrita. A ordem declarada ficou pendência (D-0070).
+  - **C:** raízes de antes da 0.3 sem linha no índice precisam de `Executor::schedule` (CHANGELOG e doc); o `create_root` escreve a linha mesmo sem `Tick`; binário sem `Tick` não abre transação nem procura raízes para alinhar (D-0071).
+  - Menores: D-0066 e "Para o dono" citam a R27 e dizem que ela não está sendo seguida até a decisão; os dois 429 como resíduo R7 nas pendências.
+- **Decisões:** D-0066 e D-0068 revistas; D-0070 e D-0071.
+- **Testes de ataque (antes):** `rows_of_an_after_enter_the_queue_only_when_it_has_room`, `an_older_process_that_wins_and_exits_leaves_the_skip_visible`, `a_since_ahead_of_the_database_clock_is_ignored`, `a_root_from_before_0_3_is_scheduled_by_executor_schedule_not_by_the_worker`, `create_root_writes_the_index_row_even_without_a_tick`; o teste do cron mudado passa a exigir o pulo visível.
+- **Prova por mutação:** 9 mutações, uma a uma; 8 derrubam testes; o lado do próprio processo adiantado sobrevive (sem como testar) e está registrado como não provado (D-0070).
+- **Dono precisa:** decidir a R27 (item em "Para o dono").
+
+## 2026-12-18 — 0.3 R2, revisão 1 (branch `r2-tick`, PR #31)
+- **Revisão (dois focos, rodada 1):** os dois NÃO APROVADO. Corrigido:
+  - **S1 (segurança):** a entrada nova `set_config` sancionada na lint para `tests/schedule.rs` saiu (relaxar a lint pede o dono, D-0024), e o helper que rodava SQL arbitrário como superusuário também; os testes envelhecem pelo app com `begin_root`, como o R1b. A divergência do texto do plano está nas pendências e em "Para o dono".
+  - **I1/I2:** identidade de cada agenda (`schedules.spec`) e quem alinhou por último (`work_index.ticks_since`, migração 0014): o worker semeia `Tick` novo e recalcula o mudado (cron ou fuso, inclusive o parado em `infinity`) na primeira visita de um processo que começou depois; a rodada acha essas raízes; o binário que começou antes nem dispara nem reescreve agenda que lê diferente (o último a começar vence; sem vai e volta).
+  - **I3:** linhas de `after` contam em `waiting` (`MAX_WAITING_PER_ROOT`, 429 `too_many_waiting`), não na fila.
+  - Menores: erros que nomeiam calendário e fuso (`UnknownZone`, `LocalTime`), mensagem do cron sobre `/passo`, `Display` do `Tick` como se escreve, `refresh_index_tick`, `MAX_AFTER_DAYS` derivado, `Executor::new` confere os calendários (e os que os handlers usam), desenho e CHANGELOG dizem que o `explain` de um `Tick` num fuso não mostra o instante, comentário do "estritamente depois". O Event de `Tick` parado e o exemplo de ponta a ponta viraram pendência.
+- **Decisões:** D-0066 revista; D-0067 a D-0069.
+- **Testes de ataque (antes da implementação):** 7 no Postgres (cron mudado com binário antigo e rollback, fuso mudado, `Tick` novo numa rodada, linhas que esperam com teto próprio, fuso desconhecido no `create_root`, calendário recusado pelo `Executor`).
+- **Prova por mutação:** 18 mutações uma a uma, mais 2 em par. 15 derrubam um teste sozinhas; 3 sobrevivem sozinhas por ter outra camada: o filtro de identidade no disparo, no SQL e no `TickSet::find` (desligados juntos, cai), e a pré-conferência do teto de espera em Rust (o SQL cobre; desligados juntos, cai). Detalhe na D-0067 a D-0069.
+- **Dono precisa:** o item do R2 em "Para o dono" (só se quiser o texto do plano).
+
+## 2026-12-18 — 0.3 R2: `after`, calendários e `Tick` (branch `r2-tick`)
+- **Entrou:** `aprumo::schedule` (datas, calendários, cron de cinco campos); `define_calendar!` e `catalog! { calendars }`; `after: 30m` e `after: N business_days(cal)` (vencimento na gravação, além de 365 dias nasce morto `after_too_far`); `on: Tick("cron"[, tz: cal])` só `system`, sem `self`, causer nem `after`; migração 0013 (`aprumo.schedules`, `work_index.next_tick`, um disparo por linha do outbox); semeadura no `create_root` e `Executor::schedule`; disparo no worker (perdidos viram um, teto de pendentes, handler desconhecido espera, fuso conferido no início); `base explain` do `after`, do próximo disparo e do calendário; `base check`/`fix` com calendário e `Tick`. Fusos pelo Postgres, sem dependência nova.
+- **Decisões:** D-0061 a D-0066.
+- **Testes de ataque:** 20 casos trybuild novos (segundos, dois dias, nunca dispara, campo fora da faixa, nomes, causer, `self`, `after` num `Tick`, `Tick.x`, fuso e calendário não listados, `after` zero e acima do teto, dias úteis acima do teto, feriado inválido, fora de ordem, fim de semana inteiro, fuso malformado, sem fuso, dia inválido); `tests/schedule.rs` no Postgres (17: semeadura, perdidos, dois workers, partição e raiz, handler desconhecido, teto, descoberta por `next_tick`, linhas e `HandlerRun` malformados, `after` por duração, dias úteis e tetos, fuso desconhecido, cola contra o modelo puro e horário de verão); proptests puros; a receita `escalate_sla` compila (roda no `declarations`).
+- **Prova por mutação:** 36 mutações (21 no Postgres e no worker, 15 nas macros e no `Cron`). 34 derrubam um teste (as 15 de macro aplicadas juntas numa rodada do trybuild, que mudou exatamente os 15 casos visados e nenhum outro; as do Postgres uma a uma); o `SKIP LOCKED` (três camadas) e o filtro de handlers conhecidos no SQL (duas) sobrevivem sozinhos e caem com as camadas juntas. Não mutados: a marca `tick` na chave (nenhuma chamada de `Tick` existe no R2) e a constante que força o `META` de um handler fora do catálogo (o `catalog!` também avalia). Detalhe nas decisões.
+- **Pendências novas:** "R2, o que ficou" em `plan-0.3-reacoes.md`.
 
 ## 2026-12-17 — 0.3 R1b, revisão 1 (branch `r1b-worker`)
 - **Entrou:** `TooManyStuck` antes de arrendar e estado atômico das presas; toda falha da linha classificada (transitória volta, definitiva `dead` com código preciso, sem "pega tudo"); linha malformada morre sozinha; teto de `op!` no `Scope::call`; `context.via` (`direct`/`handler`) e campos `aprumo.handler`/`aprumo.cause`; `dead_handler_rows`; alvo só referenciado sem atributos; um `System` só; o exemplo do worker roda também `review_reassigned`.

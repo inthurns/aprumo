@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handler `escalate_sla` uses calendar `br`, which `calendars` does not list; add it: `calendars: [br, ...]`
+  --> tests/macros/fail/handler_calendar_unlisted.rs:22:1
+   |
+22 | / catalog! {
+23 | |     types: [Approval],
+24 | |     links: [],
+25 | |     operations: [approval.request, approval.escalate],
+...  |
+29 | |     role_admin: staff,
+30 | | }
+   | |_^ evaluation of `_::_` failed here
