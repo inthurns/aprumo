@@ -58,10 +58,9 @@ pub struct TrustUse {
     pub line: usize,
     /// The handler.
     pub handler: String,
-    /// Whether it is the recipient of a `deliver` (not an `op!` argument).
-    pub deliver: bool,
-    /// The `op!`'s (or the `deliver`'s) index in the `do`.
-    pub op: usize,
+    /// The `op!` (or the `deliver`) it is an argument of, with its index
+    /// in the `do` (the `op!`s and the `deliver`s counted apart).
+    pub call: TrustCall,
     /// `target` or the input field (`op!`), `to` (`deliver`).
     pub argument: String,
     /// The `.trust`'s index in the handler.
@@ -75,10 +74,13 @@ pub struct TrustUse {
 impl TrustUse {
     /// Its `trust.lock` line.
     pub fn entry(&self) -> String {
-        let call = if self.deliver { "deliver" } else { "op" };
+        let (call, index) = match self.call {
+            TrustCall::Op(index) => ("op", index),
+            TrustCall::Deliver(index) => ("deliver", index),
+        };
         format!(
-            "{} {call}{}.{} #{} {} {}",
-            self.handler, self.op, self.argument, self.occurrence, self.hash, self.reason
+            "{} {call}{index}.{} #{} {} {}",
+            self.handler, self.argument, self.occurrence, self.hash, self.reason
         )
     }
 }
@@ -107,14 +109,9 @@ pub fn from_handlers(handlers: &[HandlerRun], source_uses: &[TrustUse]) -> Vec<T
     let mut found = Vec::new();
     for handler in handlers {
         for site in handler.meta.trusts {
-            let (deliver, op) = match site.at.call {
-                TrustCall::Op(op) => (false, op),
-                TrustCall::Deliver(index) => (true, index),
-            };
             let shown = source_uses.iter().find(|u| {
                 u.handler == handler.meta.name
-                    && u.deliver == deliver
-                    && u.op == op
+                    && u.call == site.at.call
                     && u.argument == site.at.argument
                     && u.occurrence == site.at.occurrence
             });
@@ -126,8 +123,7 @@ pub fn from_handlers(handlers: &[HandlerRun], source_uses: &[TrustUse]) -> Vec<T
                 file,
                 line,
                 handler: handler.meta.name.to_owned(),
-                deliver,
-                op,
+                call: site.at.call,
                 argument: site.at.argument.to_owned(),
                 occurrence: site.at.occurrence,
                 hash: expr_hash(site.expr),
@@ -223,8 +219,13 @@ impl Handlers<'_> {
             } else {
                 &mut op_count
             };
-            let op = *counter;
+            let index = *counter;
             *counter += 1;
+            let call = if *deliver {
+                TrustCall::Deliver(index)
+            } else {
+                TrustCall::Op(index)
+            };
             let found = if *deliver {
                 recipient(args)
             } else {
@@ -238,8 +239,7 @@ impl Handlers<'_> {
                     file: self.file.to_owned(),
                     line,
                     handler: name.to_string(),
-                    deliver: *deliver,
-                    op,
+                    call,
                     argument,
                     occurrence,
                     hash,
@@ -279,8 +279,10 @@ fn collect_ops(tokens: TokenStream, ops: &mut Vec<(bool, TokenStream)>) {
             i += 3;
             continue;
         }
-        let after_dot =
-            i > 0 && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+        // The rule of `define_handler!` (`mark_deliver`): a `deliver` after
+        // `.` or `:` is a method or a path, not the base's.
+        let after_dot = i > 0
+            && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.' || p.as_char() == ':');
         let deliver = match (&tokens[i], tokens.get(i + 1)) {
             (TokenTree::Ident(name), Some(TokenTree::Group(args)))
                 if name == "deliver"

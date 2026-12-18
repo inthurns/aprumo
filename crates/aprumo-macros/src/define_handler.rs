@@ -291,10 +291,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             });
         }
         let count = field_texts.len();
-        let too_many =
-            format!("handler `{name}`: a `deliver` names at most `MAX_DELIVER_FIELDS` fields");
-        checks.push(quote! {
-            const _: () = assert!(#count <= ::aprumo::handler::MAX_DELIVER_FIELDS, #too_many);
+        let head = format!(
+            "handler `{name}`: a `deliver` names {count} fields, past `MAX_DELIVER_FIELDS` ("
+        );
+        checks.push(quote_spanned! {deliver.fields_span=>
+            const _: () = {
+                if #count > ::aprumo::handler::MAX_DELIVER_FIELDS {
+                    panic!("{}", ::aprumo::decl::Message::new()
+                        .push(#head)
+                        .push_number(::aprumo::handler::MAX_DELIVER_FIELDS as u64)
+                        .push(")")
+                        .as_str());
+                }
+            };
         });
         delivers_meta.push(quote! {
             ::aprumo::handler::DeliverMeta {
@@ -751,6 +760,8 @@ fn mark_deliver(tokens: TokenStream) -> syn::Result<TokenStream> {
 /// One `deliver` of the `do`, as written.
 struct DeliverSpec {
     fields: Vec<Ident>,
+    /// The `[...]` of `fields`, where its ceiling is reported.
+    fields_span: Span,
     span: Span,
 }
 
@@ -1342,7 +1353,7 @@ enum At {
 fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<TokenStream> {
     let scope = hidden_local("__aprumo_scope");
     let usage = "write `deliver(to, fields: [attr, ...], channel: inbox)`";
-    let (to, fields) = parse_with(args.stream(), |input: ParseStream<'_>| {
+    let (to, fields, fields_span) = parse_with(args.stream(), |input: ParseStream<'_>| {
         let to: syn::Expr = input.parse()?;
         input.parse::<Token![,]>()?;
         let key: Ident = input.parse()?;
@@ -1351,7 +1362,7 @@ fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<
         }
         input.parse::<Token![:]>()?;
         let list;
-        syn::bracketed!(list in input);
+        let bracket = syn::bracketed!(list in input);
         let fields = list.parse_terminated(Ident::parse, Token![,])?;
         input.parse::<Token![,]>()?;
         let key: Ident = input.parse()?;
@@ -1378,7 +1389,11 @@ fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<
         if !input.is_empty() {
             return Err(input.error(usage));
         }
-        Ok((to, fields.into_iter().collect::<Vec<Ident>>()))
+        Ok((
+            to,
+            fields.into_iter().collect::<Vec<Ident>>(),
+            bracket.span.join(),
+        ))
     })?;
     for (i, field) in fields.iter().enumerate() {
         if fields[..i].contains(field) {
@@ -1393,7 +1408,11 @@ fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<
     walk.inside = None;
     let to = to?;
     let index = walk.delivers.len();
-    walk.delivers.push(DeliverSpec { fields, span });
+    walk.delivers.push(DeliverSpec {
+        fields,
+        fields_span,
+        span,
+    });
     Ok(quote_spanned! {span=> #scope.deliver(#index, &(#to)) })
 }
 

@@ -11,6 +11,8 @@ define_link! { Viewer: Folder -> Contact, grant(viewing), reshare: false }
 define_link! { Member: Team -> Person, member_of }
 ```
 
+- **`-> Person`**: in a handler, the targets along the Link are handles
+  of `PersonPrincipal`, the one type `deliver` takes (since 0.3).
 - **Kind** (one): `ref`; `grant(<group>)` (gives the group on the subtree
   of `from`, to a Person or a Contact); `member_of`.
 - **`cedar_attr`**: `owner("name")` (one principal) or `role("name")` (a

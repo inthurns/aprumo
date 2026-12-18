@@ -65,7 +65,20 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
             "archived": { "type": "boolean" },
             "subject": {
                 "description": "What it is about, read now with the caller's authorization: the attributes the message names (none when the caller only references it), or null when the caller may not see it.",
-                "type": ["object", "null"],
+                "oneOf": [
+                    { "type": "null" },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": { "type": "string", "description": "The Object's type." },
+                            "id": { "type": "string", "format": "uuid" },
+                            "attrs": { "type": "object", "description": "The attributes the message names, as the caller reads them now." },
+                            "provenance": { "type": "object", "description": "As in a read: each shown attribute not written only by whoever wrote it." },
+                        },
+                        "required": ["type", "id", "attrs"],
+                        "additionalProperties": false,
+                    },
+                ],
             },
         },
         "required": ["id", "kind", "read", "archived", "subject"],
@@ -80,11 +93,13 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
         "required": ["rows", "next"],
         "additionalProperties": false,
     });
+    let gate = "Not a person with `aprumo.inbox_own`, or an agent: before anything about the request is looked at.";
     let ok = |schema: Value| {
         json!({
             "200": { "description": "OK", "content": { "application/json": { "schema": schema } } },
+            "400": { "description": "A query parameter the route does not take, or a cursor that does not open (another read model, another caller, expired)." },
             "401": { "description": "Unauthenticated" },
-            "403": { "description": "Not a person with `aprumo.inbox_own`, or an agent" },
+            "403": { "description": gate },
             "404": { "description": "Not found (another person's message, or none)" },
         })
     };
@@ -106,9 +121,17 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
             "responses": ok(message),
         }}),
     );
-    for (action, summary) in [
-        ("read", "Mark one of the caller's messages read."),
-        ("archive", "Archive one of the caller's messages."),
+    for (action, summary, again) in [
+        (
+            "read",
+            "Mark one of the caller's messages read.",
+            "Already read.",
+        ),
+        (
+            "archive",
+            "Archive one of the caller's messages.",
+            "Already archived.",
+        ),
     ] {
         paths.insert(
             format!("/r/{{root}}/messages/{{id}}/{action}"),
@@ -116,7 +139,15 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
                 "operationId": format!("aprumo.message.{action}"),
                 "summary": summary,
                 "parameters": [path_param("root"), path_param("id")],
-                "responses": responses(false),
+                "responses": {
+                    "200": { "description": "Done: the Event's sequence.", "content": { "application/json": { "schema": { "type": "object", "properties": { "event": { "type": "string", "pattern": POSITIVE } }, "required": ["event"] } } } },
+                    "400": { "description": "A query parameter (the route takes none)." },
+                    "401": { "description": "Unauthenticated" },
+                    "403": { "description": gate },
+                    "404": { "description": "Not found (another person's message, or none)" },
+                    "409": { "description": again },
+                    "500": { "description": "An internal error (nothing was written)." },
+                },
             }}),
         );
     }

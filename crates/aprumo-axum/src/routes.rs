@@ -746,8 +746,9 @@ enum Inbox {
 
 /// One's own messages. The same gate for all four: a token of the root,
 /// then the executor's (a person, not an agent, with `aprumo.inbox_own`:
-/// 403 otherwise, whatever the id); another's message and none are the
-/// same 404. The list takes only `cursor`.
+/// 403 otherwise, whatever the id or the query); another's message and
+/// none are the same 404, an id that is not one too. The list takes only
+/// `cursor`, the others no query (400, after the gate).
 async fn messages(
     State(api): State<Arc<Api>>,
     what: Inbox,
@@ -775,27 +776,57 @@ async fn messages(
     if token.root != root {
         return answer(Answer::NotFound);
     }
+    // Nothing about the request is answered before the gate (review R3):
+    // an id that is not one is looked for as [`NO_MESSAGE`], which no
+    // message has (the same 404), and a query the route does not take is
+    // a 400 the executor gives after its gate.
     let id = match what {
         Inbox::List => None,
-        _ => match param(&params, "id").and_then(parse_uuid) {
-            Some(id) => Some(id),
-            None => return answer(Answer::NotFound),
-        },
+        _ => Some(
+            param(&params, "id")
+                .and_then(parse_uuid)
+                .unwrap_or(NO_MESSAGE),
+        ),
     };
     let mut cursors = Vec::new();
+    let mut refused_query = false;
     for (name, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         if name != "cursor" || id.is_some() {
-            return answer(Answer::BadRequest);
+            refused_query = true;
+            continue;
         }
         cursors.push(value.into_owned());
+    }
+    if refused_query {
+        cursors.clear();
     }
     let Ok(mut leased) = api.pool.get().await else {
         api.report(Failure::Connect);
         return answer(Answer::Internal);
     };
-    let response = messages_on(&api, &mut leased.client, root, &token, what, id, &cursors).await;
+    let asked = Asked {
+        what,
+        id,
+        cursors: &cursors,
+        refused_query,
+    };
+    let response = messages_on(&api, &mut leased.client, root, &token, asked).await;
     api.pool.put(leased);
     response
+}
+
+/// The id no message has (the nil UUID: ids are UUIDv7): what an id that
+/// does not parse is looked for as, so it gets the same answers as a
+/// message that never was.
+const NO_MESSAGE: u128 = 0;
+
+/// What a request to [`messages`] asks.
+struct Asked<'a> {
+    what: Inbox,
+    id: Option<u128>,
+    cursors: &'a [String],
+    /// A query parameter the route does not take: 400 after the gate.
+    refused_query: bool,
 }
 
 /// The executor's part of [`messages`], on a connection.
@@ -804,14 +835,32 @@ async fn messages_on(
     client: &mut tokio_postgres::Client,
     root: RootId,
     token: &Verified,
-    what: Inbox,
-    id: Option<u128>,
-    cursors: &[String],
+    asked: Asked<'_>,
 ) -> Response {
+    let Asked {
+        what,
+        id,
+        cursors,
+        refused_query,
+    } = asked;
     let caller = match caller(api, client, root, token).await {
         Ok(caller) => caller,
         Err(refusal) => return answer(refusal),
     };
+    if refused_query {
+        // The executor's gate first (403), then the 400 of a page asked
+        // from nowhere.
+        let refused = api
+            .executor
+            .inbox(client, root, caller, ListFrom::BadCursor)
+            .await;
+        let error = match refused {
+            Ok(_) => ExecError::BadCursor,
+            Err(error) => error,
+        };
+        api.report(Failure::Executor(&error));
+        return answer(refusal(error));
+    }
     let context = cursor::Context {
         root,
         actor: caller.actor,

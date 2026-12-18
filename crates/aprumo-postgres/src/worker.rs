@@ -43,7 +43,7 @@ use aprumo::decl::same_name;
 use aprumo::event::DraftField;
 use aprumo::handler::{
     Authority as Acts, Call, Calls, Delivery, EventAt, HandlerContext, HandlerEvent, HandlerRun,
-    HandlerStop, MAX_DELIVERIES_PER_RUN, On, TargetTrust, TrustAt, TrustCall,
+    HandlerStop, On, TargetTrust, TrustAt, TrustCall,
 };
 use aprumo::id::RootId;
 use aprumo::provenance::{Authors, system_author};
@@ -1135,9 +1135,6 @@ async fn attempt(
         DoEnd::Stopped(HandlerStop::TooManyCalls) => {
             return Ok(Verdict::Dead("too_many_effects"));
         }
-        DoEnd::Stopped(HandlerStop::TooManyDeliveries) => {
-            return Ok(Verdict::Dead("too_many_deliveries"));
-        }
         DoEnd::Stopped(HandlerStop::WrongTarget { .. }) => {
             return Ok(Verdict::Dead("do_wrong_target"));
         }
@@ -1151,8 +1148,8 @@ async fn attempt(
         DoEnd::Stuck | DoEnd::NoThread => return Ok(Verdict::Release),
     };
     // The `do` already stops at the ceiling; checked again here, where
-    // the calls are run.
-    if calls.len() > MAX_EFFECTS_PER_RUN {
+    // the calls are run: `op!`s and `deliver`s together (RV-22).
+    if calls.len() + deliveries.len() > MAX_EFFECTS_PER_RUN {
         return Ok(Verdict::Dead("too_many_effects"));
     }
     // A `.trust` only where the handler declares one (its `trusts`, which
@@ -1180,11 +1177,14 @@ async fn attempt(
         checked.push((call, run));
     }
     // Every delivery checked before anything runs, too: declared, to a
-    // person the run holds clean, who may read what the handler read
-    // (plan 0.3, RV-33); otherwise nothing is written.
-    if deliveries.len() > MAX_DELIVERIES_PER_RUN {
-        return Ok(Verdict::Dead("too_many_deliveries"));
-    }
+    // person the run holds clean (else the row dies and nothing is
+    // written). Then each person on their own (plan 0.3, RV-33; review
+    // R3-1): one who may read what the handler read gets the message; one
+    // who may not is passed over, with no Event and no reason on the row.
+    // Nothing else depends on it: not the `op!`s, not the others'
+    // messages, not the row's state, so nobody learns from a run what a
+    // third party may read, and nobody holds back a handler by naming
+    // someone who cannot read.
     let subject = match (deliveries.is_empty(), leased.subject) {
         (true, _) => None,
         (false, Some(subject)) if !tick => Some(subject),
@@ -1206,7 +1206,7 @@ async fn attempt(
             .await?
         {
             Recipient::Reads => to_deliver.push((*delivery, spec.fields, subject)),
-            Recipient::Unreadable => return Ok(Verdict::Skipped("recipient_unreadable")),
+            Recipient::Unreadable => {}
             Recipient::NotAPerson => return Ok(Verdict::Dead("deliver_not_a_person")),
         }
     }

@@ -1,5 +1,5 @@
 error[E0080]: evaluation panicked: handler `h`: a `deliver` names 17 fields, past `MAX_DELIVER_FIELDS` (16)
   --> tests/macros/fail/handler_deliver_too_many_fields.rs:26:62
    |
-26 |             deliver(person.if_authored_by_causer()?, fields: [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16], channel: inbox)?;
-   |                                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+26 | ...)?, fields: [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16], channel: inbox)?;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

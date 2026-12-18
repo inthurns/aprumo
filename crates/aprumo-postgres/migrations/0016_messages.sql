@@ -8,12 +8,16 @@
 --
 -- * só o worker (`aprumo_worker_<n>`) cria mensagens e os seus Links: o
 --   app nunca forja uma (SQLSTATE AP010);
--- * uma mensagem nasce não lida e não arquivada, sem pai; depois, só
---   `read` e `archived` mudam, e só de false para true; o resto (o tipo, o
---   handler, os campos, a proveniência) nunca (AP010);
+-- * uma mensagem nasce não lida e não arquivada, sem pai, com `kind` (o
+--   handler) texto e `fields` uma lista de textos; depois, só `read` e
+--   `archived` mudam, e só de false para true; o resto (o id, o pai, o
+--   tipo, o handler, os campos, a proveniência) nunca (AP010);
 -- * `aprumo.MessageTo` sai de uma mensagem para uma pessoa da raiz, uma
 --   por mensagem; `aprumo.MessageAbout` sai de uma mensagem, uma por
 --   mensagem; nenhum dos dois muda nem é apagado (AP011).
+--
+-- Um índice parcial lê a caixa de uma pessoa em ordem, sem ordenar todas
+-- as suas mensagens (revisão R3-5).
 --
 -- Sem backfill: nenhuma linha antiga é mensagem.
 
@@ -33,9 +37,18 @@ BEGIN
             RAISE EXCEPTION 'aprumo: an aprumo.Message is born unread, not archived, with no parent'
                 USING ERRCODE = 'AP010';
         END IF;
+        IF jsonb_typeof(NEW.attrs -> 'kind') IS DISTINCT FROM 'string'
+           OR jsonb_typeof(NEW.attrs -> 'fields') IS DISTINCT FROM 'array'
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements(NEW.attrs -> 'fields') f
+                      WHERE jsonb_typeof(f) IS DISTINCT FROM 'string') THEN
+            RAISE EXCEPTION 'aprumo: an aprumo.Message has a text kind and a list of text fields'
+                USING ERRCODE = 'AP010';
+        END IF;
         RETURN NEW;
     END IF;
-    IF NEW.type IS DISTINCT FROM OLD.type OR NEW.attr_meta IS DISTINCT FROM OLD.attr_meta THEN
+    IF NEW.type IS DISTINCT FROM OLD.type OR NEW.attr_meta IS DISTINCT FROM OLD.attr_meta
+       OR NEW.id IS DISTINCT FROM OLD.id OR NEW.parent IS DISTINCT FROM OLD.parent
+       OR NEW.root IS DISTINCT FROM OLD.root THEN
         RAISE EXCEPTION 'aprumo: an aprumo.Message changes only read and archived' USING ERRCODE = 'AP010';
     END IF;
     kept_old := OLD.attrs - 'read' - 'archived';
@@ -97,3 +110,5 @@ CREATE TRIGGER message_link_kept BEFORE UPDATE ON aprumo.links
 CREATE TRIGGER message_link_kept_delete BEFORE DELETE ON aprumo.links
     FOR EACH ROW WHEN (OLD.type IN ('aprumo.MessageTo', 'aprumo.MessageAbout'))
     EXECUTE FUNCTION aprumo.message_link_written();
+
+CREATE INDEX message_to ON aprumo.links (root, to_id, from_id) WHERE type = 'aprumo.MessageTo';

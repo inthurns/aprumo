@@ -2,7 +2,11 @@
 // comment in the inbox (`deliver`, 0.3 milestone R3). The mentions are a
 // `ref` Link, so each one arrives `Tainted` (milestone R4): the handler
 // delivers only to whom the causer itself mentioned, and the members read
-// their inbox through `aprumo.inbox_own`.
+// their inbox through `aprumo.inbox_own`. The handler listens on the
+// Operation's own Event (`comment.post`), once per comment: on
+// `Mention.created` it would run once per mention, each run reaching every
+// mention of the comment (a handler on a Link's Event cannot reach just
+// the Link of its own Event), so N mentions would send N² messages.
 use aprumo::{catalog, define_handler, define_link, define_operation, define_role, define_type};
 
 define_type! { Post { attrs: { title: Text }, permissions: { read: commenting, reference: commenting } } }
@@ -27,7 +31,7 @@ define_operation! { post on Comment, group: commenting, creates: true,
         }
     },
 }
-define_handler! { notify_mention, on: Mention.created, as: causer,
+define_handler! { notify_mention, on: comment.post, as: causer,
     uses: { c: self => read, to: c.links(Mention).to => reference },
     do: |_ev, _c, to| {
         for person in to.iter() {

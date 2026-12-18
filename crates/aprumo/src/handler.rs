@@ -171,11 +171,6 @@ pub const INBOX_OWN_GROUP: &str = "aprumo.inbox_own";
 /// Most attributes one `deliver` may name (`fields`).
 pub const MAX_DELIVER_FIELDS: usize = 16;
 
-/// Most `deliver` calls one run of a `do` may record: the next one fails
-/// the run ([`HandlerStop::TooManyDeliveries`]); the worker marks the row
-/// `dead`.
-pub const MAX_DELIVERIES_PER_RUN: usize = 64;
-
 /// One `.trust("reason")` in a handler's `do`, as `define_handler!` saw it
 /// (after any `macro_rules!` that wrote it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -984,8 +979,9 @@ impl<'b> Scope<'b> {
         T: Write<K>,
         H: AsHandle<'b, Object = T> + ?Sized,
     {
-        // Counted before the call is built: a loop stops at the ceiling.
-        if self.calls.calls.borrow().len() >= MAX_CALLS_PER_RUN {
+        // Counted with the `deliver`s before the call is built: a loop
+        // stops at the ceiling.
+        if self.calls.effects() >= MAX_CALLS_PER_RUN {
             return Err(self.fail(HandlerStop::TooManyCalls));
         }
         let object = target.as_handle().object.id;
@@ -1013,9 +1009,10 @@ impl<'b> Scope<'b> {
     where
         H: Recipient<'b> + ?Sized,
     {
-        // Counted before it is recorded: a loop stops at the ceiling.
-        if self.calls.deliveries.borrow().len() >= MAX_DELIVERIES_PER_RUN {
-            return Err(self.fail(HandlerStop::TooManyDeliveries));
+        // Counted with the `op!`s before it is recorded: a loop stops at
+        // the ceiling (RV-22).
+        if self.calls.effects() >= MAX_CALLS_PER_RUN {
+            return Err(self.fail(HandlerStop::TooManyCalls));
         }
         let to = to.recipient().object.id;
         self.calls
@@ -1058,9 +1055,10 @@ pub struct Delivery {
     pub to: u128,
 }
 
-/// Most `op!` calls one run of a `do` may record (plan 0.3, RV-22): the
-/// next one fails the run ([`HandlerStop::TooManyCalls`]), so a loop never
-/// grows the list past it. The worker marks the row `dead`.
+/// Most effects one run of a `do` may record (plan 0.3, RV-22), its `op!`
+/// calls and its `deliver`s together: the next one fails the run
+/// ([`HandlerStop::TooManyCalls`]), so a loop never grows the lists past
+/// it. The worker marks the row `dead` (`too_many_effects`).
 pub const MAX_CALLS_PER_RUN: usize = 64;
 
 /// Why a handler's `do` stopped without asking for anything more.
@@ -1100,12 +1098,10 @@ pub enum HandlerStop {
         /// Its index in the `do`.
         index: usize,
     },
-    /// The run asked for more than [`MAX_CALLS_PER_RUN`] Operations.
-    #[error("more than {MAX_CALLS_PER_RUN} op! calls in one run")]
+    /// The run asked for more than [`MAX_CALLS_PER_RUN`] effects (`op!`
+    /// and `deliver` together).
+    #[error("more than {MAX_CALLS_PER_RUN} op! and deliver calls in one run")]
     TooManyCalls,
-    /// The run asked for more than [`MAX_DELIVERIES_PER_RUN`] messages.
-    #[error("more than {MAX_DELIVERIES_PER_RUN} deliver calls in one run")]
-    TooManyDeliveries,
     /// An Object of target `target` was not trusted
     /// (`if_authored_by_causer()` or `if_trusted()`): the run is skipped,
     /// `untrusted`.
@@ -1192,6 +1188,11 @@ impl Calls {
 
     fn clear(&self, id: u128) {
         self.cleared.borrow_mut().push(id);
+    }
+
+    /// The effects recorded so far: `op!` calls and `deliver`s.
+    fn effects(&self) -> usize {
+        self.calls.borrow().len() + self.deliveries.borrow().len()
     }
 }
 

@@ -16,8 +16,8 @@ aprumo::catalog! {
 
 - Every declaration the app uses is listed; `base check` finds one that is
   not.
-- `grants` and `views` are the base's: no type is named after one, and no
-  Operation's own path starts with one.
+- `grants`, `views`, `messages` and `handlers` are the base's: no type is
+  named after one, and no Operation's own path starts with one.
 - No name starts with `aprumo` (in any case), and no Operation takes a
   name of the base's (`role.give`, `role.take`, `grant.renounce`,
   `identity.add`, `identity.remove`, `delegation.give`,
@@ -34,7 +34,9 @@ aprumo::catalog! {
   Operation generates (else the closest is named); each `op!` names a
   listed Operation; a `system` owner is a listed role; a calendar a
   handler uses (`after: N business_days(<cal>)`, `Tick(.., tz: <cal>)`) is
-  listed under `calendars`; each Operation's
+  listed under `calendars`; when a handler has a `deliver`, some role
+  includes `aprumo.inbox_own` (else nobody could read the messages: the
+  error names the handler); each Operation's
   `triggers` is exact; and no handler leads back to an Operation that
   wakes it (the cycle is shown).
 - Read models, also at compile time:

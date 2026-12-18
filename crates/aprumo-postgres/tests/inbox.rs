@@ -706,7 +706,7 @@ fn a_message_stays_in_its_root() -> TestResult {
                 .await?
                 .err()
                 .ok_or_else(|| format!("{link} reached another root"))?;
-            assert_eq!(sqlstate(&error).as_deref(), Some(code), "{link}: {error}");
+            assert_eq!(sqlstate(&error), Some(code), "{link}: {error}");
         }
         // Bruno signed in to root A asks root B's inbox: refused.
         assert!(matches!(
@@ -1152,7 +1152,9 @@ impl Office {
         let mut shown = Vec::new();
         for id in self.inbox(ANA).await? {
             let mut message = self.message(ANA, id).await?;
+            // The ids differ between two databases; the rest is compared.
             message["id"] = Json::Null;
+            message["subject"]["id"] = Json::Null;
             shown.push(message);
         }
         let stamp = self

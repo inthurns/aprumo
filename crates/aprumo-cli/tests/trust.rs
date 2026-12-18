@@ -2,6 +2,7 @@
 //! `.trust` is listed, and one without its entry, or an entry without its
 //! `.trust`, fails the check.
 
+use aprumo::handler::TrustCall;
 use aprumo_cli::check::Finding;
 use aprumo_cli::trust::{TrustUse, check_lock, from_handlers, trust_uses};
 
@@ -50,14 +51,17 @@ fn every_trust_is_found_with_where_and_why() {
     assert_eq!(
         (
             uses[0].handler.as_str(),
-            uses[0].op,
+            uses[0].call,
             uses[0].argument.as_str()
         ),
-        ("vouched", 0, "target")
+        ("vouched", TrustCall::Op(0), "target")
     );
     assert_eq!(uses[0].reason, "a lead reviews every citation");
     assert_eq!(uses[0].line, 8);
-    assert_eq!((uses[1].op, uses[1].argument.as_str()), (1, "title"));
+    assert_eq!(
+        (uses[1].call, uses[1].argument.as_str()),
+        (TrustCall::Op(1), "title")
+    );
     assert_eq!(uses[1].occurrence, 1);
     assert_eq!(uses[0].hash.len(), aprumo_cli::trust::HASH_DIGITS);
 }
@@ -254,8 +258,10 @@ fn a_trusted_recipient_of_deliver_needs_its_entry() -> Result<(), String> {
     let uses = trust_uses(&sources(DELIVER_SOURCE));
     assert_eq!(uses.len(), 1, "{uses:?}");
     let found = &uses[0];
-    assert!(found.deliver, "{found:?}");
-    assert_eq!((found.op, found.argument.as_str()), (0, "to"));
+    assert_eq!(
+        (found.call, found.argument.as_str()),
+        (TrustCall::Deliver(0), "to")
+    );
     assert_eq!(found.line, 9);
     assert_eq!(found.reason, "every mention is reviewed");
     assert!(
@@ -301,7 +307,7 @@ fn the_catalog_tells_a_deliver_from_an_op() -> Result<(), String> {
     let scanned = trust_uses(&sources);
     let uses = from_handlers(deliver_app::DECLARATIONS.handlers, &scanned);
     assert_eq!(uses.len(), 1, "{uses:?}");
-    assert!(uses[0].deliver, "{uses:?}");
+    assert_eq!(uses[0].call, TrustCall::Deliver(0), "{uses:?}");
     assert!(
         uses[0].entry().starts_with("notify deliver0.to #0 "),
         "{}",

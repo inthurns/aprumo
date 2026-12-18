@@ -298,6 +298,12 @@ impl Executor {
     /// One page of the caller's own inbox (`aprumo.inbox`): its messages
     /// not archived, newest first, after `from`. Read-only.
     ///
+    /// "Newest" is the order of the messages' ids (UUIDv7: the millisecond
+    /// they were written, then random bits): two messages of the same
+    /// millisecond come in either order, the same on every page. Archived
+    /// messages are passed over in the scan (index `message_to`), so a
+    /// page costs the person's archived messages newer than it.
+    ///
     /// Only a person, not through an agent (agents never read an inbox in
     /// 0.3), with a role that includes `aprumo.inbox_own`: anyone else is
     /// `Denied` before any message is looked at. Nobody lists another's
@@ -325,8 +331,8 @@ impl Executor {
                  JOIN aprumo.objects o ON o.root = l.root AND o.id = l.from_id
                  WHERE l.root = $1::text::uuid AND l.type = $2 AND l.to_id = $3::text::uuid
                    AND o.type = $4 AND o.attrs -> 'archived' = 'false'::jsonb
-                   AND ($5::text IS NULL OR o.id < $5::text::uuid)
-                 ORDER BY o.id DESC
+                   AND ($5::text IS NULL OR l.from_id < $5::text::uuid)
+                 ORDER BY l.from_id DESC
                  LIMIT $6",
                 &[
                     &uuid_text(root.raw()),
@@ -564,32 +570,44 @@ impl Executor {
         id: u128,
         attrs: &Json,
     ) -> Result<Message, ExecError> {
-        let flag = |name: &str| attrs.get(name).and_then(Json::as_bool).unwrap_or(false);
+        // What the worker wrote, as migration 0016 holds it: a value that
+        // does not read is an error naming the attribute, never a default
+        // (R13).
+        let flag = |name: &'static str| {
+            attrs
+                .get(name)
+                .and_then(Json::as_bool)
+                .ok_or(ExecError::StoredValue { attr: name })
+        };
         let kind = attrs
             .get("kind")
             .and_then(Json::as_str)
-            .unwrap_or_default()
+            .ok_or(ExecError::StoredValue { attr: "kind" })?
             .to_owned();
-        let fields: BTreeSet<&str> = attrs
+        let listed = attrs
             .get("fields")
             .and_then(Json::as_array)
-            .map(|list| list.iter().filter_map(Json::as_str).collect())
-            .unwrap_or_default();
+            .ok_or(ExecError::StoredValue { attr: "fields" })?;
+        let mut fields: BTreeSet<&str> = BTreeSet::new();
+        for field in listed {
+            fields.insert(
+                field
+                    .as_str()
+                    .ok_or(ExecError::StoredValue { attr: "fields" })?,
+            );
+        }
         let about = tx
             .query_opt(
                 "SELECT to_id::text FROM aprumo.links
                  WHERE root = $1::text::uuid AND type = $2 AND from_id = $3::text::uuid",
                 &[&uuid_text(root.raw()), &MESSAGE_ABOUT, &uuid_text(id)],
             )
-            .await?;
-        let about = match about {
-            Some(row) => parse_uuid(&row.try_get::<_, String>(0)?),
-            None => None,
-        };
+            .await?
+            .ok_or(ExecError::StoredValue { attr: "about" })?;
+        let about = parse_uuid(&about.try_get::<_, String>(0)?)
+            .ok_or(ExecError::StoredValue { attr: "about" })?;
         let mut subject = None;
-        if let Some(about) = about
-            && let Some((meta, object)) = self.object_of(tx, root, about).await?
-        {
+        if let Some((meta, object)) = self.object_of(tx, root, about).await? {
             subject = self
                 .subject_seen(scope, person, meta, object, &fields)
                 .await?;
@@ -597,8 +615,8 @@ impl Executor {
         Ok(Message {
             id,
             kind,
-            read: flag("read"),
-            archived: flag("archived"),
+            read: flag("read")?,
+            archived: flag("archived")?,
             subject,
         })
     }
