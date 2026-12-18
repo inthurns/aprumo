@@ -216,11 +216,27 @@ is a whole `main`, compiled in CI. In order:
    on a timer: `sweep_idempotency(&mut shredder, root)`.
 6. **Run the worker** (unreleased, plan 0.3), one process per partition:
    log in as `aprumo_worker_<n>` (roles of migration 0012; give each a
-   password yourself) and call `aprumo_postgres::worker::run(&mut client,
-   &executor, &WorkerSettings::new(batch, interval, lease, max_attempts,
-   n)?, |report| ...)` with the app's own `Executor` (a handler's `do` is
-   the app's code); log each round's `report.failed` (roots that failed
-   on their own, with a code). `worker::partition_of(root)` says which `n` serves a root, and
+   password yourself) and run it with the app's own `Executor` (a
+   handler's `do` is the app's code) and the TLS connector the worker's
+   connection was made with (it cancels a row's statement past
+   `ROW_DEADLINE`):
+
+   ```rust
+   let cancel = QueryCancel::new(tls.clone()); // NoTls, or your connector
+   let settings = WorkerSettings::new(batch, interval, lease, max_attempts, n, cancel)?;
+   worker::run(&mut client, &executor, &settings, |r| {
+       for (root, code) in &r.failed {
+           eprintln!("{root:?}: {code}");
+       }
+   })
+   .await?;
+   ```
+
+   The callback gets every round's `Report`, empty rounds included;
+   `report.failed` names the roots that failed on their own, with a code
+   (a SQLSTATE or the error's name, never a value). `run` returns only
+   with the worker's own failure (its login, session, a lost
+   connection): restart the process. `worker::partition_of(root)` says which `n` serves a root, and
    `sweep_outbox(&mut shredder, root)` (as `aprumo_shredder`) deletes
    finished rows older than `OUTBOX_RETENTION`.
    [`examples/sales/examples/worker.rs`](examples/sales/examples/worker.rs)

@@ -16,8 +16,15 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30), R2 (#31), R4 (#32) e R3 (#33) feitos; R5 em andamento: endurecimento (PR #34, D-0098 a D-0103) feito; correções da revisão final no branch `review-reacoes` (PR #35, D-0104 a D-0113); falta o preparo da release (versão, CHANGELOG, README com exemplo de handler e o exemplo com `after`/`Tick`) e a revisão de quatro revisores.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30), R2 (#31), R4 (#32) e R3 (#33) feitos; R5 em andamento: endurecimento (PR #34, D-0098 a D-0103) feito; correções da revisão final no branch `review-reacoes` (PR #35, D-0104 a D-0117); falta o preparo da release (versão, CHANGELOG, README com exemplo de handler e o exemplo com `after`/`Tick`) e a revisão de quatro revisores.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — PR #35, rodada 2 de correções
+- **Rodada 2:** DX aprovou; isolamento não. Corrigido: as esperas de trava de uma linha, cada uma abaixo do `lock_timeout`, somavam além do `transaction_timeout` e fechavam a sessão; agora a transação da linha tem prazo do lado do cliente (`ROW_DEADLINE`, 3 s) e o worker cancela o comando em curso (`QueryCancel` em `WorkerSettings`, quebra) (D-0114); a raiz cuja linha perdeu a conexão vai para o fim da volta seguinte (`work_index.busy_until`, migração 0017) (D-0115); menores de DX: código de falha pelo nome da variante, leituras do catálogo de `migrate()` nomeadas, README com o callback, CHANGELOG (D-0116). O resíduo errado do B1 ("não pelas travas de outrem") foi corrigido e a D-0110 ganhou linha de revisão.
+- **Testes (antes):** commit próprio `d43bf97`; mutações e testes achados por elas na D-0117.
+- **Desenho:** v38 (B1).
+- **Pendências novas:** a da 0.7 ganhou as tentativas gastas sob disputa (cerca de 2,8 h até `dead`).
+- **Dono precisa:** nada novo (segue a R27).
 
 ## 2026-12-18 — PR #35, rodada 1 de correções
 - **Rodada 1:** segurança aprovou; isolamento e DX não. Corrigido: a transação de uma linha e a devolução esperam trava só até `ROW_LOCK_TIMEOUT`/`WORK_INDEX_LOCK_TIMEOUT` e uma raiz não fecha mais a sessão (D-0110); a volta encerra nos erros do próprio worker, com o erro, e `Report::failed` diz quais raízes falharam e por quê; `run` entrega cada `Report` a um callback (D-0111); `migrate()` nomeia o índice ou o `CHECK` que falhou depois do commit, um Event de entrega por execução mesmo quando ela volta, e menores (D-0112).

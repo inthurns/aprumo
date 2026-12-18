@@ -499,6 +499,39 @@ Round 1 of the review of the fixes (PR #35).
 - A run that comes back after its deliveries were written writes no
   second `aprumo.message.delivered` (the run has a key of its own).
 
+Round 2 of the review of the fixes (PR #35).
+
+- **A row's work has a deadline:** its work transaction runs at most
+  `worker::ROW_DEADLINE` (3 s, from its start), whatever it waits for
+  (many locks in a row, each under `ROW_LOCK_TIMEOUT`) or runs; past it
+  the worker cancels the running statement (`57014`, transient), again
+  every `ROW_CANCEL_EVERY` (250 ms) until the work ends, and the row goes
+  back. Lock waits no longer add up to the 5 s `transaction_timeout`,
+  which closes the session.
+- **Breaking:** `WorkerSettings::new(batch, interval, lease, max_attempts,
+  partition, cancel)` takes a `worker::QueryCancel`, built from the TLS
+  connector the worker's connection was made with
+  (`QueryCancel::new(NoTls)`, or your connector): the cancel opens a
+  connection of its own. `WorkerSettings` is no longer `Copy`,
+  `PartialEq` or `Eq`.
+- **A root whose row lost the connection comes last:** the lease marks
+  `aprumo.work_index.busy_until` (new column, migration 0017) and the end
+  of the row clears it; the next round (a restarted worker) serves the
+  partition's other roots first until that lease ends.
+- `Report::failed` names a failure by its SQLSTATE or by the error's
+  variant in snake case (`local_time`, `wrong_partition`, `client`, ...),
+  never a generic `storage`.
+- `Error::IndexNotBuilt` and `Error::CheckNotValidated` also wrap a
+  failed read of the catalog in `migrate()`'s late steps, so every
+  failure there names its index or check.
+- `worker::TRANSIENT_SQLSTATES` is new in 0.3 (no break against 0.2); it
+  grew from four codes to five during the review (`55P03`), so its type
+  is `[&str; 5]`.
+- Under continuous contention a row spends an attempt on each `55P03` or
+  `57014` (the lease counts it): it dies at `max_attempts` (with
+  `MAX_ATTEMPTS` and `RETRY_BASE`, about 2.8 h) and comes back with
+  `retry_handler`.
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on

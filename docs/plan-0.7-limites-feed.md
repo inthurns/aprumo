@@ -138,7 +138,7 @@ Formato do L5. Depois:
 ---
 
 ## Pendências
-- Da 0.3 (D-0110): medir a raiz muito disputada que perde a vez em toda volta do worker pelo `lock_timeout` (`ROW_LOCK_TIMEOUT`, `WORK_INDEX_LOCK_TIMEOUT`) e não anda; decidir se ela ganha uma volta com espera maior, ou um aviso ao admin pelo feed (`Report::failed`).
+- Da 0.3 (D-0110, D-0115): medir a raiz muito disputada que perde a vez em toda volta do worker pelo `lock_timeout` ou pelo prazo da linha (`ROW_LOCK_TIMEOUT`, `ROW_DEADLINE`, `WORK_INDEX_LOCK_TIMEOUT`) e não anda. Hoje cada `55P03`/`57014` na transação de trabalho gasta uma tentativa (o arrendamento já a contou): sob disputa contínua a linha morre em `max_attempts` (`MAX_ATTEMPTS` = 10, `RETRY_BASE` de 10 s dobrando: cerca de 2,8 h) e volta só com `retry_handler`. Decidir se ela ganha uma volta com espera maior, uma tentativa que a disputa não gasta (com um teto próprio, para não virar laço sem fim), ou um aviso ao admin pelo feed (`Report::failed`).
 - Da 0.3 (D-0100): teto próprio e retenção para as linhas do outbox que nascem `dead` (o teto de pendentes não as conta; `sweep_outbox` só apaga `done`/`skipped`); o admin as vê pelo feed e decide.
 - Da 0.3 (D-0100): recuo do disparo de um `Tick` bloqueado pelo teto de pendentes (a raiz volta à rodada a cada volta enquanto o teto durar).
 - Da 0.3 (D-0100): medir a disputa da trava de `work_index` (`FOR UPDATE` a cada arrendamento, D-0068) com Operations concorrentes na mesma raiz, num teste de carga; travar só quando a candidata é `waits = true` se pesar. Não medida no R5.
