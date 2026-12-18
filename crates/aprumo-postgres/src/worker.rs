@@ -279,6 +279,7 @@ pub struct WorkerSettings {
 
 /// Why [`WorkerSettings::new`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SettingsError {
     /// The batch is 0 or above [`MAX_BATCH_PER_ROOT`].
     #[error("batch must be 1 to {MAX_BATCH_PER_ROOT}, not {0}")]
@@ -344,6 +345,7 @@ impl WorkerSettings {
 
 /// Why the worker stopped.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WorkerError {
     /// The login is not `aprumo_worker_<partition>` of the settings.
     #[error(

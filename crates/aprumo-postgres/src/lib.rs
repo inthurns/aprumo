@@ -175,6 +175,7 @@ const VALUE_ERASED: &str = "AP004";
 /// values in the message and detail fields (for example the duplicated key of
 /// a unique violation), so those are never kept, logged or shown (design B1).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// `app.root` was changed before commit; the transaction was rolled back.
     #[error("app.root changed during the transaction")]

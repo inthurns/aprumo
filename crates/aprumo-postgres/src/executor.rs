@@ -271,6 +271,7 @@ impl From<tokio_postgres::Error> for ExecError {
 
 /// Why the executor would not start, or a root could not be created.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StartError {
     /// An Operation resolves a Link other than the listed one.
     #[error(transparent)]
