@@ -255,6 +255,7 @@ Mesmo formato do L5 da leitura:
   - Na checagem `deliver_untrusted` do worker, a parte "destino não carregado" é redundante com "destino não limpo" (todo limpo foi carregado); fica como defesa e não tem mutação que a derrube sozinha.
   - O teste HTTP `messages_over_http_tell_nothing_of_anothers_inbox` foi escrito junto da implementação (as rotas não existiam no commit dos testes); os testes de ataque do plano estão no commit anterior.
   - Lista da caixa sem filtro (lidas/não lidas) nem contagem: fica para quando houver UI (R5).
+  - Sem prova por mutação (D-0092): `deliver_not_a_person` (inalcançável por dado: um Link `-> Person` não chega a agente), a chave de idempotência da entrega (nenhuma execução repete uma entrega gravada) e o teto `MAX_DELIVERIES_PER_RUN` (pede um teste com mais de 64 entregas numa execução, R5).
 - **Receita `abandon_invoice`** (S6): precisa de numeração no `apply` (`n.void`), que nenhuma release planeja, e de `call` (0.8). Fica `#[ignore]` citando esta pendência até um plano trazer a numeração.
 
 ---

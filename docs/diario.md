@@ -23,7 +23,7 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 - **Feito:** `deliver(pessoa, fields: [...], channel: inbox)?` no `do` (destino só handle limpo de `Person`; `Tainted`, `Contact`, e-mail não compilam); o worker confere que cada destinatário lê tudo o que o handler leu, senão `skipped` (`recipient_unreadable`); mensagem como Object da base `aprumo.Message` com `aprumo.MessageTo`/`aprumo.MessageAbout`, sem copiar valores; migração 0016 só com gatilhos (AP010/AP011); caixa `aprumo.inbox` e rotas `messages/<id>` (`read`, `archive`) para quem tem `aprumo.inbox_own`; `catalog!` exige o grupo; `trust.lock` com `deliver<i>.to`; receita `notify_mention` sem `#[ignore]`.
 - **Decisões:** D-0088 a D-0092 (o gestor `aprumo.inbox` do RV-33 não foi feito: mais restritivo, D-0090).
 - **Testes (antes):** commit próprio `52d3ca2` (trybuild, Postgres, CLI).
-- **Prova por mutação:** D-0092.
+- **Prova por mutação:** 36 mutações, 32 derrubam testes; 12 sobreviveram na primeira passada e ganharam teste em commits próprios (`338d182`, `95556c8`, `83a9afe`); as que ficam sem prova são defesas redundantes ou inalcançáveis por dado, listadas (D-0092).
 - **Próximo:** revisão independente (dois focos), PR do marco.
 
 ## 2026-12-18 — 0.3 R4, revisão (PR #32)
