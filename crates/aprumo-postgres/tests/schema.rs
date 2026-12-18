@@ -524,3 +524,43 @@ fn migrate_names_the_index_it_could_not_build() -> TestResult {
         db.drop().await
     })
 }
+
+/// A `CHECK` of 0015 that cannot be validated after the migrations (an
+/// old row breaks it) is named, with the migrations said to be applied
+/// (DX I-2, round 1 of the review of PR #35).
+#[test]
+fn migrate_names_the_check_it_could_not_validate() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        common::seed(&db, common::ROOT_A, 0x100).await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        admin
+            .batch_execute("ALTER TABLE aprumo.objects DROP CONSTRAINT objects_attr_meta_check")
+            .await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut app, common::ROOT_A).await?;
+        tx.execute(
+            "UPDATE aprumo.objects SET attr_meta = '[]' WHERE root = $1::text::uuid",
+            &[&common::uuid(common::ROOT_A.raw())],
+        )
+        .await?;
+        tx.commit().await?;
+        admin
+            .batch_execute(
+                "ALTER TABLE aprumo.objects ADD CONSTRAINT objects_attr_meta_check
+                 CHECK (attr_meta IS NULL OR jsonb_typeof(attr_meta) = 'object') NOT VALID",
+            )
+            .await?;
+        let failed = aprumo_postgres::migrate(&mut admin).await;
+        let named = match &failed {
+            Err(aprumo_postgres::Error::CheckNotValidated { name, .. }) => {
+                *name == "objects_attr_meta_check"
+            }
+            _ => false,
+        };
+        assert!(named, "{failed:?}");
+        let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(message.contains("applied"), "{message}");
+        db.drop().await
+    })
+}

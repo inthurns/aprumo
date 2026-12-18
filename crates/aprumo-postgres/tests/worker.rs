@@ -2311,3 +2311,43 @@ fn a_round_ends_on_an_unsafe_worker_login_and_names_why() -> TestResult {
         s.db.drop().await
     })
 }
+
+/// A connection really lost ends the round with the error: the roots after
+/// it are not counted as failed one by one (round 1 of the review of PR
+/// #35). The worker's backend is ended while it waits on root A's row of
+/// the index.
+#[test]
+fn a_lost_connection_ends_the_round() -> TestResult {
+    run(async {
+        let mut s = shop_with(app::DECLARATIONS, &[ROOT_A, ROOT_C]).await?;
+        s.place(ROOT_A, &[]).await?;
+        s.place(ROOT_C, &[]).await?;
+        let pid: i32 = s
+            .worker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .try_get(0)?;
+        let mut admin = s.db.connect_as(Role::Admin).await?;
+        let hold = admin.transaction().await?;
+        hold.execute(
+            "SELECT 1 FROM aprumo.work_index WHERE root = $1::text::uuid FOR UPDATE",
+            &[&uuid(ROOT_A.raw())],
+        )
+        .await?;
+        let killer = s.db.connect_as(Role::Admin).await?;
+        let settings = settings(PARTITION)?;
+        let (round, killed) = tokio::join!(
+            worker::run_round(&mut s.worker, &s.executor, &settings),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                killer
+                    .execute("SELECT pg_terminate_backend($1)", &[&pid])
+                    .await
+            }
+        );
+        hold.rollback().await?;
+        killed?;
+        assert!(round.is_err(), "{round:?}");
+        s.db.drop().await
+    })
+}
