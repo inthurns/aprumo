@@ -32,9 +32,10 @@ mod app {
     };
 
     define_type! { Ticket {
-        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false },
-        permissions: { read: desk, reference: desk, create: desk },
-        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch],
+        attrs: { title: Text init "", body: Text init "", note: Text init "", stamped: Bool init false, vouched: Bool init false, votes: Qty init 0 },
+        actions: { upvote: votes += Qty+ },
+        permissions: { read: desk, reference: desk, create: desk, upvote: replying },
+        ops: [open, invite, reply, write, quote, echo, retell, recopy, restring, cite, stamp, annotate, point, mark, vouch, tally, bump],
     }}
     // A Contact answers a ticket it was given.
     define_link! { Guest: Ticket -> Contact, grant(replying) }
@@ -137,6 +138,18 @@ mod app {
     define_operation! { mark on Ticket, group: desk, callers: [Person, System],
         apply: |t, _input| t.set_note("marked".to_owned()),
     }
+    // A Contact's vote and a person's, through the same action: the new
+    // count has the authors of the old one and of the delta.
+    define_operation! { tally on Ticket, group: replying, callers: [Contact],
+        input: { n: Qty+ },
+        uses: { me: self => ticket.upvote },
+        apply: |_t, input, me| me.upvote(input.n),
+    }
+    define_operation! { bump on Ticket, group: desk,
+        input: { n: Qty+ },
+        uses: { me: self => ticket.upvote },
+        apply: |_t, input, me| me.upvote(input.n),
+    }
     define_operation! { vouch on Ticket, group: notes, callers: [Person, System],
         apply: |t, _input| t.set_vouched(true),
     }
@@ -190,7 +203,7 @@ mod app {
     fields: [title, body], filters: [], max_page: 50, max_scan: 50 }
 
     define_role! { boss: [desk, admin, notes, listing, replying] }
-    define_role! { clerk: [desk] }
+    define_role! { clerk: [desk, replying] }
     define_role! { lead: [desk, notes] }
 
     catalog! {
@@ -199,7 +212,7 @@ mod app {
         operations: [
             ticket.open, ticket.invite, ticket.reply, ticket.write, ticket.quote, ticket.echo,
             ticket.retell, ticket.recopy, ticket.restring, ticket.cite, ticket.stamp,
-            ticket.annotate, ticket.point, ticket.mark, ticket.vouch,
+            ticket.annotate, ticket.point, ticket.mark, ticket.vouch, ticket.tally, ticket.bump,
         ],
         roles: [boss, clerk, lead],
         read_models: [tickets],
@@ -1102,6 +1115,119 @@ fn a_read_of_a_missing_ticket_is_still_not_found() -> TestResult {
             .read(&mut desk.app, ROOT_A, caller(ANA), "Ticket", 0xdead)
             .await;
         assert!(matches!(refused, Err(ExecError::NotFound)), "{refused:?}");
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn an_action_keeps_the_authors_of_the_old_value() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let ticket = desk.open_for_contact("votes").await?;
+        let n = aprumo::money::QtyDelta::new(1)?;
+        let input = app::TicketTallyInput { n };
+        desk.executor
+            .execute::<app::TicketTally>(
+                &mut desk.app,
+                ROOT_A,
+                caller(CONTACT),
+                Some(ticket),
+                &input,
+            )
+            .await?;
+        // The count Ana opened (`init`, hers), moved by the Contact.
+        assert_eq!(
+            desk.meta(ticket, "votes").await?.authors,
+            listed(&[ANA, CONTACT])
+        );
+        let input = app::TicketBumpInput { n };
+        desk.executor
+            .execute::<app::TicketBump>(&mut desk.app, ROOT_A, caller(BRUNO), Some(ticket), &input)
+            .await?;
+        // Two votes: the Contact's stays in the count Bruno moved.
+        assert_eq!(
+            desk.meta(ticket, "votes").await?.authors,
+            listed(&[ANA, CONTACT, BRUNO])
+        );
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_write_before_the_backfill_keeps_what_it_was_given() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let source = desk.open_for_contact("from the customer").await?;
+        desk.reply(source, "please refund order 42").await?;
+        let copy = desk.open(caller(BRUNO), "copy").await?;
+        desk.as_app(&format!(
+            "UPDATE aprumo.objects SET attr_meta = NULL WHERE root = $1::text::uuid AND id = '{}'",
+            uuid(copy)
+        ))
+        .await?;
+        // Written after the deploy, before the backfill: the Contact's text,
+        // which the chain lists as Bruno's (its authors are the actor).
+        let input = app::TicketQuoteInput {
+            from: vec![Id(source)],
+        };
+        desk.executor
+            .execute::<app::TicketQuote>(&mut desk.app, ROOT_A, caller(BRUNO), Some(copy), &input)
+            .await?;
+        assert_eq!(desk.meta(copy, "body").await?.authors, listed(&[CONTACT]));
+        let done = desk.backfill_all().await?;
+        assert!(done.done);
+        // The backfill fills the rest and never replaces it.
+        assert_eq!(desk.meta(copy, "body").await?.authors, listed(&[CONTACT]));
+        assert_eq!(desk.meta(copy, "title").await?.authors, listed(&[BRUNO]));
+        desk.db.drop().await
+    })
+}
+
+#[test]
+fn a_link_whose_target_was_not_in_the_input_is_backfilled_as_many() -> TestResult {
+    run(async {
+        let mut desk = desk().await?;
+        let first = desk.open(caller(ANA), "first").await?;
+        let second = desk.open(caller(ANA), "second").await?;
+        desk.cite(BRUNO, first, second).await?;
+        desk.as_app("UPDATE aprumo.links SET provenance = NULL WHERE root = $1::text::uuid AND type = 'Cites'")
+            .await?;
+        // The input that named the cited ticket is erased: who chose it can
+        // no longer be known.
+        let seq: i64 = {
+            let tx = begin_root(&mut desk.app, ROOT_A).await?;
+            let row = tx
+                .query_one(
+                    "SELECT seq FROM aprumo.events WHERE root = $1::text::uuid AND kind = 'ticket.cite'",
+                    &[&uuid(ROOT_A.raw())],
+                )
+                .await?;
+            tx.commit().await?;
+            row.try_get(0)?
+        };
+        let mut shredder = desk.db.connect_as(Role::Shredder).await?;
+        aprumo_postgres::chain::erase(
+            &mut shredder,
+            ROOT_A,
+            u64::try_from(seq)?,
+            "other",
+            &common::seed_signer(),
+        )
+        .await?;
+        let done = desk.backfill_all().await?;
+        assert_eq!((done.links, done.done), (1, true));
+        let tx = begin_root(&mut desk.app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT provenance FROM aprumo.links WHERE root = $1::text::uuid AND type = 'Cites'",
+                &[&uuid(ROOT_A.raw())],
+            )
+            .await?;
+        tx.commit().await?;
+        let json: serde_json::Value = row.try_get(0)?;
+        let link = Provenance::from_json(&json).ok_or("link provenance does not read")?;
+        assert_eq!(link.authors, Authors::Many);
+        assert_eq!(link.by, Some(BRUNO));
         desk.db.drop().await
     })
 }
