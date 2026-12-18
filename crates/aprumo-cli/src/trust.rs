@@ -12,11 +12,14 @@
 //!
 //! ```text
 //! <handler> op<index>.<argument> #<occurrence> <hash> <reason>
+//! <handler> deliver<index>.to #<occurrence> <hash> <reason>
 //! ```
 //!
-//! - `<index>`: the `op!` in the `do`, counted from 0 in the order written
-//!   (as `define_handler!` numbers them);
-//! - `<argument>`: `target`, or the input field;
+//! - `<index>`: the `op!` (or the `deliver`) in the `do`, counted from 0
+//!   in the order written, each kind on its own (as `define_handler!`
+//!   numbers them);
+//! - `<argument>`: `target`, or the input field (`op!`); `to`, the
+//!   recipient (`deliver`, plan 0.3 R3);
 //! - `<occurrence>`: the `.trust` in the handler, counted from 0;
 //! - `<hash>`: the first 16 hex digits of the SHA-256 of the trusted
 //!   expression's tokens (domain [`EXPR_DOMAIN`]);
@@ -31,7 +34,7 @@
 //! read only to show where each one is; one the source does not show (a
 //! macro wrote it) is shown at [`GENERATED`].
 
-use aprumo::handler::HandlerRun;
+use aprumo::handler::{HandlerRun, TrustCall};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use sha2::{Digest, Sha256};
 use syn::visit::Visit;
@@ -55,9 +58,11 @@ pub struct TrustUse {
     pub line: usize,
     /// The handler.
     pub handler: String,
-    /// The `op!`'s index in the `do`.
+    /// Whether it is the recipient of a `deliver` (not an `op!` argument).
+    pub deliver: bool,
+    /// The `op!`'s (or the `deliver`'s) index in the `do`.
     pub op: usize,
-    /// `target`, or the input field.
+    /// `target` or the input field (`op!`), `to` (`deliver`).
     pub argument: String,
     /// The `.trust`'s index in the handler.
     pub occurrence: usize,
@@ -70,8 +75,9 @@ pub struct TrustUse {
 impl TrustUse {
     /// Its `trust.lock` line.
     pub fn entry(&self) -> String {
+        let call = if self.deliver { "deliver" } else { "op" };
         format!(
-            "{} op{}.{} #{} {} {}",
+            "{} {call}{}.{} #{} {} {}",
             self.handler, self.op, self.argument, self.occurrence, self.hash, self.reason
         )
     }
@@ -101,9 +107,14 @@ pub fn from_handlers(handlers: &[HandlerRun], source_uses: &[TrustUse]) -> Vec<T
     let mut found = Vec::new();
     for handler in handlers {
         for site in handler.meta.trusts {
+            let (deliver, op) = match site.at.call {
+                TrustCall::Op(op) => (false, op),
+                TrustCall::Deliver(index) => (true, index),
+            };
             let shown = source_uses.iter().find(|u| {
                 u.handler == handler.meta.name
-                    && u.op == site.at.op
+                    && u.deliver == deliver
+                    && u.op == op
                     && u.argument == site.at.argument
                     && u.occurrence == site.at.occurrence
             });
@@ -115,7 +126,8 @@ pub fn from_handlers(handlers: &[HandlerRun], source_uses: &[TrustUse]) -> Vec<T
                 file,
                 line,
                 handler: handler.meta.name.to_owned(),
-                op: site.at.op,
+                deliver,
+                op,
                 argument: site.at.argument.to_owned(),
                 occurrence: site.at.occurrence,
                 hash: expr_hash(site.expr),
@@ -204,8 +216,21 @@ impl Handlers<'_> {
         let mut ops = Vec::new();
         collect_ops(body, &mut ops);
         let mut occurrence = 0;
-        for (op, args) in ops.iter().enumerate() {
-            for (argument, expr) in arguments(args) {
+        let (mut op_count, mut deliver_count) = (0, 0);
+        for (deliver, args) in &ops {
+            let counter = if *deliver {
+                &mut deliver_count
+            } else {
+                &mut op_count
+            };
+            let op = *counter;
+            *counter += 1;
+            let found = if *deliver {
+                recipient(args)
+            } else {
+                arguments(args)
+            };
+            for (argument, expr) in found {
                 let Some((line, hash, reason)) = trusted(&expr) else {
                     continue;
                 };
@@ -213,6 +238,7 @@ impl Handlers<'_> {
                     file: self.file.to_owned(),
                     line,
                     handler: name.to_string(),
+                    deliver: *deliver,
                     op,
                     argument,
                     occurrence,
@@ -234,9 +260,9 @@ fn do_body(tokens: &[TokenTree]) -> Option<TokenStream> {
     Some(tokens[start + 2..].iter().cloned().collect())
 }
 
-/// The argument tokens of each `op!(...)`, in the order written (as
-/// `define_handler!` numbers them).
-fn collect_ops(tokens: TokenStream, ops: &mut Vec<TokenStream>) {
+/// The argument tokens of each `op!(...)` (`false`) and `deliver(...)`
+/// (`true`), in the order written (as `define_handler!` numbers them).
+fn collect_ops(tokens: TokenStream, ops: &mut Vec<(bool, TokenStream)>) {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < tokens.len() {
@@ -249,8 +275,25 @@ fn collect_ops(tokens: TokenStream, ops: &mut Vec<TokenStream>) {
             _ => None,
         };
         if let Some(args) = call {
-            ops.push(args);
+            ops.push((false, args));
             i += 3;
+            continue;
+        }
+        let after_dot =
+            i > 0 && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+        let deliver = match (&tokens[i], tokens.get(i + 1)) {
+            (TokenTree::Ident(name), Some(TokenTree::Group(args)))
+                if name == "deliver"
+                    && !after_dot
+                    && args.delimiter() == Delimiter::Parenthesis =>
+            {
+                Some(args.stream())
+            }
+            _ => None,
+        };
+        if let Some(args) = deliver {
+            ops.push((true, args));
+            i += 2;
             continue;
         }
         if let TokenTree::Group(group) = &tokens[i] {
@@ -291,6 +334,14 @@ fn arguments(args: &TokenStream) -> Vec<(String, Vec<TokenTree>)> {
         out.push((name.to_string(), tokens[2..].to_vec()));
     }
     out
+}
+
+/// The trustable argument of one `deliver`: its recipient (`to`).
+fn recipient(args: &TokenStream) -> Vec<(String, Vec<TokenTree>)> {
+    split_commas(args)
+        .first()
+        .map(|to| vec![("to".to_owned(), to.clone().into_iter().collect())])
+        .unwrap_or_default()
 }
 
 /// Splits at top-level commas (a `,` inside `<...>` of a path stays).

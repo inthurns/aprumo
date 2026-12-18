@@ -88,7 +88,7 @@ pub(crate) struct TrustBy<'a> {
 /// transaction.
 #[derive(Clone, Debug)]
 pub(crate) struct HandlerAs {
-    caller: Caller,
+    pub(crate) caller: Caller,
     authority: Authority,
 }
 

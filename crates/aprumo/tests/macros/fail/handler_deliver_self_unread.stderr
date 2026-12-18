@@ -1,0 +1,5 @@
+error: handler `h`: `deliver` shows attributes of `self`, which `uses` does not read; declare `self => read` (the recipient must read what the handler read, RV-33)
+  --> tests/macros/fail/handler_deliver_self_unread.rs:26:13
+   |
+26 |             deliver(person.if_authored_by_causer()?, fields: [body], channel: inbox)?;
+   |             ^^^^^^^

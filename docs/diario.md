@@ -16,8 +16,15 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 1. ~~PR `post-0.2.0`~~ (#24, feito): verificação da release, data do CHANGELOG, exceção da 0009 no B1 (desenho v24).
 2. ~~PR `d0024-grace-window`~~ (#25, feito): isenção nomeada da lint para `tests/aggregates.rs`, sob CODEOWNERS, e prova por mutação da janela da carência.
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
-4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30) e R2 (#31) feitos; R4 em andamento (branch `r4-tainted`, PR #32, revisão 1 corrigida, aguardando a rodada 2); depois o R3.
+4. 0.3 (`docs/plan-0.3-reacoes.md`): revisão do plano feita (três rodadas, a última no PR `plan03-r3`); depois os marcos, na ordem R1a → R1b → R2 → R4 → R3 → R5 (RV-36). R1a, R1b (#30), R2 (#31) e R4 (#32) feitos; R3 em andamento (branch `r3-deliver`, sem PR, aguardando a revisão de dois focos); depois o R5.
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
+
+## 2026-12-18 — 0.3 R3, `deliver` e caixa de entrada (branch `r3-deliver`, sem PR)
+- **Feito:** `deliver(pessoa, fields: [...], channel: inbox)?` no `do` (destino só handle limpo de `Person`; `Tainted`, `Contact`, e-mail não compilam); o worker confere que cada destinatário lê tudo o que o handler leu, senão `skipped` (`recipient_unreadable`); mensagem como Object da base `aprumo.Message` com `aprumo.MessageTo`/`aprumo.MessageAbout`, sem copiar valores; migração 0016 só com gatilhos (AP010/AP011); caixa `aprumo.inbox` e rotas `messages/<id>` (`read`, `archive`) para quem tem `aprumo.inbox_own`; `catalog!` exige o grupo; `trust.lock` com `deliver<i>.to`; receita `notify_mention` sem `#[ignore]`.
+- **Decisões:** D-0088 a D-0092 (o gestor `aprumo.inbox` do RV-33 não foi feito: mais restritivo, D-0090).
+- **Testes (antes):** commit próprio `52d3ca2` (trybuild, Postgres, CLI).
+- **Prova por mutação:** D-0092.
+- **Próximo:** revisão independente (dois focos), PR do marco.
 
 ## 2026-12-18 — 0.3 R4, revisão (PR #32)
 - **Rodada 1:** segurança e DX não aprovaram (lavagem de autoria por Link, `.trust` contornável por UFCS, backfill tornando Link desconhecido limpo, execuções perdidas antes do backfill, `trust.lock` só pelo fonte). Corrigido em `edaa2fd..eabe6a9` (D-0080 a D-0087).

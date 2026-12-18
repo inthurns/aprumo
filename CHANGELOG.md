@@ -296,6 +296,58 @@ Provenance and `Tainted` (0.3, milestone R4).
 - Not yet: the Event chain still lists the actor alone as each field's
   author (format v1); a `Tick` still reads nothing.
 
+`deliver` and the inbox (0.3, milestone R3). Migration 0016 (triggers
+only, no new table, no backfill).
+
+- **`deliver(person, fields: [..], channel: inbox)?`** in a handler's
+  `do`: a message to a person's inbox about `self`. `person` is a clean
+  handle of a `Person` (a structural Link target, or a `ref` one after
+  `if_authored_by_causer()?`, `if_trusted()?` or `.trust("reason")`, whose
+  `trust.lock` entry is `<handler> deliver<i>.to #<k> <hash> <reason>`).
+  A `Tainted` handle, a `Contact`, an agent or any other type does not
+  compile; `channel: email` comes in 0.8. `fields` are attributes of
+  `self`'s type, no repeats, at most `MAX_DELIVER_FIELDS` (16), and need
+  `self => read` (`fields: []` sends only the reference). A `Tick` cannot
+  deliver. At most `MAX_DELIVERIES_PER_RUN` (64) per run.
+- **No oracle:** before anything runs, every person must, by their own
+  roles and grants now, `read` every Object the handler reads and `read`
+  `self` (or reference it, with `fields: []`). If one cannot, the whole
+  run is `skipped` (`recipient_unreadable`): no message and no `op!`. One
+  mention who cannot read the comment holds back the others of that run
+  (documented residue). Also `dead`: `deliver_undeclared`,
+  `deliver_untrusted`, `deliver_not_a_person`, `deliver_without_self`,
+  `too_many_deliveries`.
+- **Nothing is copied:** a message stores the handler, the field names
+  and links to the person (`aprumo.MessageTo`) and to `self`
+  (`aprumo.MessageAbout`). Each read reads the fields again with the
+  reader's authorization now; the body may have been edited since.
+- **Adopting it: give a role `aprumo.inbox_own`** (`define_role! {
+  member: [commenting, aprumo.inbox_own] }`). `catalog!` refuses a handler
+  with `deliver` when no role has it, and it is the only dotted name a
+  role takes. Only people read their own inbox; agents get 403 in 0.3.
+- **Routes:** `GET /r/<root>/views/aprumo.inbox` (not archived, newest
+  first, 50 a page, `cursor` only), `GET /r/<root>/messages/<id>`,
+  `POST /r/<root>/messages/<id>/read` and `.../archive` (409 when already
+  so). Without `aprumo.inbox_own`: 403 before any message is looked at;
+  another person's message or none: the same 404. Events
+  `aprumo.message.delivered`, `aprumo.message.read`,
+  `aprumo.message.archive`. In OpenAPI. Executor:
+  `Executor::{inbox, message, read_message, archive_message}`.
+- **Breaking:** `messages` and `handlers` join `RESERVED_PREFIXES` (a
+  type named `Messages`/`Handlers` or an Operation route starting with
+  one: rename); `HandlerMeta` gains `delivers`
+  (`DeliverMeta`, `Channel`; hand-written ones add `delivers: &[]`);
+  `TrustAt.op: usize` is now `TrustAt.call: TrustCall` (`Op(i)` or
+  `Deliver(i)`); `aprumo_cli::trust::TrustUse` gains `deliver`;
+  `HandlerStop` gains `TooManyDeliveries`; `handler::Calls` gains
+  `deliveries()`; `LinkTo::To` of a Link `-> Person` is now
+  `aprumo::handler::PersonPrincipal`.
+- The database refuses (AP010, AP011) a message or its Links written by
+  anyone but the worker, and any change but `read`/`archived` going from
+  false to true.
+- Not yet: the manager group `aprumo.inbox` (reading others' inboxes),
+  e-mail (0.8).
+
 ### Changed
 - **Aggregates (`scope: aggregate`):** the grace now also covers editing a
   summed value, removing the subject, and changing what a root `forbid` on

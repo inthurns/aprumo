@@ -25,7 +25,9 @@ use serde_json::Value as Json;
 use tokio_postgres::Client;
 
 mod app {
-    use aprumo::{catalog, define_handler, define_link, define_operation, define_role, define_type};
+    use aprumo::{
+        catalog, define_handler, define_link, define_operation, define_role, define_type,
+    };
 
     define_type! { Note {
         attrs: { body: Text init "", secret: Text init "" },
@@ -396,13 +398,14 @@ fn nobody_reads_another_persons_inbox() -> TestResult {
                 Err(ExecError::Denied)
             ));
         }
-        // Bruno's own agent: agents never read an inbox in 0.3.
+        // Bruno's own agent (its identity added by Ana, the admin): agents
+        // never read an inbox in 0.3.
         let (_, agent) = office
             .executor
             .add_identity(
                 &mut office.app,
                 ROOT_A,
-                caller(BRUNO),
+                caller(ANA),
                 Identity {
                     iss: ISSUER,
                     sub: "agent",
@@ -630,7 +633,10 @@ fn the_app_cannot_forge_or_change_a_message() -> TestResult {
             .await?
             .err()
             .ok_or("the app unarchived a message")?;
-        assert!(sqlstate(&error).is_some_and(|s| s.starts_with("AP")), "{error}");
+        assert!(
+            sqlstate(&error).is_some_and(|s| s.starts_with("AP")),
+            "{error}"
+        );
         office.db.drop().await
     })
 }

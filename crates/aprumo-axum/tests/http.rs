@@ -60,7 +60,7 @@ mod app {
         uses: { from: input.from => read },
     }
     define_operation! { purge on Folder, group: admin, sensitive: true }
-    define_role! { owner: [editing, admin] }
+    define_role! { owner: [editing, admin, aprumo.inbox_own] }
     // Each write leaves one outbox row (the pending ceiling's test).
     define_handler! { noted, on: folder.write, as: causer,
         uses: { f: self => reference },
@@ -720,4 +720,129 @@ async fn nest_with(s: &Server, token: &str) -> Result<Answer, Box<dyn Error>> {
         &json!({ "name": "f", "parent": uuid_text(s.top) }).to_string(),
     )
     .await
+}
+
+/// A GET, whole.
+async fn get(router: &Router, path: &str, token: Option<&str>) -> Result<Answer, Box<dyn Error>> {
+    let mut request = Request::get(path);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = router.clone().oneshot(request.body(Body::empty())?).await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 1 << 20).await?.to_vec();
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// A message to `to` about `about`, written as the worker writes one
+/// (only the worker may, migration 0016).
+async fn plant_message(s: &Server, to: Principal, about: u128) -> Result<u128, Box<dyn Error>> {
+    let id = aprumo_postgres::new_id()?;
+    let mut worker = s.db.connect_as(Role::Worker(3)).await?;
+    let tx = begin_root(&mut worker, ROOT_A).await?;
+    let root = uuid_text(ROOT_A.raw());
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type, attrs)
+         VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Message',
+                 '{\"kind\": \"noted\", \"fields\": [\"name\"], \"read\": false, \"archived\": false}')",
+        &[&root, &uuid_text(id)],
+    )
+    .await?;
+    for (link, target) in [("aprumo.MessageTo", to.id), ("aprumo.MessageAbout", about)] {
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::uuid, $5::text::uuid)",
+            &[
+                &root,
+                &uuid_text(aprumo_postgres::new_id()?),
+                &link,
+                &uuid_text(id),
+                &uuid_text(target),
+            ],
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[test]
+fn messages_over_http_tell_nothing_of_anothers_inbox() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let own = plant_message(&s, ANA, s.top).await?;
+        let others = plant_message(&s, s.bruno, s.top).await?;
+        let missing = others ^ 0xffff;
+        let ana = token("ana", ROOT_A.raw(), json!({}));
+        let bruno = token("bruno", ROOT_A.raw(), json!({}));
+        // Her inbox: her message, what it names read now.
+        let inbox = get(&s.router, &root_path("/views/aprumo.inbox"), Some(&ana)).await?;
+        assert_eq!(inbox.status, StatusCode::OK, "{:?}", inbox.json());
+        let rows = inbox.json()["rows"].clone();
+        assert_eq!(rows.as_array().map(Vec::len), Some(1));
+        assert_eq!(rows[0]["id"], uuid_text(own));
+        assert_eq!(rows[0]["subject"]["attrs"]["name"], "top");
+        assert!(rows[0]["subject"]["attrs"].get("body").is_none());
+        let message = |id: u128, who: &str| {
+            let router = s.router.clone();
+            let who = who.to_owned();
+            async move {
+                get(
+                    &router,
+                    &root_path(&format!("/messages/{}", uuid_text(id))),
+                    Some(&who),
+                )
+                .await
+            }
+        };
+        assert_eq!(message(own, &ana).await?.status, StatusCode::OK);
+        // Bruno's message and none: the same 404, byte for byte, to read
+        // or to mark.
+        let none = message(missing, &ana).await?;
+        assert_eq!(none.status, StatusCode::NOT_FOUND);
+        assert_eq!(message(others, &ana).await?, none);
+        let mark = |id: u128, what: &'static str| {
+            let router = s.router.clone();
+            let ana = ana.clone();
+            async move {
+                post(
+                    &router,
+                    &root_path(&format!("/messages/{}/{what}", uuid_text(id))),
+                    Some(&ana),
+                    None,
+                    "",
+                )
+                .await
+            }
+        };
+        for what in ["read", "archive"] {
+            let none = mark(missing, what).await?;
+            assert_eq!(none.status, StatusCode::NOT_FOUND);
+            assert_eq!(mark(others, what).await?, none);
+        }
+        // Bruno has no role with `aprumo.inbox_own`: the same 403 whatever
+        // he asks, his own message included.
+        let refused = get(&s.router, &root_path("/views/aprumo.inbox"), Some(&bruno)).await?;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        for id in [others, own, missing] {
+            assert_eq!(message(id, &bruno).await?, refused);
+        }
+        // Read once; twice is a conflict.
+        assert_eq!(mark(own, "read").await?.status, StatusCode::OK);
+        assert_eq!(mark(own, "read").await?.status, StatusCode::CONFLICT);
+        // Only `cursor` in the query.
+        let filtered = get(
+            &s.router,
+            &root_path("/views/aprumo.inbox?kind=noted"),
+            Some(&ana),
+        )
+        .await?;
+        assert_eq!(filtered.status, StatusCode::BAD_REQUEST);
+        s.db.drop().await
+    })
 }

@@ -256,7 +256,7 @@ fn a_trusted_recipient_of_deliver_needs_its_entry() -> Result<(), String> {
     let found = &uses[0];
     assert!(found.deliver, "{found:?}");
     assert_eq!((found.op, found.argument.as_str()), (0, "to"));
-    assert_eq!(found.line, 10);
+    assert_eq!(found.line, 9);
     assert_eq!(found.reason, "every mention is reviewed");
     assert!(
         found.entry().starts_with("notify deliver0.to #0 "),

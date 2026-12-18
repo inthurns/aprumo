@@ -55,6 +55,71 @@ pub fn document(title: &str, declarations: &Declarations) -> Value {
             "responses": responses(false),
         }}),
     );
+    // One's own messages (plan 0.3, R3).
+    let message = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "format": "uuid" },
+            "kind": { "type": "string", "description": "The handler that delivered it." },
+            "read": { "type": "boolean" },
+            "archived": { "type": "boolean" },
+            "subject": {
+                "description": "What it is about, read now with the caller's authorization: the attributes the message names (none when the caller only references it), or null when the caller may not see it.",
+                "type": ["object", "null"],
+            },
+        },
+        "required": ["id", "kind", "read", "archived", "subject"],
+        "additionalProperties": false,
+    });
+    let page = json!({
+        "type": "object",
+        "properties": {
+            "rows": { "type": "array", "items": message.clone(), "maxItems": aprumo_postgres::executor::INBOX_MAX_PAGE },
+            "next": { "type": ["string", "null"] },
+        },
+        "required": ["rows", "next"],
+        "additionalProperties": false,
+    });
+    let ok = |schema: Value| {
+        json!({
+            "200": { "description": "OK", "content": { "application/json": { "schema": schema } } },
+            "401": { "description": "Unauthenticated" },
+            "403": { "description": "Not a person with `aprumo.inbox_own`, or an agent" },
+            "404": { "description": "Not found (another person's message, or none)" },
+        })
+    };
+    paths.insert(
+        format!("/r/{{root}}/views/{}", aprumo_postgres::executor::INBOX),
+        json!({ "get": {
+            "operationId": "aprumo.inbox",
+            "summary": "The caller's own messages not archived, newest first.",
+            "parameters": [path_param("root"), { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }],
+            "responses": ok(page),
+        }}),
+    );
+    paths.insert(
+        "/r/{root}/messages/{id}".to_owned(),
+        json!({ "get": {
+            "operationId": "aprumo.message",
+            "summary": "One of the caller's own messages.",
+            "parameters": [path_param("root"), path_param("id")],
+            "responses": ok(message),
+        }}),
+    );
+    for (action, summary) in [
+        ("read", "Mark one of the caller's messages read."),
+        ("archive", "Archive one of the caller's messages."),
+    ] {
+        paths.insert(
+            format!("/r/{{root}}/messages/{{id}}/{action}"),
+            json!({ "post": {
+                "operationId": format!("aprumo.message.{action}"),
+                "summary": summary,
+                "parameters": [path_param("root"), path_param("id")],
+                "responses": responses(false),
+            }}),
+        );
+    }
     json!({
         "openapi": "3.1.0",
         "info": { "title": title, "version": env!("CARGO_PKG_VERSION") },

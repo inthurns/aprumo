@@ -130,7 +130,43 @@ pub struct HandlerMeta {
     /// what `base check` compares with `trust.lock`, and the only places
     /// the worker lets a run trust a value.
     pub trusts: &'static [TrustSite],
+    /// Each `deliver` of its `do`, in order (plan 0.3, D9): what it shows
+    /// and where. The worker delivers nothing at an index not listed here.
+    pub delivers: &'static [DeliverMeta],
 }
+
+/// One `deliver(to, fields: [...], channel: ...)` of a handler's `do`
+/// (plan 0.3, D9, RV-33): a message to a person about the handler's
+/// `self`, showing the attributes `fields` names, read again with the
+/// recipient's authorization each time the message is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliverMeta {
+    /// The attributes of `self` the message shows (names only: the values
+    /// are never copied into the message).
+    pub fields: &'static [&'static str],
+    /// Where it goes.
+    pub channel: Channel,
+}
+
+/// Where a `deliver` goes. Only `inbox` in 0.3; `email` comes in 0.8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// The recipient's inbox (`aprumo.inbox`).
+    Inbox,
+}
+
+/// The group a role needs to read its members' own inbox (`aprumo.inbox`,
+/// one's own messages only). Every app with a `deliver` has a role with it
+/// (`catalog!` checks): the base grants nothing silently (R13).
+pub const INBOX_OWN_GROUP: &str = "aprumo.inbox_own";
+
+/// Most attributes one `deliver` may name (`fields`).
+pub const MAX_DELIVER_FIELDS: usize = 16;
+
+/// Most `deliver` calls one run of a `do` may record: the next one fails
+/// the run ([`HandlerStop::TooManyDeliveries`]); the worker marks the row
+/// `dead`.
+pub const MAX_DELIVERIES_PER_RUN: usize = 64;
 
 /// One `.trust("reason")` in a handler's `do`, as `define_handler!` saw it
 /// (after any `macro_rules!` that wrote it).
@@ -144,16 +180,26 @@ pub struct TrustSite {
     pub reason: &'static str,
 }
 
-/// Where a `.trust` sits: the `op!` (its index in the `do`), the argument
-/// (`target` or an input field) and its order among the handler's `.trust`.
+/// Where a `.trust` sits: the `op!` or `deliver` (its index in the
+/// `do`), the argument (`target` or an input field of an `op!`, `to` of a
+/// `deliver`) and its order among the handler's `.trust`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TrustAt {
-    /// The `op!`'s index.
-    pub op: usize,
-    /// `target`, or the input field.
+    /// The `op!` or `deliver`, by its index among its kind.
+    pub call: TrustCall,
+    /// `target` or the input field (`op!`), `to` (`deliver`).
     pub argument: &'static str,
     /// The `.trust`'s index in the handler.
     pub occurrence: usize,
+}
+
+/// What a `.trust` is an argument of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TrustCall {
+    /// The `op!` at this index (among the `op!` of the `do`).
+    Op(usize),
+    /// The `deliver` at this index (among the `deliver` of the `do`).
+    Deliver(usize),
 }
 
 /// What runs a handler: its metadata, what it reads and its `do`.
@@ -277,6 +323,7 @@ impl<'a> HandlerContext<'a> {
         let failed = RefCell::new(None);
         let cleared = calls.cleared.borrow().len();
         let trusted = calls.trusted.borrow().len();
+        let delivered = calls.deliveries.borrow().len();
         let result = f(Scope {
             event: &self.event,
             specs,
@@ -299,6 +346,9 @@ impl<'a> HandlerContext<'a> {
             kept.truncate(keep);
             let mut kept = calls.trusted.borrow_mut();
             let keep = kept.len().min(trusted);
+            kept.truncate(keep);
+            let mut kept = calls.deliveries.borrow_mut();
+            let keep = kept.len().min(delivered);
             kept.truncate(keep);
         }
         result
@@ -872,8 +922,30 @@ impl<'b> Scope<'b> {
         argument: &'static str,
         occurrence: usize,
     ) -> V::Clean {
+        self.trust_at(value, TrustCall::Op(op), argument, occurrence)
+    }
+
+    /// What `x.trust("reason")` expands to as the recipient of `deliver`
+    /// number `deliver` (see [`Scope::trust`]). Called by `deliver` only.
+    #[doc(hidden)]
+    pub fn trust_recipient<V: Trust<'b>>(
+        &self,
+        value: V,
+        deliver: usize,
+        occurrence: usize,
+    ) -> V::Clean {
+        self.trust_at(value, TrustCall::Deliver(deliver), "to", occurrence)
+    }
+
+    fn trust_at<V: Trust<'b>>(
+        &self,
+        value: V,
+        call: TrustCall,
+        argument: &'static str,
+        occurrence: usize,
+    ) -> V::Clean {
         self.calls.trusted.borrow_mut().push(TrustAt {
-            op,
+            call,
             argument,
             occurrence,
         });
@@ -922,6 +994,60 @@ impl<'b> Scope<'b> {
         });
         Ok(())
     }
+
+    /// Records `deliver` number `index` to person `to`: what `deliver`
+    /// expands to (called by it only). What it shows and where are the
+    /// handler's [`HandlerMeta::delivers`]`[index]`; the worker checks
+    /// again that `to` is a person the run holds clean and that it may
+    /// read what the handler read (plan 0.3, RV-33).
+    #[doc(hidden)]
+    pub fn deliver<H>(&self, index: usize, to: &H) -> Result<(), HandlerStop>
+    where
+        H: Recipient<'b> + ?Sized,
+    {
+        // Counted before it is recorded: a loop stops at the ceiling.
+        if self.calls.deliveries.borrow().len() >= MAX_DELIVERIES_PER_RUN {
+            return Err(self.fail(HandlerStop::TooManyDeliveries));
+        }
+        let to = to.recipient().object.id;
+        self.calls
+            .deliveries
+            .borrow_mut()
+            .push(Delivery { index, to });
+        Ok(())
+    }
+}
+
+/// What `deliver` takes as its recipient: a [`Handle`] of this run to a
+/// person (a target along a Link `-> Person`), or a reference to one.
+/// Sealed.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot receive a `deliver`",
+    note = "`deliver` goes to a person: a target along a Link `-> Person` that the handler's `uses` declares (a Contact is reached by e-mail, from 0.8)",
+    note = "a target along a `ref` Link arrives `Tainted`: clear it first with `x.if_trusted()?` (or `x.if_authored_by_causer()?` in an `as: causer` handler), pass over it with `if let Some(x) = x.trusted()` (or `x.authored_by_causer()`), or write `x.trust(\"reason\")` as the whole recipient, with its entry in `trust.lock`"
+)]
+pub trait Recipient<'b>: sealed::MadeByAprumo {
+    /// The handle.
+    fn recipient(&self) -> &Handle<'b, PersonPrincipal, Reference>;
+}
+impl<'b> Recipient<'b> for Handle<'b, PersonPrincipal, Reference> {
+    fn recipient(&self) -> &Handle<'b, PersonPrincipal, Reference> {
+        self
+    }
+}
+impl<'b, H: Recipient<'b> + ?Sized> Recipient<'b> for &H {
+    fn recipient(&self) -> &Handle<'b, PersonPrincipal, Reference> {
+        (**self).recipient()
+    }
+}
+
+/// A message a handler asks for (`deliver`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    /// The index of its `deliver` in the `do`.
+    pub index: usize,
+    /// The person it goes to.
+    pub to: u128,
 }
 
 /// Most `op!` calls one run of a `do` may record (plan 0.3, RV-22): the
@@ -969,6 +1095,9 @@ pub enum HandlerStop {
     /// The run asked for more than [`MAX_CALLS_PER_RUN`] Operations.
     #[error("more than {MAX_CALLS_PER_RUN} op! calls in one run")]
     TooManyCalls,
+    /// The run asked for more than [`MAX_DELIVERIES_PER_RUN`] messages.
+    #[error("more than {MAX_DELIVERIES_PER_RUN} deliver calls in one run")]
+    TooManyDeliveries,
     /// An Object of target `target` was not trusted
     /// (`if_authored_by_causer()` or `if_trusted()`): the run is skipped,
     /// `untrusted`.
@@ -1018,6 +1147,8 @@ pub struct Calls {
     cleared: RefCell<Vec<u128>>,
     /// Where the run trusted a value (`.trust`).
     trusted: RefCell<Vec<TrustAt>>,
+    /// The messages it asked for (`deliver`).
+    deliveries: RefCell<Vec<Delivery>>,
 }
 
 impl Calls {
@@ -1044,6 +1175,11 @@ impl Calls {
     /// field it was not trusted at.
     pub fn trusted(&self) -> Vec<TrustAt> {
         self.trusted.borrow().clone()
+    }
+
+    /// The messages the run asked for (`deliver`), in order.
+    pub fn deliveries(&self) -> Vec<Delivery> {
+        self.deliveries.borrow().clone()
     }
 
     fn clear(&self, id: u128) {
@@ -1101,6 +1237,16 @@ const NOT_AN_OBJECT: &str = "principals";
 /// The `to` of a Link to a principal: no Operation runs on it.
 #[derive(Clone, Copy, Debug)]
 pub struct NotAnObject;
+
+/// The `to` of a Link to a `Person`: no Operation runs on it, and it can
+/// receive a `deliver` (plan 0.3, R3).
+#[derive(Clone, Copy, Debug)]
+pub struct PersonPrincipal;
+
+impl TargetType for PersonPrincipal {
+    const NAME: Option<&'static str> = None;
+    const PATH: Option<&'static str> = None;
+}
 
 // --- Kinds an Operation can generate ---------------------------------------
 
@@ -1353,6 +1499,34 @@ pub const fn calls_unlisted(
         c += 1;
     }
     None
+}
+
+/// When some handler has a `deliver` and no role includes
+/// [`INBOX_OWN_GROUP`]: the message (plan 0.3, RV-33). Nobody could read
+/// what it delivers, and the base gives the group to no one by itself.
+pub const fn inbox_unheld(roles: &[RoleMeta], handlers: &[HandlerMeta]) -> Option<Message> {
+    let mut h = 0;
+    while h < handlers.len() && handlers[h].delivers.is_empty() {
+        h += 1;
+    }
+    if h == handlers.len() {
+        return None;
+    }
+    let mut r = 0;
+    while r < roles.len() {
+        if crate::decl::contains(roles[r].groups, INBOX_OWN_GROUP) {
+            return None;
+        }
+        r += 1;
+    }
+    Some(
+        Message::new()
+            .push("catalog!: handler `")
+            .push(handlers[h].name)
+            .push("` delivers messages, but no role includes `")
+            .push(INBOX_OWN_GROUP)
+            .push("`: nobody could read them. Add it to the roles whose members read their inbox (`define_role! { member: [..., aprumo.inbox_own] }`)"),
+    )
 }
 
 /// What a `system` handler is told when an Operation in its `ops` is

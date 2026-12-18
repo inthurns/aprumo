@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: catalog!: handler `h` delivers messages, but no role includes `aprumo.inbox_own`: nobody could read them. Add it to the roles whose members read their inbox (`define_role! { member: [..., aprumo.inbox_own] }`)
+  --> tests/macros/fail/handler_deliver_no_inbox_role.rs:32:1
+   |
+32 | / catalog! {
+33 | |     types: [Note],
+34 | |     links: [Mention, Guest],
+35 | |     operations: [note.open, note.mention],
+...  |
+38 | |     role_admin: staff,
+39 | | }
+   | |_^ evaluation of `_` failed here

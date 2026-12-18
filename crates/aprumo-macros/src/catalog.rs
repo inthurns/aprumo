@@ -319,12 +319,18 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             if !groups.iter().any(|g| g.name == #role_admin_text) {
                 groups.push(::aprumo::catalog::GroupDecl { name: #role_admin_text, operations: vec![] });
             }
+            // The base's group of one's own inbox (plan 0.3, R3): no
+            // Operation of the app is in it; a role that names it holds it.
+            let roles: Vec<::aprumo::catalog::RoleDecl> = vec![#(<#roles as ::aprumo::decl::Role>::decl()),*];
+            if roles.iter().any(|r| r.groups.contains(&::aprumo::handler::INBOX_OWN_GROUP)) {
+                groups.push(::aprumo::catalog::GroupDecl { name: ::aprumo::handler::INBOX_OWN_GROUP, operations: vec![] });
+            }
             ::aprumo::catalog::Catalog {
                 types: vec![#(<#types as ::aprumo::decl::Type>::decl()),*],
                 links: vec![#(<#links as ::aprumo::decl::Link>::decl()),*],
                 operations,
                 groups,
-                roles: vec![#(<#roles as ::aprumo::decl::Role>::decl()),*],
+                roles,
                 owned_views,
                 aggregate_views,
             }
@@ -362,11 +368,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             if let Some(message) = ::aprumo::handler::duplicate_handler(HANDLERS) {
                 panic!("{}", message.as_str());
             }
+            if let Some(message) = ::aprumo::handler::inbox_unheld(ROLES, HANDLERS) {
+                panic!("{}", message.as_str());
+            }
             if let Some(name) = ::aprumo::decl::base_name_taken(&DECLARATIONS, ROLES, HANDLERS) {
                 panic!("{}", ::aprumo::decl::Message::new()
                     .push("catalog!: `")
                     .push(name)
-                    .push("` is a name of the base (it starts with `aprumo`, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it")
+                    .push("` is a name of the base (it starts with `aprumo`, other than the group `aprumo.inbox_own` in a role, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it")
                     .as_str());
             }
             // Handlers that wake each other in a circle (plan 0.3, RV-22).
@@ -391,11 +400,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             );
             #(assert!(
                 !::aprumo::decl::type_name_reserved(<#types as ::aprumo::decl::Type>::META.name),
-                concat!("catalog!: type `", stringify!(#types), "` takes a name the base serves itself (`grants`, `views`)")
+                concat!("catalog!: type `", stringify!(#types), "` takes a name the base serves itself (`grants`, `views`, `messages`, `handlers`)")
             );)*
             assert!(
                 ::aprumo::decl::routes_unique(&[#(#op_paths::RUNNABLE),*]),
-                "catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`)"
+                "catalog!: two Operations share an HTTP route, or one starts with a prefix of the base (`/grants`, `/views`, `/messages`, `/handlers`)"
             );
             // A group of views (G3): one message per reason, naming the read model.
             #(assert!(

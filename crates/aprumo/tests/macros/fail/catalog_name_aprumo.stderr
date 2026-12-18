@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: catalog!: `AprumoNote` is a name of the base (it starts with `aprumo`, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it
+error[E0080]: evaluation panicked: catalog!: `AprumoNote` is a name of the base (it starts with `aprumo`, other than the group `aprumo.inbox_own` in a role, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it
   --> tests/macros/fail/catalog_name_aprumo.rs:14:1
    |
 14 | / catalog! {

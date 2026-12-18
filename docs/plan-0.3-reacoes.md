@@ -244,8 +244,17 @@ Mesmo formato do L5 da leitura:
   - Adoção: `backfill_provenance` poderia devolver as linhas `provenance_unknown` da raiz para `pending` ao terminar (`done`); hoje o CHANGELOG manda fazer o backfill de todas as raízes antes de ligar o worker da 0.3 (R5).
   - **Bloqueia a tag 0.3 (R5; condição da revisão de segurança do PR #32).** Selar `WriteArg` e tornar `Authors`/`Source` e os construtores `Authored::__aprumo_read`/`Input::__aprumo_given` opacos fora da base. Dois caminhos de forja hoje: uma função auxiliar do app, fora do `apply`, chama `Authored::__aprumo_read(v, Authors::Listed(..))` (a recusa de `__aprumo*` só vê os tokens dentro da macro); e o código do próprio app pode implementar `WriteArg` para um tipo seu e devolver `Source::Authored` com os autores que quiser (forja pelo código do app, não por dado de cliente ou agente; o mesmo poder que um `.trust`, mas sem entrada no `trust.lock`). Selar pede que o `define_operation!` deixe de gerar o `impl WriteArg` no crate do app (o selo fecharia também a macro); fica para o R5, antes da release.
   - Link escrito por handler `system` antes da revisão 1 (autor `System` da raiz) não vale para nenhum `owner` (D-0080); não há como regravar sem o Event, então fica assim (mais restritivo).
-  - Receita `notify_mention` segue `#[ignore]`: falta o `deliver` (R3).
+  - ~~Receita `notify_mention` segue `#[ignore]`: falta o `deliver` (R3).~~ Feito no R3: a receita compila e roda no trybuild.
   - Desempenho: `backfill_batches_stay_short` (2 000 Objects, cada lote abaixo de `BATCH_CEILING`) roda no job `perf`; o preenchimento de uma raiz grande inteira não foi medido.
+- **R3, o que ficou (D-0088 a D-0092):**
+  - Resíduo R7 (D-0089): um destinatário que não lê o que o handler leu deixa a execução inteira `skipped` (`recipient_unreadable`), então um mencionado sem leitura adia a entrega aos demais. Separar por destinatário (entregar a quem lê, registrar quem ficou de fora) pede um Event por destinatário pulado sem virar oráculo para o causer; decidir antes da 0.4.
+  - Resíduo documentado (RV-33): o corpo lido na hora pode ter sido editado depois do envio. Guardar a versão (o `seq` do último Event do Object na entrega) e mostrar "editado" fica para quando houver leitura por versão.
+  - O grupo de gestor `aprumo.inbox` (ler a caixa de outros) não foi feito (D-0090): o RV-33 o cita; entra quando houver caso de uso, com o mesmo portão 403 e grant por subárvore.
+  - Agentes na caixa: 403 até a 0.4 (RV-33).
+  - O erro de compilação de um destino `Tainted`/`Contact` aponta a palavra `deliver`, não o argumento (as notas dizem as saídas); o de um `fields` com atributo inexistente é `panic!` de `const` (E0080), que aponta o campo e nomeia handler, campo e tipo (R5: levar o span do destino para o argumento).
+  - Na checagem `deliver_untrusted` do worker, a parte "destino não carregado" é redundante com "destino não limpo" (todo limpo foi carregado); fica como defesa e não tem mutação que a derrube sozinha.
+  - O teste HTTP `messages_over_http_tell_nothing_of_anothers_inbox` foi escrito junto da implementação (as rotas não existiam no commit dos testes); os testes de ataque do plano estão no commit anterior.
+  - Lista da caixa sem filtro (lidas/não lidas) nem contagem: fica para quando houver UI (R5).
 - **Receita `abandon_invoice`** (S6): precisa de numeração no `apply` (`n.void`), que nenhuma release planeja, e de `call` (0.8). Fica `#[ignore]` citando esta pendência até um plano trazer a numeração.
 
 ---

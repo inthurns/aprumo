@@ -27,15 +27,19 @@
 //!   `if_trusted()?`, or `.trust("reason")` as a whole `op!` argument);
 //! - an `op!` input field the called Operation finds Objects by takes only
 //!   a clean `Id` or a `.trust`ed value;
-//! - the `do` calls no macro but `guard!` and `op!`, so every `op!` is
-//!   seen here.
+//! - `deliver(to, fields: [...], channel: inbox)` (plan 0.3, D9, RV-33)
+//!   goes to a person (a target along a Link `-> Person`, cleared like an
+//!   `op!` target), names attributes of `self` (read by the handler) and
+//!   only the `inbox` channel; a `Tick` delivers nothing;
+//! - the `do` calls no macro but `guard!` and `op!` (and `deliver`, which
+//!   is written as a call), so every `op!` and `deliver` is seen here.
 //!
 //! [`Handler`]: ::aprumo::handler::Handler
 //! [`Calls`]: ::aprumo::handler::Calls
 
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote, quote_spanned};
-use syn::parse::ParseStream;
+use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Token};
 
 use crate::common::{Origin, Step, camel, entries, group, parse_path, parse_with};
@@ -148,7 +152,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_handler! yet (on, as, after, uses, do); `deliver` and `call` arrive later"
+                        "`{other}` is not supported in define_handler! (on, as, after, uses, do); `deliver(...)` goes inside `do`, and `call` arrives in 0.8"
                     ),
                 ));
             }
@@ -175,6 +179,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         inside: None,
         trusts: Vec::new(),
         system: matches!(authority, As::System { .. }),
+        delivers: Vec::new(),
     };
     if let OnSpec::Tick { word, .. } = &on {
         check_tick(&name, word, &authority, uses_key.as_ref(), after.as_ref())?;
@@ -182,6 +187,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let body_fn = rewrite(body_fn, true, &mut walk)?;
     let trusts_meta = walk.trusts;
     let calls = walk.calls;
+    let delivers = walk.delivers;
     if let As::System { ops, .. } = &authority {
         check_ceiling(&name, ops, &calls)?;
     }
@@ -247,6 +253,56 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             meta
         }
     };
+    // Each `deliver` (plan 0.3, D9, RV-33): about `self`, which a `Tick`
+    // has not; what it shows, the handler reads; each field is one of
+    // `self`'s attributes.
+    let self_read = uses
+        .iter()
+        .any(|u| u.link.is_none() && u.modes.iter().any(|m| matches!(m, Mode::Read)));
+    let mut delivers_meta = Vec::with_capacity(delivers.len());
+    for deliver in &delivers {
+        if matches!(on, OnSpec::Tick { .. }) {
+            return Err(syn::Error::new(
+                deliver.span,
+                format!(
+                    "handler `{name}` runs on a `Tick`, which has no `self`: a `deliver` is about the Object of an Event"
+                ),
+            ));
+        }
+        if !deliver.fields.is_empty() && !self_read {
+            return Err(syn::Error::new(
+                deliver.span,
+                format!(
+                    "handler `{name}`: `deliver` shows attributes of `self`, which `uses` does not read; declare `self => read` (the recipient must read what the handler read, RV-33)"
+                ),
+            ));
+        }
+        let field_texts: Vec<String> = deliver.fields.iter().map(ToString::to_string).collect();
+        for field in &deliver.fields {
+            let text = field.to_string();
+            let head = format!("handler `{name}`: `deliver` shows `{text}`, which type `");
+            checks.push(quote_spanned! {field.span()=>
+                const _: () = {
+                    let meta = <#self_ty as ::aprumo::decl::Type>::META;
+                    if !::aprumo::decl::type_has_attr(&meta, #text) {
+                        panic!("{}", ::aprumo::decl::Message::new().push(#head).push(meta.name).push("` (of `self`) does not have").as_str());
+                    }
+                };
+            });
+        }
+        let count = field_texts.len();
+        let too_many =
+            format!("handler `{name}`: a `deliver` names at most `MAX_DELIVER_FIELDS` fields");
+        checks.push(quote! {
+            const _: () = assert!(#count <= ::aprumo::handler::MAX_DELIVER_FIELDS, #too_many);
+        });
+        delivers_meta.push(quote! {
+            ::aprumo::handler::DeliverMeta {
+                fields: &[#(#field_texts),*],
+                channel: ::aprumo::handler::Channel::Inbox,
+            }
+        });
+    }
     // Each Operation it calls, once.
     let mut called: Vec<OpName> = Vec::new();
     for call in &calls {
@@ -410,6 +466,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 authority: #authority_meta,
                 calls: &[#(#calls_meta),*],
                 trusts: &[#(#trusts_meta),*],
+                delivers: &[#(#delivers_meta),*],
             };
             const RUN: ::aprumo::handler::HandlerRun = ::aprumo::handler::HandlerRun {
                 meta: <Self as ::aprumo::handler::Handler>::META,
@@ -599,12 +656,32 @@ fn handler_entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStrea
         }
         input.parse::<Token![:]>()?;
         if key == "do" {
-            let expr: syn::Expr = input.parse()?;
-            if !input.is_empty() {
-                input.parse::<Token![,]>()?;
-            }
+            // `deliver(to, fields: [...], channel: ...)` is not a Rust
+            // call: marked first, so the `do` parses as an expression.
+            let rest: TokenStream = input.parse()?;
+            let rest = mark_deliver(rest)?;
+            let (expr, tail) = parse_with(rest, |input: ParseStream<'_>| {
+                let expr: syn::Expr = input.parse()?;
+                let tail: TokenStream = input.parse()?;
+                Ok((expr, tail))
+            })?;
             out.push((key, quote!(#expr)));
-            continue;
+            let more = parse_with(tail, |input: ParseStream<'_>| {
+                if !input.is_empty() {
+                    input.parse::<Token![,]>()?;
+                }
+                handler_entries(input)
+            })?;
+            for (key, value) in more {
+                if out.iter().any(|(k, _)| *k == key) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("`{key}` is written twice"),
+                    ));
+                }
+                out.push((key, value));
+            }
+            return Ok(out);
         }
         let mut value = TokenStream::new();
         while !input.is_empty() && !input.peek(Token![,]) {
@@ -617,6 +694,64 @@ fn handler_entries(input: ParseStream<'_>) -> syn::Result<Vec<(Ident, TokenStrea
         out.push((key, value));
     }
     Ok(out)
+}
+
+/// The name `deliver(...)` is marked with in the `do`: an invocation only
+/// `define_handler!` writes (a name of its own, reserved).
+const DELIVER_MARK: &str = "__aprumo_deliver";
+
+/// Marks each `deliver(...)` of the `do` as `__aprumo_deliver!(...)` (what
+/// `rewrite` expands). A name starting with `__aprumo` or a `deliver!`
+/// written by hand is refused: only `define_handler!` marks a delivery.
+fn mark_deliver(tokens: TokenStream) -> syn::Result<TokenStream> {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out = TokenStream::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Ident(ident) if reserved(ident) => {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "names starting with `__aprumo` are reserved",
+                ));
+            }
+            TokenTree::Ident(ident) if ident == "deliver" => {
+                let after_dot = i > 0
+                    && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.' || p.as_char() == ':');
+                let bang =
+                    matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                if bang {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "write `deliver(to, fields: [...], channel: inbox)`, as a call: `deliver!` is the base's own",
+                    ));
+                }
+                let call = matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+                if call && !after_dot {
+                    out.extend([
+                        TokenTree::Ident(Ident::new(DELIVER_MARK, ident.span())),
+                        TokenTree::Punct(proc_macro2::Punct::new('!', proc_macro2::Spacing::Alone)),
+                    ]);
+                } else {
+                    out.extend([tokens[i].clone()]);
+                }
+            }
+            TokenTree::Group(inner) => {
+                let mut marked = Group::new(inner.delimiter(), mark_deliver(inner.stream())?);
+                marked.set_span(inner.span());
+                out.extend([TokenTree::Group(marked)]);
+            }
+            other => out.extend([other.clone()]),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// One `deliver` of the `do`, as written.
+struct DeliverSpec {
+    fields: Vec<Ident>,
+    span: Span,
 }
 
 /// `Order.created`, `Seller.removed`, `order.place`, or
@@ -846,6 +981,8 @@ struct Walk<'a> {
     trusts: Vec<TokenStream>,
     /// `as: system`: what the causer alone wrote is no reason to act.
     system: bool,
+    /// Each `deliver`, in order.
+    delivers: Vec<DeliverSpec>,
 }
 
 /// What clears a target by its causer: meaningless for `as: system`.
@@ -954,14 +1091,22 @@ fn nested(name: &Ident, walk: &Walk<'_>) -> syn::Result<()> {
     let Some(outer) = walk.inside else {
         return Ok(());
     };
-    if name != "guard" && name != "op" {
+    if name != "guard" && name != "op" && name != DELIVER_MARK {
         // Refused, with its own message, by `expand_call`.
         return Ok(());
     }
+    let inner = match name.to_string().as_str() {
+        DELIVER_MARK => "deliver(...)".to_owned(),
+        other => format!("{other}!"),
+    };
+    let outer = match outer {
+        DELIVER_MARK => "deliver(...)".to_owned(),
+        other => format!("{other}!(...)"),
+    };
     Err(syn::Error::new(
         name.span(),
         format!(
-            "no `{name}!` inside `{outer}!(...)`: write it before, as its own statement, and pass what it needs as a value"
+            "no `{inner}` inside `{outer}`: write it before, as its own statement, and pass what it needs as a value"
         ),
     ))
 }
@@ -971,15 +1116,18 @@ fn nested(name: &Ident, walk: &Walk<'_>) -> syn::Result<()> {
 /// `Result`, and with it a guard that does not hold or a call that failed.
 fn followed(name: &Ident, next: Option<&TokenTree>, tail: bool) -> syn::Result<()> {
     let question = matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == '?');
-    if question || (name == "op" && next.is_none() && tail) {
+    let last = name == "op" || name == DELIVER_MARK;
+    if question || (last && next.is_none() && tail) {
         return Ok(());
     }
-    if name != "guard" && name != "op" {
+    if name != "guard" && !last {
         // Refused, with its own message, by `expand_call`.
         return Ok(());
     }
     let what = if name == "guard" {
         "write `guard!(cond)?`: without `?`, a guard that does not hold does nothing"
+    } else if name == DELIVER_MARK {
+        "write `deliver(...)?`, or end a block of the `do` with it (not inside `()`, `[]` or a block used as a value): otherwise its `Result` can be dropped"
     } else {
         "write `op!(...)?`, or end a block of the `do` with it (not inside `()`, `[]` or a block used as a value): otherwise its `Result` can be dropped"
     };
@@ -998,6 +1146,9 @@ fn expand_call(name: &Ident, args: &Group, walk: &mut Walk<'_>) -> syn::Result<T
         // Through the scope: a guard that does not hold fails the run even
         // if its `Result` is dropped.
         return Ok(quote_spanned! {span=> #scope.guard(#cond) });
+    }
+    if name == DELIVER_MARK {
+        return expand_deliver(span, args, walk);
     }
     if name != "op" {
         return Err(syn::Error::new(
@@ -1034,7 +1185,7 @@ fn expand_call(name: &Ident, args: &Group, walk: &mut Walk<'_>) -> syn::Result<T
     // goes through `Scope::field`, which takes an `Id` only from a handle
     // of this run (checked by the compiler, not by the text).
     walk.inside = Some("op");
-    let args = argument(&target, "target", &scope, walk).and_then(|target| {
+    let args = argument(&target, "target", At::Op, &scope, walk).and_then(|target| {
         let input = match input {
             Some(expr) => input_fields(&expr, &input_struct, &scope, walk)?,
             None => quote!(#input_struct {}),
@@ -1101,7 +1252,7 @@ fn input_fields(
             syn::Member::Named(name) => name.to_string(),
             syn::Member::Unnamed(_) => return Err(refuse(syn::spanned::Spanned::span(member))),
         };
-        let value = argument(&field.expr, &key, scope, walk)?;
+        let value = argument(&field.expr, &key, At::Op, scope, walk)?;
         // A field the Operation finds Objects by takes only a clean `Id`
         // or a `.trust`ed value (RV-29). The error, if any, points at the
         // value.
@@ -1120,6 +1271,7 @@ fn input_fields(
 fn argument(
     expr: &syn::Expr,
     at: &str,
+    place_of: At,
     scope: &Ident,
     walk: &mut Walk<'_>,
 ) -> syn::Result<TokenStream> {
@@ -1148,18 +1300,101 @@ fn argument(
     let receiver = &call.receiver;
     let expr = joined(&quote!(#receiver));
     let receiver = rewrite(quote!(#receiver), false, walk)?;
-    // Its place: this `op!` (pushed once its arguments are done), the
-    // argument, and its order among the handler's `.trust`.
-    let op = walk.calls.len();
+    // Its place: this `op!` or `deliver` (pushed once its arguments are
+    // done), the argument, and its order among the handler's `.trust`.
     let occurrence = walk.trusts.len();
+    let (place, trusted) = match place_of {
+        At::Op => {
+            let op = walk.calls.len();
+            (
+                quote!(::aprumo::handler::TrustCall::Op(#op)),
+                quote!(#scope.trust(#receiver, #op, #at, #occurrence)),
+            )
+        }
+        At::Deliver => {
+            let index = walk.delivers.len();
+            (
+                quote!(::aprumo::handler::TrustCall::Deliver(#index)),
+                quote!(#scope.trust_recipient(#receiver, #index, #occurrence)),
+            )
+        }
+    };
     walk.trusts.push(quote! {
         ::aprumo::handler::TrustSite {
-            at: ::aprumo::handler::TrustAt { op: #op, argument: #at, occurrence: #occurrence },
+            at: ::aprumo::handler::TrustAt { call: #place, argument: #at, occurrence: #occurrence },
             expr: #expr,
             reason: #reason,
         }
     });
-    Ok(quote!(#scope.trust(#receiver, #op, #at, #occurrence)))
+    Ok(trusted)
+}
+
+/// What an argument with `.trust` belongs to.
+#[derive(Clone, Copy)]
+enum At {
+    Op,
+    Deliver,
+}
+
+/// `deliver(to, fields: [a, b], channel: inbox)`, marked by
+/// [`mark_deliver`]: records the `deliver` (its fields are checked against
+/// `self` by `expand`) and expands to `Scope::deliver`.
+fn expand_deliver(span: Span, args: &Group, walk: &mut Walk<'_>) -> syn::Result<TokenStream> {
+    let scope = hidden_local("__aprumo_scope");
+    let usage = "write `deliver(to, fields: [attr, ...], channel: inbox)`";
+    let (to, fields) = parse_with(args.stream(), |input: ParseStream<'_>| {
+        let to: syn::Expr = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let key: Ident = input.parse()?;
+        if key != "fields" {
+            return Err(syn::Error::new(key.span(), usage));
+        }
+        input.parse::<Token![:]>()?;
+        let list;
+        syn::bracketed!(list in input);
+        let fields = list.parse_terminated(Ident::parse, Token![,])?;
+        input.parse::<Token![,]>()?;
+        let key: Ident = input.parse()?;
+        if key != "channel" {
+            return Err(syn::Error::new(key.span(), usage));
+        }
+        input.parse::<Token![:]>()?;
+        let channel: Ident = input.parse()?;
+        if channel == "email" {
+            return Err(syn::Error::new(
+                channel.span(),
+                "`channel: email` comes in 0.8 (with Contacts); in 0.3 a handler delivers to the `inbox` of a person",
+            ));
+        }
+        if channel != "inbox" {
+            return Err(syn::Error::new(
+                channel.span(),
+                format!("`channel: {channel}` is not a channel: in 0.3 only `inbox`"),
+            ));
+        }
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
+        if !input.is_empty() {
+            return Err(input.error(usage));
+        }
+        Ok((to, fields.into_iter().collect::<Vec<Ident>>()))
+    })?;
+    for (i, field) in fields.iter().enumerate() {
+        if fields[..i].contains(field) {
+            return Err(syn::Error::new(
+                field.span(),
+                format!("`{field}` is named twice in `fields`"),
+            ));
+        }
+    }
+    walk.inside = Some(DELIVER_MARK);
+    let to = argument(&to, "to", At::Deliver, &scope, walk);
+    walk.inside = None;
+    let to = to?;
+    let index = walk.delivers.len();
+    walk.delivers.push(DeliverSpec { fields, span });
+    Ok(quote_spanned! {span=> #scope.deliver(#index, &(#to)) })
 }
 
 /// A reason as `trust.lock` holds it: not empty, one line, no space at

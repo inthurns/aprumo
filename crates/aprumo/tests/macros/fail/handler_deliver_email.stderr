@@ -1,0 +1,5 @@
+error: `channel: email` comes in 0.8 (with Contacts); in 0.3 a handler delivers to the `inbox` of a person
+  --> tests/macros/fail/handler_deliver_email.rs:25:79
+   |
+25 |             deliver(person.if_authored_by_causer()?, fields: [body], channel: email)?;
+   |                                                                               ^^^^^

@@ -53,8 +53,13 @@ use crate::roles::Identity;
 mod aggregate;
 mod backfill;
 pub(crate) mod handler;
+pub(crate) mod inbox;
 pub use backfill::{BACKFILL_BATCH, Backfill};
 pub use handler::{DeadRow, MAX_DEAD_ROWS};
+pub use inbox::{
+    ARCHIVE_EVENT, DELIVERED_EVENT, INBOX, INBOX_MAX_PAGE, InboxPage, MESSAGE_ABOUT, MESSAGE_TO,
+    MESSAGE_TYPE, Message, MessageSubject, READ_EVENT,
+};
 
 use crate::{Error, begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 pub use aggregate::{
