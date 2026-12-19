@@ -52,9 +52,13 @@ use crate::roles::Identity;
 
 mod aggregate;
 mod backfill;
+mod confirmation;
 pub(crate) mod handler;
 pub(crate) mod inbox;
 pub use backfill::{BACKFILL_BATCH, Backfill};
+pub use confirmation::{
+    CONFIRM_TTL, CONFIRMATION_RETENTION, CONFIRMATION_SWEEP_BATCH, sweep_confirmations,
+};
 pub use handler::{BORN_DEAD, DeadCursor, DeadRow, MAX_DEAD_ROWS};
 pub use inbox::{
     ARCHIVE_EVENT, DELIVERED_EVENT, INBOX, INBOX_MAX_PAGE, InboxPage, MESSAGE_ABOUT, MESSAGE_TO,
