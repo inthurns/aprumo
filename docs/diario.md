@@ -26,6 +26,12 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
 6. 0.4 (`docs/plan-0.4-confirmacao.md`): revisão do plano, rodadas 1 a 3 (final), no branch `plan-0.4-revisao` (D-0130 a D-0172, só docs). Falta: PR, revisão de coerência, merge; nenhum marco de código da 0.4 entra antes da tag `v0.3.0`.
 
+## 2026-12-19 — C1, delegação completa (testes e registro) (branch `c1-delegacao`)
+- **Entrou:** três testes de ataque novos em `tests/grants.rs` e um na HTTP (`act` diferente do registrado: 401 byte a byte), citando os que já cobriam; proptest do agente contra o modelo puro da interseção (`tests/delegation.rs`, 200 casos no nextest, 2000 no `perf`). Nenhuma diferença do desenho: nada corrigido, sem linha no CHANGELOG. Mutações de cada guarda registradas na D-0173.
+- **Decisões:** D-0173.
+- **Pendências novas:** nenhuma.
+- **Dono precisa:** nada.
+
 ## 2026-12-18 — Revisão de coerência do PR #37 (branch `plan-0.4-revisao`, só docs)
 - **Entrou:** atribuição falsa ao dono corrigida (D-0130 e D-0131 diziam "escolhida pelo dono"; ele não escreveu nada sobre a 0.4); a exceção da caixa interna para a própria delegante saiu (relaxa o §4.1) e virou pergunta; notas "Revista pela" nas decisões revistas; ajustes de coerência no plano (identidades na vista no C2a, `created_at` no gatilho, `CONFIRMATION_WAIT_STEP_MAX`, `freeze` até o C4, contagem de propostas depois do 403, lista de renome com sete Operations, RAR no "Depois da 1.0").
 - **Decisões:** D-0172.
