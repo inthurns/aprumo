@@ -1847,7 +1847,9 @@ mod agents {
         },
     }
 
-    define_role! { boss: [memos, admin, aprumo.inbox_own] }
+    // A delivery an agent sets off waits for a member of the owner role
+    // to confirm it (plan 0.4): `boss` holds the group.
+    define_role! { boss: [memos, admin, aprumo.inbox_own, aprumo.confirmations_own] }
     define_role! { writer: [memos, aprumo.inbox_own] }
     define_role! { reader: [aprumo.inbox_own] }
     define_role! { plain: [memos] }

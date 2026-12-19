@@ -7,7 +7,7 @@ operation account.open on Account
   roles with it: teller, manager, supervisor
   grants of it: none
   callers: Person
-  agents: allowed
+  agents: confirm — 202 on the call (creates structural Link `Holder`)
   sensitive: no
   route: POST /r/{root}/account/open (Idempotency-Key required)
   creates: a new Account (id made by the server; parent: none)

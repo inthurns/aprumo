@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: operation `transfer.appoint` is `agents: confirm`, and no role includes `aprumo.confirmations_own`: nobody could confirm what an agent proposes. Add `aprumo.confirmations_own` to the roles of the people who delegate to agents (e.g. `define_role! { teller: [..., aprumo.confirmations_own] }`)
+  --> tests/macros/fail/confirm_without_confirmations_own.rs:17:1
+   |
+17 | / catalog! {
+18 | |     types: [Transfer],
+19 | |     links: [Approver],
+20 | |     operations: [transfer.appoint],
+21 | |     roles: [teller],
+22 | |     role_admin: staff,
+23 | | }
+   | |_^ evaluation of `_` failed here

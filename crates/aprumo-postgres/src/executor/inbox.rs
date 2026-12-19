@@ -23,8 +23,8 @@ use serde_json::{Value as Json, json};
 use tokio_postgres::{Client, Transaction};
 
 use super::{
-    Authority, Caller, ExecError, Executor, ListFrom, Once, Outcome, Scope, VIA_DIRECT, ancestors,
-    claim, remember, same_root, snake,
+    Authority, Caller, ExecError, Executor, ListFrom, Once, Outcome, Scope, ancestors, claim,
+    remember, same_root, snake,
 };
 use crate::{begin_root, begin_root_read_only, chain, new_id, parse_uuid, roles, uuid_text};
 
@@ -622,7 +622,7 @@ impl Executor {
             policies: self.policies(tx, root).await?,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
-            via: VIA_DIRECT,
+            entry: aprumo::authz::Entry::Direct,
         })
     }
 

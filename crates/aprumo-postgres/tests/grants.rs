@@ -18,7 +18,7 @@ mod app {
     use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
     define_type! { Folder {
-        attrs: { name: Text, body: Text init "" },
+        attrs: { name: Text display, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
         ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace, stamp, mark, sweep, tag, hint, dust],
@@ -37,7 +37,9 @@ mod app {
         input: { body: Text max 200 },
         apply: |folder, input| folder.set_body(input.body.clone()),
     }
-    define_operation! { share on Folder, group: editing, agents: allow,
+    // Creates a grant, structural: an agent's call waits for its person
+    // (`agents: confirm`, plan 0.4); `execute` refuses it.
+    define_operation! { share on Folder, group: editing, agents: confirm,
         input: { who: Id },
         uses: { who: input.who => reference + link(Share) },
         apply: |_folder, _input, who| who.link_share(),
@@ -68,8 +70,9 @@ mod app {
     // Only Contacts call it (and agents): an agent acting for a person may
     // not.
     define_operation! { ping on Folder, group: viewing, callers: [Contact], agents: allow }
-    // Removes a Share grant, in a group of its own (for agents).
-    define_operation! { tidy on Folder, group: tidying, agents: allow,
+    // Removes a Share grant, in a group of its own (for agents). Removing a
+    // grant is structural: an agent's call waits for its person (plan 0.4).
+    define_operation! { tidy on Folder, group: tidying, agents: confirm,
         input: { who: Id },
         uses: { who: input.who => reference + unlink(Share) },
         apply: |_folder, _input, who| who.unlink_share(),
@@ -110,7 +113,7 @@ mod app {
     // which groups a delegation holds).
     define_operation! { hint on Folder, group: sharing, agents: allow }
     define_operation! { dust on Folder, group: tidying, agents: allow }
-    define_role! { owner: [editing, admin, sharing, viewing, teams, tidying, watching] }
+    define_role! { owner: [editing, admin, sharing, viewing, teams, tidying, watching, aprumo.confirmations_own] }
     // Calls `trace` anywhere; reads no Folder.
     define_role! { watcher: [watching] }
     define_role! { tidier: [tidying] }

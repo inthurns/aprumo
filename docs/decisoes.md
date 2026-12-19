@@ -1929,4 +1929,43 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** pedido na rodada 2 da revisão do C2a1.
 - **Muda:** plano 0.4 (pendência do C2a3).
 
-<!-- Próxima: D-0228 -->
+## D-0228 — A transitividade de `agents:` mora no `define_operation!`, não no `catalog!` (C2a2, 2026-12-19)
+- **Dúvida:** a proposta (§3.1) põe a transitividade de `agents:` nas aninhadas no `catalog!`, "só ele vê a árvore inteira". No código, o `define_operation!` já vê a `OperationMeta` de cada aninhada (a mesma via que leva `sensitive` e `structural`), e uma aninhada não tem aninhadas (`uses` não se aninha).
+- **Opções:** (a) no `catalog!`, como escrito; (b) const no `define_operation!` de fora (`decl::nested_agents`), com as três mensagens da tabela.
+- **Escolha:** (b). A árvore inteira tem um nível, então o `define_operation!` de fora a vê inteira; o erro aponta a Operation culpada, no arquivo dela (localidade). Um trybuild por linha (`agents_allow_through_confirm`, `agents_allow_through_never`, `agents_confirm_through_never`).
+- **Por quê:** R3 (o erro aponta o culpado), localidade (CLAUDE.md).
+- **Muda:** `decl::nested_agents`, `define_operation.rs`; proposta §3.1 lida assim.
+
+## D-0229 — Linhas inalcançáveis das tabelas de recusa (C2a2, 2026-12-19)
+- **Dúvida:** duas linhas da proposta não têm como acontecer no código de hoje: `agents: allow` estrutural **por Link de aninhada** (uma aninhada não tem `uses`, então não cria nem remove Link) e o caso (d) de `personal` → `unique` (Link criado com `constraints: [unique]`: Links não têm `unique` neste código).
+- **Opções:** (a) inventar um caminho para testar; (b) manter a conferência const onde ela se escreve sem custo (`nested_agents` cobre `allow` com aninhada de `agent_structural` por Link), sem trybuild, e registrar.
+- **Escolha:** (b). O caso (d) não tem código: nasce com o `unique` de Link, se vier. A mensagem de `allow` estrutural por aninhada existe e fica sem trybuild até uma aninhada poder ter `uses`.
+- **Por quê:** R1 (a conferência existe, falha fechado se o caminho nascer), sem teste de caso impossível.
+- **Muda:** `decl::nested_agents`; plano 0.4 (pendência: trybuild quando o caminho existir).
+
+## D-0230 — Alvo de `display` cujo tipo só o executor conhece fica para o C2a3 (C2a2, 2026-12-19)
+- **Dúvida:** a recusa de `display` precisa do tipo do alvo. A macro o sabe para `root.T[..]`, `input.xs[] in root.T`, `self`, o pai de `create` (`<on>::PARENT`) e `links(L).to` (`Link::TO`). Um `input.x => reference` sem Link no caminho só tem tipo em execução.
+- **Opções:** (a) recusar todo alvo sem tipo conhecido em `agents: confirm`; (b) conferir o que se sabe e deixar o resto à vista do C2a3, que mostra o alvo pelo id e pelo tipo carregado.
+- **Escolha:** (b), com pendência no C2a3: a vista recusa montar uma confirmação cujo alvo sem `read` não tem `display` (falha fechado na proposta), com teste.
+- **Por quê:** (a) recusaria Operations corretas (R13); a barreira de execução fecha o resto (R1).
+- **Muda:** `define_operation.rs`; plano 0.4 (C2a3).
+
+## D-0231 — Texto do E0277 do setter de `access` (C2a2, 2026-12-19)
+- **Dúvida:** a proposta pede marcadores legíveis (`access::Account_frozen`, `op::account_freeze`). O handle de `self` já carrega o marcador da Operation que a macro gera (`AccountFreeze`), e o atributo vira `access::Account_frozen`.
+- **Escolha:** o `#[diagnostic::on_unimplemented]` diz "operation `AccountFreeze` sets `Account_frozen`, an `access` attribute, without declaring it", com a nota "add it to `writes_access: [...]` in the `define_operation!` of `AccountFreeze`". O E0277 aponta a chamada `set_frozen(..)`. O `.stderr` real está no trybuild `writes_access_undeclared_setter`.
+- **Por quê:** renomear o marcador da Operation mexe em todo `apply` escrito à mão (`AccountSet<'_, AccountFreeze>`) sem ganho de segurança; o erro já nomeia tipo, campo e conserto.
+- **Muda:** `run::WritesAccess`, `define_type.rs`, `define_operation.rs`.
+
+## D-0232 — `writes_access` e o handler `system`; entrada derivada no `run_in` (C2a2, 2026-12-19)
+- **Dúvida:** (1) num handler `system`, a proposta diz que uma escrita de `access` sem cobertura "morre `call_structural`". (2) Quem põe a `Entry` no `Scope`.
+- **Escolha:** (1) o worker trata `writes_access` declarado como estrutural (`check_call`: `call_structural`, teste `a_system_call_to_an_operation_declaring_writes_access_dies_structural`); uma escrita de `access` **não declarada** (só `Runnable` à mão) é negada pelo executor a qualquer ator, e no handler a linha morre `denied`. As duas falham fechado; o `.stderr` dos `handler_access_*` não muda. (2) `run_in` deriva a entrada do `handler` (`Handler` com handler, `Direct` sem); o C2a3 acrescenta `Proposal`/`Confirmed` pelos métodos novos. S-M6 (`Runnable` à mão com `Confirm` e `writes_access`) é testado em `Direct`; as outras entradas, no C2a3.
+- **Por quê:** R1; nenhum caminho público monta `Proposal`/`Confirmed` antes do C2a3.
+- **Muda:** `worker.rs`, `executor.rs`; plano 0.4 (C2a3: S-M6 nas quatro entradas).
+
+## D-0233 — Fixtures que mudam de `agents:` (C2a2, 2026-12-19)
+- **Dúvida:** além do `share` (pedido), o `tidy` de `tests/grants.rs` remove um `grant` com `agents: allow`, que deixa de compilar; e `seal`/`clear` do fixture do executor eram o caminho do teste da segunda barreira (aninhada fechada a agentes).
+- **Escolha:** `tidy` → `agents: confirm` (o teste segue esperando `Denied` do agente, mesma asserção). O teste da segunda barreira (`an_agent_cannot_reach_through_an_operation_closed_to_agents`) usa um catálogo editado à mão em que `seal` diz `Allow`, porque a macro já não deixa compilar o caso; assim a barreira de execução continua provada.
+- **Por quê:** nenhuma garantia relaxa; o teste de ataque mantém nome e asserções.
+- **Muda:** `tests/grants.rs`, `tests/executor.rs`.
+
+<!-- Próxima: D-0234 -->

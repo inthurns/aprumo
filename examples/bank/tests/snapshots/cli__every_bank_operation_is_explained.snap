@@ -7,7 +7,7 @@ operation account.open on Account
   roles with it: teller, manager, supervisor
   grants of it: none
   callers: Person
-  agents: allowed
+  agents: confirm — 202 on the call (creates structural Link `Holder`)
   sensitive: no
   route: POST /r/{root}/account/open (Idempotency-Key required)
   creates: a new Account (id made by the server; parent: none)
@@ -74,7 +74,7 @@ operation account.freeze on Account
   roles with it: teller, manager, supervisor
   grants of it: none
   callers: Person, System
-  agents: allowed
+  agents: refused at run time (writes access `frozen`; agents do not write access in this release)
   sensitive: no
   route: POST /r/{root}/account/{id}/freeze (Idempotency-Key required)
   input:
@@ -174,7 +174,7 @@ operation transfer.appoint on Transfer
   roles with it: teller, manager, cashier, supervisor
   grants of it: none
   callers: Person
-  agents: allowed
+  agents: confirm — 202 on the call (creates structural Link `Approver`)
   sensitive: no
   route: POST /r/{root}/transfer/{id}/appoint (Idempotency-Key required)
   input:
@@ -207,7 +207,7 @@ operation transfer.dismiss on Transfer
   roles with it: teller, manager, cashier, supervisor
   grants of it: none
   callers: Person
-  agents: allowed
+  agents: confirm — 202 on the call (removes structural Link `Approver`)
   sensitive: no
   route: POST /r/{root}/transfer/{id}/dismiss (Idempotency-Key required)
   input:

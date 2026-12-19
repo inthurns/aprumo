@@ -1,7 +1,81 @@
 ---
 source: examples/bank/tests/authorization.rs
-expression: authz.base_text()
+expression: both
 ---
+// execute (Entry::Direct, Entry::Handler)
+@id("rule:account.read")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.read", resource);
+
+@id("rule:account.reference")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"account.reference", resource);
+
+@id("rule:account.create")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.create", resource);
+
+@id("rule:account.credit")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"account.credit", resource);
+
+@id("rule:account.debit")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"account.debit", resource);
+
+@id("rule:transfer.read")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.read", resource);
+
+@id("rule:transfer.reference")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.reference", resource);
+
+@id("rule:transfer.create")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.create", resource);
+
+@id("rule:account.open")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.open", resource);
+
+@id("rule:account.deposit")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.deposit", resource);
+
+@id("rule:account.freeze")
+permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.freeze", resource);
+
+@id("rule:account.close")
+permit(principal in Aprumo::Group::"closing", action == Aprumo::Action::"account.close", resource);
+
+@id("rule:transfer.make")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.make", resource);
+
+@id("rule:transfer.appoint")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.appoint", resource);
+
+@id("rule:transfer.dismiss")
+permit(principal in Aprumo::Group::"payments", action == Aprumo::Action::"transfer.dismiss", resource);
+
+@id("rule:transfer.approve")
+permit(principal in Aprumo::Group::"approving", action == Aprumo::Action::"transfer.approve", resource);
+
+@id("rule:accounts.view")
+permit(principal in Aprumo::Group::"listing", action == Aprumo::Action::"accounts.view", resource);
+
+@id("base:cross_root")
+forbid(principal, action, resource)
+  unless { principal.root == resource.root };
+
+@id("base:contacts")
+forbid(principal is Aprumo::Contact, action, resource)
+  unless { principal in resource.linked_contacts };
+
+@id("base:callers")
+forbid(principal, action, resource)
+  when { (principal is Aprumo::Integration && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve", Aprumo::Action::"accounts.view"])
+    || (principal is Aprumo::Contact && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.freeze", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve", Aprumo::Action::"accounts.view"])
+    || (principal is Aprumo::System && action in [Aprumo::Action::"account.open", Aprumo::Action::"account.deposit", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve", Aprumo::Action::"accounts.view"]) };
+
+@id("base:agents")
+forbid(principal is Aprumo::Agent, action in [Aprumo::Action::"account.open", Aprumo::Action::"account.close", Aprumo::Action::"transfer.make", Aprumo::Action::"transfer.appoint", Aprumo::Action::"transfer.dismiss", Aprumo::Action::"transfer.approve", Aprumo::Action::"accounts.view"], resource);
+
+@id("base:sensitive")
+forbid(principal, action in [Aprumo::Action::"account.close"], resource)
+  when { principal is Aprumo::Agent || principal is Aprumo::Integration || principal is Aprumo::System };
+
+// confirmation (Entry::Proposal, Entry::Confirmed)
 @id("rule:account.read")
 permit(principal in Aprumo::Group::"accounts", action == Aprumo::Action::"account.read", resource);
 

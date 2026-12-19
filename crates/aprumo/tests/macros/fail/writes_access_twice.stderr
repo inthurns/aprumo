@@ -1,0 +1,5 @@
+error: `writes_access` names `frozen` twice
+ --> tests/macros/fail/writes_access_twice.rs:6:29
+  |
+6 |     writes_access: [frozen, frozen],
+  |                             ^^^^^^

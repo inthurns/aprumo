@@ -62,7 +62,7 @@ operation order.place on Order
   roles with it: seller, regional_manager, director
   grants of it: none
   callers: Person
-  agents: never
+  agents: confirm — 202 on the call (creates structural Link `Seller`)
   sensitive: no
   route: POST /r/{root}/order/place (Idempotency-Key required)
   creates: a new Order (id made by the server; parent: sales::Store)
@@ -89,6 +89,7 @@ operation order.place on Order
     order.place: the rule of group sales
     on the new Order: order.create, as it will be stored
     Links written: "do not escalate" for grants and cedar_attr (role(...) never to oneself); never by an agent acting for a role
+    an agent acting for a person: the person as the principal (within the delegation), the agent, as itself, against every forbid of the base and of the root but the owner one
     root policies: not given (--policies <file>)
   possible writes (at most 500 Objects and Links):
     Order (new)

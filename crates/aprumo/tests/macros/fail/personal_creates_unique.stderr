@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `customer.register` is `agents: confirm` and creates a `Customer` whose `tax_id` (unique) comes from `input.tax_id`, a `personal` field: a proposal would reveal, try by try, whether that value is taken. Write `agents: never`. Only if `tax_id` need not be unique, take `unique` off it
+  --> tests/macros/fail/personal_creates_unique.rs:11:1
+   |
+11 | / define_operation! { register on Customer, group: crm, creates: true, agents: confirm,
+12 | |     input: { name: Text max 50, tax_id: Text max 20 personal },
+13 | | }
+   | |_^ evaluation of `_` failed here

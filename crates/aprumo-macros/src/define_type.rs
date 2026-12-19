@@ -24,6 +24,9 @@ struct Attr {
     name: Ident,
     ty: AttrType,
     access: bool,
+    /// `display`: a confirmation shows it when the Object is shown without
+    /// `read`.
+    display: bool,
     lookup: bool,
     /// `init <value>`, as an `::aprumo::decl::Init` expression.
     init: Option<TokenStream>,
@@ -151,6 +154,17 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         let Some(a) = find(&action.attr) else {
             return Err(syn::Error::new(action.attr.span(), "unknown attribute"));
         };
+        // Only an Operation that declares `writes_access` sets an `access`
+        // attribute (plan 0.4, RV4-1).
+        if a.access {
+            return Err(syn::Error::new(
+                action.name.span(),
+                format!(
+                    "action `{}` changes `{}`, an `access` attribute: actions never write `access`. Write it in an Operation that declares `writes_access: [{}]`",
+                    action.name, a.name, a.name
+                ),
+            ));
+        }
         let fits = match a.ty {
             AttrType::Money(_) => action.money,
             AttrType::Qty => !action.money,
@@ -219,12 +233,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 quote!(::aprumo::decl::ValueType::Money(#code))
             }
         };
-        let (access, lookup) = (a.access, a.lookup);
+        let (access, display, lookup) = (a.access, a.display, a.lookup);
         let init = match &a.init {
             Some(init) => quote!(Some(#init)),
             None => quote!(None),
         };
-        quote!(::aprumo::decl::AttrMeta { name: #attr, ty: #ty, access: #access, lookup: #lookup, init: #init })
+        quote!(::aprumo::decl::AttrMeta { name: #attr, ty: #ty, access: #access, display: #display, lookup: #lookup, init: #init })
     });
     let invariant_metas = invariants.iter().map(|i| {
         let attr = i.attr.to_string();
@@ -255,6 +269,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         Some(p) => {
             quote!(Some(<#p as ::aprumo::decl::Type>::PATH))
         }
+        None => quote!(None),
+    };
+    let parent_type_meta = match &parent {
+        Some(p) => quote!(Some(<#p as ::aprumo::decl::Type>::META)),
         None => quote!(None),
     };
     let ttl = match reservation_ttl {
@@ -464,14 +482,29 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 quote!(::aprumo::run::Value::Qty(value)),
             ),
         };
+        // The setter of an `access` attribute exists only for an
+        // Operation that declares it in `writes_access` (plan 0.4, RV4-1).
+        let bound = if a.access {
+            let attr_marker = format_ident!("{}_{}", name, a.name);
+            quote!(where Op: ::aprumo::run::WritesAccess<access::#attr_marker>)
+        } else {
+            TokenStream::new()
+        };
         quote! {
             #[doc = concat!("Sets `", #attr, "` of `self`: to a value (derived: its authors are the caller's and those of everything the Operation read), an input field (`input.x`, the caller's) or a value read with its authors (`view().with_authors()`, theirs).")]
-            pub fn #method(&self, value: impl ::aprumo::provenance::Given<#ty>) {
+            pub fn #method(&self, value: impl ::aprumo::provenance::Given<#ty>) #bound {
                 let (value, source) = ::aprumo::provenance::Given::given(value);
                 ::aprumo::run::set(&<#name as ::aprumo::decl::Type>::META, self.0, #attr, #value, source);
             }
         }
     });
+    // One marker per attribute, named `<Type>_<attr>`: what an Operation's
+    // `writes_access` names (an error about an `access` setter shows it).
+    let attr_markers: Vec<Ident> = attrs
+        .iter()
+        .map(|a| format_ident!("{}_{}", name, a.name))
+        .collect();
+    let attr_keys: Vec<String> = attrs.iter().map(|a| a.name.to_string()).collect();
 
     Ok(quote! {
         // The setters live in a module of their own: `apply`, written in the
@@ -481,19 +514,34 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         mod #hidden {
             use super::*;
 
-            #[doc = concat!("Setters of a `", #type_name, "` (on `self` in `apply`).")]
-            pub struct #setter<'a>(&'a ::aprumo::run::Recorder);
+            #[doc = concat!("Setters of a `", #type_name, "` (on `self` in `apply`), for Operation `Op`.")]
+            pub struct #setter<'a, Op>(&'a ::aprumo::run::Recorder, ::core::marker::PhantomData<Op>);
 
-            impl<'a> #setter<'a> {
+            impl<'a, Op> #setter<'a, Op> {
                 #(#setters)*
             }
 
             impl ::aprumo::run::Settable for super::#name {
-                type Set<'a> = #setter<'a>;
-                fn setter(recorder: &::aprumo::run::Recorder) -> Self::Set<'_> {
-                    #setter(recorder)
+                type Set<'a, Op> = #setter<'a, Op>;
+                fn setter<Op>(recorder: &::aprumo::run::Recorder) -> Self::Set<'_, Op> {
+                    #setter(recorder, ::core::marker::PhantomData)
                 }
             }
+
+            /// The attribute markers (`writes_access` names them).
+            pub mod access {
+                #(
+                    #[doc = concat!("Attribute `", #attr_keys, "` of `", #type_name, "`.")]
+                    #[allow(non_camel_case_types)]
+                    pub struct #attr_markers;
+                )*
+            }
+
+            #(
+                impl ::aprumo::run::AttrMarker<{ ::aprumo::decl::name_key(#attr_keys) }> for super::#name {
+                    type Marker = access::#attr_markers;
+                }
+            )*
         }
         #[allow(unused_imports)]
         pub use #hidden::#setter;
@@ -557,6 +605,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 }),*],
                 read_route: #read_route,
             };
+            const PARENT: ::core::option::Option<::aprumo::decl::TypeMeta> = #parent_type_meta;
             fn decl() -> ::aprumo::catalog::TypeDecl {
                 ::aprumo::catalog::TypeDecl { name: #type_name, access: vec![#(#access),*] }
             }
@@ -608,7 +657,7 @@ fn parse_attrs(value: &TokenStream) -> syn::Result<Vec<Attr>> {
             ty = AttrType::Money(Some(code));
             tokens.next();
         }
-        let (mut access, mut lookup) = (false, false);
+        let (mut access, mut display, mut lookup) = (false, false, false);
         let mut init = None;
         while let Some(marker) = tokens.next() {
             let TokenTree::Ident(marker) = marker else {
@@ -617,7 +666,7 @@ fn parse_attrs(value: &TokenStream) -> syn::Result<Vec<Attr>> {
             match marker.to_string().as_str() {
                 "access" => access = true,
                 "init" => init = Some(parse_init(&mut tokens, &ty, &marker)?),
-                "display" => {}
+                "display" => display = true,
                 "unique" => {
                     let arg = tokens.next();
                     let is_lookup = matches!(&arg, Some(TokenTree::Group(g)) if g.stream().to_string() == "lookup");
@@ -640,6 +689,7 @@ fn parse_attrs(value: &TokenStream) -> syn::Result<Vec<Attr>> {
             name,
             ty,
             access,
+            display,
             lookup,
             init,
         });

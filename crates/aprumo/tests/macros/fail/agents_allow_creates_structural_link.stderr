@@ -1,0 +1,9 @@
+error[E0080]: evaluation panicked: operation `transfer.appoint` creates `Approver`, a structural Link (`cedar_attr: role`): an agent may not run it unless a person confirms. Write `agents: confirm` (the agent's call waits for its person) or `agents: never`
+  --> tests/macros/fail/agents_allow_creates_structural_link.rs:12:1
+   |
+12 | / define_operation! { appoint on Transfer, group: payments, agents: allow,
+13 | |     input: { approver: Id },
+14 | |     uses: { who: input.approver => reference + link(Approver) },
+15 | |     apply: |_transfer, _input, who| who.link_approver(),
+16 | | }
+   | |_^ evaluation of `_` failed here

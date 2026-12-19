@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: operation `account.rename` is `agents: confirm` and its `self` is an `Account` with no `display` attribute: the person confirming would see only an id. Mark the attributes that name an `Account` with `display`, or declare `self => read`
+ --> tests/macros/fail/display_self.rs:6:1
+  |
+6 | / define_operation! { rename on Account, group: accounts, agents: confirm,
+7 | |     input: { label: Text max 20 },
+8 | |     apply: |account, input| account.set_label(input.label.clone()),
+9 | | }
+  | |_^ evaluation of `_` failed here

@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: handler `notify` (`system`, owner `manager`) delivers, and a delivery an agent sets off waits for a member of `manager` to confirm it: add `aprumo.confirmations_own` to role `manager`
+  --> tests/macros/fail/handler_deliver_owner_unconfirmable.rs:27:1
+   |
+27 | / catalog! {
+28 | |     types: [Note],
+29 | |     links: [Mention],
+30 | |     operations: [note.rewrite],
+...  |
+33 | |     role_admin: staff,
+34 | | }
+   | |_^ evaluation of `_::_` failed here

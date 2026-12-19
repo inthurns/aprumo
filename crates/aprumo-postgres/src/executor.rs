@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use aprumo::authz::{self, Authorizer, Decision, Gift, Request, RootPolicies};
-use aprumo::catalog::{Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkSide};
+use aprumo::catalog::{Agents, Catalog, CatalogError, CedarAttr, LinkEnd, LinkKind, LinkSide};
 use aprumo::decl::{
     CalendarRefused, Declarations, Direction, Init, LinkMeta, ListOrder, ReadModelMeta, ReadScope,
     ShadowedLink, TypeMeta, ValueType, holds,
@@ -352,11 +352,6 @@ pub(crate) struct HandlerOrigin {
     pub(crate) event: aprumo::handler::EventAt,
 }
 
-/// The Cedar `context.via` of a request made for a handler run:
-/// fixed, never from an input.
-pub(crate) const VIA_HANDLER: &str = "handler";
-/// The `context.via` of every other request.
-pub(crate) const VIA_DIRECT: &str = "direct";
 /// Field of a handler-run Operation's Event naming the handler (a dot: no
 /// input field can be named so).
 pub const HANDLER_FIELD: &str = "aprumo.handler";
@@ -465,8 +460,11 @@ struct Scope<'a, 't> {
     /// them for every row at once): (Link name, `to`). An Object absent here
     /// has its Links read when authorized.
     cedar_links: BTreeMap<u128, Vec<(String, u128)>>,
-    /// `context.via` of every request ([`VIA_DIRECT`] or [`VIA_HANDLER`]).
-    via: &'static str,
+    /// How every request of this call came ([`authz::Entry`]): it picks
+    /// the base set and writes `context.via` (and `context.confirmed_by`).
+    /// Set by the method that opens the call, never from an input; nested
+    /// Operations run under the same entry.
+    entry: authz::Entry,
 }
 
 /// A group held through a grant Link given on Object `at`.
@@ -611,7 +609,7 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
-            via: VIA_DIRECT,
+            entry: authz::Entry::Direct,
         };
         let ancestry = ancestors(&tx, root, id).await?;
         let held = self
@@ -696,12 +694,26 @@ impl Executor {
             return Err(ExecError::Denied);
         }
         let by_view = self
-            .callable(&tx, root, &authority, &policies, caller, model.view)
+            .callable(
+                &tx,
+                root,
+                &authority,
+                &policies,
+                caller,
+                (model.view, authz::Entry::Direct),
+            )
             .await?;
         let by_own = match view_own {
             Some(action) => {
-                self.callable(&tx, root, &authority, &policies, caller, action)
-                    .await?
+                self.callable(
+                    &tx,
+                    root,
+                    &authority,
+                    &policies,
+                    caller,
+                    (action, authz::Entry::Direct),
+                )
+                .await?
             }
             None => false,
         };
@@ -771,7 +783,7 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
-            via: VIA_DIRECT,
+            entry: authz::Entry::Direct,
         };
         let everyone: Vec<u128> = examined
             .iter()
@@ -1520,6 +1532,11 @@ impl Executor {
     ) -> Result<Outcome, ExecError> {
         let principal = caller.actor.principal;
         let self_type = run.self_type;
+        // How the call came: a handler run, or a direct call (`execute`).
+        let entry = match handler {
+            Some(_) => authz::Entry::Handler,
+            None => authz::Entry::Direct,
+        };
         let policies = self.policies(tx, root).await?;
         if let Some(once) = once
             && let Some(done) = claim(tx, root, caller.actor, run.meta.name, this, once).await?
@@ -1539,7 +1556,14 @@ impl Executor {
         //    (grants come from there).
         let holder = authority.holder;
         if !self
-            .callable(tx, root, &authority, &policies, caller, run.meta.name)
+            .callable(
+                tx,
+                root,
+                &authority,
+                &policies,
+                caller,
+                (run.meta.name, entry),
+            )
             .await?
         {
             return Err(ExecError::Denied);
@@ -1564,11 +1588,7 @@ impl Executor {
             policies,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
-            via: if handler.is_some() {
-                VIA_HANDLER
-            } else {
-                VIA_DIRECT
-            },
+            entry,
         };
         let draft_self = match (run.creates, this) {
             (true, None) => Loaded::new(new_id()?, initial_attrs(self_type, &input)?),
@@ -1861,6 +1881,29 @@ impl Executor {
         let mut changed: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
         let mut changed_attrs: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
         let mut access_writes: BTreeSet<&'static str> = BTreeSet::new();
+        // Which `access` attributes each written Object may have set: the
+        // `writes_access` of the Operations that ran on it (this one on
+        // `self`, each nested one on its Object). Any other `access` write is
+        // refused, for every actor (plan 0.4, RV4-1): a hand-written
+        // `Runnable` cannot skip what `define_operation!` checks.
+        let mut may_set_access: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
+        may_set_access
+            .entry(this_loaded.id)
+            .or_default()
+            .extend(run.meta.writes_access.iter().copied());
+        for (_, effect) in &effects {
+            if let Effect::Nested {
+                object,
+                run: nested,
+                ..
+            } = effect
+            {
+                may_set_access
+                    .entry(*object)
+                    .or_default()
+                    .extend(nested.meta.writes_access.iter().copied());
+            }
+        }
         let mut links: Vec<LinkWrite> = Vec::new();
         for (owner, effect) in &effects {
             match effect {
@@ -1920,6 +1963,12 @@ impl Executor {
                         .type_meta(type_name)
                         .is_some_and(|m| m.attrs.iter().any(|a| a.name == *attr && a.access));
                     if access {
+                        let declared = may_set_access
+                            .get(owner)
+                            .is_some_and(|attrs| attrs.contains(attr));
+                        if !declared {
+                            return Err(ExecError::Denied);
+                        }
                         access_writes.insert(*attr);
                     }
                     attrs.insert((*attr).to_owned(), value.clone());
@@ -1965,7 +2014,12 @@ impl Executor {
                 .attrs
                 .iter()
                 .filter(|a| a.access && input.contains_key(a.name));
-            access_writes.extend(given.map(|a| a.name));
+            for attr in given {
+                if !run.meta.writes_access.contains(&attr.name) {
+                    return Err(ExecError::Denied);
+                }
+                access_writes.insert(attr.name);
+            }
         }
         // Writing an `access` attribute is structural (design §42): no agent
         // writes one until human confirmation exists; it gives what root
@@ -2732,17 +2786,26 @@ impl Executor {
         authority: &Authority,
         policies: &RootPolicies,
         caller: Caller,
-        operation: &str,
+        // A Operation e a entrada pela qual se chega a ela.
+        (operation, entry): (&str, authz::Entry),
     ) -> Result<bool, ExecError> {
         let Some(decl) = self.catalog.operations.iter().find(|o| o.name == operation) else {
             return Ok(false);
         };
         let kind = caller.actor.principal.kind;
+        // `agents: confirm` opens only to a confirmation's entries
+        // (`Proposal`, `Confirmed`), which only `propose` and `confirm`
+        // choose. Exhaustive: a new `agents:` does not compile until decided.
+        let opens = match decl.agents {
+            Agents::Allow => true,
+            Agents::Confirm => entry.confirmation(),
+            Agents::Never => false,
+        };
         let admitted = match (kind, authority.agent) {
             (PrincipalKind::Agent, Some(_)) => {
-                decl.agents && decl.callers.contains(&authority.holder.kind)
+                opens && decl.callers.contains(&authority.holder.kind)
             }
-            (PrincipalKind::Agent, None) => decl.agents,
+            (PrincipalKind::Agent, None) => opens,
             _ => decl.callers.contains(&kind),
         };
         let Some(group) = self.catalog.group_of(operation) else {
@@ -3073,7 +3136,8 @@ impl Executor {
             return Ok(false);
         };
         if !matches!(
-            self.authorizer.authorize(&request, &scope.policies),
+            self.authorizer
+                .authorize_entry(&request, &scope.policies, scope.entry),
             Decision::Allow(_)
         ) {
             return Ok(false);
@@ -3105,7 +3169,7 @@ impl Executor {
         // as forbidden (D-0021).
         Ok(!self
             .authorizer
-            .forbidden_for_agent(&as_agent, &scope.policies))
+            .forbidden_for_agent_entry(&as_agent, &scope.policies, scope.entry))
     }
 
     /// Whether some `forbid` (of the base or of the root) denies `action` on
@@ -3127,7 +3191,10 @@ impl Executor {
         else {
             return Ok(true);
         };
-        if self.authorizer.forbidden(&request, &scope.policies) {
+        if self
+            .authorizer
+            .forbidden_entry(&request, &scope.policies, scope.entry)
+        {
             return Ok(true);
         }
         let Some(agent) = scope.agent else {
@@ -3149,7 +3216,7 @@ impl Executor {
         };
         Ok(self
             .authorizer
-            .forbidden_for_agent(&as_agent, &scope.policies))
+            .forbidden_for_agent_entry(&as_agent, &scope.policies, scope.entry))
     }
 
     /// The Cedar request for `action` on `object`: its `access` attributes,
@@ -3247,12 +3314,9 @@ impl Executor {
                     })
                     .collect(),
             },
-            context: {
-                // Set last: a declared context attribute never stands for it.
-                let mut context = context;
-                context.insert("via".to_owned(), authz::Value::Text(scope.via.to_owned()));
-                context
-            },
+            // `via` (and `confirmed_by`) are the entry's: the authorizer
+            // writes them, and refuses a context that has them.
+            context,
         };
         Ok(Some(request))
     }

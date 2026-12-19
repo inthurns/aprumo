@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: operation `customer.annotate` is `agents: confirm`, has `input.note`, a `personal` field, and can set `tax_id` (unique) of its `Customer`: a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `tax_id` need not be unique, take `unique` off it
+  --> tests/macros/fail/personal_setter_unique.rs:10:1
+   |
+10 | / define_operation! { annotate on Customer, group: crm, agents: confirm,
+11 | |     input: { note: Text max 50 personal },
+12 | |     apply: |customer, input| customer.set_note(input.note.clone()),
+13 | | }
+   | |_^ evaluation of `_` failed here

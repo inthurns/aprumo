@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: operation `desk.close_all` is `agents: allow` and writes through `order.reassign`, which is `agents: confirm`: an agent would skip the confirmation `order.reassign` asks. Write `agents: confirm` on `desk.close_all`, or `agents: never`
+  --> tests/macros/fail/agents_allow_through_confirm.rs:18:1
+   |
+18 | / define_operation! { close_all on Desk, group: sales, agents: allow,
+19 | |     uses: { orders: self.links(Holds).to => read + order.reassign },
+20 | |     apply: |_desk, _input, orders| for o in orders.iter() { o.reassign(OrderReassignInput {}); },
+21 | | }
+   | |_^ evaluation of `_` failed here

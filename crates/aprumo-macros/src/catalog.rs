@@ -155,6 +155,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 if let Some(message) = ::aprumo::handler::calendar_unlisted(CALENDARS, HANDLERS, #i) {
                     panic!("{}", message.as_str());
                 }
+                if let Some(message) = ::aprumo::handler::deliver_unconfirmable(OPERATIONS, ROLES, HANDLERS, #i) {
+                    panic!("{}", message.as_str());
+                }
             };
         });
     }
@@ -258,7 +261,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                             ::aprumo::principal::PrincipalKind::Contact,
                             ::aprumo::principal::PrincipalKind::System,
                         ],
-                        agents: true,
+                        agents: ::aprumo::catalog::Agents::Allow,
                         sensitive: false,
                         context: vec![],
                     });
@@ -281,7 +284,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     name: model.view,
                     on: model.on,
                     callers: model.callers.to_vec(),
-                    agents: model.agents,
+                    agents: if model.agents { ::aprumo::catalog::Agents::Allow } else { ::aprumo::catalog::Agents::Never },
                     sensitive: false,
                     context: vec![],
                 });
@@ -295,7 +298,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         name: view_own,
                         on: model.on,
                         callers: model.callers.to_vec(),
-                        agents: model.agents,
+                        agents: if model.agents { ::aprumo::catalog::Agents::Allow } else { ::aprumo::catalog::Agents::Never },
                         sensitive: false,
                         context: vec![],
                     });
@@ -324,6 +327,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             let roles: Vec<::aprumo::catalog::RoleDecl> = vec![#(<#roles as ::aprumo::decl::Role>::decl()),*];
             if roles.iter().any(|r| r.groups.contains(&::aprumo::handler::INBOX_OWN_GROUP)) {
                 groups.push(::aprumo::catalog::GroupDecl { name: ::aprumo::handler::INBOX_OWN_GROUP, operations: vec![] });
+            }
+            // Likewise the group of confirming one's agents' proposals (plan 0.4).
+            if roles.iter().any(|r| r.groups.contains(&::aprumo::handler::CONFIRMATIONS_OWN_GROUP)) {
+                groups.push(::aprumo::catalog::GroupDecl { name: ::aprumo::handler::CONFIRMATIONS_OWN_GROUP, operations: vec![] });
             }
             ::aprumo::catalog::Catalog {
                 types: vec![#(<#types as ::aprumo::decl::Type>::decl()),*],
@@ -371,11 +378,15 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             if let Some(message) = ::aprumo::handler::inbox_unheld(ROLES, HANDLERS) {
                 panic!("{}", message.as_str());
             }
+            // `agents: confirm` needs someone who can confirm (plan 0.4).
+            if let Some(message) = ::aprumo::handler::confirmations_unheld(OPERATIONS, ROLES) {
+                panic!("{}", message.as_str());
+            }
             if let Some(name) = ::aprumo::decl::base_name_taken(&DECLARATIONS, ROLES, HANDLERS) {
                 panic!("{}", ::aprumo::decl::Message::new()
                     .push("catalog!: `")
                     .push(name)
-                    .push("` is a name of the base (it starts with `aprumo`, other than the group `aprumo.inbox_own` in a role, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it")
+                    .push("` is a name of the base (it starts with `aprumo`, other than the groups `aprumo.inbox_own` and `aprumo.confirmations_own` in a role, or is an Operation of the base: role.give, role.take, grant.renounce, identity.add, identity.remove, delegation.give, delegation.take); rename it")
                     .as_str());
             }
             // Handlers that wake each other in a circle (plan 0.3, RV-22).

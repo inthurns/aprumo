@@ -1,5 +1,5 @@
-error[E0599]: no method named `unlink` found for reference `&CommentEditSelf<'_>` in the current scope
+error[E0599]: no method named `unlink` found for reference `&CommentEditSelf<'_, CommentEdit>` in the current scope
  --> tests/macros/fail/apply_unlinks_undeclared_link.rs:8:33
   |
 8 |     apply: |c, _input, who| { c.unlink(&Mention, who) },
-  |                                 ^^^^^^ method not found in `&CommentEditSelf<'_>`
+  |                                 ^^^^^^ method not found in `&CommentEditSelf<'_, CommentEdit>`

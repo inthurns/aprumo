@@ -49,6 +49,7 @@ mod app {
     }}
     define_link! { Visitor: Visit -> Person, ref, cedar_attr: owner("visitor"), requires: [] }
     define_operation! { close on Visit, group: managing,
+        writes_access: [sealed],
         input: {},
         apply: |visit, _input| visit.set_sealed(true),
     }
@@ -90,10 +91,12 @@ mod app {
     // What a forbid reads, and a summed value (D-0030: each waits the
     // grace too).
     define_operation! { seal on Order, group: managing,
+        writes_access: [sealed],
         input: {},
         apply: |order, _input| order.set_sealed(true),
     }
     define_operation! { unseal on Order, group: managing,
+        writes_access: [sealed],
         input: {},
         apply: |order, _input| order.set_sealed(false),
     }

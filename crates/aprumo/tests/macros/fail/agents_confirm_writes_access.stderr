@@ -1,0 +1,5 @@
+error: operation `account.freeze` writes `frozen`, an `access` attribute, and says `agents: confirm`: an agent does not write `access` attributes in this release. Write `agents: never`
+  --> tests/macros/fail/agents_confirm_writes_access.rs:10:21
+   |
+10 |     writes_access: [frozen],
+   |                     ^^^^^^

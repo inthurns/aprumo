@@ -2005,7 +2005,9 @@ fn check_call(
         if !in_ops {
             return Err("call_outside_ops");
         }
-        if run.meta.structural.is_some() {
+        // Declaring `writes_access` is structural too, whatever a
+        // hand-written `structural` says (plan 0.4, RV4-1).
+        if run.meta.structural.is_some() || !run.meta.writes_access.is_empty() {
             return Err("call_structural");
         }
     }

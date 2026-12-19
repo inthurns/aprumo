@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: operation `account.open` creates an `Account` and its input has `frozen`, an `access` attribute: declare `writes_access: [frozen]`, or take it out of the input (an `init` stays the app's)
+  --> tests/macros/fail/writes_access_creates_from_input.rs:10:1
+   |
+10 | / define_operation! { open on Account, group: accounts, creates: true,
+11 | |     input: { number: Text max 20, frozen: Bool },
+12 | | }
+   | |_^ evaluation of `_` failed here

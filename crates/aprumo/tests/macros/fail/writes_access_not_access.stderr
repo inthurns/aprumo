@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: `writes_access` names `balance`, which is not an `access` attribute of `Account`: list only `access` attributes of the Operation's own type (`frozen`)
+  --> tests/macros/fail/writes_access_not_access.rs:8:1
+   |
+ 8 | / define_operation! { freeze on Account, group: accounts,
+ 9 | |     writes_access: [balance],
+10 | |     apply: |account, _input| account.set_balance(0),
+11 | | }
+   | |_^ evaluation of `_` failed here

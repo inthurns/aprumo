@@ -1,0 +1,5 @@
+error: action `thaw` changes `frozen`, an `access` attribute: actions never write `access`. Write it in an Operation that declares `writes_access: [frozen]`
+ --> tests/macros/fail/action_on_access.rs:7:16
+  |
+7 |     actions: { thaw: frozen -= Qty+ },
+  |                ^^^^

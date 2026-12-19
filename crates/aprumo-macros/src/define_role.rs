@@ -6,8 +6,9 @@
 //! ```
 //!
 //! A group no Operation is in is a compile error, raised by `catalog!`.
-//! The one group of the base a role may name is `aprumo.inbox_own` (one's
-//! own inbox).
+//! The groups of the base a role may name are `aprumo.inbox_own` (one's
+//! own inbox) and `aprumo.confirmations_own` (confirming what one's agents
+//! propose).
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -19,11 +20,11 @@ use proc_macro2::Delimiter;
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 
-/// The base's group a role may name, as written.
-const INBOX_OWN: (&str, &str) = ("aprumo", "inbox_own");
+/// The base's groups a role may name, as written.
+const BASE_GROUPS: [(&str, &str); 2] = [("aprumo", "inbox_own"), ("aprumo", "confirmations_own")];
 
-/// `[group, aprumo.inbox_own, ...]`: plain names, and the one dotted name
-/// of the base.
+/// `[group, aprumo.inbox_own, ...]`: plain names, and the dotted names of
+/// the base.
 fn groups_of(value: &TokenStream) -> syn::Result<Vec<String>> {
     let what = "`define_role! { name: [group, ...] }`";
     let inner = group(value, Delimiter::Bracket, what)?;
@@ -34,11 +35,12 @@ fn groups_of(value: &TokenStream) -> syn::Result<Vec<String>> {
             if input.peek(Token![.]) {
                 let dot = input.parse::<Token![.]>()?;
                 let second = Ident::parse_any(input)?;
-                if first != INBOX_OWN.0 || second != INBOX_OWN.1 {
+                let base = BASE_GROUPS.iter().any(|(a, b)| first == a && second == b);
+                if !base {
                     return Err(syn::Error::new(
                         dot.span(),
                         format!(
-                            "`{first}.{second}` is not a group a role can name: a group is a plain name, and the only group of the base a role names is `aprumo.inbox_own`"
+                            "`{first}.{second}` is not a group a role can name: a group is a plain name, and the only groups of the base a role names are `aprumo.inbox_own` and `aprumo.confirmations_own`"
                         ),
                     ));
                 }

@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: operation `desk.close_all` is `agents: confirm` and writes through `order.purge`, which is `agents: never`: a confirmation would let an agent run what is closed to agents. Write `agents: never` on `desk.close_all`, or open `order.purge` with `agents: confirm`
+  --> tests/macros/fail/agents_confirm_through_never.rs:18:1
+   |
+18 | / define_operation! { close_all on Desk, group: sales, agents: confirm,
+19 | |     uses: { orders: self.links(Holds).to => read + order.purge },
+20 | |     apply: |_desk, _input, orders| for o in orders.iter() { o.purge(OrderPurgeInput {}); },
+21 | | }
+   | |_^ evaluation of `_` failed here

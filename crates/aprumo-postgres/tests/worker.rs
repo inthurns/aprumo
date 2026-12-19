@@ -1074,6 +1074,67 @@ fn hand_written_runs_that_break_their_declaration_die_with_no_effect() -> TestRe
     })
 }
 
+// Refs: plan 0.4 (C2a2), RV4-1: declaring `writes_access` is structural,
+// whatever a hand-written `structural` says. The executor refuses any
+// `access` write `writes_access` does not cover (tests/executor.rs).
+#[test]
+fn a_system_call_to_an_operation_declaring_writes_access_dies_structural() -> TestResult {
+    run(async {
+        // `order.flag` as written by hand: `writes_access` declared,
+        // `structural` left empty.
+        let flag: &'static aprumo::run::Runnable = Box::leak(Box::new(aprumo::run::Runnable {
+            meta: aprumo::decl::OperationMeta {
+                writes_access: &["flagged"],
+                structural: None,
+                ..<app::OrderFlag as Operation>::RUN.meta
+            },
+            ..<app::OrderFlag as Operation>::RUN
+        }));
+        let runnables: Vec<Option<&'static aprumo::run::Runnable>> = app::DECLARATIONS
+            .runnables
+            .iter()
+            .map(|r| match r {
+                Some(run) if run.meta.name == "order.flag" => Some(flag),
+                other => *other,
+            })
+            .collect();
+        let flag_ops: &'static [(&str, &str)] = leak(vec![order_op("flag")]);
+        let declarations = Declarations {
+            runnables: leak(runnables),
+            ..with_handlers(vec![hand_written(
+                "flags_access",
+                PROBE,
+                Authority::System {
+                    owner: "auditor",
+                    ops: flag_ops,
+                },
+                flag_ops,
+                run_flag,
+            )])
+        };
+        let mut s = shop_with(declarations, &[ROOT_A]).await?;
+        let order = s.place(ROOT_A, &[]).await?;
+        s.executor
+            .execute::<app::OrderProbe>(
+                &mut s.app,
+                ROOT_A,
+                caller(ROOT_A, BRUNO),
+                Some(order),
+                &app::OrderProbeInput {},
+            )
+            .await?;
+        s.work(ROOT_A).await?;
+        let rows = s.rows(ROOT_A).await?;
+        let row = of(&rows, "flags_access");
+        assert_eq!(
+            (row[0].state.as_str(), row[0].reason.as_str()),
+            ("dead", "call_structural")
+        );
+        assert_eq!(s.events(ROOT_A, "order.flag").await?, 0);
+        s.db.drop().await
+    })
+}
+
 #[test]
 fn twenty_links_written_make_twenty_rows() -> TestResult {
     run(async {

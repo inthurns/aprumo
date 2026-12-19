@@ -1,0 +1,5 @@
+error: write `agents: allow`, `agents: confirm` or `agents: never`
+ --> tests/macros/fail/agents_word_unknown.rs:5:57
+  |
+5 | define_operation! { edit on Note, group: notes, agents: sometimes }
+  |                                                         ^^^^^^^^^

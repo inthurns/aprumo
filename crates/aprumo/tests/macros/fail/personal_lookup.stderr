@@ -1,0 +1,5 @@
+error: operation `customer.merge` is `agents: confirm` and finds `other` by `input.tax_id`, a `personal` field: a proposal would reveal, try by try, whether that value exists. Write `agents: never`. If the target can be found otherwise, find it by `Id` and drop the lookup
+  --> tests/macros/fail/personal_lookup.rs:13:50
+   |
+13 |     uses: { other: root.Customer[tax_id == input.tax_id] => read + link(Twin) },
+   |                                                  ^^^^^^

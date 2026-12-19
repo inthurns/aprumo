@@ -30,13 +30,17 @@ aprumo::catalog! {
   Operation that gives a grant of a group with a sensitive Operation is
   itself `sensitive: true`; a grant to a Contact covers only Operations
   Contacts may call.
+- An `agents: confirm` Operation needs some role with
+  `aprumo.confirmations_own` (since 0.4): else nobody could confirm.
 - Handlers, also at compile time: each listens to a kind some listed
   Operation generates (else the closest is named); each `op!` names a
   listed Operation; a `system` owner is a listed role; a calendar a
   handler uses (`after: N business_days(<cal>)`, `Tick(.., tz: <cal>)`) is
   listed under `calendars`; when a handler has a `deliver`, some role
   includes `aprumo.inbox_own` (else nobody could read the messages: the
-  error names the handler); each Operation's
+  error names the handler); when a `system` handler with a `deliver` can
+  be set off by an Operation agents may call, its owner role includes
+  `aprumo.confirmations_own` (since 0.4); each Operation's
   `triggers` is exact; and no handler leads back to an Operation that
   wakes it (the cycle is shown).
 - Read models, also at compile time:

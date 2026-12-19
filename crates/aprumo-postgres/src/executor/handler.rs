@@ -1096,7 +1096,7 @@ impl Executor {
             policies: self.policies(tx, root).await?,
             held: BTreeMap::new(),
             cedar_links: BTreeMap::new(),
-            via: super::VIA_HANDLER,
+            entry: aprumo::authz::Entry::Handler,
         };
         let everyone: Vec<u128> = chains
             .values()

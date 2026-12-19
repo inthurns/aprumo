@@ -40,6 +40,14 @@ use crate::common::{
 /// Context attribute types an Operation may declare.
 const CONTEXT_TYPES: [(&str, &str); 3] = [("Bool", "Bool"), ("Int", "Long"), ("Text", "Text")];
 
+/// `agents:` as written (omitted is `never`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentsWord {
+    Never,
+    Allow,
+    Confirm,
+}
+
 /// Short names reserved for permissions.
 const PERMISSION_NAMES: [&str; 3] = ["read", "reference", "create"];
 
@@ -108,7 +116,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     }
     let mut group_name: Option<Ident> = None;
     let mut callers = vec![Ident::new("Person", on.span())];
-    let mut agents = false;
+    let mut agents = AgentsWord::Never;
+    let mut writes_access: Vec<Ident> = Vec::new();
     let mut sensitive = false;
     let mut creates = false;
     let mut expose: Option<Option<String>> = Some(None);
@@ -124,10 +133,20 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "callers" => callers = ident_list(&value, "`callers: [Person, ...]`")?,
             "agents" => {
                 let word: Ident = syn::parse2(value)?;
-                if word != "allow" {
-                    return Err(syn::Error::new(word.span(), "write `agents: allow`"));
-                }
-                agents = true;
+                agents = match word.to_string().as_str() {
+                    "allow" => AgentsWord::Allow,
+                    "confirm" => AgentsWord::Confirm,
+                    "never" => AgentsWord::Never,
+                    _ => {
+                        return Err(syn::Error::new(
+                            word.span(),
+                            "write `agents: allow`, `agents: confirm` or `agents: never`",
+                        ));
+                    }
+                };
+            }
+            "writes_access" => {
+                writes_access = ident_list(&value, "`writes_access: [attribute, ...]`")?;
             }
             "sensitive" => sensitive = syn::parse2::<LitBool>(value)?.value,
             "creates" => creates = syn::parse2::<LitBool>(value)?.value,
@@ -142,7 +161,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 return Err(syn::Error::new(
                     key.span(),
                     format!(
-                        "`{other}` is not supported in define_operation! yet (group, callers, agents, sensitive, creates, context, input, uses, triggers, check, apply, expose)"
+                        "`{other}` is not supported in define_operation! yet (group, callers, agents, writes_access, sensitive, creates, context, input, uses, triggers, check, apply, expose)"
                     ),
                 ));
             }
@@ -160,7 +179,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         if !PRINCIPALS.contains(&caller.to_string().as_str()) || caller == "Agent" {
             return Err(syn::Error::new(
                 caller.span(),
-                "callers are Person, Integration, Contact or System (agents: allow governs agents)",
+                "callers are Person, Integration, Contact or System (`agents:` governs agents)",
             ));
         }
     }
@@ -169,6 +188,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     for target in &uses {
         check_input_refs(&target.path.origin, &fields)?;
     }
+    check_agents(&full, agents, sensitive, &writes_access, &uses, &fields)?;
 
     // The HTTP route under `/r/{root}`: written, or `/<type>/{id}/<op>`
     // (`/<type>/<op>` when creating). An existing `self` is `{id}`.
@@ -241,6 +261,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     // the Operations written through (`None` for an action).
     let mut write_kinds: Vec<(Ident, String)> = Vec::new();
     let mut nested_ops = Vec::new();
+    // What it writes, with the type of each (for `personal` → `unique`).
+    let mut typed_writes = Vec::new();
+    let allows = agents == AgentsWord::Allow;
+    let confirms = agents == AgentsWord::Confirm;
     let mut target_specs = Vec::new();
     let mut handle_items = Vec::new();
     let mut handle_names: Vec<Ident> = Vec::new();
@@ -278,11 +302,17 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             let member = format!(
                 "operation `{full}` creates or removes `member_of` Link `{link}`: it must be `sensitive: true`"
             );
+            let removes = matches!(mode, Mode::Unlink(_));
             checks.push(quote! {
                 const _: () = {
                     let link = <#link as ::aprumo::decl::Link>::META;
                     assert!(::aprumo::decl::same_name(link.from, #on_path), #from);
                     assert!(!matches!(link.kind, ::aprumo::catalog::LinkKind::MemberOf) || #sensitive, #member);
+                    // An agent creates or removes no structural Link
+                    // unless a person confirms (plan 0.4, D2).
+                    if #allows && ::aprumo::decl::agent_structural_link(&link) {
+                        panic!("{}", ::aprumo::decl::allow_structural_link(#full, &link, #removes).as_str());
+                    }
                 };
             });
         }
@@ -382,6 +412,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                         if #write_trait::WRITE.is_action { ("", "") } else { (#ty_path, #write_short) }
                     });
                     nested_ops.push(quote!(#write_trait::OPERATION));
+                    typed_writes
+                        .push(quote!((#write_trait::WRITE, <#ty as ::aprumo::decl::Type>::META)));
                     if !write_kinds
                         .iter()
                         .any(|(t, w)| *t == ty && *w == write_short)
@@ -519,6 +551,46 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
         }
 
+        // `agents: confirm`: the person confirming sees every Object shown
+        // without `read` by its `display` attributes (plan 0.4, RV-4). A
+        // principal is shown by its id and identities (RV3-12); `self` is
+        // checked below; a target whose type only the executor knows is
+        // not checked here.
+        if confirms && !has_read && !target.path.is_self() {
+            let mode = target
+                .modes
+                .iter()
+                .find(|m| !matches!(m, Mode::Read))
+                .map(mode_text)
+                .unwrap_or_default();
+            let actor = matches!(target.path.origin, Origin::Actor) && target.path.steps.is_empty();
+            if let Some(ty) = &known_type {
+                let ty_text = ty.to_string();
+                checks.push(quote! {
+                    const _: () = if !::aprumo::decl::has_display(&<#ty as ::aprumo::decl::Type>::META) {
+                        panic!("{}", ::aprumo::decl::display_missing(#full, #ty_text, #target_text, #mode).as_str());
+                    };
+                });
+            } else if target.modes.iter().any(|m| matches!(m, Mode::Create)) {
+                // The parent of the new Object: the type's `parent`.
+                checks.push(quote! {
+                    const _: () = if let Some(ty) = <#on as ::aprumo::decl::Type>::PARENT
+                        && !::aprumo::decl::has_display(&ty)
+                    {
+                        panic!("{}", ::aprumo::decl::display_missing(#full, ty.name, #target_text, #mode).as_str());
+                    };
+                });
+            } else if let (false, Some(link)) = (actor, along_links.first()) {
+                checks.push(quote! {
+                    const _: () = if let Some(ty) = <#link as ::aprumo::decl::Link>::TO
+                        && !::aprumo::decl::has_display(&ty)
+                    {
+                        panic!("{}", ::aprumo::decl::display_missing(#full, ty.name, #target_text, #mode).as_str());
+                    };
+                });
+            }
+        }
+
         // Runtime spec of the target.
         let origin = origin_spec(&target.path.origin);
         let steps = target.path.steps.iter().map(|step| match step {
@@ -642,6 +714,74 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         target_idents.push(target_name.clone());
     }
 
+    // `agents:` and `writes_access` across declarations (plan 0.4).
+    let self_read = uses.iter().any(|u| {
+        u.path.is_self()
+            && u.path.steps.is_empty()
+            && u.modes.iter().any(|m| matches!(m, Mode::Read))
+    });
+    if confirms && !creates && !self_read {
+        let message = format!(
+            "operation `{full}` is `agents: confirm` and its `self` is {an} `{on_text}` with no `display` attribute: the person confirming would see only an id. Mark the attributes that name {an} `{on_text}` with `display`, or declare `self => read`",
+            an = article(&on_text)
+        );
+        checks.push(quote! {
+            const _: () = assert!(::aprumo::decl::has_display(&#on_meta), #message);
+        });
+    }
+    let agents_meta = match agents {
+        AgentsWord::Never => quote!(::aprumo::catalog::Agents::Never),
+        AgentsWord::Allow => quote!(::aprumo::catalog::Agents::Allow),
+        AgentsWord::Confirm => quote!(::aprumo::catalog::Agents::Confirm),
+    };
+    checks.push(quote! {
+        const _: () = if let Some(message) = ::aprumo::decl::nested_agents(#full, #agents_meta, &[#(#nested_ops),*]) {
+            panic!("{}", message.as_str());
+        };
+    });
+    let access_names: Vec<String> = writes_access.iter().map(ToString::to_string).collect();
+    checks.push(quote! {
+        const _: () = if let Some(message) = ::aprumo::decl::writes_access_wrong(&#on_meta, &[#(#access_names),*]) {
+            panic!("{}", message.as_str());
+        };
+    });
+    if creates {
+        let field_names: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
+        let head = format!(
+            "operation `{full}` creates {} `{on_text}` and its input has `",
+            article(&on_text)
+        );
+        let tail = "`, an `access` attribute: declare `writes_access: [";
+        let end = "]`, or take it out of the input (an `init` stays the app's)";
+        checks.push(quote! {
+            const _: () = if let Some(attr) = ::aprumo::decl::creation_access_gap(&#on_meta, &[#(#field_names),*], &[#(#access_names),*]) {
+                panic!("{}", ::aprumo::decl::Message::new().push(#head).push(attr).push(#tail).push(attr).push(#end).as_str());
+            };
+        });
+    }
+    if confirms {
+        let personal: Vec<String> = fields
+            .iter()
+            .filter(|f| f.personal)
+            .map(|f| f.name.to_string())
+            .collect();
+        checks.push(quote! {
+            const _: () = if let Some(message) = ::aprumo::decl::personal_unique(#full, &#on_meta, #creates, &[#(#personal),*], &[#(#typed_writes),*]) {
+                panic!("{}", message.as_str());
+            };
+        });
+    }
+    // The setter of each `access` attribute it declares (and only those).
+    let access_impls = writes_access.iter().map(|attr| {
+        let attr = attr.to_string();
+        let attr_marker =
+            quote!(<#on as ::aprumo::run::AttrMarker<{ ::aprumo::decl::name_key(#attr) }>>::Marker);
+        quote! {
+            impl ::aprumo::run::__sealed::Declared<#attr_marker> for #marker {}
+            impl ::aprumo::run::WritesAccess<#attr_marker> for #marker {}
+        }
+    });
+
     let unique = |list: Vec<Ident>| {
         let mut out: Vec<Ident> = Vec::new();
         for item in list {
@@ -677,6 +817,17 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .iter()
         .map(|l| quote!(<#l as ::aprumo::decl::Link>::META))
         .collect();
+    let mut removed_links: Vec<Ident> = Vec::new();
+    for mode in uses.iter().flat_map(|u| &u.modes) {
+        if let Mode::Unlink(link) = mode
+            && !removed_links.contains(link)
+        {
+            removed_links.push(link.clone());
+        }
+    }
+    let unlink_paths = removed_links
+        .iter()
+        .map(|l| quote!(<#l as ::aprumo::decl::Link>::PATH));
 
     // The kinds of the Events it may cause (an over-approximation, plan
     // 0.3 RV-22): `self` created or updated, each named write and
@@ -820,7 +971,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let given_doc = format!(
         "Input of `{full}` as `apply` and `check` see it: each field an `Input<T>`, authored by the caller."
     );
-    let params = quote!(&#self_handle<'_>, &#given_struct, #(#handle_params),*);
+    let params = quote!(&#self_handle<'_, #marker>, &#given_struct, #(#handle_params),*);
     let args = quote!(&__aprumo_self, &__aprumo_input, #(#handle_args),*);
     let call_apply = match &apply {
         Some(closure) => quote! {
@@ -890,17 +1041,18 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         #[doc = concat!("`self` of `", #full, "`.")]
         ///
         /// Its typed setters (`set_<attr>`) come from the type. Reading its
-        /// attributes needs a target `self => read` in `uses`.
-        pub struct #self_handle<'a> {
+        /// attributes needs a target `self => read` in `uses`. `Op` is the
+        /// Operation: an `access` setter exists only for one that declares it.
+        pub struct #self_handle<'a, Op> {
             object: &'a ::aprumo::run::Loaded,
-            set: <#on as ::aprumo::run::Settable>::Set<'a>,
+            set: <#on as ::aprumo::run::Settable>::Set<'a, Op>,
         }
 
-        impl<'a> #self_handle<'a> {
+        impl<'a, Op> #self_handle<'a, Op> {
             #[doc(hidden)]
             pub(super) fn __new(
                 object: &'a ::aprumo::run::Loaded,
-                set: <#on as ::aprumo::run::Settable>::Set<'a>,
+                set: <#on as ::aprumo::run::Settable>::Set<'a, Op>,
             ) -> Self {
                 Self { object, set }
             }
@@ -910,8 +1062,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
         }
 
-        impl<'a> ::core::ops::Deref for #self_handle<'a> {
-            type Target = <#on as ::aprumo::run::Settable>::Set<'a>;
+        impl<'a, Op> ::core::ops::Deref for #self_handle<'a, Op> {
+            type Target = <#on as ::aprumo::run::Settable>::Set<'a, Op>;
             fn deref(&self) -> &Self::Target {
                 &self.set
             }
@@ -945,13 +1097,22 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 ),
                 system: #system,
                 triggers: &[#(#trigger_names),*],
+                agents: #agents_meta,
+                writes_access: &[#(#access_names),*],
+                unlinks: &[#(#unlink_paths),*],
+                agent_structural: ::aprumo::decl::agent_structural_cause(
+                    &[#(#link_metas),*],
+                    #on_meta.name,
+                    &[#(#access_names),*],
+                    &[#(#nested_ops),*],
+                ),
             };
 
             /// Self, input and target handles for `apply` and `check`.
             #[allow(clippy::type_complexity)]
             fn __bind<'a>(
                 __aprumo_cx: &'a ::aprumo::run::ApplyContext<'a>,
-            ) -> ::core::option::Option<(#self_handle<'a>, #given_struct, #(#handle_types),*)> {
+            ) -> ::core::option::Option<(#self_handle<'a, #marker>, #given_struct, #(#handle_types),*)> {
                 let __aprumo_input = match <#input_struct as ::aprumo::run::Input>::from_values(__aprumo_cx.input) {
                     Ok(input) => input,
                     Err(error) => {
@@ -963,7 +1124,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 let __aprumo_input = #given_struct { #(#given_values,)* };
                 let __aprumo_self = #self_handle::__new(
                     __aprumo_cx.this,
-                    <#on as ::aprumo::run::Settable>::setter(__aprumo_cx.recorder),
+                    <#on as ::aprumo::run::Settable>::setter::<#marker>(__aprumo_cx.recorder),
                 );
                 #(#handle_bindings)*
                 Some((__aprumo_self, __aprumo_input, #(#target_idents),*))
@@ -1016,16 +1177,93 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     name: #full,
                     on: #on_text,
                     callers: vec![#(#caller_kinds),*],
-                    agents: #agents,
+                    agents: #agents_meta,
                     sensitive: #sensitive,
                     context: vec![#(#context_attrs),*],
                 })
             }
         }
 
+        #(#access_impls)*
         #(#checks)*
         #(#trigger_checks)*
     })
+}
+
+/// What `agents:` and `writes_access` refuse here, where the macro alone
+/// knows (plan 0.4): `confirm` on a `sensitive` Operation, `confirm` with
+/// `writes_access`, an attribute listed twice, and a lookup by a
+/// `personal` field under `confirm` (case (a) of `personal` → `unique`).
+fn check_agents(
+    full: &str,
+    agents: AgentsWord,
+    sensitive: bool,
+    writes_access: &[Ident],
+    uses: &[Use],
+    fields: &[Field],
+) -> syn::Result<()> {
+    for (i, attr) in writes_access.iter().enumerate() {
+        if writes_access[..i].contains(attr) {
+            return Err(syn::Error::new(
+                attr.span(),
+                format!("`writes_access` names `{attr}` twice"),
+            ));
+        }
+    }
+    if agents != AgentsWord::Confirm {
+        return Ok(());
+    }
+    if sensitive {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!(
+                "operation `{full}` is `sensitive` and says `agents: confirm`: agents never run `sensitive` Operations, confirmed or not. Write `agents: never`"
+            ),
+        ));
+    }
+    if let Some(attr) = writes_access.first() {
+        return Err(syn::Error::new(
+            attr.span(),
+            format!(
+                "operation `{full}` writes `{attr}`, an `access` attribute, and says `agents: confirm`: an agent does not write `access` attributes in this release. Write `agents: never`"
+            ),
+        ));
+    }
+    for target in uses {
+        let Origin::Lookup { input, .. } = &target.path.origin else {
+            continue;
+        };
+        if fields.iter().any(|f| f.name == *input && f.personal) {
+            return Err(syn::Error::new(
+                input.span(),
+                format!(
+                    "operation `{full}` is `agents: confirm` and finds `{}` by `input.{input}`, a `personal` field: a proposal would reveal, try by try, whether that value exists. Write `agents: never`. If the target can be found otherwise, find it by `Id` and drop the lookup",
+                    target.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `a` or `an`, before `word` in a message.
+fn article(word: &str) -> &'static str {
+    match word.chars().next() {
+        Some('A' | 'E' | 'I' | 'O' | 'U' | 'a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    }
+}
+
+/// A mode as written, for a message.
+fn mode_text(mode: &Mode) -> String {
+    match mode {
+        Mode::Read => "read".to_owned(),
+        Mode::Reference => "reference".to_owned(),
+        Mode::Create => "create".to_owned(),
+        Mode::Link(link) => format!("link({link})"),
+        Mode::Unlink(link) => format!("unlink({link})"),
+        Mode::Write { module, short } => format!("{module}.{short}"),
+    }
 }
 
 /// A target whose path can reach several Objects.
@@ -1283,6 +1521,12 @@ fn parse_context(value: &TokenStream) -> syn::Result<Vec<(Ident, &'static str)>>
             return Err(syn::Error::new(
                 name.span(),
                 "`via` is the base's context attribute (`direct` or `handler`): name this one otherwise",
+            ));
+        }
+        if name == "confirmed_by" {
+            return Err(syn::Error::new(
+                name.span(),
+                "`confirmed_by` is the base's context attribute (who confirmed a confirmed call): name this one otherwise",
             ));
         }
         let ty: Ident = syn::parse2(ty)?;

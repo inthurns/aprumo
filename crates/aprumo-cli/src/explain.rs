@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aprumo::authz::{Authorizer, Gift, RootPolicies};
-use aprumo::catalog::{Catalog, LinkKind};
+use aprumo::catalog::{Agents, Catalog, LinkKind};
 use aprumo::decl::{
     AggMeasure, AggregateMeta, Declarations, Dominance, EventKind, MAX_AGG_FORBID_EVALUATIONS,
     MAX_AGG_LINK_CHANGES, MAX_AGG_ROWS_CEILING, MAX_AGG_SCOPES_PER_QUERY,
-    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, OperationMeta, ReadModelMeta, ReadScope,
+    MAX_AGGREGATE_QUERIES_PER_PERSON_PER_HOUR, OperationMeta, ReadModelMeta, ReadScope, Structural,
 };
 use aprumo::handler::{self, Authority, On};
 use aprumo::principal::PrincipalKind;
@@ -86,10 +86,7 @@ pub fn explain_at(
     line(&mut out, format!("  callers: {}", callers.join(", ")));
     line(
         &mut out,
-        format!(
-            "  agents: {}",
-            if decl.agents { "allowed" } else { "never" }
-        ),
+        format!("  agents: {}", agents_line(&run.meta, decl.agents)),
     );
     line(
         &mut out,
@@ -235,7 +232,7 @@ pub fn explain_at(
             "    Links written: \"do not escalate\" for grants and cedar_attr (role(...) never to oneself); never by an agent acting for a role".to_owned(),
         );
     }
-    if decl.agents {
+    if decl.agents != Agents::Never {
         line(
             &mut out,
             "    an agent acting for a person: the person as the principal (within the delegation), the agent, as itself, against every forbid of the base and of the root but the owner one".to_owned(),
@@ -1292,4 +1289,35 @@ fn explain_owned_list(
         }
     }
     out
+}
+
+/// What `agents:` means for an Operation (plan 0.4): `never`, `allowed`
+/// (refused at run time when it writes an `access` attribute), or `confirm`
+/// with what makes it need a person.
+fn agents_line(meta: &OperationMeta, agents: Agents) -> String {
+    match agents {
+        Agents::Never => "never".to_owned(),
+        Agents::Allow => match meta.writes_access.first() {
+            Some(attr) => format!(
+                "refused at run time (writes access `{attr}`; agents do not write access in this release)"
+            ),
+            None => "allowed".to_owned(),
+        },
+        Agents::Confirm => {
+            let why = match meta.agent_structural {
+                Some(Structural::Link(link)) => {
+                    let removes = meta
+                        .link_views
+                        .iter()
+                        .any(|l| l.name == link && meta.unlinks.contains(&l.path));
+                    let verb = if removes { "removes" } else { "creates" };
+                    format!("{verb} structural Link `{link}`")
+                }
+                Some(Structural::Access { attr, .. }) => format!("writes access `{attr}`"),
+                Some(Structural::Nested(op)) => format!("writes through `{op}`"),
+                None => "a person confirms each call".to_owned(),
+            };
+            format!("confirm — 202 on the call ({why})")
+        }
+    }
 }

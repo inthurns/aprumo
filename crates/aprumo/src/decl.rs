@@ -86,6 +86,9 @@ pub struct AttrMeta {
     pub ty: ValueType,
     /// `access`.
     pub access: bool,
+    /// `display`: a confirmation shows it when the Object is shown without
+    /// `read` (plan 0.4, RV-4).
+    pub display: bool,
     /// `unique(lookup)`.
     pub lookup: bool,
     /// `init <value>`.
@@ -265,6 +268,20 @@ pub struct OperationMeta {
     pub system: bool,
     /// `triggers: [...]`: the handlers it wakes, by name.
     pub triggers: &'static [&'static str],
+    /// `agents:` (omitted is `never`).
+    pub agents: crate::catalog::Agents,
+    /// `writes_access: [...]`: the `access` attributes of its own type it
+    /// may set. Only these setters compile, and the executor refuses any
+    /// other `access` write, for every actor.
+    pub writes_access: &'static [&'static str],
+    /// Paths of the Links it removes (`unlink(L)`), among `links`.
+    pub unlinks: &'static [&'static str],
+    /// Structural for an agent (design §4.1, D2): it (or an Operation it
+    /// writes through) creates or removes a `grant`, `member_of` or
+    /// `cedar_attr` Link, or declares `writes_access`. `parent` and `ref`
+    /// without `cedar_attr` do not count. `structural` keeps the criterion
+    /// of `system` handlers.
+    pub agent_structural: Option<Structural>,
 }
 
 /// Why an Operation is structural.
@@ -324,6 +341,384 @@ pub const fn structural_cause(
     None
 }
 
+/// Whether creating or removing `link` is structural for an agent: a
+/// `grant`, a `member_of` or a Link with a `cedar_attr` (never `parent`).
+pub const fn agent_structural_link(link: &LinkMeta) -> bool {
+    link.structural && !matches!(link.kind, LinkKind::Parent)
+}
+
+/// How a structural Link is named in a message: `grant`, `member_of`,
+/// `cedar_attr: owner` or `cedar_attr: role`.
+pub const fn structural_kind(link: &LinkMeta) -> &'static str {
+    match (link.kind, link.owner_attr) {
+        (LinkKind::Grant, _) => "grant",
+        (LinkKind::MemberOf, _) => "member_of",
+        (LinkKind::Parent, _) => "parent",
+        (LinkKind::Ref, Some(_)) => "cedar_attr: owner",
+        (LinkKind::Ref, None) => "cedar_attr: role",
+    }
+}
+
+/// Why an Operation on type `on` that creates or removes `links`, declares
+/// `writes_access` and writes through `operations` (`None` for an action)
+/// is structural for an agent, if it is: the first reason found.
+pub const fn agent_structural_cause(
+    links: &[LinkMeta],
+    on: &'static str,
+    writes_access: &'static [&'static str],
+    operations: &[Option<OperationMeta>],
+) -> Option<Structural> {
+    let mut i = 0;
+    while i < links.len() {
+        if agent_structural_link(&links[i]) {
+            return Some(Structural::Link(links[i].name));
+        }
+        i += 1;
+    }
+    if let [attr, ..] = writes_access {
+        return Some(Structural::Access { ty: on, attr });
+    }
+    let mut o = 0;
+    while o < operations.len() {
+        if let Some(op) = operations[o]
+            && op.agent_structural.is_some()
+        {
+            return Some(Structural::Nested(op.name));
+        }
+        o += 1;
+    }
+    None
+}
+
+/// Whether some attribute of `ty` is `display`.
+pub const fn has_display(ty: &TypeMeta) -> bool {
+    let mut a = 0;
+    while a < ty.attrs.len() {
+        if ty.attrs[a].display {
+            return true;
+        }
+        a += 1;
+    }
+    false
+}
+
+/// Whether `name` is an `access` attribute of `ty`.
+pub const fn is_access(ty: &TypeMeta, name: &str) -> bool {
+    let mut a = 0;
+    while a < ty.attrs.len() {
+        if str_eq(ty.attrs[a].name, name) {
+            return ty.attrs[a].access;
+        }
+        a += 1;
+    }
+    false
+}
+
+/// Whether `name` is a unique attribute of `ty`: `unique(lookup)` or in a
+/// `constraints: [unique(..)]`.
+pub const fn is_unique(ty: &TypeMeta, name: &str) -> bool {
+    let mut a = 0;
+    while a < ty.attrs.len() {
+        if str_eq(ty.attrs[a].name, name) && ty.attrs[a].lookup {
+            return true;
+        }
+        a += 1;
+    }
+    let mut u = 0;
+    while u < ty.uniques.len() {
+        if contains(ty.uniques[u], name) {
+            return true;
+        }
+        u += 1;
+    }
+    false
+}
+
+/// The first unique attribute of `ty` (`unique(lookup)` or in a
+/// `constraints: [unique(..)]`), if any: what a setter could write.
+pub const fn first_unique(ty: &TypeMeta) -> Option<&'static str> {
+    let mut a = 0;
+    while a < ty.attrs.len() {
+        if ty.attrs[a].lookup {
+            return Some(ty.attrs[a].name);
+        }
+        a += 1;
+    }
+    match ty.uniques {
+        [[attr, ..], ..] => Some(attr),
+        _ => None,
+    }
+}
+
+/// The message for an Operation `op` that is `agents: allow` and creates
+/// (or removes) `link`, a structural Link for an agent (plan 0.4, D2).
+pub const fn allow_structural_link(op: &str, link: &LinkMeta, removes: bool) -> Message {
+    Message::new()
+        .push("operation `")
+        .push(op)
+        .push(if removes { "` removes `" } else { "` creates `" })
+        .push(link.name)
+        .push("`, a structural Link (`")
+        .push(structural_kind(link))
+        .push("`): an agent may not run it unless a person confirms. Write `agents: confirm` (the agent's call waits for its person) or `agents: never`")
+}
+
+/// Why Operation `op`, with `agents`, may not write through `nested`
+/// (`None` for an action), if it may not: the agents of an Operation
+/// written through bind the one that writes through it (plan 0.4), and an
+/// `agents: confirm` Operation writes no `access` attribute in 0.4.
+pub const fn nested_agents(
+    op: &str,
+    agents: crate::catalog::Agents,
+    nested: &[Option<OperationMeta>],
+) -> Option<Message> {
+    use crate::catalog::Agents;
+    let mut n = 0;
+    while n < nested.len() {
+        let Some(inner) = nested[n] else {
+            n += 1;
+            continue;
+        };
+        let head = Message::new()
+            .push("operation `")
+            .push(op)
+            .push("` is `agents: ");
+        let found = match (agents, inner.agents) {
+            (Agents::Allow, Agents::Confirm) => Some(
+                head.push("allow` and writes through `")
+                    .push(inner.name)
+                    .push("`, which is `agents: confirm`: an agent would skip the confirmation `")
+                    .push(inner.name)
+                    .push("` asks. Write `agents: confirm` on `")
+                    .push(op)
+                    .push("`, or `agents: never`"),
+            ),
+            (Agents::Allow, Agents::Never) => Some(
+                head.push("allow` and writes through `")
+                    .push(inner.name)
+                    .push("`, which is `agents: never`: an agent would run what is closed to agents. Write `agents: never` on `")
+                    .push(op)
+                    .push("`, or open `")
+                    .push(inner.name)
+                    .push("` to agents"),
+            ),
+            (Agents::Confirm, Agents::Never) => Some(
+                head.push("confirm` and writes through `")
+                    .push(inner.name)
+                    .push("`, which is `agents: never`: a confirmation would let an agent run what is closed to agents. Write `agents: never` on `")
+                    .push(op)
+                    .push("`, or open `")
+                    .push(inner.name)
+                    .push("` with `agents: confirm`"),
+            ),
+            (Agents::Allow | Agents::Confirm | Agents::Never, Agents::Allow | Agents::Confirm | Agents::Never) => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+        if let (Agents::Confirm, [attr, ..]) = (agents, inner.writes_access) {
+            return Some(
+                Message::new()
+                    .push("operation `")
+                    .push(op)
+                    .push("` writes `")
+                    .push(attr)
+                    .push("`, an `access` attribute (through `")
+                    .push(inner.name)
+                    .push("`), and says `agents: confirm`: an agent does not write `access` attributes in this release. Write `agents: never`"),
+            );
+        }
+        if let (Agents::Allow, Some(Structural::Link(link))) = (agents, inner.agent_structural)
+            && let Some(meta) = link_named(inner.link_views, link)
+        {
+            return Some(
+                Message::new()
+                    .push("operation `")
+                    .push(op)
+                    .push("` writes through `")
+                    .push(inner.name)
+                    .push(if contains(inner.unlinks, meta.path) { "`, which removes `" } else { "`, which creates `" })
+                    .push(link)
+                    .push("`, a structural Link (`")
+                    .push(structural_kind(&meta))
+                    .push("`): an agent may not run it unless a person confirms. Write `agents: confirm` or `agents: never`"),
+            );
+        }
+        n += 1;
+    }
+    None
+}
+
+/// The Link named `name` among `links`.
+const fn link_named(links: &[LinkMeta], name: &str) -> Option<LinkMeta> {
+    let mut i = 0;
+    while i < links.len() {
+        if str_eq(links[i].name, name) {
+            return Some(links[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The message when `writes_access` of an Operation on `ty` names `name`,
+/// which is not an `access` attribute of `ty`, if it is not.
+pub const fn writes_access_wrong(ty: &TypeMeta, names: &[&'static str]) -> Option<Message> {
+    let mut n = 0;
+    while n < names.len() && is_access(ty, names[n]) {
+        n += 1;
+    }
+    if n == names.len() {
+        return None;
+    }
+    let mut message = Message::new()
+        .push("`writes_access` names `")
+        .push(names[n])
+        .push("`, which is not an `access` attribute of `")
+        .push(ty.name)
+        .push("`: list only `access` attributes of the Operation's own type (");
+    let mut listed = 0;
+    let mut a = 0;
+    while a < ty.attrs.len() {
+        if ty.attrs[a].access {
+            if listed > 0 {
+                message = message.push(", ");
+            }
+            message = message.push("`").push(ty.attrs[a].name).push("`");
+            listed += 1;
+        }
+        a += 1;
+    }
+    if listed == 0 {
+        message = message.push("`").push(ty.name).push("` has none");
+    }
+    Some(message.push(")"))
+}
+
+/// The first input field among `fields` that is an `access` attribute of
+/// `ty` and not in `writes_access`: an Operation that creates a `ty` would
+/// write it (plan 0.4, RV4-1).
+pub const fn creation_access_gap(
+    ty: &TypeMeta,
+    fields: &[&'static str],
+    writes_access: &[&'static str],
+) -> Option<&'static str> {
+    let mut f = 0;
+    while f < fields.len() {
+        if is_access(ty, fields[f]) && !contains(writes_access, fields[f]) {
+            return Some(fields[f]);
+        }
+        f += 1;
+    }
+    None
+}
+
+/// Why an `agents: confirm` Operation `op` on `on` with `personal` input
+/// fields could reveal, try by try, whether a value of a `unique` attribute
+/// exists (plan 0.4, D-0197), if it could: (c) it creates `on` and writes a
+/// `personal` field into a unique attribute; (b) a setter of `on`, or of an
+/// Operation written through (`writes`, with the type each writes), can
+/// write a unique attribute; (e) it writes an action that `reveals`. Case
+/// (a), a lookup by a `personal` field, is refused by `define_operation!`
+/// itself. An over-approximation: the macro does not follow the value in
+/// `apply`.
+pub const fn personal_unique(
+    op: &str,
+    on: &TypeMeta,
+    creates: bool,
+    personal: &[&'static str],
+    writes: &[(WriteMeta, TypeMeta)],
+) -> Option<Message> {
+    let [first, ..] = personal else {
+        return None;
+    };
+    let mut p = 0;
+    while creates && p < personal.len() {
+        if is_unique(on, personal[p]) {
+            return Some(
+                Message::new()
+                    .push("operation `")
+                    .push(op)
+                    .push("` is `agents: confirm` and creates a `")
+                    .push(on.name)
+                    .push("` whose `")
+                    .push(personal[p])
+                    .push("` (unique) comes from `input.")
+                    .push(personal[p])
+                    .push("`, a `personal` field: a proposal would reveal, try by try, whether that value is taken. Write `agents: never`. Only if `")
+                    .push(personal[p])
+                    .push("` need not be unique, take `unique` off it"),
+            );
+        }
+        p += 1;
+    }
+    let head = Message::new()
+        .push("operation `")
+        .push(op)
+        .push("` is `agents: confirm`, has `input.")
+        .push(first)
+        .push("`, a `personal` field, and ");
+    if let Some(attr) = first_unique(on) {
+        return Some(
+            head.push("can set `")
+                .push(attr)
+                .push("` (unique) of its `")
+                .push(on.name)
+                .push("`: a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `")
+                .push(attr)
+                .push("` need not be unique, take `unique` off it"),
+        );
+    }
+    let mut w = 0;
+    while w < writes.len() {
+        let (write, ty) = writes[w];
+        if !write.is_action
+            && let Some(attr) = first_unique(&ty)
+        {
+            return Some(
+                head.push("writes through `")
+                    .push(write.name)
+                    .push("`, which can set `")
+                    .push(attr)
+                    .push("` (unique) of a `")
+                    .push(ty.name)
+                    .push("`: a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `")
+                    .push(attr)
+                    .push("` need not be unique, take `unique` off it"),
+            );
+        }
+        if write.reveals {
+            return Some(
+                head.push("writes `")
+                    .push(write.name)
+                    .push("`, which `reveals` availability: a proposal would reveal, try by try, what a `personal` value reaches. Write `agents: never`"),
+            );
+        }
+        w += 1;
+    }
+    None
+}
+
+/// The message when an `agents: confirm` Operation `op` shows target
+/// `target`, of type `ty`, in mode `mode` without `read`, and `ty` has no
+/// `display` attribute (plan 0.4, RV-4).
+pub const fn display_missing(op: &str, ty: &str, target: &str, mode: &str) -> Message {
+    Message::new()
+        .push("operation `")
+        .push(op)
+        .push("` is `agents: confirm` and shows `")
+        .push(ty)
+        .push("` (`")
+        .push(target)
+        .push("`, `")
+        .push(mode)
+        .push("`) without `read`: the person confirming would see only an id. Mark the attributes that name a `")
+        .push(ty)
+        .push("` with `display` (e.g. `name: Text display`), or ask `read` on `")
+        .push(target)
+        .push("`")
+}
+
 /// A role declared with `define_role!`.
 #[derive(Clone, Copy, Debug)]
 pub struct RoleMeta {
@@ -345,6 +740,9 @@ pub trait Type {
     const PATH: &'static str;
     /// Metadata.
     const META: TypeMeta;
+    /// The metadata of its `parent`, if it has one (apart from `META`: a
+    /// type may be its own parent).
+    const PARENT: Option<TypeMeta>;
     /// Authorization view.
     fn decl() -> TypeDecl;
 }
@@ -389,6 +787,8 @@ pub trait Link {
     const PATH: &'static str;
     /// Metadata.
     const META: LinkMeta;
+    /// The type it points to, if `to` is an Object type (else a principal).
+    const TO: Option<TypeMeta>;
     /// Authorization view.
     fn decl() -> LinkDecl;
 }
@@ -453,7 +853,8 @@ pub const fn role_groups_exist(
 
 /// The first of a role's `groups` no Operation, permission or read model's
 /// `view` is in (other than `role_admin` and the base's
-/// [`crate::handler::INBOX_OWN_GROUP`]), if any.
+/// [`crate::handler::INBOX_OWN_GROUP`] and
+/// [`crate::handler::CONFIRMATIONS_OWN_GROUP`]), if any.
 pub const fn role_group_unknown(
     types: &[TypeMeta],
     operations: &[OperationMeta],
@@ -466,7 +867,8 @@ pub const fn role_group_unknown(
         let known = group_exists(operations, groups[i])
             || permission_group_exists(types, groups[i])
             || view_group_exists(models, groups[i]);
-        let base = str_eq(groups[i], crate::handler::INBOX_OWN_GROUP);
+        let base = str_eq(groups[i], crate::handler::INBOX_OWN_GROUP)
+            || str_eq(groups[i], crate::handler::CONFIRMATIONS_OWN_GROUP);
         if !known && !base && !str_eq(groups[i], role_admin) {
             return Some(groups[i]);
         }
@@ -961,6 +1363,10 @@ const NOT_AN_OPERATION: OperationMeta = OperationMeta {
     structural: None,
     system: false,
     triggers: &[],
+    agents: crate::catalog::Agents::Never,
+    writes_access: &[],
+    unlinks: &[],
+    agent_structural: None,
 };
 
 /// The Operation metadata of a write target listed as Operation.
@@ -1765,12 +2171,15 @@ const fn first_base_name(names: &[&'static str]) -> Option<&'static str> {
     None
 }
 
-/// As [`first_base_name`], but the base's group of one's own inbox
-/// ([`crate::handler::INBOX_OWN_GROUP`]) is a role's to name.
+/// As [`first_base_name`], but the base's groups of one's own inbox
+/// ([`crate::handler::INBOX_OWN_GROUP`]) and of one's own confirmations
+/// ([`crate::handler::CONFIRMATIONS_OWN_GROUP`]) are a role's to name.
 const fn first_base_name_but_inbox(names: &[&'static str]) -> Option<&'static str> {
     let mut i = 0;
     while i < names.len() {
-        if base_name(names[i]) && !str_eq(names[i], crate::handler::INBOX_OWN_GROUP) {
+        let own = str_eq(names[i], crate::handler::INBOX_OWN_GROUP)
+            || str_eq(names[i], crate::handler::CONFIRMATIONS_OWN_GROUP);
+        if base_name(names[i]) && !own {
             return Some(names[i]);
         }
         i += 1;

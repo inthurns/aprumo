@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: operation `visit.reserve` is `agents: confirm`, has `input.who`, a `personal` field, and writes `slot.book`, which `reveals` availability: a proposal would reveal, try by try, what a `personal` value reaches. Write `agents: never`
+  --> tests/macros/fail/personal_reveals.rs:17:1
+   |
+17 | / define_operation! { reserve on Visit, group: booking, agents: confirm,
+18 | |     input: { slot: Id, who: Text max 50 personal },
+19 | |     uses: { slot: input.slot => reference + slot.book + link(At) },
+20 | |     apply: |_visit, _input, slot| {
+...  |
+25 | |     },
+26 | | }
+   | |_^ evaluation of `_` failed here

@@ -646,7 +646,7 @@ impl Executor {
             policies: policies.clone(),
             held: BTreeMap::new(),
             cedar_links,
-            via: super::VIA_DIRECT,
+            entry: authz::Entry::Direct,
         };
         let as_agent = authority.agent.map(|agent| authz::Caller {
             principal: agent,

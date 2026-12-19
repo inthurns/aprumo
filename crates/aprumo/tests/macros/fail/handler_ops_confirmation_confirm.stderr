@@ -1,0 +1,5 @@
+error: `aprumo.*` are the base's Operations; a handler calls only the app's own (`<type>.<op>`, listed in `catalog!`)
+  --> tests/macros/fail/handler_ops_confirmation_confirm.rs:10:68
+   |
+10 | define_handler! { h, on: note.edit, as: system(owner: clerk, ops: [aprumo.confirmation.confirm]),
+   |                                                                    ^^^^^^

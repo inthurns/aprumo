@@ -1,0 +1,5 @@
+error: `aprumo.*` are the base's Operations; a handler calls only the app's own (`<type>.<op>`, listed in `catalog!`)
+  --> tests/macros/fail/op_confirmation_confirm.rs:12:22
+   |
+12 |     do: |_ev, n| op!(aprumo.confirmation.confirm, n),
+   |                      ^^^^^^

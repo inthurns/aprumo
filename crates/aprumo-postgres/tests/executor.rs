@@ -19,29 +19,56 @@ mod app {
     use aprumo::{catalog, define_link, define_operation, define_role, define_type};
 
     define_type! { Item {
-        attrs: { code: Text unique(lookup), stock: Qty, closed: Bool init false },
+        attrs: { code: Text unique(lookup) display, stock: Qty, closed: Bool init false },
         invariants: [stock >= 0],
         actions: { restock: stock += Qty+ },
         permissions: { read: stock, reference: stock, create: stock, restock: stock },
-        ops: [add, close, peek, drain],
+        ops: [add, close, peek, drain, shelve, retire],
     }}
     define_type! { Batch {
-        attrs: { note: Text },
+        attrs: { note: Text display },
         permissions: { read: stock, create: stock },
-        ops: [fill, seal],
+        ops: [fill, seal, clear],
     }}
     define_link! { Contains: Batch -> Item, ref }
     // `open` is an `access` attribute: root policies may read it.
     define_type! { Gate {
         attrs: { name: Text, open: Bool access },
         permissions: { read: stock, create: stock },
-        ops: [build, pass],
+        ops: [build, pass, shut],
     }}
     // Gives `open` from the input, at creation.
     define_operation! { build on Gate, group: stock, creates: true,
+        writes_access: [open],
         input: { name: Text max 20, open: Bool },
     }
     define_operation! { pass on Gate, group: passing }
+    // Declares the `access` attribute it sets (plan 0.4, RV4-1).
+    define_operation! { shut on Gate, group: stock, agents: allow,
+        writes_access: [open],
+        apply: |gate, _input| gate.set_open(false),
+    }
+    // `agents: confirm` by choice (no structural write): an agent's
+    // `execute` is refused before any Object; `propose` comes in C2a3.
+    define_operation! { shelve on Item, group: stock, agents: confirm,
+        apply: |item, _input| item.set_closed(true),
+    }
+    // Closed to agents unless a person confirms; written through by
+    // `batch.clear`.
+    define_operation! { retire on Item, group: stock, agents: confirm,
+        apply: |item, _input| item.set_closed(true),
+    }
+    // Closed to agents as declared (`agents: never` over `agents: confirm`
+    // compiles); the test of the base set opens it in a catalog edited by
+    // hand.
+    define_operation! { clear on Batch, group: stock,
+        uses: { items: self.links(Contains).to => read + item.retire },
+        apply: |_batch, _input, items| {
+            for item in items.iter() {
+                item.retire(ItemRetireInput {});
+            }
+        },
+    }
 
     define_operation! { add on Item, group: stock, creates: true,
         input: { code: Text max 20, stock: Qty },
@@ -67,7 +94,10 @@ mod app {
             }
         },
     }
-    define_operation! { seal on Batch, group: stock, agents: allow,
+    // Closed to agents as declared: `agents: allow` writing through
+    // `item.close` (`agents: never`) does not compile (plan 0.4). The test
+    // of the second barrier opens it in a catalog edited by hand.
+    define_operation! { seal on Batch, group: stock,
         uses: { items: self.links(Contains).to => read + item.close },
         apply: |_batch, _input, items| {
             for item in items.iter() {
@@ -75,13 +105,13 @@ mod app {
             }
         },
     }
-    define_role! { keeper: [stock] }
-    define_role! { warden: [stock, passing] }
+    define_role! { keeper: [stock, aprumo.confirmations_own] }
+    define_role! { warden: [stock, passing, aprumo.confirmations_own] }
 
     catalog! {
         types: [Item, Batch, Gate],
         links: [Contains],
-        operations: [item.add, item.close, item.peek, item.drain, batch.fill, batch.seal, gate.build, gate.pass],
+        operations: [item.add, item.close, item.peek, item.drain, item.shelve, item.retire, batch.fill, batch.seal, batch.clear, gate.build, gate.pass, gate.shut],
         roles: [keeper, warden],
         role_admin: stock,
     }
@@ -106,7 +136,15 @@ fn keeper() -> Caller {
 }
 
 async fn stock_root(db: &TestDb) -> Result<(Executor, Client), Box<dyn Error>> {
-    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    stock_root_with(db, app::catalog()).await
+}
+
+/// [`stock_root`], with `catalog` (edited by hand) in place of the app's.
+async fn stock_root_with(
+    db: &TestDb,
+    catalog: aprumo::catalog::Catalog,
+) -> Result<(Executor, Client), Box<dyn Error>> {
+    let executor = Executor::new(app::DECLARATIONS, catalog)?;
     let mut client = db.connect_as(Role::App).await?;
     executor
         .create_root(
@@ -873,7 +911,16 @@ fn the_same_key_on_another_self_is_refused() -> TestResult {
 fn an_agent_cannot_reach_through_an_operation_closed_to_agents() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
-        let (executor, mut client) = stock_root(&db).await?;
+        // `catalog!` refuses `agents: allow` over `agents: never` (plan 0.4):
+        // a catalog written by hand opens `batch.seal`, and the base forbid
+        // of the nested `item.close` still holds (the second barrier).
+        let mut catalog = app::catalog();
+        for op in &mut catalog.operations {
+            if op.name == "batch.seal" {
+                op.agents = aprumo::catalog::Agents::Allow;
+            }
+        }
+        let (executor, mut client) = stock_root_with(&db, catalog).await?;
         let item = Id(add(&executor, &mut client, "A", 0).await?);
         let batch = executor
             .execute::<app::BatchFill>(
@@ -1012,6 +1059,310 @@ fn an_access_attribute_given_at_creation_needs_the_groups_it_unlocks() -> TestRe
         executor
             .execute::<app::GateBuild>(&mut client, ROOT_A, keeper(), None, &input)
             .await?;
+        db.drop().await
+    })
+}
+
+/// An agent acting for the keeper, with `stock` delegated (an identity of
+/// its own, added by the keeper stepped up).
+async fn keepers_agent(executor: &Executor, client: &mut Client) -> Result<Caller, Box<dyn Error>> {
+    let stepped = Caller {
+        step_up_at: Some(std::time::SystemTime::now()),
+        ..keeper()
+    };
+    let (_, agent) = executor
+        .add_identity(
+            client,
+            ROOT_A,
+            stepped,
+            Identity {
+                iss: ISSUER,
+                sub: "keepers-agent",
+            },
+            aprumo_postgres::executor::IdentityOf::New(PrincipalKind::Agent),
+        )
+        .await?;
+    executor
+        .delegate(
+            client,
+            ROOT_A,
+            stepped,
+            agent,
+            &["stock"],
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        )
+        .await?;
+    Ok(Caller {
+        root: ROOT_A,
+        actor: Actor {
+            principal: agent,
+            on_behalf_of: Some(aprumo::principal::Delegator::Person(KEEPER.id)),
+        },
+        step_up_at: None,
+    })
+}
+
+// Refs: plan 0.4 (C2a2), RV3-16, S-N1.
+#[test]
+fn an_agent_does_not_execute_an_agents_confirm_operation() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let item = add(&executor, &mut client, "A", 0).await?;
+        let agent = keepers_agent(&executor, &mut client).await?;
+        // Refused before any Object (`Denied`, not the `NotFound` a base
+        // forbid on `self` would give): `execute` is no confirmation.
+        let refused = executor
+            .execute::<app::ItemShelve>(
+                &mut client,
+                ROOT_A,
+                agent,
+                Some(item),
+                &app::ItemShelveInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        // The keeper, in person, may.
+        executor
+            .execute::<app::ItemShelve>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(item),
+                &app::ItemShelveInput {},
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+// Refs: plan 0.4 (C2a2), S-N1, U-I6: nested Operations run under the entry
+// of the outer one, with its base set.
+#[test]
+fn an_agent_cannot_reach_through_an_agents_confirm_operation_by_execute() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // `catalog!` refuses `agents: allow` over `agents: confirm`: a
+        // catalog written by hand opens `batch.clear`; the base forbid of
+        // the nested `item.retire` (an execute's base set) still holds.
+        let mut catalog = app::catalog();
+        for op in &mut catalog.operations {
+            if op.name == "batch.clear" {
+                op.agents = aprumo::catalog::Agents::Allow;
+            }
+        }
+        let (executor, mut client) = stock_root_with(&db, catalog).await?;
+        let item = Id(add(&executor, &mut client, "A", 0).await?);
+        let batch = executor
+            .execute::<app::BatchFill>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &app::BatchFillInput {
+                    note: "one".into(),
+                    items: vec![item],
+                    qty: QtyDelta::new(1)?,
+                },
+            )
+            .await?
+            .created
+            .ok_or("no batch")?;
+        let agent = keepers_agent(&executor, &mut client).await?;
+        let refused = executor
+            .execute::<app::BatchClear>(
+                &mut client,
+                ROOT_A,
+                agent,
+                Some(batch),
+                &app::BatchClearInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        // An agent acting for a role is the principal of the whole set.
+        let stepped = Caller {
+            step_up_at: Some(std::time::SystemTime::now()),
+            ..keeper()
+        };
+        executor
+            .give_role(
+                &mut client,
+                ROOT_A,
+                stepped,
+                "keeper",
+                agent.actor.principal,
+            )
+            .await?;
+        let for_role = Caller {
+            actor: Actor {
+                principal: agent.actor.principal,
+                on_behalf_of: Some(aprumo::principal::Delegator::Role(
+                    aprumo_postgres::roles::role_id("keeper"),
+                )),
+            },
+            ..agent
+        };
+        let refused = executor
+            .execute::<app::BatchClear>(
+                &mut client,
+                ROOT_A,
+                for_role,
+                Some(batch),
+                &app::BatchClearInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Conflict)), "{refused:?}");
+        executor
+            .execute::<app::BatchClear>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(batch),
+                &app::BatchClearInput {},
+            )
+            .await?;
+        db.drop().await
+    })
+}
+
+/// `gate.shut` as written by hand, without its `writes_access`: what
+/// `define_operation!` would not compile.
+struct ShutsUndeclared;
+impl aprumo::run::Operation for ShutsUndeclared {
+    type Input = app::GateShutInput;
+    const RUN: aprumo::run::Runnable = aprumo::run::Runnable {
+        meta: aprumo::decl::OperationMeta {
+            writes_access: &[],
+            agent_structural: None,
+            structural: None,
+            ..<app::GateShut as aprumo::run::Operation>::RUN.meta
+        },
+        ..<app::GateShut as aprumo::run::Operation>::RUN
+    };
+}
+
+/// `gate.build` as written by hand, without its `writes_access`: it gives
+/// `open` from the input.
+struct BuildsUndeclared;
+impl aprumo::run::Operation for BuildsUndeclared {
+    type Input = app::GateBuildInput;
+    const RUN: aprumo::run::Runnable = aprumo::run::Runnable {
+        meta: aprumo::decl::OperationMeta {
+            writes_access: &[],
+            agent_structural: None,
+            structural: None,
+            ..<app::GateBuild as aprumo::run::Operation>::RUN.meta
+        },
+        ..<app::GateBuild as aprumo::run::Operation>::RUN
+    };
+}
+
+/// A new gate, open.
+async fn open_gate(executor: &Executor, client: &mut Client) -> Result<u128, Box<dyn Error>> {
+    let built = executor
+        .execute::<app::GateBuild>(
+            client,
+            ROOT_A,
+            keeper(),
+            None,
+            &app::GateBuildInput {
+                name: "north".into(),
+                open: true,
+            },
+        )
+        .await?;
+    Ok(built.created.ok_or("no gate")?)
+}
+
+// Refs: plan 0.4 (C2a2), RV4-1: the second barrier, for a hand-written
+// `Runnable`. A `system` handler's call dies `call_structural` before
+// running (tests/worker.rs).
+#[test]
+fn an_access_write_writes_access_does_not_cover_is_refused_for_every_caller() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let (executor, mut client) = stock_root(&db).await?;
+        let gate = open_gate(&executor, &mut client).await?;
+        let agent = keepers_agent(&executor, &mut client).await?;
+        let before = footprint(&mut client).await?;
+        for who in [keeper(), agent] {
+            let refused = executor
+                .execute::<ShutsUndeclared>(
+                    &mut client,
+                    ROOT_A,
+                    who,
+                    Some(gate),
+                    &app::GateShutInput {},
+                )
+                .await;
+            assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        }
+        // Nor at creation, from the input.
+        let built = executor
+            .execute::<BuildsUndeclared>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                None,
+                &app::GateBuildInput {
+                    name: "south".into(),
+                    open: true,
+                },
+            )
+            .await;
+        assert!(matches!(built, Err(ExecError::Denied)), "{built:?}");
+        assert_eq!(footprint(&mut client).await?, before);
+        // The declared one, in person: written.
+        executor
+            .execute::<app::GateShut>(
+                &mut client,
+                ROOT_A,
+                keeper(),
+                Some(gate),
+                &app::GateShutInput {},
+            )
+            .await?;
+        // An agent never writes an `access` attribute in 0.4, declared or not.
+        let by_agent = executor
+            .execute::<app::GateShut>(
+                &mut client,
+                ROOT_A,
+                agent,
+                Some(gate),
+                &app::GateShutInput {},
+            )
+            .await;
+        assert!(matches!(by_agent, Err(ExecError::Denied)), "{by_agent:?}");
+        db.drop().await
+    })
+}
+
+// Refs: plan 0.4 (C2a2), S-M6: what the macro refuses (`agents: confirm`
+// with `writes_access`), in a catalog written by hand, is refused to agents
+// by `execute`. The confirmation's entries arrive with `propose` (C2a3).
+#[test]
+fn a_hand_written_confirm_that_writes_access_is_refused_to_agents() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut catalog = app::catalog();
+        for op in &mut catalog.operations {
+            if op.name == "gate.shut" {
+                op.agents = aprumo::catalog::Agents::Confirm;
+            }
+        }
+        let (executor, mut client) = stock_root_with(&db, catalog).await?;
+        let gate = open_gate(&executor, &mut client).await?;
+        let agent = keepers_agent(&executor, &mut client).await?;
+        let refused = executor
+            .execute::<app::GateShut>(
+                &mut client,
+                ROOT_A,
+                agent,
+                Some(gate),
+                &app::GateShutInput {},
+            )
+            .await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
         db.drop().await
     })
 }

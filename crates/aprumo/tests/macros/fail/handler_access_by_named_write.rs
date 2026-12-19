@@ -15,7 +15,7 @@ define_type! { Order {
     ops: [place, settle],
 }}
 define_link! { Desk: Order -> Shop, member_of, requires: [] }
-define_operation! { close on Shop, group: review, callers: [Person, System],
+define_operation! { close on Shop, group: review, callers: [Person, System], writes_access: [closed],
     apply: |shop, _input| shop.set_closed(true),
 }
 define_operation! { place on Order, group: sales, creates: true,

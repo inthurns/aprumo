@@ -17,7 +17,14 @@ fn generated_schema() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn generated_base_policies() -> Result<(), Box<dyn std::error::Error>> {
+    // The two base sets (plan 0.4): `execute` and handler runs, and a
+    // confirmation's entries (`base:agents` forbids only `agents: never`).
     let authz = Authorizer::new(bank::catalog())?;
-    insta::assert_snapshot!(authz.base_text());
+    let both = format!(
+        "// execute (Entry::Direct, Entry::Handler)\n{}\n// confirmation (Entry::Proposal, Entry::Confirmed)\n{}",
+        authz.base_text_entry(aprumo::authz::Entry::Direct),
+        authz.base_text_entry(aprumo::authz::Entry::Proposal),
+    );
+    insta::assert_snapshot!(both);
     Ok(())
 }

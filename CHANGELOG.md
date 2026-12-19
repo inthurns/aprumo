@@ -39,7 +39,45 @@ changed and how to move.
   - `aprumo::wire::encode_input`: the canonical JSON of an input, every
     declared field present (an absent optional one as `null`).
 
+- Human confirmation, second part (macros, catalog and the two base
+  policy sets; the executor's `propose`/`confirm` come later in 0.4):
+  - `define_operation!` takes `agents: allow | confirm | never` (omitted is
+    `never`, as before) and `writes_access: [attr, ...]`; `define_type!`'s
+    `display` now has an effect (the confirmation view names a target
+    shown without `read` by its `display` attributes).
+  - `aprumo::catalog::Agents { Never, Allow, Confirm }`.
+  - `aprumo::authz::Entry { Direct, Handler, Proposal, Confirmed(_) }`,
+    `Authorizer::authorize_entry`, `forbidden_entry`,
+    `forbidden_for_agent_entry`, `forbid_checks_entry`, `base_text_entry`
+    and `CONFIRMED_BY`. The base has two policy sets: the `execute` one
+    (`Direct`, `Handler`) denies agents in `agents: never` and
+    `agents: confirm`; the confirmation one (`Proposal`, `Confirmed`) only
+    in `never`. The root's policies are the same in every entry.
+  - The base group `aprumo.confirmations_own`, accepted in `define_role!`
+    next to `aprumo.inbox_own`.
+  - `base explain` prints the `agents:` line (`never`, `allowed`,
+    `refused at run time (...)` or `confirm — 202 on the call (...)`).
+
 ### Changes
+
+- **Breaking (macros and catalog), with the way through:**
+
+  | What | Way through |
+  |---|---|
+  | `OperationDecl.agents` is `Agents`, not `bool`; `OperationMeta` gains `agents`, `writes_access`, `unlinks`, `agent_structural`; `AttrMeta` gains `display`; `Link` gains `const TO`, `Type` gains `const PARENT` | read `agents == Agents::Allow`; use the macros |
+  | `agents: allow` on an Operation that creates or removes a structural Link (`grant`, `member_of`, `cedar_attr`) does not compile | `agents: confirm` (or `never`) |
+  | `agents: allow` writing through an `agents: confirm`/`never` Operation, or `confirm` through `never`, does not compile | make the outer `agents:` match |
+  | `agents: confirm` on a `sensitive` Operation, or with `writes_access` (its own or a nested one's), does not compile | `agents: never` |
+  | `agents: confirm` with a path from a `personal` input field to `unique` (lookup, setter, creation, `reveals`) does not compile | `agents: never`, or find the target by `Id` |
+  | `agents: confirm` showing a target without `read` whose type has no `display` attribute (its `self` and the parent of a `create` included; principals exempt) does not compile | mark `display`, or ask `read` |
+  | writing an `access` attribute without `writes_access` does not compile (E0277 on the setter); `creates: true` with an `access` field in the input needs it; an action over an `access` attribute does not compile; at run time an `access` write `writes_access` does not cover is `Denied` for every caller | `writes_access: [attr]` on the Operation |
+  | `agents: confirm` needs `aprumo.confirmations_own` in some role, and so does the `owner` of a `system` handler that delivers and that an agent can set off | add the group in `define_role!` |
+  | the setters and the `self` handle are generic over the Operation (`AccountSet<'a, Op>`, `Settable::Set<'a, Op>`) | name `AccountSet<'_, AccountFreeze>` in hand-written `apply` helpers |
+  | `confirmed_by` in an Operation's `context:` (macro and `Catalog::check`) is refused | rename it |
+  | `Authorizer::authorize` (and `forbidden`, `forbidden_for_agent`, `forbid_checks`) deny a `Request.context` that carries `via` or `confirmed_by`; the executor no longer inserts `via` | `authorize_entry` with the `Entry` |
+  | the Cedar schema of every action has `confirmed_by?: Person`; a confirmed call is `via == "direct"` with `confirmed_by` | nothing in a root policy breaks; require a confirming person with `context has confirmed_by` |
+  | a handler's `ops` naming an `aprumo.*` Operation is refused with its own message | call only the app's Operations |
+  | `examples/bank`: `open`, `appoint`, `dismiss` are `agents: confirm`, `freeze` declares `writes_access: [frozen]`; `examples/sales`: `place` is `agents: confirm`, `Store.name` is `display` | — |
 
 - `aprumo-postgres`: every `UPDATE` of an Object of the app now also
   writes its `version`, and every Link of the app created, removed or

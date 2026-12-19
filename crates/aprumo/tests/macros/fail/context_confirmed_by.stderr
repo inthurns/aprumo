@@ -1,0 +1,5 @@
+error: `confirmed_by` is the base's context attribute (who confirmed a confirmed call): name this one otherwise
+ --> tests/macros/fail/context_confirmed_by.rs:6:16
+  |
+6 |     context: { confirmed_by: Text },
+  |                ^^^^^^^^^^^^

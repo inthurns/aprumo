@@ -103,7 +103,7 @@ pub enum Entry {
 impl Entry {
     /// Whether this entry uses the confirmation base set. Exhaustive: a new
     /// entry does not compile until it is decided.
-    const fn confirmation(self) -> bool {
+    pub const fn confirmation(self) -> bool {
         match self {
             Entry::Direct | Entry::Handler => false,
             Entry::Proposal | Entry::Confirmed(_) => true,

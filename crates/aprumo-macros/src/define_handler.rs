@@ -893,6 +893,20 @@ fn parse_op_list(value: &TokenStream) -> syn::Result<Vec<OpName>> {
 
 fn parse_op_name(input: ParseStream<'_>) -> syn::Result<OpName> {
     let module: Ident = input.parse()?;
+    // The base's Operations (`aprumo.confirmation.confirm`, ...) are no
+    // app's: a handler never calls them (plan 0.4, RV2-29).
+    if module
+        .to_string()
+        .to_ascii_lowercase()
+        .starts_with("aprumo")
+    {
+        return Err(syn::Error::new(
+            module.span(),
+            format!(
+                "`{module}.*` are the base's Operations; a handler calls only the app's own (`<type>.<op>`, listed in `catalog!`)"
+            ),
+        ));
+    }
     input.parse::<Token![.]>()?;
     let short: Ident = syn::ext::IdentExt::parse_any(input)?;
     Ok(OpName { module, short })

@@ -3,7 +3,7 @@ Declares an Operation: the only way state changes.
 ```rust,ignore
 define_operation! { make on Transfer, group: payments, creates: true,
     callers: [Person, Integration],       // default: [Person]
-    agents: allow,                        // an agent may call it for a person
+    agents: allow,                        // allow | confirm | never (omitted is `never`)
     sensitive: false,                     // true: step-up, never agents
     expose: http,                         // http | http(path: "/...") | none
     context: { amount: Int },             // values root policies may read
@@ -24,6 +24,23 @@ define_operation! { make on Transfer, group: payments, creates: true,
 ```
 
 - **`group`** (required): the permission group a role or a grant needs.
+- **`agents:`** (since 0.4): `allow` (an agent may call it for its person,
+  within its delegation), `confirm` (an agent's call waits for its person
+  to confirm it) or `never`. `agents:` omitted is `agents: never`. Refused
+  at compile time: `allow` on an Operation that creates or removes a
+  structural Link (`grant`, `member_of`, a `cedar_attr`); `confirm` on a
+  `sensitive` Operation or with `writes_access`; an Operation open to more
+  agents than one it writes through (`allow` over `confirm` or `never`,
+  `confirm` over `never`); and, under `confirm`, every Object shown without
+  `read` whose type has no `display` attribute (principals are shown by id
+  and identities) and any path from a `personal` input field to a
+  `unique` attribute.
+- **`writes_access: [attr, ...]`** (since 0.4): the `access` attributes of
+  its own type it may set. The setter of an `access` attribute
+  (`set_frozen`) compiles only in an Operation that declares it; the
+  executor refuses any other `access` write, for every caller. An agent
+  writes no `access` attribute in 0.4 (`agents: allow` with
+  `writes_access` compiles, and agents are refused at run time).
 - **`uses { name: path => modes }`**: every Object the Operation touches,
   and how. The executor refuses any other write.
   - *Paths* start at `self`, `parent`, `actor`, `input.x` (an `Id`),

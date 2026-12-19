@@ -22,7 +22,7 @@ define_type! { Account {
 }}
 
 define_type! { Transfer {
-    attrs: { amount: Money(BRL) },
+    attrs: { amount: Money(BRL) display },
     interaction: { src: Debit -> Account, dst: Credit -> Account },
     permissions: { read: payments, reference: payments, create: payments },
     ops: [make, appoint, dismiss, approve],
@@ -33,7 +33,9 @@ define_link! { Credit: Transfer -> Account, ref }
 define_link! { Holder: Account -> Person, ref, cedar_attr: owner("holder"), requires: [open(from)] }
 define_link! { Approver: Transfer -> Person, ref, cedar_attr: role("approvers"), requires: [appoint(from)] }
 
-define_operation! { open on Account, group: accounts, agents: allow, creates: true,
+// Naming the holder creates a structural Link (`cedar_attr: owner`): an
+// agent's call waits for its person to confirm it.
+define_operation! { open on Account, group: accounts, agents: confirm, creates: true,
     input: { number: Text max 20, holder: Id },
     uses: { holder: input.holder => reference + link(Holder) },
     apply: |_account, _input, holder| holder.link_holder(),
@@ -45,7 +47,11 @@ define_operation! { deposit on Account, group: accounts, agents: allow,
     apply: |_account, input, this| this.credit(input.amount),
 }
 
+// `frozen` is an `access` attribute: only an Operation that declares it in
+// `writes_access` sets it. An agent may call `freeze`, but is refused at
+// run time in this release (agents do not write `access` attributes).
 define_operation! { freeze on Account, group: accounts, callers: [Person, System], agents: allow,
+    writes_access: [frozen],
     apply: |account, _input| account.set_frozen(true),
 }
 
@@ -68,14 +74,16 @@ define_operation! { make on Transfer, group: payments, creates: true,
 }
 
 // An approver is named on the transfer (`cedar_attr: role("approvers")`):
-// root policies can require one to approve; naming oneself is refused.
-define_operation! { appoint on Transfer, group: payments, agents: allow,
+// root policies can require one to approve; naming oneself is refused. An
+// agent's call waits for its person to confirm it, who sees the amount
+// (`display`).
+define_operation! { appoint on Transfer, group: payments, agents: confirm,
     input: { approver: Id },
     uses: { who: input.approver => reference + link(Approver) },
     apply: |_transfer, _input, who| who.link_approver(),
 }
 
-define_operation! { dismiss on Transfer, group: payments, agents: allow,
+define_operation! { dismiss on Transfer, group: payments, agents: confirm,
     input: { approver: Id },
     uses: { who: input.approver => reference + unlink(Approver) },
     apply: |_transfer, _input, who| who.unlink_approver(),
@@ -97,10 +105,10 @@ define_read_model! { accounts on Account,
     max_scan: 100,
 }
 
-define_role! { teller: [accounts, payments, listing] }
-define_role! { manager: [accounts, approving, closing, payments, staff, listing] }
+define_role! { teller: [accounts, payments, listing, aprumo.confirmations_own] }
+define_role! { manager: [accounts, approving, closing, payments, staff, listing, aprumo.confirmations_own] }
 define_role! { cashier: [payments] }
-define_role! { supervisor: [accounts, payments, staff, listing] }
+define_role! { supervisor: [accounts, payments, staff, listing, aprumo.confirmations_own] }
 
 catalog! {
     types: [Account, Transfer],

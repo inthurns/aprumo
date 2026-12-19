@@ -203,6 +203,11 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         } else {
             quote!(#to_name)
         };
+        let to_type_meta = if to_type {
+            quote!(Some(<#to as ::aprumo::decl::Type>::META))
+        } else {
+            quote!(None)
+        };
         let to_end = if to_type {
             quote!(::aprumo::catalog::LinkEnd::Type(#to_name))
         } else {
@@ -249,6 +254,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     owner_attr: #owner_attr,
                     structural: #structural,
                 };
+                const TO: ::core::option::Option<::aprumo::decl::TypeMeta> = #to_type_meta;
                 fn decl() -> ::aprumo::catalog::LinkDecl {
                     ::aprumo::catalog::LinkDecl {
                         name: #link_name,

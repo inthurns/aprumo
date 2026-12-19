@@ -1,5 +1,5 @@
-error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_>` in the current scope
+error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_, OrderPay>` in the current scope
  --> tests/macros/fail/apply_hides_a_link.rs:9:31
   |
 9 |     apply: |o, _input, p| { o.r#link(OrderItem, p) },
-  |                               ^^^^^^ method not found in `&OrderPaySelf<'_>`
+  |                               ^^^^^^ method not found in `&OrderPaySelf<'_, OrderPay>`

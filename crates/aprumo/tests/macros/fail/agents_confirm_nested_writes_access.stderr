@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: operation `desk.lock` writes `frozen`, an `access` attribute (through `account.freeze`), and says `agents: confirm`: an agent does not write `access` attributes in this release. Write `agents: never`
+  --> tests/macros/fail/agents_confirm_nested_writes_access.rs:19:1
+   |
+19 | / define_operation! { lock on Desk, group: accounts, agents: confirm,
+20 | |     uses: { accounts: self.links(Holds).to => read + account.freeze },
+21 | |     apply: |_desk, _input, accounts| for a in accounts.iter() { a.freeze(AccountFreezeInput {}); },
+22 | | }
+   | |_^ evaluation of `_` failed here

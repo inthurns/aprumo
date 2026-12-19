@@ -21,8 +21,10 @@ use aprumo::{
     define_role, define_type,
 };
 
+// A confirmation shows a store by its name (`display`): who confirms an
+// order placed by an agent sees where it goes.
 define_type! { Store {
-    attrs: { name: Text },
+    attrs: { name: Text display },
     permissions: { read: store_view, reference: store_view, create: stores },
     ops: [open, assign_manager],
 }}
@@ -61,7 +63,9 @@ define_operation! { assign_manager on Store, group: stores,
     apply: |_store, _input, who| who.link_manages(),
 }
 
-define_operation! { place on Order, group: sales, creates: true,
+// Creates the owner Link (`Seller`, structural): an agent's call waits for
+// its person to confirm it.
+define_operation! { place on Order, group: sales, creates: true, agents: confirm,
     input: { store: Id, total: Money(BRL), region: Text max 20, channel: Text max 20 },
     uses: { store: input.store => create, me: actor => reference + link(Seller) },
     triggers: [mark_large_orders, review_stale_orders],
@@ -204,14 +208,14 @@ define_read_model! { sales_report on Order,
 }
 
 // A seller reads her inbox (`aprumo.inbox_own`).
-define_role! { seller: [sales, selling, store_view, aprumo.inbox_own] }
+define_role! { seller: [sales, selling, store_view, aprumo.inbox_own, aprumo.confirmations_own] }
 // No group of views: what a regional manager sees and moves comes from
 // `Manages`.
 define_role! { regional_manager: [sales, store_view] }
 // A director who also sells sees every order (by `sales_view`).
 // She gives the role `seller`, so she holds every group of it (inbox
 // included): no one gives what she does not have.
-define_role! { director: [sales, selling, sales_view, sales_admin, sales_report, stores, store_view, staff, aprumo.inbox_own] }
+define_role! { director: [sales, selling, sales_view, sales_admin, sales_report, stores, store_view, staff, aprumo.inbox_own, aprumo.confirmations_own] }
 
 catalog! {
     types: [Store, Order],

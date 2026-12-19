@@ -1,5 +1,5 @@
-error[E0599]: no method named `link_all` found for reference `&CommentPostSelf<'_>` in the current scope
+error[E0599]: no method named `link_all` found for reference `&CommentPostSelf<'_, CommentPost>` in the current scope
  --> tests/macros/fail/apply_creates_undeclared_link.rs:8:33
   |
 8 |     apply: |c, _input, who| { c.link_all(Mention, who) },
-  |                                 ^^^^^^^^ method not found in `&CommentPostSelf<'_>`
+  |                                 ^^^^^^^^ method not found in `&CommentPostSelf<'_, CommentPost>`

@@ -7,6 +7,7 @@ define_type! { Account {
         number: Text unique(lookup),      // looked up by `root.Account[number == ...]`
         balance: Money(BRL) init 0,       // `init`: its value when created
         frozen: Bool access init false,   // `access`: root policies may read it
+        label: Text display init "",      // `display`: what a confirmation shows
     },
     parent: Branch,                       // optional: the parent's type (fixed for life)
     invariants: [balance >= 0],           // checked after every write, in the transaction
@@ -26,7 +27,12 @@ define_type! { Account {
   (`read`, `reference`, `create` and each action); an Operation that uses a
   target with a mode needs the target type to declare that permission.
 - **`access`** attributes are the only ones root policies may read
-  (with `cedar_attr`s); writing one follows "do not escalate".
+  (with `cedar_attr`s); writing one follows "do not escalate". Only an
+  Operation that lists one in `writes_access` sets it; an action never
+  does.
+- **`display`** attributes (since 0.4) are what a confirmation shows of an
+  Object an `agents: confirm` Operation uses without `read`: such a type
+  needs at least one.
 - Every attribute of a type created by an Operation comes from the input or
   an `init`.
 - An action that may break an invariant needs `read` on its target (or

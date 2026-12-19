@@ -1,0 +1,9 @@
+error[E0080]: evaluation panicked: operation `folder.tidy` removes `Share`, a structural Link (`grant`): an agent may not run it unless a person confirms. Write `agents: confirm` (the agent's call waits for its person) or `agents: never`
+  --> tests/macros/fail/agents_allow_removes_grant.rs:11:1
+   |
+11 | / define_operation! { tidy on Folder, group: editing, agents: allow,
+12 | |     input: { who: Id },
+13 | |     uses: { who: input.who => reference + unlink(Share) },
+14 | |     apply: |_folder, _input, who| who.unlink_share(),
+15 | | }
+   | |_^ evaluation of `_` failed here

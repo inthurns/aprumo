@@ -1,5 +1,5 @@
-error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_>` in the current scope
+error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_, OrderPay>` in the current scope
   --> tests/macros/fail/apply_renames_a_link.rs:10:63
    |
 10 |     apply: |o, _input, p| { use crate::Secret as OrderItem; o.link(OrderItem, p) },
-   |                                                               ^^^^ method not found in `&OrderPaySelf<'_>`
+   |                                                               ^^^^ method not found in `&OrderPaySelf<'_, OrderPay>`

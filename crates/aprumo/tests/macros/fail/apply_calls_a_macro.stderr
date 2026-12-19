@@ -1,8 +1,8 @@
-error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_>` in the current scope
+error[E0599]: no method named `link` found for reference `&OrderPaySelf<'_, OrderPay>` in the current scope
   --> tests/macros/fail/apply_calls_a_macro.rs:6:49
    |
  6 | macro_rules! sneak { ($o:expr, $p:expr) => { $o.link(Secret, $p) }; }
-   |                                                 ^^^^ method not found in `&OrderPaySelf<'_>`
+   |                                                 ^^^^ method not found in `&OrderPaySelf<'_, OrderPay>`
 ...
 10 |     apply: |o, _input, p| { sneak!(o, p) },
    |                             ------------ in this macro invocation

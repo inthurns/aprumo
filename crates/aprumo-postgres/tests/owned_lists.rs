@@ -21,7 +21,7 @@ mod app {
     };
 
     define_type! { Store {
-        attrs: { name: Text },
+        attrs: { name: Text display },
         permissions: { read: reading, reference: reading, create: opening },
         ops: [open, entrust],
     }}
@@ -46,6 +46,7 @@ mod app {
         apply: |_store, _input, who| who.link_manages(),
     }
     define_operation! { place on Order, group: placing, creates: true,
+        writes_access: [note],
         input: { note: Text max 50, store: Id },
         uses: { store: input.store => create },
         apply: |order, input, _store| order.set_note(input.note.clone()),
@@ -56,9 +57,10 @@ mod app {
         apply: |_order, _input, who| who.link_seller(),
     }
 
-    // A new order, sold by `me` (the caller, or someone else). It writes
-    // no `access` attribute, so an agent may call it too.
-    define_operation! { sell on Order, group: placing, creates: true, agents: allow,
+    // A new order, sold by `me` (the caller, or someone else). It creates
+    // an owner Link, structural: an agent's call waits for its person
+    // (`agents: confirm`; plan 0.4), and `execute` refuses it.
+    define_operation! { sell on Order, group: placing, creates: true, agents: confirm,
         input: { store: Id, me: Id },
         uses: { store: input.store => create, me: input.me => reference + link(Seller) },
         apply: |_order, _input, _store, me| me.link_seller(),
@@ -85,11 +87,11 @@ mod app {
     group: sales_view, order: id_asc, callers: [Person], agents: allow,
     fields: [note], filters: [], max_page: 50, max_scan: 200 }
 
-    define_role! { owner: [opening, placing, managing, reading, granting, sales_view, own_sales, admin] }
+    define_role! { owner: [opening, placing, managing, reading, granting, sales_view, own_sales, admin, aprumo.confirmations_own] }
     define_role! { seller: [own_sales] }
     define_role! { reader: [reading] }
     // Sells (opens orders in any store) and lists what it sold.
-    define_role! { vendor: [placing, opening, reading, own_sales] }
+    define_role! { vendor: [placing, opening, reading, own_sales, aprumo.confirmations_own] }
     // Calls the owner Operations, with no manager group of its own.
     define_role! { clerk: [managing] }
     // The manager group alone (the equivalence cases).

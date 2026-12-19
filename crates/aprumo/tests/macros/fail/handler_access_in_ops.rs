@@ -13,7 +13,7 @@ define_operation! { open on Account, group: sales, creates: true,
     triggers: [h],
     apply: |account, input| account.set_total(input.total),
 }
-define_operation! { freeze on Account, group: review, callers: [Person, System],
+define_operation! { freeze on Account, group: review, callers: [Person, System], writes_access: [frozen],
     apply: |account, _input| account.set_frozen(true),
 }
 define_handler! { h, on: Account.created, as: system(owner: clerk, ops: [account.freeze]),
