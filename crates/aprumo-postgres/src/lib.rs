@@ -60,6 +60,18 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
     (APP_ROLE, "aggregate_queries", "INSERT"),
     (APP_ROLE, "aggregate_queries", "SELECT"),
     (APP_ROLE, "aggregate_queries", "UPDATE"),
+    (APP_ROLE, "confirmation_counts", "INSERT"),
+    (APP_ROLE, "confirmation_counts", "SELECT"),
+    (APP_ROLE, "confirmation_counts", "UPDATE"),
+    (APP_ROLE, "confirmation_step_ups", "INSERT"),
+    (APP_ROLE, "confirmation_step_ups", "SELECT"),
+    (APP_ROLE, "confirmation_step_ups", "UPDATE"),
+    (APP_ROLE, "confirmation_views", "INSERT"),
+    (APP_ROLE, "confirmation_views", "SELECT"),
+    (APP_ROLE, "confirmation_views", "UPDATE"),
+    (APP_ROLE, "confirmations", "INSERT"),
+    (APP_ROLE, "confirmations", "SELECT"),
+    (APP_ROLE, "confirmations", "UPDATE"),
     (APP_ROLE, "dimension_changes", "INSERT"),
     (APP_ROLE, "dimension_changes", "SELECT"),
     (APP_ROLE, "erasures", "SELECT"),
@@ -95,6 +107,10 @@ pub const BASE_GRANTS: &[(&str, &str, &str)] = &[
     (APP_ROLE, "work_index", "INSERT"),
     (APP_ROLE, "work_index", "SELECT"),
     (APP_ROLE, "work_index", "UPDATE"),
+    (SHREDDER_ROLE, "confirmation_counts", "DELETE"),
+    (SHREDDER_ROLE, "confirmation_counts", "SELECT"),
+    (SHREDDER_ROLE, "confirmations", "DELETE"),
+    (SHREDDER_ROLE, "confirmations", "SELECT"),
     (SHREDDER_ROLE, "erasures", "INSERT"),
     (SHREDDER_ROLE, "erasures", "SELECT"),
     (SHREDDER_ROLE, "event_commitments", "SELECT"),
@@ -125,13 +141,14 @@ const CONCURRENT_INDEXES: [(&str, &str); 1] = [(
 /// holds, validated by [`migrate`] after they commit (`VALIDATE
 /// CONSTRAINT` reads the table without holding its writes). (table,
 /// constraint).
-const LATE_CHECKS: [(&str, &str); 2] = [
+const LATE_CHECKS: [(&str, &str); 3] = [
     ("objects", "objects_attr_meta_check"),
     ("links", "links_provenance_check"),
+    ("objects", "objects_version_check"),
 ];
 
 /// Base migrations, applied in order. Each runs once, in one transaction.
-const MIGRATIONS: [(i32, &str); 17] = [
+const MIGRATIONS: [(i32, &str); 18] = [
     (1, include_str!("../migrations/0001_root_isolation.sql")),
     (2, include_str!("../migrations/0002_event_chain.sql")),
     (3, include_str!("../migrations/0003_event_cause.sql")),
@@ -152,6 +169,7 @@ const MIGRATIONS: [(i32, &str); 17] = [
     (15, include_str!("../migrations/0015_provenance.sql")),
     (16, include_str!("../migrations/0016_messages.sql")),
     (17, include_str!("../migrations/0017_outbox_dead.sql")),
+    (18, include_str!("../migrations/0018_confirmations.sql")),
 ];
 
 /// Advisory lock key that serializes concurrent migrators on one database.
