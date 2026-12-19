@@ -367,7 +367,7 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 - RAR (RFC 9396, `authorization_details` com o id da confirmação) no step-up: depois da 1.0, opcional (linha no "Depois da 1.0" do plano 1.0); fecha o resíduo do script hostil na própria UI (RV4-7).
 - Participações em equipe removidas na revogação (RV-6): 0.5, com as equipes.
 - `CONFIRM_TTL` menor pedido pelo app: não na 0.4 (desenho fixa 24 h).
-- **Pendências de desenho (R30, sem mudar o `docs/design.md` neste PR):** C2a: `writes_access` no marcador `access` do §3.1 (só para agentes; o §5 não muda, RV4-1), exceção de Person no `display`, `objects.version` só na ponta `from`, a isenção de `agents: confirm` como da base e por entrada, invisível à raiz, no §4, §7 e §12.1 (D-0195); C2b: `step_up_clients`, `client_claim` e step-up de cliente fora da lista no §12.1; C2c: retrato v2 e os códigos novos no §5; C5: como antes.
+- **Pendências de desenho (R30, sem mudar o `docs/design.md` neste PR):** C2a: `writes_access` no marcador `access` do §3.1 (só para agentes; o §5 não muda, RV4-1), exceção de Person no `display`, a isenção de `agents: confirm` como da base e por entrada, invisível à raiz, no §4, §7 e §12.1 (D-0195); C2b: `step_up_clients`, `client_claim` e step-up de cliente fora da lista no §12.1; C2c: retrato v2 e os códigos novos no §5; C5: como antes.
 - Possível parada futura (RV4-8): uma migração que precise desligar o AP012 pede entrada sancionada na lint, que é do dono.
 - Da RV4-12: o erro da RV3-10 estendido aos atributos `personal` de tipo vai para a 0.6.
 - Leitura L10 da `docs/c2a-proposta.md` (D-0215): a auditoria e o rate limit de violação de `unique` em `personal` (desenho §3.1) chegam na 0.6 com o `personal` de tipo. Regra escrita para lá: a violação na execução desfeita de uma proposta é auditada numa transação própria, depois do `ROLLBACK`; teste "a auditoria sobrevive ao `ROLLBACK`". Na 0.4 a barreira é a recusa de compilação (a)–(e) do C2a.
@@ -377,6 +377,8 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 - Resíduos para o Known limits (RV3-19): uma pessoa com dois principais conta como "dois humanos" (restaurar, D7); um LLM do app que usa o token de sessão da UI conta como a pessoa.
 - Renomear as Operations estruturais antigas (`role.give`, `role.take`, `grant.renounce`, `identity.add`, `identity.remove`, `delegation.give`, `delegation.take`) para `aprumo.*`: 1.0 (API estável), com caminho de migração (RV2-30).
 - RV-9 e `owner` para si em Object criado pela mesma Operation: perguntas ao dono (RV2-15, RV2-21).
+- `SUSPICIOUS_CHARS` (D-0221): o teste confere contra as tabelas Unicode do crate `regex` (16.0, iguais ao 15.0 nas duas propriedades); trocar pela conferência contra o arquivo do UCD 15.0 guardado no repositório quando `unicode.org` estiver acessível.
+- Montagem da declaração do §4.2 da `docs/c2a-proposta.md` a partir das metas (D-0223): no C2a3, com teste de cada campo vindo da macro.
 
 ---
 

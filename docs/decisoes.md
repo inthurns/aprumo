@@ -1849,4 +1849,52 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** conferir com os dois revisores no PR do C2a2 (teste) e do C2a3 (doc).
 - **Muda:** teste, doc, plano 0.4 (Known limits do C2b). Revê a D-0196, a D-0199 e a D-0203.
 
-<!-- Próxima: D-0218 -->
+## D-0218 — A trava `Update` no `from` de Link já existe: o `from` é sempre o `self` (C2a1, 2026-12-19)
+- **Dúvida:** a D-0178 (RV4-14) pede que o executor trave para escrita (`Strength::Update`) o `from` de todo Link que cria ou remove, porque o gatilho `link_bumps_from` da 0018 o atualiza; trava compartilhada nos dois lados daria deadlock. A proposta previa mudar a trava do executor.
+- **Opções:** (a) mudar `target_strength` para os modos `link`/`unlink`; (b) constatar que nada muda: a ponta `from` de um Link que o executor escreve é sempre o dono do efeito, o `self` da Operation (ou o `self` de uma aninhada, que o `Mode::Operation` trava `Update`), e o `self` já é travado `Update` (`executor.rs`, passo 4, `requests.push((draft_self.id, Strength::Update))`); os alvos de `link`/`unlink` são a ponta `to`, que o gatilho nunca escreve (`KeyShare` basta). Os Links da base (`roles.rs`, delegações) são `aprumo.*`, que o gatilho ignora.
+- **Escolha:** (b), provada por teste e mutação: `tests/link_lock.rs` (`link_from_lock_two_links_from_one_object_never_deadlock`) roda duas execuções reais de `tag` do mesmo `self` com uma terceira conexão segurando os dois `to`, de modo que as duas chegam à trava do `to` antes de escrever; trocar a trava do `self` para `Share` faz uma morrer com 40P01 e o teste cair. Os testes `link_from_lock_*` de `tests/confirmation_schema.rs` mostram o mesmo em SQL puro (controle com `FOR SHARE` dá exatamente um 40P01; com `FOR NO KEY UPDATE`, os dois commitam).
+- **Por quê:** R1 (código explícito, sem mudança que não muda nada), R19 (prova por mutação).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** testes; desenho v41 (B1, a frase da trava). Revê a D-0178 e a D-0206.
+
+## D-0219 — Contagem horária: o gatilho recusa a janela futura, não a passada (C2a1, 2026-12-19)
+- **Dúvida:** a D-0198/D-0213 escreve no gatilho de `confirmation_counts` que o INSERT só aceita a hora cheia corrente (UTC, relógio do banco). Assim nenhum teste consegue criar uma janela velha para provar a retenção (só o shredder apaga janela mais velha que `CONFIRMATION_RETENTION`) e a varredura, a não ser desligando o gatilho, que pede exceção na lint (do dono).
+- **Opções:** (a) pedir ao dono a exceção na lint; (b) o gatilho recusa só a janela **futura** (`window_start > date_trunc('hour', statement_timestamp(), 'UTC')`, AP012); a hora cheia em UTC continua exigida pelo CHECK; (c) testar a retenção sem janela velha.
+- **Escolha:** (b). Nenhuma garantia afrouxa: os tetos contam só a janela da hora corrente, que o executor escreve (C2a3); uma janela passada não abre teto nenhum e não apaga contagem (contadores só sobem, chaves não mudam). A janela futura continua recusada, porque adiaria a contagem de uma hora que ainda vem.
+- **Por quê:** R19 (teste real, sem mock), parada obrigatória da lint evitada sem relaxar o que a regra protege.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** migração 0018 (gatilho `confirmation_count_kept`), teste `ap012_counts_only_grow_and_never_open_a_future_hour`, desenho v41 (B1). Revê a D-0198 e a D-0213.
+
+## D-0220 — O enquadramento dos hashes da confirmação usa 8 bytes de tamanho (C2a1, 2026-12-19)
+- **Dúvida:** o §4.1 da proposta diz "o enquadramento do código atual (`part` do `worker.rs`)" e, na mesma frase, "`len` em 8 bytes big-endian"; o `part` do `worker.rs` escreve 4 bytes (`u32`).
+- **Opções:** (a) 4 bytes, igual ao worker; (b) 8 bytes, como o texto pede; (c) mudar o worker para 8.
+- **Escolha:** (b), num `part` privado de `aprumo::confirmation` (`u64` big-endian). O worker fica como está: mudar mudaria as chaves de idempotência já gravadas.
+- **Por quê:** o texto explícito da proposta aprovada vence a referência genérica; domínios separados (R27) impedem colisão entre os dois formatos.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** `aprumo::confirmation` (doc do módulo diz o formato; vetores fixos calculados fora do Rust).
+
+## D-0221 — `SUSPICIOUS_CHARS` conferida contra as tabelas Unicode do `regex-syntax`, não contra um arquivo do UCD guardado (C2a1, 2026-12-19)
+- **Dúvida:** o §4.6 pede a constante "conferida por teste contra o arquivo do UCD 15.0 guardado no repositório". O host `unicode.org` é recusado pelo proxy deste ambiente (403), então o arquivo não pôde ser baixado; escrevê-lo à mão seria inventar a fonte da verdade.
+- **Opções:** (a) parar; (b) guardar um arquivo do UCD reescrito à mão; (c) conferir cada code point (0 a U+10FFFF) contra `\p{Bidi_Control}` e `\p{Default_Ignorable_Code_Point}` do crate `regex` (já dependência de desenvolvimento do `aprumo-postgres`, sem dependência nova), cujas tabelas são do Unicode 16.0; nessas duas propriedades o 16.0 é igual ao 15.0 (a constante tem as faixas do §4.6).
+- **Escolha:** (c): `tests/suspicious_chars.rs`. A constante segue fixa no código (nunca lida de crate em execução). Pendência: trocar a fonte do teste pelo arquivo do UCD 15.0 quando o host estiver acessível (o dono ou o C2b). A constante ganha duas funções puras públicas, `is_suspicious` e `suspicious_chars` (o C2b e o executor marcam texto com elas).
+- **Por quê:** R12 (teste independente da implementação), R24 (sem dependência nova).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** teste; `aprumo::confirmation`; plano 0.4 (Pendências).
+
+## D-0222 — `encode_input` e os hashes devolvem erro tipado (C2a1, 2026-12-19)
+- **Dúvida:** a proposta escreve `encode_input(values, fields) -> serde_json::Value` e não diz o que os hashes fazem com número fora do JCS. Um `InputValues` montado à mão pode trazer o que o fio recusaria (`Int` acima de 2^53 − 1, texto com NUL, id repetido, campo não declarado), e o `decode(encode(x)) == x` deixaria de valer.
+- **Opções:** (a) infalível, escrevendo o que vier; (b) `Result<Value, InputError>`, recusando com o erro do campo o que o `decode_input` recusaria; os hashes devolvem `HashError` (`Number`, `NotAnObject`).
+- **Escolha:** (b). O `null` do opcional ausente fica no canônico (o §4.3 pede todo campo declarado); o teste de ida e volta tira os `null` antes do `decode_input`, que os recusa no fio (documentado na função).
+- **Por quê:** R12 (nada arredondado em silêncio), regra de código (erros com tipos próprios).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** `aprumo::wire`, `aprumo::confirmation`, CHANGELOG.
+
+## D-0223 — No C2a1, o hash da declaração é função pura de um JSON; quem monta o JSON vem com as macros (C2a1, 2026-12-19)
+- **Dúvida:** o §4.2 diz que o `Executor::new` monta a declaração a partir das metas, e o C2a1 pede "hash da declaração muda com cada campo de 4.2". Campos do §4.2 (`agents`, `writes_access`, a marca `display` do efeito) só existem depois do C2a2.
+- **Opções:** (a) montar já no C2a1 com os campos que existem; (b) no C2a1, `decl_hash(&Value)` pura, testada com o JSON do exemplo do §4.2 mudando um campo por caso (Link resolvido, `requires`, `sensitive`, `access`, `display`, `personal` e os outros); a montagem a partir das metas entra no C2a3, junto do `propose`, com teste de cada campo vindo da macro.
+- **Escolha:** (b). Nada usa o hash antes do C2a3.
+- **Por quê:** R1 (localidade: a montagem mora onde é usada), sem estado intermediário que afrouxe algo.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** `aprumo::confirmation` (testes), plano 0.4 (C2a3: montagem da declaração e seu teste por campo vindo da macro).
+
+<!-- Próxima: D-0224 -->

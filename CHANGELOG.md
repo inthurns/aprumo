@@ -5,8 +5,46 @@ changed and how to move.
 
 ## Unreleased
 
+### Added
+
+- Human confirmation, first part (schema, versions and hashes; the
+  executor's `propose`/`confirm` come later in 0.4):
+  - `aprumo-postgres` migration 0018: `objects.version` (null at creation
+    and for every Object written before 0.4, +1 on each update, set only by
+    a trigger; creating or removing a Link of the app counts at its `from`;
+    the base's Objects and Links never count) and the tables
+    `aprumo.confirmations`, `confirmation_views`, `confirmation_step_ups`
+    and `confirmation_counts`, under root isolation, worker partition and
+    the new SQLSTATE `AP012` (a confirmation is born pending, what it asks
+    never changes, it closes once, only a person confirms and only before
+    it expires; only the shredder deletes and only past the retention;
+    counters only grow; no `TRUNCATE`). Its `CHECK` on `objects` is added
+    `NOT VALID` and validated by `migrate()` after the migrations commit.
+    The new tables are in `BASE_GRANTS`: `begin_root` refuses a database
+    that lacks their grants.
+  - `aprumo_postgres::executor::{CONFIRM_TTL, CONFIRMATION_RETENTION,
+    CONFIRMATION_SWEEP_BATCH, sweep_confirmations}`: run
+    `sweep_confirmations` as the shredder, per root, as you run
+    `sweep_idempotency`.
+  - `aprumo::confirmation`: `ConfirmationId`, `DisplayHash`, the hash
+    domains and `decl_hash`, `op_hash`, `display_hash` (SHA-256 over a
+    canonical JSON, a subset of RFC 8785: integers up to 2^53 − 1 only),
+    `SUSPICIOUS_CHARS` (Unicode `Bidi_Control` and
+    `Default_Ignorable_Code_Point`), `is_suspicious`, `suspicious_chars`.
+  - `aprumo::wire::encode_input`: the canonical JSON of an input, every
+    declared field present (an absent optional one as `null`).
+
 ### Changes
 
+- `aprumo-postgres`: every `UPDATE` of an Object of the app now also
+  writes its `version`, and every Link of the app created, removed or
+  moved writes its `from` (one more row update in the same transaction).
+  Measured on Postgres 17 (`objects_version_cost`, the perf job; means of
+  5 000 statements, three runs): an `UPDATE` of an Object of the app costs
+  the same as one of a base Object, whose trigger leaves at once (207–214
+  µs against 188–230 µs, within the noise); a Link of the app costs about
+  60 µs more than a base Link, which writes nothing else (227–263 µs
+  against 167–199 µs).
 - `aprumo-axum`: a token whose `act` holds another `act` (a chain of actors,
   RFC 8693) is refused with 401, like any invalid token. Before, the inner
   `act` was ignored and the outer agent acted for `sub`.
