@@ -383,6 +383,7 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 - `SUSPICIOUS_CHARS` (D-0221): o teste confere contra as tabelas Unicode do crate `regex` (16.0, iguais ao 15.0 nas duas propriedades); trocar pela conferência contra o arquivo do UCD 15.0 guardado no repositório quando `unicode.org` estiver acessível.
 - Montagem da declaração do §4.2 da `docs/c2a-proposta.md` a partir das metas (D-0223): no C2a3, com teste de cada campo vindo da macro.
 - O teste `objects_version_null_is_compared_with_is_not_distinct_from` volta no C2a3, onde a comparação de versões existe (D-0226).
+- `kind` de `aprumo.Principal` (D-0227): mora em `attrs`, que o papel do app escreve; as checagens do AP012 (quem confirma, quem rejeita, `agent`, `behalf`, vista) confiam nele. No C2a3, antes de `propose`/`confirm` usarem a confirmação: gatilho que torna `kind` imutável num `aprumo.Principal` (AP012 ou código próprio, sem ler tabela antiga na migração), com teste de ataque e prova por mutação.
 - O AP012 só deixa apagar uma confirmação 30 dias depois da criação, e o `input` guarda dado de titular: isso atrasa o apagamento da 0.6. Pendência no plano 0.6 (caminho próprio, sem afrouxar o AP012 agora).
 
 ---

@@ -1217,6 +1217,10 @@ fn begin_root_refuses_a_worker_login_that_can_change_role() -> TestResult {
 
 /// The confirmation tables of 0018 (plan 0.4, C2a1) hold the same wall:
 /// from root A nothing of root B is written, closed, counted or deleted.
+/// On `confirmations` and `confirmation_views` the trigger is the first
+/// wall (AP012 before the RLS); the WITH CHECK of the RLS is the second,
+/// proven by the policies snapshot, by the reads that return 0 and by the
+/// UPDATEs that touch 0 rows.
 #[test]
 fn root_a_cannot_write_root_b_confirmations() -> TestResult {
     run(async {

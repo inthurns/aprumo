@@ -56,10 +56,11 @@ async fn try_sql(client: &mut Client, sql: &str) -> Result<Outcome, Box<dyn Erro
 }
 
 /// Runs `sql` as the superuser and always rolls back. In these tests the
-/// owner side is the superuser: it owns every table and skips RLS (no
-/// `app.root` is needed to reach the row), so a rule that holds for it
-/// holds for `aprumo_owner` too. Returns the SQLSTATE of the refusal; a
-/// statement that runs fails the test.
+/// owner side is the superuser: it skips RLS (no `app.root` is needed to
+/// reach the row), and triggers fire for it as for any role, the owner
+/// included, so a rule of a trigger that holds for it holds for
+/// `aprumo_owner` too. Returns the SQLSTATE of the refusal; a statement
+/// that runs fails the test.
 async fn refused_as_admin(admin: &mut Client, sql: &str) -> Result<String, Box<dyn Error>> {
     let tx = admin.transaction().await?;
     let outcome = tx.execute(sql, &[]).await;
@@ -1373,7 +1374,11 @@ fn sweep_confirmations_deletes_in_batches_what_the_retention_lets_go() -> TestRe
 
 /// A worker of another partition, with the `app.root` of a root it does
 /// not serve, sees none of its confirmation rows, writes none and changes
-/// none.
+/// none. On `confirmations` and `confirmation_views` the trigger is the
+/// first wall (its EXISTS sees no principal, so AP012 comes before the
+/// RLS); the WITH CHECK of the RLS is the second, proven by the policies
+/// snapshot, by the reads that return 0 and by the UPDATEs that touch 0
+/// rows.
 #[test]
 fn a_worker_of_another_partition_never_reaches_the_confirmation_tables() -> TestResult {
     run(async {
@@ -1561,28 +1566,22 @@ async fn version_load(db: &TestDb) -> Result<[u128; 4], Box<dyn Error>> {
 #[ignore = "perf job: the cost of objects.version"]
 fn objects_version_cost() -> TestResult {
     run(async {
-        let before = TestDb::fresh_after(
-            "CREATE SCHEMA aprumo;
-             CREATE TABLE aprumo.migrations (version integer PRIMARY KEY);
-             INSERT INTO aprumo.migrations VALUES (18);",
-        )
-        .await?;
-        let admin = before.connect_as(Role::Admin).await?;
-        let has_version: bool = admin
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
-                                WHERE table_schema = 'aprumo' AND table_name = 'objects'
-                                  AND column_name = 'version')",
-                &[],
-            )
-            .await?
-            .try_get(0)?;
-        assert!(!has_version, "the base line has no objects.version");
-        let without = version_load(&before).await?;
-        before.drop().await?;
-        let after = TestDb::fresh().await?;
-        let with = version_load(&after).await?;
-        after.drop().await?;
+        // The order alternates between rounds, so neither base always
+        // runs on a warmer server.
+        let mut with = [0_u128; 4];
+        let mut without = [0_u128; 4];
+        for round in 0..PERF_ROUNDS {
+            if round % 2 == 0 {
+                add(&mut without, up_to_0017_load().await?);
+                add(&mut with, with_0018_load().await?);
+            } else {
+                add(&mut with, with_0018_load().await?);
+                add(&mut without, up_to_0017_load().await?);
+            }
+        }
+        let rounds = u128::from(PERF_ROUNDS);
+        let with = with.map(|sum| sum / rounds);
+        let without = without.map(|sum| sum / rounds);
         let names = [
             "UPDATE of an app Object",
             "UPDATE of a base Object",
@@ -1591,11 +1590,53 @@ fn objects_version_cost() -> TestResult {
         ];
         for ((name, w), wo) in names.iter().zip(with).zip(without) {
             println!(
-                "objects.version: {name}: {w} µs with 0018, {wo} µs up to 0017 (delta {} µs); means of {PERF_STATEMENTS}",
+                "objects.version: {name}: {w} µs with 0018, {wo} µs up to 0017 (delta {} µs); means of {PERF_STATEMENTS} over {PERF_ROUNDS} rounds",
                 i128::try_from(w)? - i128::try_from(wo)?
             );
             assert!(w < PERF_CEILING_MICROS, "{name}: {w} µs");
         }
         Ok(())
     })
+}
+
+/// Rounds of `objects_version_cost`, each on a fresh pair of databases.
+const PERF_ROUNDS: u8 = 4;
+
+fn add(sum: &mut [u128; 4], load: [u128; 4]) {
+    for (total, one) in sum.iter_mut().zip(load) {
+        *total += one;
+    }
+}
+
+/// The load on a database migrated only up to 0017.
+async fn up_to_0017_load() -> Result<[u128; 4], Box<dyn Error>> {
+    let before = TestDb::fresh_after(
+        "CREATE SCHEMA aprumo;
+         CREATE TABLE aprumo.migrations (version integer PRIMARY KEY);
+         INSERT INTO aprumo.migrations VALUES (18);",
+    )
+    .await?;
+    let admin = before.connect_as(Role::Admin).await?;
+    let has_version: bool = admin
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'aprumo' AND table_name = 'objects'
+                              AND column_name = 'version')",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    assert!(!has_version, "the base line has no objects.version");
+    drop(admin);
+    let load = version_load(&before).await?;
+    before.drop().await?;
+    Ok(load)
+}
+
+/// The load on a database migrated with 0018.
+async fn with_0018_load() -> Result<[u128; 4], Box<dyn Error>> {
+    let after = TestDb::fresh().await?;
+    let load = version_load(&after).await?;
+    after.drop().await?;
+    Ok(load)
 }

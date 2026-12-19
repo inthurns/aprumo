@@ -1921,4 +1921,12 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Revisores:** pedido na rodada 1 da revisão do C2a1.
 - **Muda:** `executor::confirmation`, migração 0018, `confirmation_schema`, `aprumo::confirmation`, plano 0.4 (C2a3).
 
-<!-- Próxima: D-0227 -->
+## D-0227 — O `kind` de `aprumo.Principal` fica preso no banco, no C2a3 (C2a1, revisão 2, 2026-12-19)
+- **Dúvida:** o AP012 confere "é pessoa" e "é agente" por `attrs ->> 'kind'` de `aprumo.Principal`, e `attrs` é coluna que o papel do app escreve (N2 da segurança). Hoje só o executor impede um app de trocar o `kind`.
+- **Opções:** (a) registrar que essa garantia mora no executor; (b) prender o `kind` no banco com gatilho que o torna imutável, num marco futuro.
+- **Escolha:** (b), no C2a3, antes de `propose`/`confirm` gravarem e fecharem confirmações de verdade. Até lá nada do executor escreve em `aprumo.confirmations`, então nenhuma garantia depende da lacuna.
+- **Por quê:** R1 (falhar fechado: a garantia do AP012 não pode depender de o app não escrever o que tem GRANT para escrever).
+- **Revisores:** pedido na rodada 2 da revisão do C2a1.
+- **Muda:** plano 0.4 (pendência do C2a3).
+
+<!-- Próxima: D-0228 -->
