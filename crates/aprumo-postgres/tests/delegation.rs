@@ -730,10 +730,14 @@ const POSSIBLE: [[bool; 4]; 4] = [
 
 /// How many of the agent's calls the model gave each status, per kind of
 /// call, and how many calls each case made: the run must see every status
-/// a kind can answer, or it proves nothing.
+/// a kind can answer, or it proves nothing. The random cases are also
+/// counted apart from the fixed ones (`random`), so a generator that never
+/// reaches a permit or a refusal shows even when the fixed cases cover it.
 #[derive(Default)]
 struct Tally {
     seen: std::cell::Cell<[[u32; 4]; 4]>,
+    random_seen: std::cell::Cell<[[u32; 4]; 4]>,
+    random: std::cell::Cell<bool>,
     calls: std::cell::Cell<u32>,
     cases: std::cell::Cell<u32>,
 }
@@ -743,6 +747,39 @@ impl Tally {
         let mut seen = self.seen.get();
         seen[kind][status.index()] += 1;
         self.seen.set(seen);
+        if !self.random.get() {
+            return;
+        }
+        let mut random_seen = self.random_seen.get();
+        random_seen[kind][status.index()] += 1;
+        self.random_seen.set(random_seen);
+    }
+
+    /// From here on, the calls counted come from random cases.
+    fn random_cases_begin(&self) {
+        self.random.set(true);
+    }
+
+    /// Whether the random cases alone gave, for each kind of call, at least
+    /// one permit (200) and one refusal (403, 404 or 409). Printed always;
+    /// required (`require`) only in the long run, where 2000 cases make a
+    /// miss a generator fault, not bad luck.
+    fn random_mixed(&self, require: bool) -> Result<(), Box<dyn Error>> {
+        let random_seen = self.random_seen.get();
+        let mixed = random_seen.iter().all(|counts| {
+            let permits = counts[Status::Ok.index()];
+            permits > 0 && counts.iter().sum::<u32>() > permits
+        });
+        println!(
+            "delegation: the random cases alone, per kind and status: {random_seen:?} (permit and refusal in every kind: {mixed})"
+        );
+        if mixed || !require {
+            return Ok(());
+        }
+        Err(format!(
+            "the random cases miss a permit or a refusal in some kind (read, edit, copy, relay): {random_seen:?}"
+        )
+        .into())
     }
 
     fn call(&self) {
@@ -982,16 +1019,20 @@ async fn check_case(
 
 #[test]
 fn an_agent_does_exactly_the_intersection() -> TestResult {
-    equivalence(CASES)
+    // The random cases' own coverage is printed, not required: 80 cases
+    // may miss it by chance (D-0173).
+    equivalence(CASES, false)
 }
 
 #[test]
 #[ignore = "perf job: the full equivalence run"]
 fn an_agent_does_exactly_the_intersection_in_2000_cases() -> TestResult {
-    equivalence(FULL_CASES)
+    equivalence(FULL_CASES, true)
 }
 
-fn equivalence(cases: u32) -> TestResult {
+/// `require_random`: whether the random cases alone must give a permit and
+/// a refusal in every kind of call.
+fn equivalence(cases: u32, require_random: bool) -> TestResult {
     use proptest::test_runner::{Config, TestCaseError, TestRunner};
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1002,14 +1043,19 @@ fn equivalence(cases: u32) -> TestResult {
     let tally = Tally::default();
     // Two fixed cases first: every status of every kind of call is seen,
     // whatever the random ones draw.
-    for case in fixed_cases() {
+    let fixed: TestResult = fixed_cases().iter().try_for_each(|case| {
         next_root.set(next_root.get() + 1);
         let root = RootId::from_raw(next_root.get());
         runtime.block_on(async {
             let mut client = db.connect_as(Role::App).await?;
-            check_case(&executor, &mut client, root, &case, &tally).await
-        })?;
+            check_case(&executor, &mut client, root, case, &tally).await
+        })
+    });
+    if let Err(error) = fixed {
+        runtime.block_on(db.drop())?;
+        return Err(error);
     }
+    tally.random_cases_begin();
     // Nothing is persisted (no source file is known here): a failure
     // prints its minimal case, which a fixed case can then replay.
     let config = Config {
@@ -1029,5 +1075,6 @@ fn equivalence(cases: u32) -> TestResult {
     });
     runtime.block_on(db.drop())?;
     outcome.map_err(|error| error.to_string())?;
-    tally.all_seen()
+    tally.all_seen()?;
+    tally.random_mixed(require_random)
 }

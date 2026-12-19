@@ -12,7 +12,7 @@ changed and how to move.
   `act` was ignored and the outer agent acted for `sub`.
 - `aprumo-postgres`: in the inbox (`Executor::inbox`, `message`,
   `read_message`, `archive_message`) and in `Executor::renounce_grant`, a
-  caller that is not authenticated as an agent is now `Unauthenticated`
+  caller the authorization does not authenticate is now `Unauthenticated`
   (401 over HTTP), as in Operations and reads: an agent with no valid
   delegation (an `act` other than the one registered), an agent with its
   own `sub` and no `act`, an agent for a role it no longer holds, and a
