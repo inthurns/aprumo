@@ -24,13 +24,13 @@ Estado em 2026-12-17: a `v0.2.0` saiu (tag do dono, workflow `release` verde). O
 3. ~~PR #27 `d0030-grace`~~ (feito): carência também para selar linha, editar valor somado e remover titular; renome dos dois testes autorizado pelo dono.
 4. 0.3 (`docs/plan-0.3-reacoes.md`): marcos R1a → R1b → R2 → R4 → R3 → R5 feitos (#28, #30 a #35). Preparo da 0.3.0 no branch `r5-release-0.3` (D-0118 a D-0128): versão, CHANGELOG, README, exemplo com `after`/calendário/`Tick`, menores da revisão do PR #35. Falta: PR, revisão independente (dois focos), merge, **tag `v0.3.0` (parada, do dono)** e, depois da publicação, o PR pós-0.3.0 (data do CHANGELOG, conferência, versão seguinte na `main`).
 5. Pendências da 0.2 que seguem: as de "rodada 3" e "PR #23" no `docs/plan-leitura-execucao.md`.
-6. 0.4 (`docs/plan-0.4-confirmacao.md`): revisão do plano, rodadas 1 a 3 (final), no branch `plan-0.4-revisao` (D-0130 a D-0172, só docs). Falta: PR, revisão de coerência, merge; nenhum marco de código da 0.4 entra antes da tag `v0.3.0`.
+6. 0.4 (`docs/plan-0.4-confirmacao.md`): revisão do plano feita (#37, D-0130 a D-0172). **C1** (delegação: testes e registro, D-0173 a D-0175) no PR #38, branch `c1-delegacao`: revisão independente em curso; o merge espera a tag `v0.3.0`, como todo marco de código da 0.4. Depois: C2a.
 
-## 2026-12-19 — C1, delegação completa (testes e registro) (branch `c1-delegacao`)
-- **Entrou:** três testes de ataque novos em `tests/grants.rs` e um na HTTP (`act` diferente do registrado: 401 byte a byte), citando os que já cobriam; proptest do agente contra o modelo puro da interseção (`tests/delegation.rs`, 200 casos no nextest, 2000 no `perf`). Nenhuma diferença do desenho: nada corrigido, sem linha no CHANGELOG. Mutações de cada guarda registradas na D-0173.
-- **Decisões:** D-0173.
+## 2026-12-19 — C1, delegação completa (testes e registro) (PR #38)
+- **Entrou:** os quatro testes de ataque do C1: `an_agent_without_a_group_its_person_holds_by_grant_is_refused`, `an_agent_loses_a_grant_its_person_loses_at_the_next_call_reads_included`, `a_delegation_with_a_group_its_person_lacks_is_refused_whole` (em `tests/grants.rs`) e `an_act_other_than_the_registered_one_is_401` (HTTP), citando os que já cobriam; proptest do agente contra o modelo puro da interseção, com status do §12 por igualdade, aninhada e `forbid` que nomeia a pessoa (`tests/delegation.rs`, 100 casos no nextest, 2000 no `perf`). Rodada 1 da revisão: a caixa interna e o `renounce` davam 403 a um `act` não registrado (agora 401, D-0175); `act` dentro de `act` agora é token inválido (D-0174); regra estrita da delegação com `permit` sem grupo escrita no §12.1 (desenho v40). Verificação padrão inteira duas vezes seguidas, verde.
+- **Decisões:** D-0173, D-0174, D-0175.
 - **Pendências novas:** nenhuma.
-- **Dono precisa:** nada.
+- **Dono precisa:** nada. O PR #38 espera a tag `v0.3.0` para o merge (nenhum código da 0.4 entra antes dela).
 
 ## 2026-12-18 — Revisão de coerência do PR #37 (branch `plan-0.4-revisao`, só docs)
 - **Entrou:** atribuição falsa ao dono corrigida (D-0130 e D-0131 diziam "escolhida pelo dono"; ele não escreveu nada sobre a 0.4); a exceção da caixa interna para a própria delegante saiu (relaxa o §4.1) e virou pergunta; notas "Revista pela" nas decisões revistas; ajustes de coerência no plano (identidades na vista no C2a, `created_at` no gatilho, `CONFIRMATION_WAIT_STEP_MAX`, `freeze` até o C4, contagem de propostas depois do 403, lista de renome com sete Operations, RAR no "Depois da 1.0").
