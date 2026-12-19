@@ -1,15 +1,18 @@
 //! Delegation on Postgres 17 (plan 0.4, C1): what a person's agent may do,
-//! in Operations and reads, is exactly the intersection of design §12.1,
+//! in Operations (on `self`, reading another Object, and through a nested
+//! Operation) and reads, is exactly the intersection of design §12.1,
 //! checked against a pure model (R21): allowed if, and only if, the person
 //! is allowed (its roles and grants now, and the root policies), the
 //! delegation names the group, and no `forbid` holds for the agent as an
-//! `Agent`.
+//! `Agent`. A refusal answers the status of design §12, the same as for a
+//! missing Object.
 
 mod common;
 
 use std::collections::BTreeSet;
 use std::error::Error;
 
+use aprumo::id::RootId;
 use aprumo::principal::{Actor, Delegator, Principal, PrincipalKind};
 use aprumo::run::Id;
 use aprumo_postgres::begin_root;
@@ -30,11 +33,14 @@ mod app {
         },
         parent: Doc,
         permissions: { read: reading, reference: reading, create: admin },
-        ops: [edit, copy, give_edit, give_read, take_edit, take_read],
+        ops: [edit, copy, relay, touch, give_edit, give_read, give_touch, take_edit, take_read, take_touch],
     }}
-    // `editing` and `reading` on a subtree.
+    // `editing`, `reading` and `touching` on a subtree.
     define_link! { Editor: Doc -> Person, grant(editing), requires: [] }
     define_link! { Reader: Doc -> Person, grant(reading), requires: [] }
+    define_link! { Toucher: Doc -> Person, grant(touching), requires: [] }
+    // The Doc a Doc's `relay` touches.
+    define_link! { Tie: Doc -> Doc, ref }
 
     // An Operation on `self`.
     define_operation! { edit on Doc, group: editing, agents: allow,
@@ -45,6 +51,19 @@ mod app {
     define_operation! { copy on Doc, group: editing, agents: allow,
         input: { from: Id },
         uses: { from: input.from => read },
+    }
+    // An Operation on `self` running a nested one (of another group) on
+    // another Doc.
+    define_operation! { relay on Doc, group: editing, agents: allow,
+        uses: { to: self.links(Tie).to => read + doc.touch },
+        apply: |_doc, _input, to| {
+            for doc in to.iter() {
+                doc.touch(DocTouchInput {});
+            }
+        },
+    }
+    define_operation! { touch on Doc, group: touching, agents: allow,
+        apply: |doc, _input| doc.set_body("touched".to_owned()),
     }
     // The owner gives and takes the grants.
     define_operation! { give_edit on Doc, group: granting,
@@ -57,6 +76,11 @@ mod app {
         uses: { who: input.who => reference + link(Reader) },
         apply: |_doc, _input, who| who.link_reader(),
     }
+    define_operation! { give_touch on Doc, group: granting,
+        input: { who: Id },
+        uses: { who: input.who => reference + link(Toucher) },
+        apply: |_doc, _input, who| who.link_toucher(),
+    }
     define_operation! { take_edit on Doc, group: granting,
         input: { who: Id },
         uses: { who: input.who => reference + unlink(Editor) },
@@ -67,16 +91,26 @@ mod app {
         uses: { who: input.who => reference + unlink(Reader) },
         apply: |_doc, _input, who| who.unlink_reader(),
     }
+    define_operation! { take_touch on Doc, group: granting,
+        input: { who: Id },
+        uses: { who: input.who => reference + unlink(Toucher) },
+        apply: |_doc, _input, who| who.unlink_toucher(),
+    }
 
-    define_role! { owner: [editing, reading, granting, admin] }
+    define_role! { owner: [editing, reading, touching, granting, admin] }
     define_role! { editor: [editing] }
     define_role! { reader: [reading] }
+    define_role! { toucher: [touching] }
 
     catalog! {
         types: [Doc],
-        links: [Editor, Reader],
-        operations: [doc.edit, doc.copy, doc.give_edit, doc.give_read, doc.take_edit, doc.take_read],
-        roles: [owner, editor, reader],
+        links: [Editor, Reader, Toucher, Tie],
+        operations: [
+            doc.edit, doc.copy, doc.relay, doc.touch,
+            doc.give_edit, doc.give_read, doc.give_touch,
+            doc.take_edit, doc.take_read, doc.take_touch,
+        ],
+        roles: [owner, editor, reader, toucher],
         role_admin: admin,
     }
 }
@@ -87,9 +121,14 @@ const ANA: Principal = Principal {
     kind: PrincipalKind::Person,
     id: 0x300,
 };
+/// The person whose agent is checked (a fixed id: a root policy names him).
+const BRUNO: Principal = Principal {
+    kind: PrincipalKind::Person,
+    id: 0x301,
+};
 
 /// `principal` signed in to `root`, stepped up.
-fn caller_in(root: aprumo::id::RootId, principal: Principal) -> Caller {
+fn caller_in(root: RootId, principal: Principal) -> Caller {
     Caller {
         root,
         actor: Actor {
@@ -100,37 +139,46 @@ fn caller_in(root: aprumo::id::RootId, principal: Principal) -> Caller {
     }
 }
 
-/// Cases of the equivalence in the `test` job; the `perf` job runs more.
-const CASES: u32 = 200;
+/// Cases of the equivalence in the `test` job (100, not 200 as in the list
+/// equivalences: each case here runs some 60 calls); the `perf` job runs
+/// 2000.
+const CASES: u32 = 100;
 const FULL_CASES: u32 = 2_000;
+/// The cases' roots take the raw ids just above this one, one each.
+const FIRST_ROOT: u128 = 0x20_000;
 
-/// The two groups a delegation may name.
+/// The groups a delegation may name, by index.
 const EDITING: usize = 0;
 const READING: usize = 1;
-const GROUPS: [&str; 2] = ["editing", "reading"];
+const TOUCHING: usize = 2;
+const GROUPS: [&str; 3] = ["editing", "reading", "touching"];
+/// Bruno's role for each group.
+const ROLES: [&str; 3] = ["editor", "reader", "toucher"];
 
 /// A random root: Docs (each under an earlier one or at the top, open or
-/// not, locked or not), the Doc each one's `copy` reads, Bruno's roles and
-/// grants, the root policies, what Bruno asks to delegate, and which of his
-/// grants and roles he loses afterwards.
+/// not, locked or not), the Doc each one's `copy` reads and `relay`
+/// touches, Bruno's roles and grants, the root policies, what Bruno asks to
+/// delegate, and which of his grants and roles he loses afterwards.
 #[derive(Clone, Debug)]
 struct Case {
     /// Per Doc: (parent, open, locked).
     docs: Vec<(Option<usize>, bool, bool)>,
     /// Per Doc: the Doc its `copy` reads.
     sources: Vec<usize>,
-    /// Bruno's roles: (editor, reader).
-    roles: (bool, bool),
+    /// Per Doc: the Doc its `relay` touches.
+    relays: Vec<usize>,
+    /// Bruno's roles, per group.
+    roles: [bool; 3],
     /// Bruno's grants: (Doc, group).
     grants: BTreeSet<(usize, usize)>,
     /// Root policies, each on or off.
     policies: Policies,
-    /// The groups Bruno asks to delegate: (editing, reading).
-    wanted: (bool, bool),
+    /// The groups Bruno asks to delegate.
+    wanted: [bool; 3],
     /// After the first round: the grants Ana takes back (by index in
-    /// `grants`), and whether Bruno loses each role.
+    /// `grants`), and the roles Bruno loses.
     lost_grants: BTreeSet<usize>,
-    lost_roles: (bool, bool),
+    lost_roles: [bool; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -143,38 +191,52 @@ struct Policies {
     forbid_read_locked: bool,
     /// `forbid` an `Agent` reading a locked Doc.
     forbid_agent_read_locked: bool,
-    /// `forbid` an `Agent` editing (or copying into) a locked Doc.
+    /// `forbid` an `Agent` editing a locked Doc.
     forbid_agent_edit_locked: bool,
+    /// `forbid` an `Agent` copying into a locked Doc.
+    forbid_agent_copy_locked: bool,
+    /// `forbid` an `Agent` touching a locked Doc (the nested Operation).
+    forbid_agent_touch_locked: bool,
+    /// `forbid` Bruno, by his principal, editing and touching: it denies
+    /// his agent too (§12.1).
+    forbid_bruno: bool,
 }
 
 fn case() -> impl proptest::strategy::Strategy<Value = Case> {
     use proptest::prelude::*;
     use proptest::sample::Index;
     let docs = prop::collection::vec(
-        (any::<Index>(), any::<bool>(), any::<bool>(), any::<Index>()),
-        1..=4,
+        (
+            any::<Index>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<Index>(),
+            any::<Index>(),
+        ),
+        1..=3,
     );
-    let grants = prop::collection::vec((any::<Index>(), 0..2usize), 0..4);
+    let grants = prop::collection::vec((any::<Index>(), 0..3usize), 0..5);
     (
         docs,
-        any::<(bool, bool)>(),
+        any::<[bool; 3]>(),
         grants,
-        any::<[bool; 5]>(),
-        any::<(bool, bool)>(),
+        any::<[bool; 8]>(),
+        any::<[bool; 3]>(),
         prop::collection::vec(any::<Index>(), 0..3),
-        any::<(bool, bool)>(),
+        any::<[bool; 3]>(),
     )
         .prop_map(|(raw, roles, grants, p, wanted, lost_grants, lost_roles)| {
             let n = raw.len();
             let docs = raw
                 .iter()
                 .enumerate()
-                .map(|(i, (parent, open, locked, _))| {
+                .map(|(i, (parent, open, locked, _, _))| {
                     let k = parent.index(i + 1);
                     ((k > 0).then(|| k - 1), *open, *locked)
                 })
                 .collect();
-            let sources = raw.iter().map(|(_, _, _, s)| s.index(n)).collect();
+            let sources = raw.iter().map(|(_, _, _, s, _)| s.index(n)).collect();
+            let relays = raw.iter().map(|(_, _, _, _, r)| r.index(n)).collect();
             let grants: BTreeSet<(usize, usize)> =
                 grants.into_iter().map(|(d, g)| (d.index(n), g)).collect();
             let lost_grants = if grants.is_empty() {
@@ -185,6 +247,7 @@ fn case() -> impl proptest::strategy::Strategy<Value = Case> {
             Case {
                 docs,
                 sources,
+                relays,
                 roles,
                 grants,
                 policies: Policies {
@@ -193,6 +256,9 @@ fn case() -> impl proptest::strategy::Strategy<Value = Case> {
                     forbid_read_locked: p[2],
                     forbid_agent_read_locked: p[3],
                     forbid_agent_edit_locked: p[4],
+                    forbid_agent_copy_locked: p[5],
+                    forbid_agent_touch_locked: p[6],
+                    forbid_bruno: p[7],
                 },
                 wanted,
                 lost_grants,
@@ -204,12 +270,48 @@ fn case() -> impl proptest::strategy::Strategy<Value = Case> {
 /// Bruno as he is in one round: his roles and grants now.
 #[derive(Clone, Debug)]
 struct Holdings {
-    roles: (bool, bool),
+    roles: [bool; 3],
     grants: BTreeSet<(usize, usize)>,
 }
 
+/// An answer, as design §12 gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Ok,
+    /// 403: the refusal depends on no Object.
+    Denied,
+    /// 404: `self` refused or missing.
+    NotFound,
+    /// 409: a target refused or missing.
+    Conflict,
+}
+
+impl Status {
+    fn of(result: &Result<(), ExecError>) -> Option<Self> {
+        match result {
+            Ok(()) => Some(Self::Ok),
+            Err(ExecError::Denied) => Some(Self::Denied),
+            Err(ExecError::NotFound) => Some(Self::NotFound),
+            Err(ExecError::Conflict) => Some(Self::Conflict),
+            Err(_) => None,
+        }
+    }
+
+    fn unless(allowed: bool, refused: Self) -> Self {
+        if allowed { Self::Ok } else { refused }
+    }
+}
+
+/// Whom a round checks: Bruno, or his agent with the groups delegated.
+#[derive(Clone, Copy, Debug)]
+struct Asker {
+    /// The groups delegated (all, for Bruno himself).
+    delegated: [bool; 3],
+    agent: bool,
+}
+
 impl Case {
-    fn policies_text(&self) -> String {
+    fn policies_text(&self, root: RootId) -> String {
         let p = self.policies;
         let mut text = String::new();
         if p.permit_read_open {
@@ -226,7 +328,20 @@ impl Case {
         }
         if p.forbid_agent_edit_locked {
             text.push_str(r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"doc.edit", resource) when { resource.locked };"#);
+        }
+        if p.forbid_agent_copy_locked {
             text.push_str(r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"doc.copy", resource) when { resource.locked };"#);
+        }
+        if p.forbid_agent_touch_locked {
+            text.push_str(r#"forbid(principal is Aprumo::Agent, action == Aprumo::Action::"doc.touch", resource) when { resource.locked };"#);
+        }
+        if p.forbid_bruno {
+            let bruno = format!("{:032x}/{:032x}", root.raw(), BRUNO.id);
+            for action in ["doc.edit", "doc.touch"] {
+                text.push_str(&format!(
+                    r#"forbid(principal, action == Aprumo::Action::"{action}", resource) when {{ principal == Aprumo::Person::"{bruno}" }};"#
+                ));
+            }
         }
         text
     }
@@ -259,10 +374,8 @@ impl Case {
 
     /// Bruno after Ana takes back `lost_grants` and the lost roles.
     fn after(&self) -> Holdings {
-        let (editor, reader) = self.roles;
-        let (lose_editor, lose_reader) = self.lost_roles;
         Holdings {
-            roles: (editor && !lose_editor, reader && !lose_reader),
+            roles: [0, 1, 2].map(|g| self.roles[g] && !self.lost_roles[g]),
             grants: self
                 .grants
                 .iter()
@@ -275,80 +388,108 @@ impl Case {
 
     /// The group Bruno holds by a role, or by some grant anywhere.
     fn holds(&self, h: &Holdings, group: usize) -> bool {
-        let by_role = if group == EDITING {
-            h.roles.0
-        } else {
-            h.roles.1
-        };
-        by_role || h.grants.iter().any(|(_, g)| *g == group)
+        h.roles[group] || h.grants.iter().any(|(_, g)| *g == group)
     }
 
     /// The group Bruno holds on Doc `i`: a role, or a grant on `i` or above.
     fn holds_on(&self, h: &Holdings, group: usize, i: usize) -> bool {
-        let by_role = if group == EDITING {
-            h.roles.0
-        } else {
-            h.roles.1
-        };
         let chain = self.chain(i);
-        by_role
+        h.roles[group]
             || h.grants
                 .iter()
                 .any(|(d, g)| *g == group && chain.contains(d))
     }
 
-    // --- The person: its roles and grants now, and the root policies. ---
+    /// Whether the asker may call an Operation of `group` at all (else 403,
+    /// before any Object): the delegation names the group, and the person
+    /// holds it somewhere or a root `permit` names the Operation.
+    fn callable(&self, h: &Holdings, who: Asker, group: usize, permitted: bool) -> bool {
+        who.delegated[group] && (self.holds(h, group) || permitted)
+    }
 
-    fn person_reads(&self, h: &Holdings, i: usize) -> bool {
+    /// Reading Doc `i`: the person reads it (its groups, the root
+    /// policies), the delegation names `reading`, no `Agent` forbid.
+    fn reads(&self, h: &Holdings, who: Asker, i: usize) -> bool {
         let p = self.policies;
-        let allowed = self.holds_on(h, READING, i) || (p.permit_read_open && self.open(i));
-        allowed && !(p.forbid_read_locked && self.locked(i))
+        let person = (self.holds_on(h, READING, i) || (p.permit_read_open && self.open(i)))
+            && !(p.forbid_read_locked && self.locked(i));
+        let agent_forbidden = who.agent && p.forbid_agent_read_locked && self.locked(i);
+        who.delegated[READING] && person && !agent_forbidden
     }
 
-    fn person_edits(&self, h: &Holdings, i: usize) -> bool {
+    /// Touching Doc `i` (the nested Operation of `relay`).
+    fn touches(&self, h: &Holdings, who: Asker, i: usize) -> bool {
         let p = self.policies;
-        self.holds_on(h, EDITING, i) || (p.permit_edit_open && self.open(i))
+        let person = self.holds_on(h, TOUCHING, i) && !p.forbid_bruno;
+        let agent_forbidden = who.agent && p.forbid_agent_touch_locked && self.locked(i);
+        who.delegated[TOUCHING] && person && !agent_forbidden
     }
 
-    fn person_copies(&self, h: &Holdings, i: usize) -> bool {
-        self.holds_on(h, EDITING, i) && self.person_reads(h, self.sources[i])
+    fn read(&self, h: &Holdings, who: Asker, i: usize) -> Status {
+        Status::unless(self.reads(h, who, i), Status::NotFound)
     }
 
-    // --- The agent: the person, ∩ the delegation, ∩ no `Agent` forbid. ---
-
-    fn agent_reads(&self, h: &Holdings, delegated: [bool; 2], i: usize) -> bool {
-        let forbidden = self.policies.forbid_agent_read_locked && self.locked(i);
-        delegated[READING] && self.person_reads(h, i) && !forbidden
+    fn edit(&self, h: &Holdings, who: Asker, i: usize) -> Status {
+        let p = self.policies;
+        if !self.callable(h, who, EDITING, p.permit_edit_open) {
+            return Status::Denied;
+        }
+        let person = (self.holds_on(h, EDITING, i) || (p.permit_edit_open && self.open(i)))
+            && !p.forbid_bruno;
+        let agent_forbidden = who.agent && p.forbid_agent_edit_locked && self.locked(i);
+        Status::unless(person && !agent_forbidden, Status::NotFound)
     }
 
-    fn agent_edits(&self, h: &Holdings, delegated: [bool; 2], i: usize) -> bool {
-        let forbidden = self.policies.forbid_agent_edit_locked && self.locked(i);
-        delegated[EDITING] && self.person_edits(h, i) && !forbidden
+    fn copy(&self, h: &Holdings, who: Asker, i: usize) -> Status {
+        let p = self.policies;
+        if !self.callable(h, who, EDITING, false) {
+            return Status::Denied;
+        }
+        let agent_forbidden = who.agent && p.forbid_agent_copy_locked && self.locked(i);
+        if !self.holds_on(h, EDITING, i) || agent_forbidden {
+            return Status::NotFound;
+        }
+        Status::unless(self.reads(h, who, self.sources[i]), Status::Conflict)
     }
 
-    fn agent_copies(&self, h: &Holdings, delegated: [bool; 2], i: usize) -> bool {
-        let forbidden = self.policies.forbid_agent_edit_locked && self.locked(i);
-        delegated[EDITING]
-            && self.holds_on(h, EDITING, i)
-            && !forbidden
-            && self.agent_reads(h, delegated, self.sources[i])
+    fn relay(&self, h: &Holdings, who: Asker, i: usize) -> Status {
+        if !self.callable(h, who, EDITING, false) {
+            return Status::Denied;
+        }
+        if !self.holds_on(h, EDITING, i) {
+            return Status::NotFound;
+        }
+        let to = self.relays[i];
+        Status::unless(
+            self.reads(h, who, to) && self.touches(h, who, to),
+            Status::Conflict,
+        )
     }
 }
 
-/// The root of a case: Ana owns it, Bruno and an agent sign in, the Docs
-/// are written straight to storage, Bruno's roles and grants are given by
-/// Ana. Returns the Docs' ids, Bruno and the agent.
+/// What every check of a case shares.
+struct Ctx<'a> {
+    executor: &'a Executor,
+    root: RootId,
+    case: &'a Case,
+    ids: &'a [u128],
+    tally: &'a Tally,
+}
+
+/// The root of a case: Ana owns it (with the case's policies), Bruno and an
+/// agent sign in, the Docs are written straight to storage, Bruno's roles
+/// and grants are given by Ana. Returns the Docs' ids and the agent.
 async fn build(
     executor: &Executor,
     client: &mut Client,
-    root: aprumo::id::RootId,
+    root: RootId,
     case: &Case,
-) -> Result<(Vec<u128>, Principal, Principal), Box<dyn Error>> {
+) -> Result<(Vec<u128>, Principal), Box<dyn Error>> {
     executor
         .create_root(
             client,
             root,
-            &case.policies_text(),
+            &case.policies_text(root),
             ANA,
             "owner",
             Identity {
@@ -358,34 +499,14 @@ async fn build(
         )
         .await?;
     let ana = caller_in(root, ANA);
-    let bruno_sub = format!("{:x}-bruno", root.raw());
-    let (_, bruno) = executor
-        .add_identity(
-            client,
-            root,
-            ana,
-            Identity {
-                iss: ISSUER,
-                sub: &bruno_sub,
-            },
-            IdentityOf::New(PrincipalKind::Person),
-        )
-        .await?;
-    let agent_sub = format!("{:x}-agent", root.raw());
-    let (_, agent) = executor
-        .add_identity(
-            client,
-            root,
-            ana,
-            Identity {
-                iss: ISSUER,
-                sub: &agent_sub,
-            },
-            IdentityOf::New(PrincipalKind::Agent),
-        )
-        .await?;
-    let tx = begin_root(client, root).await?;
     let root_text = common::uuid(root.raw());
+    let tx = begin_root(client, root).await?;
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type, attrs)
+         VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+        &[&root_text, &common::uuid(BRUNO.id)],
+    )
+    .await?;
     let mut ids: Vec<u128> = Vec::new();
     for (i, (parent, open, locked)) in case.docs.iter().enumerate() {
         let id = aprumo_postgres::new_id()?;
@@ -405,83 +526,136 @@ async fn build(
         .await?;
         ids.push(id);
     }
+    for (from, to) in case.relays.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Tie', $3::text::uuid, $4::text::uuid)",
+            &[
+                &root_text,
+                &common::uuid(aprumo_postgres::new_id()?),
+                &common::uuid(ids[from]),
+                &common::uuid(ids[*to]),
+            ],
+        )
+        .await?;
+    }
     tx.commit().await?;
-    let (editor, reader) = case.roles;
-    for (holds, role) in [(editor, "editor"), (reader, "reader")] {
-        if holds {
-            executor.give_role(client, root, ana, role, bruno).await?;
+    // Bruno signs in (his agent needs it).
+    executor
+        .add_identity(
+            client,
+            root,
+            ana,
+            Identity {
+                iss: ISSUER,
+                sub: "bruno",
+            },
+            IdentityOf::Existing(BRUNO),
+        )
+        .await?;
+    let (_, agent) = executor
+        .add_identity(
+            client,
+            root,
+            ana,
+            Identity {
+                iss: ISSUER,
+                sub: "agent",
+            },
+            IdentityOf::New(PrincipalKind::Agent),
+        )
+        .await?;
+    for (group, role) in ROLES.iter().enumerate() {
+        if case.roles[group] {
+            executor.give_role(client, root, ana, role, BRUNO).await?;
         }
     }
     for (doc, group) in &case.grants {
-        let who = Id(bruno.id);
-        if *group == EDITING {
+        grant(executor, client, root, ids[*doc], *group, true).await?;
+    }
+    Ok((ids, agent))
+}
+
+/// Ana gives (or takes back) Bruno's grant of `group` on `doc`.
+async fn grant(
+    executor: &Executor,
+    client: &mut Client,
+    root: RootId,
+    doc: u128,
+    group: usize,
+    give: bool,
+) -> Result<(), ExecError> {
+    let ana = caller_in(root, ANA);
+    let who = Id(BRUNO.id);
+    let this = Some(doc);
+    let done = match (group, give) {
+        (EDITING, true) => {
             let input = app::DocGiveEditInput { who };
             executor
-                .execute::<app::DocGiveEdit>(client, root, ana, Some(ids[*doc]), &input)
-                .await?;
-        } else {
+                .execute::<app::DocGiveEdit>(client, root, ana, this, &input)
+                .await
+        }
+        (READING, true) => {
             let input = app::DocGiveReadInput { who };
             executor
-                .execute::<app::DocGiveRead>(client, root, ana, Some(ids[*doc]), &input)
-                .await?;
+                .execute::<app::DocGiveRead>(client, root, ana, this, &input)
+                .await
         }
-    }
-    Ok((ids, bruno, agent))
+        (_, true) => {
+            let input = app::DocGiveTouchInput { who };
+            executor
+                .execute::<app::DocGiveTouch>(client, root, ana, this, &input)
+                .await
+        }
+        (EDITING, false) => {
+            let input = app::DocTakeEditInput { who };
+            executor
+                .execute::<app::DocTakeEdit>(client, root, ana, this, &input)
+                .await
+        }
+        (READING, false) => {
+            let input = app::DocTakeReadInput { who };
+            executor
+                .execute::<app::DocTakeRead>(client, root, ana, this, &input)
+                .await
+        }
+        (_, false) => {
+            let input = app::DocTakeTouchInput { who };
+            executor
+                .execute::<app::DocTakeTouch>(client, root, ana, this, &input)
+                .await
+        }
+    };
+    done.map(|_| ())
 }
 
 /// Ana takes back the grants and roles Bruno loses.
 async fn take_back(
     executor: &Executor,
     client: &mut Client,
-    root: aprumo::id::RootId,
+    root: RootId,
     case: &Case,
     ids: &[u128],
-    bruno: Principal,
 ) -> Result<(), Box<dyn Error>> {
-    let ana = caller_in(root, ANA);
     for (i, (doc, group)) in case.grants.iter().enumerate() {
-        if !case.lost_grants.contains(&i) {
-            continue;
-        }
-        let who = Id(bruno.id);
-        if *group == EDITING {
-            let input = app::DocTakeEditInput { who };
-            executor
-                .execute::<app::DocTakeEdit>(client, root, ana, Some(ids[*doc]), &input)
-                .await?;
-        } else {
-            let input = app::DocTakeReadInput { who };
-            executor
-                .execute::<app::DocTakeRead>(client, root, ana, Some(ids[*doc]), &input)
-                .await?;
+        if case.lost_grants.contains(&i) {
+            grant(executor, client, root, ids[*doc], *group, false).await?;
         }
     }
-    let (editor, reader) = case.roles;
-    let (lose_editor, lose_reader) = case.lost_roles;
-    for (lose, role) in [
-        (editor && lose_editor, "editor"),
-        (reader && lose_reader, "reader"),
-    ] {
-        if lose {
-            executor.take_role(client, root, ana, role, bruno).await?;
+    for (group, role) in ROLES.iter().enumerate() {
+        if case.roles[group] && case.lost_roles[group] {
+            let ana = caller_in(root, ANA);
+            executor.take_role(client, root, ana, role, BRUNO).await?;
         }
     }
     Ok(())
 }
 
-/// What a refusal may look like: never "not authenticated" for a valid
-/// delegation, never an internal error.
-fn refusal(result: &Result<(), ExecError>) -> bool {
-    matches!(
-        result,
-        Err(ExecError::Denied | ExecError::NotFound | ExecError::Conflict)
-    )
-}
-
 /// How many of the agent's calls the model allowed and refused, per kind
-/// (read, edit, copy): the run must see both of each, or it proves nothing.
+/// (read, edit, copy, relay): the run must see both of each, or it proves
+/// nothing.
 #[derive(Default)]
-struct Tally(std::cell::Cell<[[u32; 2]; 3]>);
+struct Tally(std::cell::Cell<[[u32; 2]; 4]>);
 
 impl Tally {
     fn count(&self, kind: usize, allowed: bool) {
@@ -499,109 +673,167 @@ impl Tally {
     }
 }
 
-/// One kind of call, by `who`, on Doc `i`: what it got against what the
-/// model says.
-fn agrees(what: &str, got: &Result<(), ExecError>, expected: bool) -> Result<(), Box<dyn Error>> {
-    if expected && got.is_ok() {
+/// Checks that `got` is the status the model `expected` (by equality).
+fn agrees(what: &str, got: &Result<(), ExecError>, expected: Status) -> Result<(), Box<dyn Error>> {
+    if Status::of(got) == Some(expected) {
         return Ok(());
     }
-    if !expected && refusal(got) {
-        return Ok(());
-    }
-    Err(format!("{what}: got {got:?}, the model says allowed = {expected}").into())
+    Err(format!("{what}: got {got:?}, the model says {expected:?}").into())
 }
 
-/// What every check of a case shares.
-struct Ctx<'a> {
-    executor: &'a Executor,
-    root: aprumo::id::RootId,
-    case: &'a Case,
-    ids: &'a [u128],
-    tally: &'a Tally,
+/// The four calls on Doc `i`, by `caller`: `self` (or the Doc a target
+/// names) may be replaced by a missing id.
+#[derive(Clone, Copy)]
+enum Call {
+    Read,
+    Edit,
+    Copy,
+    Relay,
 }
 
-/// Each kind of call by `who` (Bruno or his agent) on each Doc, against the
-/// model; the agent's are counted.
+const CALLS: [Call; 4] = [Call::Read, Call::Edit, Call::Copy, Call::Relay];
+
+/// Runs `call` by `caller` on `this`, with `other` as the Doc `copy`
+/// reads (`relay` touches the Doc `this` ties to).
+async fn call(
+    executor: &Executor,
+    client: &mut Client,
+    root: RootId,
+    caller: Caller,
+    call: Call,
+    this: u128,
+    other: u128,
+) -> Result<(), ExecError> {
+    let done = match call {
+        Call::Read => {
+            return executor
+                .read(client, root, caller, "Doc", this)
+                .await
+                .map(|_| ());
+        }
+        Call::Edit => {
+            let input = app::DocEditInput {
+                body: "edited".to_owned(),
+            };
+            executor
+                .execute::<app::DocEdit>(client, root, caller, Some(this), &input)
+                .await
+        }
+        Call::Copy => {
+            let input = app::DocCopyInput { from: Id(other) };
+            executor
+                .execute::<app::DocCopy>(client, root, caller, Some(this), &input)
+                .await
+        }
+        Call::Relay => {
+            let input = app::DocRelayInput {};
+            executor
+                .execute::<app::DocRelay>(client, root, caller, Some(this), &input)
+                .await
+        }
+    };
+    done.map(|_| ())
+}
+
+/// Each call by `caller` (Bruno or his agent) on each Doc, against the
+/// model; a refused call is repeated on a missing Object (a missing `self`,
+/// or a missing target when the target refused it) and must answer the
+/// same. The agent's calls are counted.
 async fn check_round(
     ctx: &Ctx<'_>,
     client: &mut Client,
     round: &str,
-    who: (&str, Caller),
-    expected: impl Fn(usize) -> [bool; 3],
+    h: &Holdings,
+    who: Asker,
+    caller: Caller,
 ) -> Result<(), Box<dyn Error>> {
-    let (name, caller) = who;
-    let agent = caller.actor.on_behalf_of.is_some();
-    let (executor, root) = (ctx.executor, ctx.root);
+    let (executor, root, case) = (ctx.executor, ctx.root, ctx.case);
+    let name = if who.agent { "his agent" } else { "Bruno" };
     for (i, id) in ctx.ids.iter().enumerate() {
-        let allowed = expected(i);
-        if agent {
-            for (kind, allowed) in allowed.iter().enumerate() {
-                ctx.tally.count(kind, *allowed);
+        for (kind, what) in CALLS.into_iter().enumerate() {
+            let (expected, other) = match what {
+                Call::Read => (case.read(h, who, i), *id),
+                Call::Edit => (case.edit(h, who, i), *id),
+                Call::Copy => (case.copy(h, who, i), ctx.ids[case.sources[i]]),
+                Call::Relay => (case.relay(h, who, i), ctx.ids[case.relays[i]]),
+            };
+            if who.agent {
+                ctx.tally.count(kind, expected == Status::Ok);
             }
+            let label = format!("{round}, {name}, call {kind} on d{i}");
+            let got = call(executor, client, root, caller, what, *id, other).await;
+            agrees(&label, &got, expected)?;
+            if expected == Status::Ok {
+                continue;
+            }
+            // `relay`'s target is the Doc `self` ties to, not one the
+            // caller names: only a missing `self` is asked for.
+            if matches!(what, Call::Relay) && expected == Status::Conflict {
+                continue;
+            }
+            let missing = aprumo_postgres::new_id()?;
+            let (this, other) = if expected == Status::Conflict {
+                (*id, missing)
+            } else {
+                (missing, other)
+            };
+            let got = call(executor, client, root, caller, what, this, other).await;
+            agrees(&format!("{label}, on a missing Object"), &got, expected)?;
         }
-        let [reads, edits, copies] = allowed;
-        let read = executor
-            .read(client, root, caller, "Doc", *id)
-            .await
-            .map(|_| ());
-        agrees(&format!("{round}, {name} reads d{i}"), &read, reads)?;
-        let input = app::DocEditInput {
-            body: format!("by {name}"),
-        };
-        let edit = executor
-            .execute::<app::DocEdit>(client, root, caller, Some(*id), &input)
-            .await
-            .map(|_| ());
-        agrees(&format!("{round}, {name} edits d{i}"), &edit, edits)?;
-        let from = ctx.case.sources[i];
-        let input = app::DocCopyInput {
-            from: Id(ctx.ids[from]),
-        };
-        let copy = executor
-            .execute::<app::DocCopy>(client, root, caller, Some(*id), &input)
-            .await
-            .map(|_| ());
-        agrees(
-            &format!("{round}, {name} copies d{from} into d{i}"),
-            &copy,
-            copies,
-        )?;
     }
     Ok(())
+}
+
+/// The groups Bruno delegated to `agent`, as stored.
+async fn stored(
+    client: &mut Client,
+    root: RootId,
+    agent: Principal,
+) -> Result<Option<BTreeSet<String>>, Box<dyn Error>> {
+    let tx = begin_root(client, root).await?;
+    let found = aprumo_postgres::roles::delegation(&tx, root, BRUNO, agent).await?;
+    tx.commit().await?;
+    Ok(found.map(|d| d.groups))
 }
 
 /// One case, in its own root.
 async fn check_case(
     executor: &Executor,
     client: &mut Client,
-    root: aprumo::id::RootId,
+    root: RootId,
     case: &Case,
     tally: &Tally,
 ) -> Result<(), Box<dyn Error>> {
-    let (ids, bruno, agent) = build(executor, client, root, case).await?;
+    let (ids, agent) = build(executor, client, root, case).await?;
     let before = case.before();
     // The delegation Bruno asks for: refused whole if he lacks a group
-    // ("do not escalate"); then he delegates what he holds of it.
-    let (wants_editing, wants_reading) = case.wanted;
-    let wanted = [wants_editing, wants_reading];
-    let asked: Vec<&str> = (0..2).filter(|g| wanted[*g]).map(|g| GROUPS[g]).collect();
-    let held: [bool; 2] = [0, 1].map(|g| wanted[g] && case.holds(&before, g));
-    let given: Vec<&str> = (0..2).filter(|g| held[*g]).map(|g| GROUPS[g]).collect();
+    // ("do not escalate"), writing nothing; then he delegates what he holds
+    // of it.
+    let asked: Vec<&str> = (0..3)
+        .filter(|g| case.wanted[*g])
+        .map(|g| GROUPS[g])
+        .collect();
+    let held: [bool; 3] = [0, 1, 2].map(|g| case.wanted[g] && case.holds(&before, g));
+    let given: Vec<&str> = (0..3).filter(|g| held[*g]).map(|g| GROUPS[g]).collect();
     let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-    let bruno_caller = caller_in(root, bruno);
+    let bruno = caller_in(root, BRUNO);
     if !asked.is_empty() && asked.len() != given.len() {
         let refused = executor
-            .delegate(client, root, bruno_caller, agent, &asked, soon)
+            .delegate(client, root, bruno, agent, &asked, soon)
             .await;
         if !matches!(refused, Err(ExecError::Denied)) {
             return Err(format!("delegating {asked:?}: got {refused:?}, expected 403").into());
+        }
+        let left = stored(client, root, agent).await?;
+        if left.is_some() {
+            return Err(format!("a refused delegation left {left:?}").into());
         }
     }
     let as_agent = Caller {
         root,
         actor: Actor {
             principal: agent,
-            on_behalf_of: Some(Delegator::Person(bruno.id)),
+            on_behalf_of: Some(Delegator::Person(BRUNO.id)),
         },
         step_up_at: None,
     };
@@ -613,7 +845,7 @@ async fn check_case(
         }
     } else {
         executor
-            .delegate(client, root, bruno_caller, agent, &given, soon)
+            .delegate(client, root, bruno, agent, &given, soon)
             .await?;
     }
     let ctx = Ctx {
@@ -623,30 +855,22 @@ async fn check_case(
         ids: &ids,
         tally,
     };
+    let himself = Asker {
+        delegated: [true; 3],
+        agent: false,
+    };
+    let his_agent = Asker {
+        delegated: held,
+        agent: true,
+    };
     for (round, holdings) in [("before", before), ("after", case.after())] {
         if round == "after" {
-            take_back(executor, client, root, case, &ids, bruno).await?;
+            take_back(executor, client, root, case, &ids).await?;
         }
-        let h = &holdings;
-        let person = |i| {
-            [
-                case.person_reads(h, i),
-                case.person_edits(h, i),
-                case.person_copies(h, i),
-            ]
-        };
-        check_round(&ctx, client, round, ("Bruno", bruno_caller), person).await?;
-        if given.is_empty() {
-            continue;
+        check_round(&ctx, client, round, &holdings, himself, bruno).await?;
+        if !given.is_empty() {
+            check_round(&ctx, client, round, &holdings, his_agent, as_agent).await?;
         }
-        let agent = |i| {
-            [
-                case.agent_reads(h, held, i),
-                case.agent_edits(h, held, i),
-                case.agent_copies(h, held, i),
-            ]
-        };
-        check_round(&ctx, client, round, ("his agent", as_agent), agent).await?;
     }
     Ok(())
 }
@@ -669,12 +893,12 @@ fn equivalence(cases: u32) -> TestResult {
         .build()?;
     let db = runtime.block_on(TestDb::fresh())?;
     let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
-    let next_root = std::cell::Cell::new(0x20_000u128);
+    let next_root = std::cell::Cell::new(FIRST_ROOT);
     let tally = Tally::default();
     let mut runner = TestRunner::new(Config::with_cases(cases));
     let outcome = runner.run(&case(), |case| {
         next_root.set(next_root.get() + 1);
-        let root = aprumo::id::RootId::from_raw(next_root.get());
+        let root = RootId::from_raw(next_root.get());
         let checked: TestResult = runtime.block_on(async {
             let mut client = db.connect_as(Role::App).await?;
             check_case(&executor, &mut client, root, &case, &tally).await
