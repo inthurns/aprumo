@@ -1489,4 +1489,156 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** desenho §12.1 e §12 (o status só depende do que quem chama já sabe: o 401 é o mesmo de um estranho). As duas respostas recusam: nada fica mais permissivo.
 - **Muda:** `Executor::inbox`, `message`, `read_message`, `archive_message`, `renounce_grant` (status da recusa); CHANGELOG; desenho v40 (§5.1, §12.1); plano 0.4 (Pendências, D-0096: o 403 é do agente autenticado).
 
-<!-- Próxima: D-0176 -->
+## D-0176 — Divisão do C2a em três PRs (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o C2a (migração, macros, executor, exemplos, desenho) cabe num PR revisável?
+- **Opções:** (a) um PR; (b) C2a1 esquema, versão e hashes; C2a2 macros e catálogo; C2a3 executor; (c) dividir por camada de crate.
+- **Escolha:** (b), cada parte com "Pronto quando" próprio (`docs/c2a-proposta.md`, seção 6), empilhadas, sem estado intermediário que afrouxe nada (depois do C2a2, agente em `agents: confirm` recebe o `Denied` de hoje até o C2a3).
+- **Por quê:** `docs/autonomia.md` ("Marco grande demais"), R15, R19, regra 3.3 (a mais simples de explicar).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** plano 0.4 (C2a em três partes, no PR do C2a1).
+
+## D-0177 — `objects.version`: formato e gatilhos (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o plano fixa "nula até a primeira escrita, +1 por UPDATE, só a ponta `from`, ignora `aprumo.*`" e deixa o formato aos revisores: tipo, valor na criação, quais mudanças de Link contam, como ignorar o valor do app.
+- **Opções:** (a) `bigint`, nula na criação e antes da 0.4, gatilho `BEFORE INSERT OR UPDATE` que reescreve sempre o valor (`aprumo.*` fica como estava), Links do app `INSERT`/`DELETE`/`UPDATE OF type, from_id, to_id` incrementam o `from` por `UPDATE ... SET version = version`; (b) criação com 1; (c) só INSERT e DELETE de Link.
+- **Escolha:** (a). `CHECK (version IS NULL OR version >= 1)` entra `NOT VALID` e vai para `LATE_CHECKS` (D-0107). AP005 e AP010 não olham `version` (conferido: `parent_unchanged` só em `UPDATE OF parent`; `message_written` compara `type`, `attr_meta`, `id`, `parent`, `root` e `attrs`).
+- **Por quê:** R1 (um Link reapontado também muda quem pode o quê), R7, R10, R12 (a versão vai como string nos formatos), RV2-5, RV3-5, RV4-14, desenho B1 (sem backfill).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (migração 0018), desenho B1 (no PR do C2a1).
+
+## D-0178 — O `from` de um Link criado ou removido é travado para escrita (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o gatilho da D-0177 atualiza o `from` de cada Link do app; hoje o `from` pode estar só com `FOR KEY SHARE`/`FOR SHARE`, e duas execuções subindo a trava ao mesmo tempo entram em deadlock.
+- **Opções:** (a) o executor pede `Strength::Update` para o `from` de todo Link que a Operation cria ou remove, na ordem canônica; (b) deixar e tratar 40P01 como transitório.
+- **Escolha:** (a). Custo medido no `perf` com o da versão.
+- **Por quê:** desenho §4 ("travas de toda a árvore em ordem canônica"), R22, R1 (nada que dependa de sorte).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** executor (`lock_order` dos `from`); nenhum formato.
+
+## D-0179 — Colunas e CHECKs de `aprumo.confirmations` (C2a, passo 3, 2026-12-19)
+- **Dúvida:** a D3/RV2-7 lista as colunas, mas não tipos, nulidade, a quem cabe o `display_hash` (que depende de quem vê, RV4-10) nem o que guardar para fechar (`event`, motivo, instante).
+- **Opções:** (a) colunas da `docs/c2a-proposta.md` §1.2: `behalf_kind`/`behalf` (como `Delegator`), `owner_role uuid`, `display_hash` = o confirmado (nulo até o confirm), `event`, `reason`, `closed_at`, `authority_snapshot` e `recipients` nulos no `sync`, sem FK para `outbox` e `delegation`, CHECKs que amarram cada coluna ao tipo e ao estado; (b) `display_hash` gravado na proposta; (c) `on_behalf_of` em texto, como na `idempotency`.
+- **Escolha:** (a). O hash de cada pessoa vive em `confirmation_views` (D-0181).
+- **Por quê:** R13 (cada coluna diz o que é), R11, desenho §4.1, RV4-10; sem FK para a delegação, a confirmação fica presa ao id do Link e não ressuscita (D3); sem FK para o outbox, uma retenção não espera pela outra.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (0018).
+
+## D-0180 — AP012: regras por operação e por papel; limpeza pelo `aprumo_shredder` (C2a, passo 3, 2026-12-19)
+- **Dúvida:** (1) a RV4-8 manda recusar DELETE de linha `pending`, mas a confirmação síncrona vencida nunca sai de `pending` (D3); (2) qual papel limpa (`aprumo_shredder` ou papel novo); (3) quem escreve os instantes de fechamento.
+- **Opções:** (1a) ao pé da letra (a linha vencida nunca sai: cresce sem teto e guarda dado de titular); (1b) "pendente" = viva (`pending AND expires_at > now()`), a definição da D3 para os tetos; (2a) `aprumo_shredder`; (2b) papel novo; (3a) o gatilho; (3b) o executor.
+- **Escolha:** (1b), recusando também linha mais nova que `CONFIRMATION_RETENTION` (o que já implica vencida); (2a), como a `idempotency` e o `outbox`; (3a): `closed_at` e `confirmed_at` são `statement_timestamp()`. Regras para **todo** papel, inclusive o dono: INSERT só `pending` e sem campos de fechamento, `created_at <= now()`; UPDATE só de `pending` para um estado final, com as 20 colunas do pedido imutáveis; DELETE só pelo `aprumo_shredder`; TRUNCATE recusado. `sweep_confirmations` (lotes de `CONFIRMATION_SWEEP_BATCH`).
+- **Por quê:** R1, R9, R11, R27 (tempo do banco), D-0024, desenho §11 (limpeza por papel próprio) e B4 (resíduo do restore). (1b) não relaxa o desenho: ele não fala de retenção, e a linha apagável venceu há 29 dias.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (0018), `BASE_GRANTS`, plano 0.4 (leitura L1 da proposta).
+
+## D-0181 — `confirmation_views` e `confirmation_step_ups` (C2a, passo 3, 2026-12-19)
+- **Dúvida:** a RV3-13 diz que as vistas só aceitam INSERT; a RV4-7 acrescenta `last_shown_at`, que muda. A RV4-8 manda "vistas e step-ups em cascata", mas o step-up é por pessoa.
+- **Opções:** (a) vista com UPDATE só de `last_shown_at`, monotônico e escrito pelo banco (`greatest(old, statement_timestamp())`), `shown_at` escrito pelo banco no INSERT, DELETE só em cascata (o gatilho recusa enquanto a confirmação existe); step-up uma linha por pessoa (`last_step_up bigint`, segundos), nasce vazia, só cresce, nunca sai; (b) tabela à parte para `last_shown_at`; (c) step-up por confirmação.
+- **Escolha:** (a). A RV4 vence a RV3 (precedência do plano). A cascata vale só para as vistas.
+- **Por quê:** RV3-9 ("cada `(principal, auth_time)` confirma uma só": por pessoa), RV4-7, R27 (o app não antedata uma vista), R1.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (0018).
+
+## D-0182 — Contadores dos tetos e serialização (C2a, passo 3, 2026-12-19)
+- **Dúvida:** onde contar propostas (RV4-3, antes da execução desfeita, em transação separada) e criadas por hora, e como impedir que gravações concorrentes passem dos tetos de pendentes.
+- **Opções:** (a) tabela `aprumo.confirmation_counts (root, person, window_start, proposals, created)` por hora cheia (precedente `aggregate_queries`), `proposals` numa transação curta própria, `created` na transação que grava; a gravação trava as linhas `aprumo.Principal` do agente, da pessoa e do cargo (`FOR NO KEY UPDATE`, ordem canônica) antes de contar; (b) contar na `aprumo.confirmations` por janela deslizante; (c) advisory lock.
+- **Escolha:** (a). O shredder apaga janelas mais velhas que `CONFIRMATION_RETENTION`.
+- **Por quê:** R14, R2 (429 antes do que depende de Object), regra do roteiro (contador em transação separada), R1 (sem passar do teto em corrida).
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (0018).
+
+## D-0183 — Idempotência da proposta e do efeito confirmado (C2a, passo 3, 2026-12-19)
+- **Dúvida:** a `Idempotency-Key` do agente deve devolver o mesmo 202, mas `aprumo.idempotency` só guarda `event` e `created`; e a chave do efeito "deriva do id da confirmação".
+- **Opções:** (a) coluna nova `idempotency.confirmation uuid` (sem `DEFAULT`, sem FK: a retenção da confirmação não espera a da chave); `event` = o `seq` do `requested`; o 202 repetido relê o `expires_at` da confirmação; o efeito usa a chave da base `aprumo/confirmation/v1:<id>`, do agente por P; (b) guardar o id em `created`.
+- **Escolha:** (a).
+- **Por quê:** R13 (coluna que diz o que é), R10, desenho §11 (chaves `aprumo/` são da base), RV2-29.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (0018).
+
+## D-0184 — JCS mínimo e os três hashes (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o subconjunto exato do JCS, o enquadramento do domínio e o que é "o hash da declaração".
+- **Opções:** (a) JCS do RFC 8785 restrito a inteiros |n| ≤ 2^53 − 1 (recusa fração, expoente e fora da faixa), chaves por unidades UTF-16, escapes do RFC; `SHA-256(len‖domínio ‖ len‖JCS)` como o `part` do worker; domínios `aprumo/confirmation/decl/v1`, `aprumo/confirmation/v1`, `aprumo/confirmation/display/v1`; declaração montada pelas metas em `Executor::new` (campos da `docs/c2a-proposta.md` §4.2), sem o texto do `apply`; `display_hash` sobre o corpo do GET sem `display_hash` e `shown_at`; (b) hash do texto da macro (instável entre versões do compilador); (c) domínio sem comprimento.
+- **Escolha:** (a). O `apply` fica coberto pela comparação do conjunto inteiro de efeitos no confirm (RV4-2).
+- **Por quê:** R24, R27, R12, RV2-11; (b) cancelaria pendentes a cada troca de compilador sem ganho de segurança.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (hashes persistidos); `aprumo::confirmation` (API).
+
+## D-0185 — Formatos de `input`, versões e efeitos; o conjunto travado e o id criado (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o formato de `target_versions`, `read_versions`, `effects` e do input canônico, e como comparar no confirm o que a computação leu quando um filho novo muda o que se lê sem mudar versão (RV4-2).
+- **Opções:** (a) os formatos da `docs/c2a-proposta.md` §4.3 a §4.5 (versão como string decimal ou `null`; efeitos v1 com `created`, `sets`, `actions`, `nested`, `links`, ordenados, sem ids de Link); o id do Object criado é fixado na proposta e reusado; no confirm, além das versões, o **conjunto** de Objects travados tem de ser igual; (b) só versões e efeitos.
+- **Escolha:** (a). Função pública nova `aprumo::wire::encode_input`.
+- **Por quê:** R1, R12, RV3-5, RV4-2, desenho §4.1 (reexecuta e reautoriza; mostra o conteúdo inteiro).
+- **Revisores:** conferir com os dois revisores no PR do C2a1 (formatos) e do C2a3 (comparação).
+- **Muda:** formato (0018), API (`encode_input`).
+
+## D-0186 — Métodos do `Executor` para a confirmação (C2a, passo 3, 2026-12-19)
+- **Dúvida:** a RV2-13 dá as seis assinaturas, sem a variante com `Idempotency-Key` nem o que `propose` faz para quem não é agente.
+- **Opções:** (a) o padrão de `execute`: `propose`, `propose_once`, `propose_call`, `confirm`, `confirm_once`, `reject`, `reject_once`, `confirmation`, `pending_confirmations(.., ListFrom)`, `confirmation_state`; `propose` devolve `Done` para quem não é agente e para `agents: allow`, `Pending` para agente em `agents: confirm`, `Denied` em `agents: never`; (b) um parâmetro `Option<Once>` em cada um; (c) `propose` só para agentes.
+- **Escolha:** (a), com a ordem das recusas da `docs/c2a-proposta.md` §2.2 (a da RV2-13 já na biblioteca).
+- **Por quê:** R15 (o mesmo padrão do que existe), regra 3.3 (um ponto de entrada para o transporte), R2.
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** API pública (aditiva).
+
+## D-0187 — `Proposal`, `ConfirmationView` e os tipos da vista (C2a, passo 3, 2026-12-19)
+- **Dúvida:** os campos e o que fica `#[non_exhaustive]`.
+- **Opções:** (a) `Proposal` `#[non_exhaustive]` com `Pending` também `#[non_exhaustive]`; `ConfirmationState { Pending, Confirmed { event }, Rejected, Closed }`; `ConfirmationView` com `shown_at` e `display_hash` fora do hash; `ShownObject`, `ShownPrincipal`, `ShownIdentity { iss, sub: Option }`, `ShownEffect`, `ConfirmationRow`, `ConfirmationPage`, todos `#[non_exhaustive]`; `ConfirmationId` e `DisplayHash` em `aprumo::confirmation`; `Outcome` sem mudança; (b) vista como `serde_json::Value` só.
+- **Escolha:** (a) (`docs/c2a-proposta.md` §2.3 e §2.6).
+- **Por quê:** R13 (tipos explícitos), regra 3.4 (muda menos o publicado: `Outcome` intacto), RV3-3, RV4-7, RV4-11.
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** API pública.
+
+## D-0188 — `ExecError` `#[non_exhaustive]` e as variantes novas (C2a, passo 3, 2026-12-19)
+- **Dúvida:** quais variantes e como dizer qual teto foi atingido sem vazar o que quem chama não sabe.
+- **Opções:** (a) `ConfirmationStale` e `TooManyConfirmations(ConfirmationLimit)`, com `ConfirmationLimit { Pending, Created, Role, Proposals }` (`#[non_exhaustive]`, `code()` dá o corpo fixo); os 50 por agente e por pessoa são uma variante só; nada novo para o 409 genérico e o step-up preso (`Conflict`, `StepUpRequired`); (b) uma variante por teto.
+- **Escolha:** (a). O agente não aprende se as pendentes cheias são dele ou dos outros agentes da pessoa.
+- **Por quê:** R2, R7, RV2-13, RV3-3.
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** API pública (quebra: `match` exaustivo; caminho no CHANGELOG).
+
+## D-0189 — `agents: allow | confirm | never` e o `forbid` da base em duas partes (C2a, passo 3, 2026-12-19)
+- **Dúvida:** a D1 do plano fixa "Operation em `agents: allow | confirm`", mas o `forbid` da base nega agentes "fora de `agents: allow`" (§7): com ele inteiro, a proposta e a reexecução seriam negadas pelo Cedar.
+- **Opções:** (a) `Agents { Never, Allow, Confirm }` (exaustivo); `forbid` 1 = `never` (como hoje); `forbid` 2 = `confirm` `unless { context.via == "confirmation" }`, valor que só `propose` e `confirm` põem; `context.confirmed_by?: Person` no esquema, só na reexecução; (b) manter o `forbid` e avaliar o lado do agente sem ele na proposta e no confirm; (c) `agents: confirm` tratado como `allow` no Cedar.
+- **Escolha:** (a). Para `execute` e para o worker, o conjunto negado é exatamente o de hoje; (b) é o mesmo efeito escondido no código; (c) afrouxa o `execute`. `agents: never` passa a ser aceito por escrito (omitido continua `never`).
+- **Por quê:** R1, R4, R13, desenho §7, §12.1 ("gera rascunho, e um humano confirma"), plano D1 e RV2-6. Não é tratada como parada: o plano revisado já fixou `allow | confirm`, e esta é só a forma; mesmo assim vai como pergunta P1 aos revisores.
+- **Revisores:** conferir com os dois revisores no PR do C2a2 (segurança: se um deles ler como relaxamento de `forbid`, é parada 5).
+- **Muda:** API pública (`OperationDecl.agents`, `OperationMeta`), policies da base, esquema Cedar, desenho §4 e §7 (no PR do C2a2).
+
+## D-0190 — `writes_access`: mecânica e recusas; `agents: confirm` com `writes_access` recusado no C2a (C2a, passo 3, 2026-12-19)
+- **Dúvida:** como só a Operation que declara ganha o setter do campo `access`, e o que fazer com o teste da RV3-7 ("a proposta que escreve `access` passa à confirmação") quando a D6 diz que agente escrevendo `access` só existe atrás de `confirm-access` (C4).
+- **Opções:** (a) setter de `access` exige um trait selado que só o `define_operation!` que declara implementa (`on_unimplemented` com culpado e conserto); `agents: confirm` com `writes_access` (dela ou de aninhada) não compila no C2a; `agents: allow` com `writes_access` compila e é recusado em execução até o C4; o teste da RV3-7 vai para o C4, com a feature ligada; (b) aceitar a proposta de `access` já no C2a.
+- **Escolha:** (a), com as mensagens da `docs/c2a-proposta.md` §3.1 e §3.2. Em execução, `access_writes` sem `writes_access` que o cubra recusa qualquer ator (`Denied`; num handler `dead` `call_structural`).
+- **Por quê:** D6 (decisão do dono atrás de feature: (b) a implementaria sem a trava, parada 5), RV4-1, R1, R13, R16.
+- **Revisores:** conferir com os dois revisores no PR do C2a2.
+- **Muda:** API pública (macro, `OperationMeta.writes_access`), plano 0.4 (teste da RV3-7 no C4), desenho §3.1 (no PR do C2a2).
+
+## D-0191 — `display` com efeito e as recusas do `catalog!` (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o alcance das recusas da RV2-23, RV3-8, RV3-10 e RV4-12, e o texto delas.
+- **Opções:** (a) `display` exigido só em alvo de tipo de Object em modo `reference` de Operation `agents: confirm` (e aninhadas), principal isento; `aprumo.confirmations_own` exigido em algum cargo quando há `agents: confirm`, e no `owner` de todo handler `system` com `deliver` quando alguma Operation listada não é `never` (aproximação por cima); `agents: confirm` recusado quando um alvo é achado por campo `personal` do input ou quando `creates` grava campo `personal` do input em atributo `unique`; (b) só o caso do caminho.
+- **Escolha:** (a), com as mensagens da `docs/c2a-proposta.md` §3.3 e §3.5.
+- **Por quê:** R1, R7, R13, R16, RV-4, RV3-12 (exceção de Person), RV4-12, desenho §3.1 (`unique` em `personal`).
+- **Revisores:** conferir com os dois revisores no PR do C2a2.
+- **Muda:** API pública (`AttrMeta.display`, recusas novas), desenho §3.1.
+
+## D-0192 — Step-up preso já na biblioteca (C2a); regra da última vista; identidades na vista (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o plano põe a amarra do step-up (vistas, consumo) no C2b, mas o `confirm` da biblioteca existe no C2a; e a regra exata da "última vista antes de `auth_time`" com `last_shown_at`. E onde mora o "rótulo do app" do `iss` (RV4-10), que a biblioteca não tem.
+- **Opções:** (a) a amarra entra no C2a3 (é lógica do executor sobre `Caller.step_up_at`), com a regra da `docs/c2a-proposta.md` §7; `ShownIdentity { iss, sub }` na biblioteca, o rótulo acrescentado pelo `aprumo-axum` no C2b; (b) amarra só no C2b (um intervalo em que qualquer step-up recente confirma qualquer coisa).
+- **Escolha:** (a).
+- **Por quê:** R1, desenho §12.1 (step-up só interativo), RV3-9, RV4-7, RV4-10, R18 (a base não lê configuração de emissores).
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** plano 0.4 (itens do C2b que passam ao C2a), API (`ShownIdentity`).
+
+## D-0193 — Events da confirmação e marcação de caracteres suspeitos (C2a, passo 3, 2026-12-19)
+- **Dúvida:** que Events o `sync` grava (a RV4-11 diz que o `event` do confirm síncrono é o da Operation), como registrar o estado `failed`, e o formato de `suspicious_chars`.
+- **Opções:** (a) `requested`, `rejected`, `cancelled` (com `reason`), `failed` (novo, com `status`) e, no `sync`, só o Event da Operation com `aprumo.confirmation` e `aprumo.confirmed_by` (o `.confirmed` e o `.expired` só no `worker`); `suspicious_chars` como lista de nomes por contêiner (input e cada Object), lista de caracteres escrita; (b) sem Event no `failed`; (c) marcar cada texto trocando a string por objeto.
+- **Escolha:** (a).
+- **Por quê:** R6 (Events não mentem nem calam quem fez), R13, RV2-10, RV2-25, RV4-11; (c) mudaria o tipo dos valores.
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** API pública (nomes de Event, corpo da vista), desenho §4.1.
+
+## D-0194 — `allocate` não existe no código: o teste do C2a vira pendência (C2a, passo 3, 2026-12-19)
+- **Dúvida:** o C2a pede "`allocate` na proposta não gasta número" (RV3-10), mas `sequence(...)`/`allocate` ainda não foram implementados.
+- **Opções:** (a) pendência no marco que trouxer `sequence`, com a regra já escrita (a proposta desfaz a numeração; o número entra nos efeitos comparados no confirm); (b) implementar `sequence` no C2a.
+- **Escolha:** (a).
+- **Por quê:** R29 (o que não está no plano vira pendência), R1 (a regra mais restritiva fica escrita).
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** plano 0.4 (Pendências, no PR do C2a3).
+
+<!-- Próxima: D-0195 -->
