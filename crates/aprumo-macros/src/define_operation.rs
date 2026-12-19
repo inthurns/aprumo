@@ -117,6 +117,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut group_name: Option<Ident> = None;
     let mut callers = vec![Ident::new("Person", on.span())];
     let mut agents = AgentsWord::Never;
+    // `agents: <word>`, for the errors that blame it.
+    let mut agents_tokens = TokenStream::new();
     let mut writes_access: Vec<Ident> = Vec::new();
     let mut sensitive = false;
     let mut creates = false;
@@ -133,6 +135,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             "callers" => callers = ident_list(&value, "`callers: [Person, ...]`")?,
             "agents" => {
                 let word: Ident = syn::parse2(value)?;
+                agents_tokens = quote!(#key: #word);
                 agents = match word.to_string().as_str() {
                     "allow" => AgentsWord::Allow,
                     "confirm" => AgentsWord::Confirm,
@@ -188,7 +191,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     for target in &uses {
         check_input_refs(&target.path.origin, &fields)?;
     }
-    check_agents(&full, agents, sensitive, &writes_access, &uses, &fields)?;
+    check_agents(
+        &full,
+        (agents, &agents_tokens),
+        sensitive,
+        &writes_access,
+        &uses,
+        &fields,
+    )?;
 
     // The HTTP route under `/r/{root}`: written, or `/<type>/{id}/<op>`
     // (`/<type>/<op>` when creating). An existing `self` is `{id}`.
@@ -554,8 +564,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         // `agents: confirm`: the person confirming sees every Object shown
         // without `read` by its `display` attributes (plan 0.4, RV-4). A
         // principal is shown by its id and identities (RV3-12); `self` is
-        // checked below; a target whose type only the executor knows is
-        // not checked here.
+        // checked below. Checked here where the type is known (a named
+        // type, `parent`, `self.parent`, a `create`, a Link of this type or
+        // one it creates); any other target is refused by the confirmation
+        // view in C2a3 (D-0237).
         if confirms && !has_read && !target.path.is_self() {
             let mode = target
                 .modes
@@ -564,20 +576,25 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 .map(mode_text)
                 .unwrap_or_default();
             let actor = matches!(target.path.origin, Origin::Actor) && target.path.steps.is_empty();
+            // `parent` and `self.parent`: the type's `parent`.
+            let parent_of_self = matches!(
+                (&target.path.origin, target.path.steps.as_slice()),
+                (Origin::Parent, []) | (Origin::SelfObject, [Step::Parent])
+            );
             if let Some(ty) = &known_type {
-                let ty_text = ty.to_string();
                 checks.push(quote! {
                     const _: () = if !::aprumo::decl::has_display(&<#ty as ::aprumo::decl::Type>::META) {
-                        panic!("{}", ::aprumo::decl::display_missing(#full, #ty_text, #target_text, #mode).as_str());
+                        panic!("{}", ::aprumo::decl::display_missing(#full, &<#ty as ::aprumo::decl::Type>::META, #target_text, #mode).as_str());
                     };
                 });
-            } else if target.modes.iter().any(|m| matches!(m, Mode::Create)) {
-                // The parent of the new Object: the type's `parent`.
+            } else if parent_of_self || target.modes.iter().any(|m| matches!(m, Mode::Create)) {
+                // `parent`, or the parent of the new Object: the type's
+                // `parent`.
                 checks.push(quote! {
                     const _: () = if let Some(ty) = <#on as ::aprumo::decl::Type>::PARENT
                         && !::aprumo::decl::has_display(&ty)
                     {
-                        panic!("{}", ::aprumo::decl::display_missing(#full, ty.name, #target_text, #mode).as_str());
+                        panic!("{}", ::aprumo::decl::display_missing(#full, &ty, #target_text, #mode).as_str());
                     };
                 });
             } else if let (false, Some(link)) = (actor, along_links.first()) {
@@ -585,7 +602,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     const _: () = if let Some(ty) = <#link as ::aprumo::decl::Link>::TO
                         && !::aprumo::decl::has_display(&ty)
                     {
-                        panic!("{}", ::aprumo::decl::display_missing(#full, ty.name, #target_text, #mode).as_str());
+                        panic!("{}", ::aprumo::decl::display_missing(#full, &ty, #target_text, #mode).as_str());
                     };
                 });
             }
@@ -721,12 +738,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             && u.modes.iter().any(|m| matches!(m, Mode::Read))
     });
     if confirms && !creates && !self_read {
-        let message = format!(
-            "operation `{full}` is `agents: confirm` and its `self` is {an} `{on_text}` with no `display` attribute: the person confirming would see only an id. Mark the attributes that name {an} `{on_text}` with `display`, or declare `self => read`",
-            an = article(&on_text)
-        );
         checks.push(quote! {
-            const _: () = assert!(::aprumo::decl::has_display(&#on_meta), #message);
+            const _: () = if !::aprumo::decl::has_display(&#on_meta) {
+                panic!("{}", ::aprumo::decl::display_missing_self(#full, &#on_meta).as_str());
+            };
         });
     }
     let agents_meta = match agents {
@@ -1196,7 +1211,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 /// `personal` field under `confirm` (case (a) of `personal` → `unique`).
 fn check_agents(
     full: &str,
-    agents: AgentsWord,
+    (agents, agents_tokens): (AgentsWord, &TokenStream),
     sensitive: bool,
     writes_access: &[Ident],
     uses: &[Use],
@@ -1214,8 +1229,8 @@ fn check_agents(
         return Ok(());
     }
     if sensitive {
-        return Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
+        return Err(syn::Error::new_spanned(
+            agents_tokens,
             format!(
                 "operation `{full}` is `sensitive` and says `agents: confirm`: agents never run `sensitive` Operations, confirmed or not. Write `agents: never`"
             ),

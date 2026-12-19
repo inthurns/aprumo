@@ -20,6 +20,50 @@ fn every_bank_operation_is_explained() {
     insta::assert_snapshot!(all);
 }
 
+// Refs: plan 0.4 (C2a2). `agents: allow` that writes `access` through a
+// nested Operation compiles and is refused to agents at run time; the
+// bank has no such Operation, so `account.freeze` is written by hand
+// (no `writes_access` of its own, an `access` write through another).
+#[test]
+fn explain_says_an_allowed_access_write_through_another_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let catalog = bank::catalog();
+    let freeze = bank::DECLARATIONS
+        .runnables
+        .iter()
+        .flatten()
+        .find(|r| r.meta.name == "account.freeze")
+        .ok_or("no account.freeze")?;
+    let edited: &'static aprumo::run::Runnable = Box::leak(Box::new(aprumo::run::Runnable {
+        meta: aprumo::decl::OperationMeta {
+            writes_access: &[],
+            agent_structural: Some(aprumo::decl::Structural::Nested("account.lock")),
+            ..freeze.meta
+        },
+        ..**freeze
+    }));
+    let runnables: Vec<Option<&'static aprumo::run::Runnable>> = bank::DECLARATIONS
+        .runnables
+        .iter()
+        .map(|r| match r {
+            Some(run) if run.meta.name == "account.freeze" => Some(edited),
+            other => *other,
+        })
+        .collect();
+    let declarations = aprumo::decl::Declarations {
+        runnables: Box::leak(runnables.into_boxed_slice()),
+        ..bank::DECLARATIONS
+    };
+    let text = aprumo_cli::explain::explain("account.freeze", &declarations, &catalog, None)
+        .ok_or("no account.freeze")?;
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("agents:"))
+        .ok_or("no agents line")?;
+    insta::assert_snapshot!(line);
+    Ok(())
+}
+
 #[test]
 fn explain_names_the_root_policies() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = bank::catalog();

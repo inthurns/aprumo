@@ -46,6 +46,10 @@ changed and how to move.
     `display` now has an effect (the confirmation view names a target
     shown without `read` by its `display` attributes).
   - `aprumo::catalog::Agents { Never, Allow, Confirm }`.
+  - `aprumo::run::WritesAccess` (the bound of an `access` setter, through
+    a trait `define_type!` writes per `access` attribute, whose error names
+    the attribute and the type; sealed by convention, the executor refuses
+    regardless) and `aprumo::run::AttrMarker` (an attribute's marker type).
   - `aprumo::authz::Entry { Direct, Handler, Proposal, Confirmed(_) }`,
     `Authorizer::authorize_entry`, `forbidden_entry`,
     `forbidden_for_agent_entry`, `forbid_checks_entry`, `base_text_entry`
@@ -71,12 +75,13 @@ changed and how to move.
   | `agents: confirm` with a path from a `personal` input field to `unique` (lookup, setter, creation, `reveals`) does not compile | `agents: never`, or find the target by `Id` |
   | `agents: confirm` showing a target without `read` whose type has no `display` attribute (its `self` and the parent of a `create` included; principals exempt) does not compile | mark `display`, or ask `read` |
   | writing an `access` attribute without `writes_access` does not compile (E0277 on the setter); `creates: true` with an `access` field in the input needs it; an action over an `access` attribute does not compile; at run time an `access` write `writes_access` does not cover is `Denied` for every caller | `writes_access: [attr]` on the Operation |
-  | `agents: confirm` needs `aprumo.confirmations_own` in some role, and so does the `owner` of a `system` handler that delivers and that an agent can set off | add the group in `define_role!` |
-  | the setters and the `self` handle are generic over the Operation (`AccountSet<'a, Op>`, `Settable::Set<'a, Op>`) | name `AccountSet<'_, AccountFreeze>` in hand-written `apply` helpers |
+  | `agents: confirm` needs `aprumo.confirmations_own` in some role, and so does any handler (`system` or `causer`) that delivers and that an agent can set off; a `system` one needs it in its `owner` role | add the group in `define_role!` |
+  | the setters and the `self` handle are generic over the Operation (`AccountSet<'a, Op>`, `Settable::Set<'a, Op>`, `AccountFreezeSelf<'a, Op>`) | name `AccountSet<'_, AccountFreeze>` or `AccountFreezeSelf<'_, AccountFreeze>` in hand-written `apply` helpers |
   | `confirmed_by` in an Operation's `context:` (macro and `Catalog::check`) is refused | rename it |
   | `Authorizer::authorize` (and `forbidden`, `forbidden_for_agent`, `forbid_checks`) deny a `Request.context` that carries `via` or `confirmed_by`; the executor no longer inserts `via` | `authorize_entry` with the `Entry` |
   | the Cedar schema of every action has `confirmed_by?: Person`; a confirmed call is `via == "direct"` with `confirmed_by` | nothing in a root policy breaks; require a confirming person with `context has confirmed_by` |
-  | a handler's `ops` naming an `aprumo.*` Operation is refused with its own message | call only the app's Operations |
+  | a handler's `ops`, or an `op!`, naming an `aprumo.*` Operation (`op!(aprumo.confirmation.confirm, ..)`) is refused with its own message | call only the app's Operations |
+  | `aprumo-postgres` worker: a `system` handler's call of an Operation that declares `writes_access` dies `call_structural`, whatever its `structural` says; an undeclared `access` write dies `denied` | keep `access` writes out of `system` handlers (as in 0.3) |
   | `examples/bank`: `open`, `appoint`, `dismiss` are `agents: confirm`, `freeze` declares `writes_access: [frozen]`; `examples/sales`: `place` is `agents: confirm`, `Store.name` is `display` | — |
 
 - `aprumo-postgres`: every `UPDATE` of an Object of the app now also

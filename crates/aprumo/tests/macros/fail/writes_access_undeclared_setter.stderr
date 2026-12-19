@@ -1,15 +1,20 @@
-error[E0277]: operation `AccountFreeze` sets `Account_frozen`, an `access` attribute, without declaring it
+error[E0277]: operation `AccountFreeze` sets `frozen`, an `access` attribute of `Account`, without declaring it
  --> tests/macros/fail/writes_access_undeclared_setter.rs:7:38
   |
 7 |     apply: |account, _input| account.set_frozen(true),
-  |                                      ^^^^^^^^^^ `Account_frozen` is an `access` attribute
+  |                                      ^^^^^^^^^^ `frozen` is an `access` attribute of `Account`
   |
 help: the trait `WritesAccess<Account_frozen>` is not implemented for `AccountFreeze`
  --> tests/macros/fail/writes_access_undeclared_setter.rs:6:1
   |
 6 | define_operation! { freeze on Account, group: accounts,
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = note: add it to `writes_access: [...]` in the `define_operation!` of `AccountFreeze`
+  = note: add `writes_access: [frozen]` to the `define_operation!` of `AccountFreeze` (`define_operation! { <name> on Account, ... }`)
+note: required for `AccountFreeze` to implement `Account_frozen_writes`
+ --> tests/macros/fail/writes_access_undeclared_setter.rs:5:1
+  |
+5 | define_type! { Account { attrs: { frozen: Bool access init false }, ops: [freeze] } }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 note: required by a bound in `AccountSet::<'a, Op>::set_frozen`
  --> tests/macros/fail/writes_access_undeclared_setter.rs:5:1
   |

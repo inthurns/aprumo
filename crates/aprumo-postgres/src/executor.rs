@@ -700,7 +700,8 @@ impl Executor {
                 &authority,
                 &policies,
                 caller,
-                (model.view, authz::Entry::Direct),
+                model.view,
+                authz::Entry::Direct,
             )
             .await?;
         let by_own = match view_own {
@@ -711,7 +712,8 @@ impl Executor {
                     &authority,
                     &policies,
                     caller,
-                    (action, authz::Entry::Direct),
+                    action,
+                    authz::Entry::Direct,
                 )
                 .await?
             }
@@ -1562,7 +1564,8 @@ impl Executor {
                 &authority,
                 &policies,
                 caller,
-                (run.meta.name, entry),
+                run.meta.name,
+                entry,
             )
             .await?
         {
@@ -1885,7 +1888,9 @@ impl Executor {
         // `writes_access` of the Operations that ran on it (this one on
         // `self`, each nested one on its Object). Any other `access` write is
         // refused, for every actor (plan 0.4, RV4-1): a hand-written
-        // `Runnable` cannot skip what `define_operation!` checks.
+        // `Runnable` cannot skip what `define_operation!` checks. A chave é
+        // o Object: uma aninhada sobre o mesmo Object da de fora cobriria
+        // escritas dela; só um `Runnable` à mão chega a isso (D-0240).
         let mut may_set_access: BTreeMap<u128, BTreeSet<&'static str>> = BTreeMap::new();
         may_set_access
             .entry(this_loaded.id)
@@ -1898,10 +1903,23 @@ impl Executor {
                 ..
             } = effect
             {
-                may_set_access
-                    .entry(*object)
-                    .or_default()
-                    .extend(nested.meta.writes_access.iter().copied());
+                // A aninhada vale pelo que ela declara **e** pelo que o
+                // catálogo declara para o mesmo nome: um `Runnable` aninhado
+                // à mão não declara por si o que o catálogo não declara.
+                let listed = self
+                    .declarations
+                    .operations
+                    .iter()
+                    .find(|m| m.name == nested.meta.name)
+                    .map_or(&[][..], |m| m.writes_access);
+                may_set_access.entry(*object).or_default().extend(
+                    nested
+                        .meta
+                        .writes_access
+                        .iter()
+                        .copied()
+                        .filter(|attr| listed.contains(attr)),
+                );
             }
         }
         let mut links: Vec<LinkWrite> = Vec::new();
@@ -2779,6 +2797,7 @@ impl Executor {
     /// or by some grant in the root (within its delegation), or a root
     /// `permit` names the Operation. A refusal here tells nothing about any
     /// Object.
+    #[allow(clippy::too_many_arguments)]
     async fn callable(
         &self,
         tx: &Transaction<'_>,
@@ -2786,8 +2805,8 @@ impl Executor {
         authority: &Authority,
         policies: &RootPolicies,
         caller: Caller,
-        // A Operation e a entrada pela qual se chega a ela.
-        (operation, entry): (&str, authz::Entry),
+        operation: &str,
+        entry: authz::Entry,
     ) -> Result<bool, ExecError> {
         let Some(decl) = self.catalog.operations.iter().find(|o| o.name == operation) else {
             return Ok(false);

@@ -44,7 +44,7 @@ mod app {
     }
     define_operation! { pass on Gate, group: passing }
     // Declares the `access` attribute it sets (plan 0.4, RV4-1).
-    define_operation! { shut on Gate, group: stock, agents: allow,
+    define_operation! { shut on Gate, group: stock, callers: [Person, System], agents: allow,
         writes_access: [open],
         apply: |gate, _input| gate.set_open(false),
     }
@@ -144,7 +144,16 @@ async fn stock_root_with(
     db: &TestDb,
     catalog: aprumo::catalog::Catalog,
 ) -> Result<(Executor, Client), Box<dyn Error>> {
-    let executor = Executor::new(app::DECLARATIONS, catalog)?;
+    stock_root_on(db, app::DECLARATIONS, catalog).await
+}
+
+/// [`stock_root_with`], with `declarations` edited by hand too.
+async fn stock_root_on(
+    db: &TestDb,
+    declarations: aprumo::decl::Declarations,
+    catalog: aprumo::catalog::Catalog,
+) -> Result<(Executor, Client), Box<dyn Error>> {
+    let executor = Executor::new(declarations, catalog)?;
     let mut client = db.connect_as(Role::App).await?;
     executor
         .create_root(
@@ -1065,6 +1074,37 @@ fn an_access_attribute_given_at_creation_needs_the_groups_it_unlocks() -> TestRe
 
 /// An agent acting for the keeper, with `stock` delegated (an identity of
 /// its own, added by the keeper stepped up).
+/// A `System` principal of the root holding role `keeper`, as a caller.
+async fn system_keeper(executor: &Executor, client: &mut Client) -> Result<Caller, Box<dyn Error>> {
+    let system = Principal {
+        kind: PrincipalKind::System,
+        id: 0x5_0001,
+    };
+    let tx = begin_root(client, ROOT_A).await?;
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type, attrs)
+         VALUES ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"system\"}')",
+        &[&common::uuid(ROOT_A.raw()), &common::uuid(system.id)],
+    )
+    .await?;
+    tx.commit().await?;
+    let stepped = Caller {
+        step_up_at: Some(std::time::SystemTime::now()),
+        ..keeper()
+    };
+    executor
+        .give_role(client, ROOT_A, stepped, "keeper", system)
+        .await?;
+    Ok(Caller {
+        root: ROOT_A,
+        actor: Actor {
+            principal: system,
+            on_behalf_of: None,
+        },
+        step_up_at: None,
+    })
+}
+
 async fn keepers_agent(executor: &Executor, client: &mut Client) -> Result<Caller, Box<dyn Error>> {
     let stepped = Caller {
         step_up_at: Some(std::time::SystemTime::now()),
@@ -1284,8 +1324,14 @@ fn an_access_write_writes_access_does_not_cover_is_refused_for_every_caller() ->
         let (executor, mut client) = stock_root(&db).await?;
         let gate = open_gate(&executor, &mut client).await?;
         let agent = keepers_agent(&executor, &mut client).await?;
+        let system = system_keeper(&executor, &mut client).await?;
         let before = footprint(&mut client).await?;
-        for who in [keeper(), agent] {
+        // The agent was already refused by the older rule (no agent writes
+        // `access`): here only the keeper and `System` prove the new guard.
+        // Every call is made, then every answer checked: each one, alone,
+        // proves the guard.
+        let mut answers = Vec::new();
+        for (kind, who) in [("keeper", keeper()), ("system", system), ("agent", agent)] {
             let refused = executor
                 .execute::<ShutsUndeclared>(
                     &mut client,
@@ -1295,8 +1341,13 @@ fn an_access_write_writes_access_does_not_cover_is_refused_for_every_caller() ->
                     &app::GateShutInput {},
                 )
                 .await;
-            assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+            answers.push((kind, refused.map(|_| ())));
         }
+        let let_through = answers
+            .iter()
+            .filter(|a| !matches!(a.1, Err(ExecError::Denied)))
+            .count();
+        assert_eq!(let_through, 0, "{answers:?}");
         // Nor at creation, from the input.
         let built = executor
             .execute::<BuildsUndeclared>(
@@ -1312,6 +1363,16 @@ fn an_access_write_writes_access_does_not_cover_is_refused_for_every_caller() ->
             .await;
         assert!(matches!(built, Err(ExecError::Denied)), "{built:?}");
         assert_eq!(footprint(&mut client).await?, before);
+        // The declared one, by `System`: written.
+        executor
+            .execute::<app::GateShut>(
+                &mut client,
+                ROOT_A,
+                system,
+                Some(gate),
+                &app::GateShutInput {},
+            )
+            .await?;
         // The declared one, in person: written.
         executor
             .execute::<app::GateShut>(
@@ -1337,11 +1398,123 @@ fn an_access_write_writes_access_does_not_cover_is_refused_for_every_caller() ->
     })
 }
 
-// Refs: plan 0.4 (C2a2), S-M6: what the macro refuses (`agents: confirm`
-// with `writes_access`), in a catalog written by hand, is refused to agents
-// by `execute`. The confirmation's entries arrive with `propose` (C2a3).
+/// `Item` as edited by hand: `closed` is an `access` attribute.
+const ITEM_ACCESS_ATTRS: [aprumo::decl::AttrMeta; 3] = {
+    let attrs = <app::Item as aprumo::decl::Type>::META.attrs;
+    [
+        attrs[0],
+        attrs[1],
+        aprumo::decl::AttrMeta {
+            access: true,
+            ..attrs[2]
+        },
+    ]
+};
+const ITEM_ACCESS: aprumo::decl::TypeMeta = aprumo::decl::TypeMeta {
+    attrs: &ITEM_ACCESS_ATTRS,
+    ..<app::Item as aprumo::decl::Type>::META
+};
+
+/// `item.close` written by hand: on the edited `Item`, it claims
+/// `writes_access: [closed]`, which the catalog's `item.close` does not.
+const CLOSE_CLAIMING: aprumo::run::Runnable = aprumo::run::Runnable {
+    meta: aprumo::decl::OperationMeta {
+        writes_access: &["closed"],
+        ..<app::ItemClose as aprumo::run::Operation>::RUN.meta
+    },
+    self_type: &ITEM_ACCESS,
+    ..<app::ItemClose as aprumo::run::Operation>::RUN
+};
+
+/// `batch.seal` written by hand: it writes through [`CLOSE_CLAIMING`].
+fn seal_through_claiming(cx: &aprumo::run::ApplyContext<'_>) {
+    for item in cx.targets.iter().flatten() {
+        cx.recorder.push(Effect::Nested {
+            object: item.id,
+            run: &CLOSE_CLAIMING,
+            input: aprumo::run::InputValues::new(),
+        });
+    }
+}
+
+// Refs: plan 0.4 (C2a2), D-0240: a nested Operation covers only the
+// `access` writes its catalog entry declares, whatever the `Runnable` it
+// arrives as claims.
 #[test]
-fn a_hand_written_confirm_that_writes_access_is_refused_to_agents() -> TestResult {
+fn a_nested_operation_covers_only_what_its_catalog_entry_declares() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let types: Vec<aprumo::decl::TypeMeta> = app::DECLARATIONS
+            .types
+            .iter()
+            .map(|t| if t.name == "Item" { ITEM_ACCESS } else { *t })
+            .collect();
+        let declarations = aprumo::decl::Declarations {
+            types: Box::leak(types.into_boxed_slice()),
+            ..app::DECLARATIONS
+        };
+        let mut catalog = app::catalog();
+        for ty in &mut catalog.types {
+            if ty.name == "Item" {
+                ty.access.push(aprumo::catalog::Attr {
+                    name: "closed",
+                    ty: aprumo::catalog::AttrType::Bool,
+                });
+            }
+        }
+        let (executor, mut client) = stock_root_on(&db, declarations, catalog).await?;
+        // Seeded: the app's own Operations run on the unedited `Item`.
+        let (batch, item) = (aprumo_postgres::new_id()?, aprumo_postgres::new_id()?);
+        let tx = begin_root(&mut client, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs) VALUES
+               ($1::text::uuid, $2::text::uuid, 'Batch', '{\"note\": \"n\"}'),
+               ($1::text::uuid, $3::text::uuid, 'Item',
+                '{\"code\": \"A\", \"stock\": \"0\", \"closed\": false}')",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(batch),
+                &common::uuid(item),
+            ],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id)
+             VALUES ($1::text::uuid, gen_random_uuid(), 'Contains', $2::text::uuid, $3::text::uuid)",
+            &[
+                &common::uuid(ROOT_A.raw()),
+                &common::uuid(batch),
+                &common::uuid(item),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        let seal: &'static aprumo::run::Runnable = Box::leak(Box::new(aprumo::run::Runnable {
+            apply: seal_through_claiming,
+            ..<app::BatchSeal as aprumo::run::Operation>::RUN
+        }));
+        let before = footprint(&mut client).await?;
+        let call = aprumo_postgres::executor::Call {
+            root: ROOT_A,
+            caller: keeper(),
+            this: Some(batch),
+            run: seal,
+            input: aprumo::run::InputValues::new(),
+            once: None,
+        };
+        let refused = executor.execute_call(&mut client, call).await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        assert_eq!(footprint(&mut client).await?, before);
+        db.drop().await
+    })
+}
+
+// Refs: plan 0.4 (C2a2). A control, not S-M6: in `Direct`, `callable`
+// already refuses any `agents: confirm` to an agent, so this does not prove
+// the `writes_access` refusal. S-M6 proper (the same catalog, by
+// `Proposal` and `Confirmed`) blocks `propose` in C2a3 (D-0236).
+#[test]
+fn control_a_hand_written_confirm_that_writes_access_is_refused_in_direct() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut catalog = app::catalog();

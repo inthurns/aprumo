@@ -24,11 +24,13 @@ define_handler! { notify, on: note.rewrite, as: system(owner: manager, ops: []),
     },
 }
 define_role! { manager: [notes, staff, aprumo.inbox_own] }
+// Someone confirms, but not a member of `manager`.
+define_role! { reviewer: [notes, aprumo.confirmations_own] }
 catalog! {
     types: [Note],
     links: [Mention],
     operations: [note.rewrite],
-    roles: [manager],
+    roles: [manager, reviewer],
     handlers: [notify],
     role_admin: staff,
 }

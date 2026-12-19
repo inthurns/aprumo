@@ -150,7 +150,16 @@ struct Shop {
 }
 
 async fn shop(db: &TestDb, policies: &str) -> Result<Shop, Box<dyn Error>> {
-    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    shop_on(db, policies, app::catalog()).await
+}
+
+/// Like [`shop`], on a catalog given by hand.
+async fn shop_on(
+    db: &TestDb,
+    policies: &str,
+    catalog: aprumo::catalog::Catalog,
+) -> Result<Shop, Box<dyn Error>> {
+    let executor = Executor::new(app::DECLARATIONS, catalog)?;
     let mut client = db.connect_as(Role::App).await?;
     executor
         .create_root(
@@ -627,6 +636,87 @@ fn a_seller_owns_what_it_sells_and_only_that() -> TestResult {
         assert!(matches!(by_agent, Err(ExecError::Denied)), "{by_agent:?}");
         // It still lists Bruno's rows.
         assert_eq!(shop.listed(agent).await?, mine);
+        db.drop().await
+    })
+}
+
+/// How many orders and how many `Seller` Links the root holds.
+async fn sales_made(client: &mut Client) -> Result<(i64, i64), Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let orders = tx
+        .query_one(
+            "SELECT count(*) FROM aprumo.objects WHERE type = 'Order'",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    let sellers = tx
+        .query_one(
+            "SELECT count(*) FROM aprumo.links WHERE type = 'Seller'",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    tx.commit().await?;
+    Ok((orders, sellers))
+}
+
+#[test]
+fn an_agent_never_writes_an_owner_link_even_where_the_catalog_opens_it() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // `agents: allow` on an Operation creating a `cedar_attr` Link does
+        // not compile (plan 0.4), so `callable` refuses `sell` first. A
+        // catalog written by hand opens it: the executor's barrier
+        // (`structural_allowed`) alone must refuse it.
+        let mut catalog = app::catalog();
+        for op in &mut catalog.operations {
+            if op.name == "order.sell" {
+                op.agents = aprumo::catalog::Agents::Allow;
+            }
+        }
+        let mut shop = shop_on(&db, "", catalog).await?;
+        shop.give("vendor", BRUNO).await?;
+        let for_person = shop
+            .agent(BRUNO, &["placing", "opening", "reading", "own_sales"])
+            .await?;
+        // An agent of role `owner` (it holds the manager groups the owner
+        // rule asks to give a row to Bruno).
+        let (_, agent) = shop
+            .executor
+            .add_identity(
+                &mut shop.client,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "vendor-agent",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        shop.give("owner", agent).await?;
+        let for_role = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: agent,
+                on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("owner"))),
+            },
+            step_up_at: None,
+        };
+        let before = sales_made(&mut shop.client).await?;
+        // Every call is made, then every answer checked: each one, alone,
+        // proves the barrier.
+        let mut answers = Vec::new();
+        for (kind, who) in [("person", for_person), ("role", for_role)] {
+            answers.push((kind, shop.sell(who, BRUNO).await));
+        }
+        let let_through = answers
+            .iter()
+            .filter(|a| !matches!(a.1, Err(ExecError::Denied)))
+            .count();
+        assert_eq!(let_through, 0, "{answers:?}");
+        assert_eq!(sales_made(&mut shop.client).await?, before, "no effect");
         db.drop().await
     })
 }

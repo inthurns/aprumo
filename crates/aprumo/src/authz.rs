@@ -389,10 +389,31 @@ pub struct RootPolicies {
     /// [`Authorizer::forbidden`]: built once, not per request, for each
     /// base set (`execute`, confirmation). `None` when it cannot be built
     /// (then everything is forbidden).
-    forbids: [Option<PolicySet>; 2],
+    forbids: ForbidSets,
     /// The same without the base owner forbids, for
     /// [`Authorizer::forbidden_for_agent`].
-    agent_forbids: [Option<PolicySet>; 2],
+    agent_forbids: ForbidSets,
+}
+
+/// The forbids alone, one set per base set. `None` when it cannot be built
+/// (then everything is forbidden).
+#[derive(Clone, Debug)]
+struct ForbidSets {
+    /// Over the `execute` base set ([`Entry::Direct`], [`Entry::Handler`]).
+    execute: Option<PolicySet>,
+    /// Over the confirmation base set ([`Entry::Proposal`],
+    /// [`Entry::Confirmed`]).
+    confirmation: Option<PolicySet>,
+}
+
+impl ForbidSets {
+    /// The set of `entry`.
+    fn of(&self, entry: Entry) -> Option<&PolicySet> {
+        match entry.confirmation() {
+            false => self.execute.as_ref(),
+            true => self.confirmation.as_ref(),
+        }
+    }
 }
 
 impl RootPolicies {
@@ -406,12 +427,12 @@ impl RootPolicies {
 
     /// The forbids alone of `entry`.
     fn forbids_of(&self, entry: Entry) -> Option<&PolicySet> {
-        self.forbids[usize::from(entry.confirmation())].as_ref()
+        self.forbids.of(entry)
     }
 
     /// The forbids alone of `entry`, without the base owner forbids.
     fn agent_forbids_of(&self, entry: Entry) -> Option<&PolicySet> {
-        self.agent_forbids[usize::from(entry.confirmation())].as_ref()
+        self.agent_forbids.of(entry)
     }
 }
 
@@ -783,14 +804,14 @@ impl Authorizer {
             }
         }
         let not_owner = |id: &str| !id.starts_with(BASE_OWNER_PREFIX);
-        let forbids = [
-            forbids_over_everything(&set, |_| true),
-            forbids_over_everything(&confirmation_set, |_| true),
-        ];
-        let agent_forbids = [
-            forbids_over_everything(&set, not_owner),
-            forbids_over_everything(&confirmation_set, not_owner),
-        ];
+        let forbids = ForbidSets {
+            execute: forbids_over_everything(&set, |_| true),
+            confirmation: forbids_over_everything(&confirmation_set, |_| true),
+        };
+        let agent_forbids = ForbidSets {
+            execute: forbids_over_everything(&set, not_owner),
+            confirmation: forbids_over_everything(&confirmation_set, not_owner),
+        };
         Ok(RootPolicies {
             root,
             set,
@@ -1102,7 +1123,7 @@ impl Authorizer {
         if let Some(person) = confirmed_by {
             context.insert(
                 CONFIRMED_BY.to_owned(),
-                entity_ref("Person", &entity_id(request.caller.root, person.id)),
+                entity_ref("Person", &entity_id(request.target.root, person.id)),
             );
         }
         let context =

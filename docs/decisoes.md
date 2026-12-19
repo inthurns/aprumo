@@ -1946,11 +1946,11 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 ## D-0230 — Alvo de `display` cujo tipo só o executor conhece fica para o C2a3 (C2a2, 2026-12-19)
 - **Dúvida:** a recusa de `display` precisa do tipo do alvo. A macro o sabe para `root.T[..]`, `input.xs[] in root.T`, `self`, o pai de `create` (`<on>::PARENT`) e `links(L).to` (`Link::TO`). Um `input.x => reference` sem Link no caminho só tem tipo em execução.
 - **Opções:** (a) recusar todo alvo sem tipo conhecido em `agents: confirm`; (b) conferir o que se sabe e deixar o resto à vista do C2a3, que mostra o alvo pelo id e pelo tipo carregado.
-- **Escolha:** (b), com pendência no C2a3: a vista recusa montar uma confirmação cujo alvo sem `read` não tem `display` (falha fechado na proposta), com teste.
+- **Escolha:** (b), com pendência no C2a3: a vista recusa montar uma confirmação cujo alvo sem `read` não tem `display` (falha fechado na proposta), com teste. Ampliada pela D-0237 a todo alvo cujo tipo a macro não confere.
 - **Por quê:** (a) recusaria Operations corretas (R13); a barreira de execução fecha o resto (R1).
 - **Muda:** `define_operation.rs`; plano 0.4 (C2a3).
 
-## D-0231 — Texto do E0277 do setter de `access` (C2a2, 2026-12-19)
+## D-0231 — Texto do E0277 do setter de `access` (C2a2, 2026-12-19; revista pela D-0239)
 - **Dúvida:** a proposta pede marcadores legíveis (`access::Account_frozen`, `op::account_freeze`). O handle de `self` já carrega o marcador da Operation que a macro gera (`AccountFreeze`), e o atributo vira `access::Account_frozen`.
 - **Escolha:** o `#[diagnostic::on_unimplemented]` diz "operation `AccountFreeze` sets `Account_frozen`, an `access` attribute, without declaring it", com a nota "add it to `writes_access: [...]` in the `define_operation!` of `AccountFreeze`". O E0277 aponta a chamada `set_frozen(..)`. O `.stderr` real está no trybuild `writes_access_undeclared_setter`.
 - **Por quê:** renomear o marcador da Operation mexe em todo `apply` escrito à mão (`AccountSet<'_, AccountFreeze>`) sem ganho de segurança; o erro já nomeia tipo, campo e conserto.
@@ -1958,14 +1958,82 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 
 ## D-0232 — `writes_access` e o handler `system`; entrada derivada no `run_in` (C2a2, 2026-12-19)
 - **Dúvida:** (1) num handler `system`, a proposta diz que uma escrita de `access` sem cobertura "morre `call_structural`". (2) Quem põe a `Entry` no `Scope`.
-- **Escolha:** (1) o worker trata `writes_access` declarado como estrutural (`check_call`: `call_structural`, teste `a_system_call_to_an_operation_declaring_writes_access_dies_structural`); uma escrita de `access` **não declarada** (só `Runnable` à mão) é negada pelo executor a qualquer ator, e no handler a linha morre `denied`. As duas falham fechado; o `.stderr` dos `handler_access_*` não muda. (2) `run_in` deriva a entrada do `handler` (`Handler` com handler, `Direct` sem); o C2a3 acrescenta `Proposal`/`Confirmed` pelos métodos novos. S-M6 (`Runnable` à mão com `Confirm` e `writes_access`) é testado em `Direct`; as outras entradas, no C2a3.
+- **Escolha:** (1) o worker trata `writes_access` declarado como estrutural (`check_call`: `call_structural`, teste `a_system_call_to_an_operation_declaring_writes_access_dies_structural`); uma escrita de `access` **não declarada** (só `Runnable` à mão) é negada pelo executor a qualquer ator, e no handler a linha morre `denied`. As duas falham fechado; o `.stderr` dos `handler_access_*` não muda. (2) `run_in` deriva a entrada do `handler` (`Handler` com handler, `Direct` sem); o C2a3 acrescenta `Proposal`/`Confirmed` pelos métodos novos. O teste em `Direct` é só controle (o `callable` já nega `confirm` ao agente ali; D-0236): o S-M6 de verdade, nas entradas `Proposal` e `Confirmed`, é pendência que **bloqueia o `propose`** do C2a3. A escrita não declarada no handler (`a_system_call_writing_access_undeclared_dies_denied`) é recusada por duas guardas: a antiga (a execução `system` age pelo cargo dono, e quem age por outro não escreve `access`) e a barreira de `writes_access`; só tirar as duas deixa a linha passar (mutação).
 - **Por quê:** R1; nenhum caminho público monta `Proposal`/`Confirmed` antes do C2a3.
 - **Muda:** `worker.rs`, `executor.rs`; plano 0.4 (C2a3: S-M6 nas quatro entradas).
 
 ## D-0233 — Fixtures que mudam de `agents:` (C2a2, 2026-12-19)
 - **Dúvida:** além do `share` (pedido), o `tidy` de `tests/grants.rs` remove um `grant` com `agents: allow`, que deixa de compilar; e `seal`/`clear` do fixture do executor eram o caminho do teste da segunda barreira (aninhada fechada a agentes).
-- **Escolha:** `tidy` → `agents: confirm` (o teste segue esperando `Denied` do agente, mesma asserção). O teste da segunda barreira (`an_agent_cannot_reach_through_an_operation_closed_to_agents`) usa um catálogo editado à mão em que `seal` diz `Allow`, porque a macro já não deixa compilar o caso; assim a barreira de execução continua provada.
+- **Escolha:** `tidy` → `agents: confirm` (o teste segue esperando `Denied` do agente, mesma asserção; **corrigido pela D-0234:** a asserção é a mesma, mas a garantia provada mudou, pois agora o `callable` recusa antes da barreira `structural_allowed`). O teste da segunda barreira (`an_agent_cannot_reach_through_an_operation_closed_to_agents`) usa um catálogo editado à mão em que `seal` diz `Allow`, porque a macro já não deixa compilar o caso; assim a barreira de execução continua provada.
 - **Por quê:** nenhuma garantia relaxa; o teste de ataque mantém nome e asserções.
+- **Revisores (rodada 2):** a barreira `structural_allowed` ficou sem teste (mutante `|| true` vivo); a D-0234 devolve a prova.
 - **Muda:** `tests/grants.rs`, `tests/executor.rs`.
 
-<!-- Próxima: D-0234 -->
+## D-0234 — A barreira `structural_allowed` volta a ter prova (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** com `share`, `tidy` e `sell` em `agents: confirm`, o `callable` recusa o agente antes da barreira do executor; trocada a guarda por `true`, todos os testes passavam (B1 das duas revisões).
+- **Escolha:** dois testes com catálogo editado à mão (como `seal`/`clear`), em que `folder.share`, `folder.tidy` (`grant`) e `order.sell` (`cedar_attr: owner`) dizem `Agents::Allow`: `an_agent_never_creates_structural_links_even_where_the_catalog_opens_them` (`tests/grants.rs`) e `an_agent_never_writes_an_owner_link_even_where_the_catalog_opens_it` (`tests/owned_lists.rs`). O agente de pessoa e o de cargo recebem `Denied`, sem efeito (contagem de `Share`, de `Order` e de `Seller` igual). Cada chamada é feita e só depois as respostas são conferidas, para que cada uma, sozinha, prove a barreira: com `if !agent || true`, as seis respostas deixam de ser `Denied` (seis `Ok`). O agente de cargo da venda tem o cargo `owner`, que tem os grupos de gestor que a regra de dono pede, para a recusa vir só da barreira. Corrige a D-0233.
+- **Por quê:** R1 (toda guarda nova ou mantida tem prova por mutação).
+- **Revisores:** B1 da rodada 2 do C2a2.
+- **Muda:** `tests/grants.rs`, `tests/owned_lists.rs` (ajudantes `folders_on`, `shop_on`).
+
+## D-0235 — Edição de trybuild sob CODEOWNERS no C2a2 (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** três `.rs` de `tests/macros/fail/` (sob CODEOWNERS) mudaram: `handler_access_in_ops.rs` e `handler_access_by_named_write.rs` ganharam `writes_access: [frozen]` na mesma linha (o setter de `access` sem a declaração deixou de compilar, e o erro esperado é outro); `apply_reaches_setter_recorder.rs` passou a nomear `AccountSet<'_, AccountFreeze>` (os setters são genéricos na Operation). Não mudar era impossível; nenhuma asserção enfraqueceu (os `.stderr` dos dois primeiros não mudaram).
+- **Escolha:** registrar a edição e devolver o poder de discriminar que `handler_access_in_ops` perdeu (com `writes_access`, ele também cai pelo critério novo): trybuild novo `handler_access_type_in_ops`, Operation sobre tipo com atributo `access`, sem `writes_access` e sem escrever o atributo, no `ops` de um handler `system`: recusada pelo critério de hoje (o tipo decide).
+- **Por quê:** RV4-16 (edição sob CODEOWNERS listada com motivo); R1.
+- **Revisores:** I1 da rodada 2 do C2a2.
+- **Muda:** `tests/macros/fail/`.
+
+## D-0236 — O teste de S-M6 em `Direct` é controle (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** `a_hand_written_confirm_that_writes_access_is_refused_to_agents` roda em `Direct`, onde o `callable` já nega qualquer `agents: confirm` ao agente: não prova a recusa de `writes_access`.
+- **Escolha:** renomeado para `control_a_hand_written_confirm_that_writes_access_is_refused_in_direct` (teste novo deste marco, ainda fora da `main`), com o comentário de que é controle. O S-M6 (o mesmo catálogo, pelas entradas `Proposal` e `Confirmed`) é pendência que bloqueia o `propose` do C2a3.
+- **Por quê:** R1 (um teste conta só pelo que prova).
+- **Revisores:** I3 da rodada 2 do C2a2.
+- **Muda:** `tests/executor.rs`, D-0232, plano 0.4 (C2a3).
+
+## D-0237 — `display` conferido também em `parent` e `self.parent` (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** a recusa de `display` em compilação não via a origem `parent` nem o passo `.parent` de `self`.
+- **Escolha:** os dois usam `<on>::PARENT` (trybuild `display_parent`). Caminhos de vários Links, `actor.links(L).to`, `input.x` sem Link e outros cujo tipo a macro não conhece: o desenho (§3.1, v43) diz "conferido em compilação onde o tipo é conhecido; o resto é recusado pela vista da confirmação"; a pendência da D-0230 vale para todo alvo sem tipo conferido. `self.links(L)` sem `.to` resolve as pontas `to` (o executor trata `.links(L).to` como o mesmo conjunto), então `Link::TO` é o tipo certo.
+- **Por quê:** R1, R13.
+- **Revisores:** I4 da rodada 2 do C2a2.
+- **Muda:** `define_operation.rs`, desenho §3.1 (v43), D-0230.
+
+## D-0238 — `confirmations_own` para todo handler que entrega e que um agente põe em marcha (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** o plano (escolha da RV2-7) pede confirmação para a entrega posta em marcha por agente também em handler `as: causer`; o C2a2 só exigia o grupo do dono de handler `system`.
+- **Escolha:** `confirmations_unheld` passa a olhar também todo handler com `deliver` alcançável por uma Operation que não é `agents: never` (`agent_reachable`, qualquer autoridade): sem cargo com `aprumo.confirmations_own`, não compila; a mensagem nomeia o handler e a Operation que o põe em marcha (trybuild `handler_causer_deliver_unconfirmable`). A cadeia de handlers vai até `handlers.len()` (o catálogo recusa ciclos), não mais `MAX_NESTING_DEPTH`. A mensagem do `system` também nomeia a Operation.
+- **Por quê:** R1, R13 (ninguém poderia confirmar).
+- **Revisores:** I5 e menor 6 da rodada 2 do C2a2.
+- **Muda:** `handler::confirmations_unheld`, `agent_reachable`, `deliver_unconfirmable`, `catalog!`.
+
+## D-0239 — Um trait por atributo `access` no E0277 (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** o E0277 da D-0231 nomeava os marcadores (`Account_frozen`), não o atributo e o tipo.
+- **Escolha:** o `define_type!` gera, por atributo `access`, `access::<Tipo>_<attr>_writes` com `#[diagnostic::on_unimplemented]` literal e supertrait `WritesAccess<marcador>` (implementado para todo `Op` que o `define_operation!` declara); é o bound do setter. O erro diz "operation `AccountFreeze` sets `frozen`, an `access` attribute of `Account`, without declaring it", nota "add `writes_access: [frozen]` to the `define_operation!` of `AccountFreeze` (`define_operation! { <name> on Account, ... }`)". O nome curto da Operation não aparece: o `define_type!` não o conhece e o `{Self}` é o marcador (`<Tipo><Nome>`); a doc do `define_operation!` diz isso. O selo de `WritesAccess`/`Declared` é por convenção (um macro que expande no crate do app o implementa, então o app também poderia); a doc diz "sealed by convention; the executor refuses regardless".
+- **Por quê:** R3 (o erro aponta o culpado em palavras).
+- **Revisores:** I6 e menor 1 da rodada 2 do C2a2.
+- **Muda:** `define_type.rs`, `run::WritesAccess`, doc do `define_operation!`, D-0231.
+
+## D-0240 — A aninhada vale pelo que o catálogo declara (C2a2, revisão 2, 2026-12-19)
+- **Dúvida:** `may_set_access` aceitava o `writes_access` do `meta` da aninhada recebida (um `Runnable` à mão poderia declarar por si). E a chave é o Object: uma aninhada sobre o mesmo Object da de fora cobriria escritas da de fora.
+- **Escolha:** a aninhada cobre só o que ela **e** a Operation de mesmo nome no catálogo (`Declarations.operations`) declaram (teste `a_nested_operation_covers_only_what_its_catalog_entry_declares`: um `batch.seal` à mão escreve através de um `item.close` à mão que diz `writes_access: [closed]`, com `closed` `access`; `Denied` sem efeito; sem o filtro, passa). A chave por Object fica: separar as escritas por Operation pede marcar cada efeito com quem o fez, o que não é barato agora; o caso só alcança `Runnable` escrito à mão (a macro não deixa uma Operation escrever através de outra sobre o próprio `self` com `access` não declarado). Resíduo registrado.
+- **Por quê:** R1 (o catálogo é a fonte), sem custo de reestruturar efeitos.
+- **Revisores:** menor 2 da rodada 2 do C2a2.
+- **Muda:** `executor.rs`.
+
+## D-0241 — Menores da revisão 2 do C2a2 (C2a2, revisão 2, 2026-12-19)
+- **Escolha:**
+  - Os conjuntos de `forbid` viram `ForbidSets { execute, confirmation }`, no lugar de `[_; 2]`.
+  - O `confirmed_by` usa a raiz do alvo (`target.root`), como o resto do pedido.
+  - O `callable` volta aos argumentos separados, com `#[allow(clippy::too_many_arguments)]` (precedente do arquivo).
+  - Mensagens:
+    - `personal_setter_unique` diz que é aproximação.
+    - `display_*` citam um atributo real do tipo.
+    - `handler_deliver_owner_unconfirmable` nomeia a Operation.
+    - O span de `agents_confirm_sensitive` vai em `agents: confirm`.
+    - O de `role_names_another_base_group` cobre o nome inteiro.
+  - Proptest novo no `authz`: os três `agents:` × as quatro entradas contra o modelo dos dois conjuntos.
+  - O `base explain` diz "refused at run time (writes access through `x`)" em `agents: allow` que escreve `access` por aninhada.
+  - A barreira de `access` em execução é provada também para `System`, e no worker para a escrita não declarada (`denied`).
+- **Por quê:** R3, R1.
+- **Revisores:** menores e I2, I7 da rodada 2 do C2a2.
+- **Muda:** `authz.rs`, `executor.rs`, `decl.rs`, macros, `explain.rs`, testes.
+
+<!-- Próxima: D-0242 -->

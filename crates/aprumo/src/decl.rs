@@ -664,7 +664,7 @@ pub const fn personal_unique(
                 .push(attr)
                 .push("` (unique) of its `")
                 .push(on.name)
-                .push("`: a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `")
+                .push("` (the macro does not follow values inside `apply`: a setter that exists is enough, an over-approximation): a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `")
                 .push(attr)
                 .push("` need not be unique, take `unique` off it"),
         );
@@ -682,7 +682,7 @@ pub const fn personal_unique(
                     .push(attr)
                     .push("` (unique) of a `")
                     .push(ty.name)
-                    .push("`: a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `")
+                    .push("` (the macro does not follow values inside `apply`: a setter that exists is enough, an over-approximation): a proposal would reveal, try by try, whether a value is taken. Write `agents: never`. Only if `")
                     .push(attr)
                     .push("` need not be unique, take `unique` off it"),
             );
@@ -699,24 +699,87 @@ pub const fn personal_unique(
     None
 }
 
+/// "a" or "an" before `word`.
+const fn article(word: &str) -> &'static str {
+    match word.as_bytes().first() {
+        Some(b'A' | b'E' | b'I' | b'O' | b'U' | b'a' | b'e' | b'i' | b'o' | b'u') => "an",
+        _ => "a",
+    }
+}
+
+/// The written name of `ty` in an attribute declaration.
+const fn push_value_type(message: Message, ty: ValueType) -> Message {
+    match ty {
+        ValueType::Text => message.push("Text"),
+        ValueType::Bool => message.push("Bool"),
+        ValueType::Int => message.push("Int"),
+        ValueType::Money(code) => message.push("Money(").push(code).push(")"),
+        ValueType::AnyMoney => message.push("Money"),
+        ValueType::Qty => message.push("Qty"),
+    }
+}
+
+/// "Mark the attributes that name a `T` with `display` (e.g. `<attr>: <Ty>
+/// display`)", with a real attribute of `ty`: its first `Text` one, or its
+/// first one.
+const fn push_display_hint(message: Message, ty: &TypeMeta) -> Message {
+    let message = message
+        .push("Mark the attributes that name ")
+        .push(article(ty.name))
+        .push(" `")
+        .push(ty.name)
+        .push("` with `display`");
+    let mut pick = None;
+    let mut a = 0;
+    while a < ty.attrs.len() {
+        if matches!(ty.attrs[a].ty, ValueType::Text) {
+            pick = Some(ty.attrs[a]);
+            break;
+        }
+        a += 1;
+    }
+    if pick.is_none() && !ty.attrs.is_empty() {
+        pick = Some(ty.attrs[0]);
+    }
+    let Some(attr) = pick else {
+        return message;
+    };
+    let message = message.push(" (e.g. `").push(attr.name).push(": ");
+    push_value_type(message, attr.ty).push(" display`)")
+}
+
 /// The message when an `agents: confirm` Operation `op` shows target
 /// `target`, of type `ty`, in mode `mode` without `read`, and `ty` has no
 /// `display` attribute (plan 0.4, RV-4).
-pub const fn display_missing(op: &str, ty: &str, target: &str, mode: &str) -> Message {
-    Message::new()
+pub const fn display_missing(op: &str, ty: &TypeMeta, target: &str, mode: &str) -> Message {
+    let message = Message::new()
         .push("operation `")
         .push(op)
         .push("` is `agents: confirm` and shows `")
-        .push(ty)
+        .push(ty.name)
         .push("` (`")
         .push(target)
         .push("`, `")
         .push(mode)
-        .push("`) without `read`: the person confirming would see only an id. Mark the attributes that name a `")
-        .push(ty)
-        .push("` with `display` (e.g. `name: Text display`), or ask `read` on `")
+        .push("`) without `read`: the person confirming would see only an id. ");
+    push_display_hint(message, ty)
+        .push(", or ask `read` on `")
         .push(target)
         .push("`")
+}
+
+/// The message when an `agents: confirm` Operation `op` shows its `self`, of
+/// type `ty`, without `read`, and `ty` has no `display` attribute.
+pub const fn display_missing_self(op: &str, ty: &TypeMeta) -> Message {
+    let message = Message::new()
+        .push("operation `")
+        .push(op)
+        .push("` is `agents: confirm` and its `self` is ")
+        .push(article(ty.name))
+        .push(" `")
+        .push(ty.name)
+        .push("` with no `display` attribute: the person confirming would see only an id. ");
+    push_display_hint(message, ty).push(", or declare `self => read`")
 }
 
 /// A role declared with `define_role!`.

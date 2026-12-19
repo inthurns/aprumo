@@ -1,7 +1,5 @@
 error: operation `account.close` is `sensitive` and says `agents: confirm`: agents never run `sensitive` Operations, confirmed or not. Write `agents: never`
- --> tests/macros/fail/agents_confirm_sensitive.rs:5:1
+ --> tests/macros/fail/agents_confirm_sensitive.rs:5:72
   |
 5 | define_operation! { close on Account, group: closing, sensitive: true, agents: confirm }
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the macro `define_operation` (in Nightly builds, run with -Z macro-backtrace for more info)
+  |                                                                        ^^^^^^^^^^^^^^^

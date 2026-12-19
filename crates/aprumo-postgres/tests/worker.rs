@@ -203,8 +203,18 @@ async fn shop_with_policies(
     roots: &[RootId],
     policies: &str,
 ) -> Result<Shop, Box<dyn Error>> {
+    shop_on(declarations, app::catalog(), roots, policies).await
+}
+
+/// Like [`shop_with_policies`], on a catalog given by hand.
+async fn shop_on(
+    declarations: Declarations,
+    catalog: aprumo::catalog::Catalog,
+    roots: &[RootId],
+    policies: &str,
+) -> Result<Shop, Box<dyn Error>> {
     let db = TestDb::fresh().await?;
-    let executor = Executor::new(declarations, app::catalog())?;
+    let executor = Executor::new(declarations, catalog)?;
     let mut app = db.connect_as(Role::App).await?;
     for root in roots {
         executor
@@ -1129,6 +1139,131 @@ fn a_system_call_to_an_operation_declaring_writes_access_dies_structural() -> Te
         assert_eq!(
             (row[0].state.as_str(), row[0].reason.as_str()),
             ("dead", "call_structural")
+        );
+        assert_eq!(s.events(ROOT_A, "order.flag").await?, 0);
+        s.db.drop().await
+    })
+}
+
+// Refs: plan 0.4 (C2a2), D-0232: an `access` write nobody declared. The
+// declarations are edited by hand so that `Order.flagged` is `access` (what
+// `define_handler!` would refuse to put in a `system` handler's `ops`):
+// `order.flag` declares neither `writes_access` nor `structural`, so it
+// passes the worker's check, and the executor refuses its write. The row
+// dies `denied`, with no effect. Two guards refuse it: the older one (a
+// `system` run acts for its owner role, and no actor acting for another
+// writes `access`) and the `writes_access` barrier; either alone keeps the
+// row `denied` (mutation: only removing both lets it through, D-0232).
+#[test]
+fn a_system_call_writing_access_undeclared_dies_denied() -> TestResult {
+    run(async {
+        let order_type = app::DECLARATIONS
+            .types
+            .iter()
+            .find(|t| t.name == "Order")
+            .ok_or("no Order")?;
+        let attrs: Vec<aprumo::decl::AttrMeta> = order_type
+            .attrs
+            .iter()
+            .map(|a| aprumo::decl::AttrMeta {
+                access: a.access || a.name == "flagged",
+                ..*a
+            })
+            .collect();
+        let order_type: &'static aprumo::decl::TypeMeta =
+            Box::leak(Box::new(aprumo::decl::TypeMeta {
+                attrs: leak(attrs),
+                ..*order_type
+            }));
+        let types: Vec<aprumo::decl::TypeMeta> = app::DECLARATIONS
+            .types
+            .iter()
+            .map(|t| if t.name == "Order" { *order_type } else { *t })
+            .collect();
+        // Every Operation on `Order` sees the edited type; `order.flag`
+        // declares nothing.
+        let runnables: Vec<Option<&'static aprumo::run::Runnable>> = app::DECLARATIONS
+            .runnables
+            .iter()
+            .map(|r| {
+                let run = (*r)?;
+                if run.self_type.name != "Order" {
+                    return Some(run);
+                }
+                let edited: &'static aprumo::run::Runnable =
+                    Box::leak(Box::new(aprumo::run::Runnable {
+                        self_type: order_type,
+                        meta: aprumo::decl::OperationMeta {
+                            writes_access: &[],
+                            agent_structural: None,
+                            structural: None,
+                            ..run.meta
+                        },
+                        ..*run
+                    }));
+                Some(edited)
+            })
+            .collect();
+        let runnables = leak(runnables);
+        let probe = runnables
+            .iter()
+            .flatten()
+            .find(|r| r.meta.name == "order.probe")
+            .copied()
+            .ok_or("no probe")?;
+        let flag_ops: &'static [(&str, &str)] = leak(vec![order_op("flag")]);
+        let declarations = Declarations {
+            types: leak(types),
+            runnables,
+            ..with_handlers(vec![hand_written(
+                "flags_undeclared",
+                PROBE,
+                Authority::System {
+                    owner: "auditor",
+                    ops: flag_ops,
+                },
+                flag_ops,
+                run_flag,
+            )])
+        };
+        let mut catalog = app::catalog();
+        for ty in &mut catalog.types {
+            if ty.name == "Order" {
+                ty.access.push(aprumo::catalog::Attr {
+                    name: "flagged",
+                    ty: aprumo::catalog::AttrType::Bool,
+                });
+            }
+        }
+        let mut s = shop_on(declarations, catalog, &[ROOT_A], "").await?;
+        // Seeded: `order.place` runs on the app's own type (`execute` takes
+        // the compiled Operation), where `flagged` is not `access`.
+        let order = aprumo_postgres::new_id()?;
+        let tx = aprumo_postgres::begin_root(&mut s.app, ROOT_A).await?;
+        tx.execute(
+            "INSERT INTO aprumo.objects (root, id, type, attrs)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Order',
+                     '{\"total\": \"10\", \"flagged\": false, \"marked\": false}')",
+            &[&common::uuid(ROOT_A.raw()), &common::uuid(order)],
+        )
+        .await?;
+        tx.commit().await?;
+        // `order.probe` over the edited type wakes the handler.
+        let call = aprumo_postgres::executor::Call {
+            root: ROOT_A,
+            caller: caller(ROOT_A, BRUNO),
+            this: Some(order),
+            run: probe,
+            input: aprumo::run::Input::values(&app::OrderProbeInput {})?,
+            once: None,
+        };
+        s.executor.execute_call(&mut s.app, call).await?;
+        s.work(ROOT_A).await?;
+        let rows = s.rows(ROOT_A).await?;
+        let row = of(&rows, "flags_undeclared");
+        assert_eq!(
+            (row[0].state.as_str(), row[0].reason.as_str()),
+            ("dead", "denied")
         );
         assert_eq!(s.events(ROOT_A, "order.flag").await?, 0);
         s.db.drop().await

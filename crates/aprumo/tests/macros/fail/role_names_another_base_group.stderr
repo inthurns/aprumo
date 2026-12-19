@@ -1,5 +1,5 @@
 error: `aprumo.confirmations` is not a group a role can name: a group is a plain name, and the only groups of the base a role names are `aprumo.inbox_own` and `aprumo.confirmations_own`
- --> tests/macros/fail/role_names_another_base_group.rs:5:41
+ --> tests/macros/fail/role_names_another_base_group.rs:5:35
   |
 5 | define_role! { teller: [payments, aprumo.confirmations] }
-  |                                         ^
+  |                                   ^^^^^^^^^^^^^^^^^^^^

@@ -21,6 +21,20 @@ const ROOT_B: RootId = RootId::from_raw(0xb);
 const CASES: u32 = 10_000;
 /// Built once: the schema and base policies do not change between cases.
 static SHARED: LazyLock<Result<Authorizer, CatalogError>> = LazyLock::new(authorizer);
+/// One authorizer per `agents:` value, every Operation of [`catalog`] set to
+/// it (`never`, `allow`, `confirm`, in that order).
+static SHARED_AGENTS: LazyLock<Result<Vec<Authorizer>, CatalogError>> = LazyLock::new(|| {
+    [Agents::Never, Agents::Allow, Agents::Confirm]
+        .into_iter()
+        .map(|agents| {
+            let mut catalog = catalog();
+            for op in &mut catalog.operations {
+                op.agents = agents;
+            }
+            Authorizer::new(catalog)
+        })
+        .collect()
+});
 
 fn op(
     name: &'static str,
@@ -669,6 +683,70 @@ proptest! {
         let decision = authz.authorize(&request(caller, operation, resource), &installed);
         if base_violated {
             prop_assert!(matches!(decision, Decision::Deny(_)), "allowed: {:?} {} {:?}", kind, operation, policies);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: CASES,
+        max_global_rejects: CASES,
+        ..ProptestConfig::default()
+    })]
+
+    /// For each `agents:` value and each entry, against the model of the
+    /// two base sets: the `execute` set (`Direct`, `Handler`) forbids an
+    /// agent in `never` and `confirm`; the confirmation set (`Proposal`,
+    /// `Confirmed`) only in `never`. No root permit lifts it.
+    #[test]
+    fn no_base_forbid_is_bypassed_in_any_entry(
+        policies in prop::collection::vec(root_policy(), 0..4),
+        agents in 0usize..3,
+        entry in 0usize..4,
+        kind in 0usize..5,
+        roles in prop::collection::vec(prop::sample::select(vec!["teller", "manager", "customer"]), 0..3),
+        operation in prop::sample::select(vec!["account.open", "account.close", "transfer.make", "transfer.view"]),
+        linked in any::<bool>(),
+    ) {
+        let shared = SHARED_AGENTS.as_ref().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let authz = shared.get(agents).ok_or_else(|| TestCaseError::fail("agents"))?;
+        let agents = [Agents::Never, Agents::Allow, Agents::Confirm][agents];
+        let installed = authz.root_policies(ROOT_B, &policies.join("\n"));
+        prop_assume!(installed.is_ok());
+        let installed = installed.map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let entry = [
+            Entry::Direct,
+            Entry::Handler,
+            Entry::Proposal,
+            Entry::Confirmed(Principal { kind: PrincipalKind::Person, id: 2 }),
+        ][entry];
+        let kind = [
+            PrincipalKind::Person,
+            PrincipalKind::Agent,
+            PrincipalKind::Integration,
+            PrincipalKind::Contact,
+            PrincipalKind::System,
+        ][kind];
+        let catalog = catalog();
+        let decl = catalog.operations.iter().find(|o| o.name == operation)
+            .ok_or_else(|| TestCaseError::fail("operation"))?;
+        let caller = caller(kind, ROOT_B, &roles);
+        let mut resource = target(decl.on, ROOT_B);
+        if linked {
+            resource.contacts.insert(caller.principal.id);
+        }
+        let agent_forbidden = match agents {
+            Agents::Never => true,
+            Agents::Allow => false,
+            Agents::Confirm => !entry.confirmation(),
+        };
+        let base_violated = (kind == PrincipalKind::Agent && agent_forbidden)
+            || (decl.sensitive && matches!(kind, PrincipalKind::Agent | PrincipalKind::Integration | PrincipalKind::System))
+            || (kind != PrincipalKind::Agent && !decl.callers.contains(&kind))
+            || (kind == PrincipalKind::Contact && !linked);
+        let decision = authz.authorize_entry(&request(caller, operation, resource), &installed, entry);
+        if base_violated {
+            prop_assert!(matches!(decision, Decision::Deny(_)), "allowed: {:?} {:?} {:?} {} {:?}", kind, agents, entry, operation, policies);
         }
     }
 }

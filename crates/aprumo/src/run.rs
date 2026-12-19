@@ -679,11 +679,14 @@ pub trait AttrMarker<const K: u64> {
 }
 
 /// Operation `Self` declares `writes_access` for the `access` attribute
-/// whose marker is `A` (plan 0.4, RV4-1). Only `define_operation!`
-/// implements it; the setter of an `access` attribute requires it, so a
-/// setter the Operation does not declare does not compile. The executor
-/// refuses any `access` write `writes_access` does not cover too (for a
-/// hand-written [`Runnable`]).
+/// whose marker is `A` (plan 0.4, RV4-1). `define_operation!` implements it;
+/// the setter of an `access` attribute requires it (through the trait
+/// `define_type!` writes for that attribute, whose error names the
+/// attribute and the type), so a setter the Operation does not declare does
+/// not compile. Sealed by convention only (a macro expanding in the app's
+/// crate implements it, so the app could too): the executor refuses any
+/// `access` write `writes_access` does not cover regardless, for a
+/// hand-written [`Runnable`] as well.
 #[diagnostic::on_unimplemented(
     message = "operation `{Self}` sets `{A}`, an `access` attribute, without declaring it",
     label = "`{A}` is an `access` attribute",
@@ -693,7 +696,8 @@ pub trait WritesAccess<A>: __sealed::Declared<A> {}
 
 #[doc(hidden)]
 pub mod __sealed {
-    /// Implemented only by `define_operation!`, with [`super::WritesAccess`].
+    /// Implemented by `define_operation!`, with [`super::WritesAccess`]
+    /// (sealed by convention; the executor refuses regardless).
     pub trait Declared<A> {}
 }
 

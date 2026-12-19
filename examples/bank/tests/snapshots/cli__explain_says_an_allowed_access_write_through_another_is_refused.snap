@@ -1,0 +1,5 @@
+---
+source: examples/bank/tests/cli.rs
+expression: line
+---
+  agents: refused at run time (writes access through `account.lock`; agents do not write access in this release)

@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: operation `order.route` is `agents: confirm` and shows `Store` (`store`, `reference`) without `read`: the person confirming would see only an id. Mark the attributes that name a `Store` with `display` (e.g. `name: Text display`), or ask `read` on `store`
+error[E0080]: evaluation panicked: operation `order.route` is `agents: confirm` and shows `Store` (`store`, `reference`) without `read`: the person confirming would see only an id. Mark the attributes that name a `Store` with `display` (e.g. `code: Text display`), or ask `read` on `store`
   --> tests/macros/fail/display_target_lookup.rs:15:1
    |
 15 | / define_operation! { route on Order, group: stores, agents: confirm,

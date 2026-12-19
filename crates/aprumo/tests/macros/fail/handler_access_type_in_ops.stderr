@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: handler `h` acts as `system`: `account.bump` in its `ops` is structural: it writes `Account`, whose attribute `frozen` is `access`; in 0.3 a `system` handler never changes who may do what; remove it
+  --> tests/macros/fail/handler_access_type_in_ops.rs:20:1
+   |
+20 | / define_handler! { h, on: Account.created, as: system(owner: clerk, ops: [account.bump]),
+21 | |     uses: { a: self => reference },
+22 | |     do: |_ev, a| op!(account.bump, a),
+23 | | }
+   | |_^ evaluation of `_` failed here

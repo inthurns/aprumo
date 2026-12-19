@@ -182,7 +182,16 @@ async fn folders_with(
     db: &TestDb,
     policies: &str,
 ) -> Result<(Executor, Client, u128), Box<dyn Error>> {
-    let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+    folders_on(db, policies, app::catalog()).await
+}
+
+/// Like [`folders_with`], on a catalog given by hand.
+async fn folders_on(
+    db: &TestDb,
+    policies: &str,
+    catalog: aprumo::catalog::Catalog,
+) -> Result<(Executor, Client, u128), Box<dyn Error>> {
+    let executor = Executor::new(app::DECLARATIONS, catalog)?;
     let mut client = db.connect_as(Role::App).await?;
     executor
         .create_root(
@@ -850,6 +859,90 @@ fn an_agent_never_creates_structural_links() -> TestResult {
             .execute::<app::FolderShare>(&mut client, ROOT_A, for_person(ANA), Some(a), &input)
             .await;
         assert!(matches!(grant, Err(ExecError::Denied)), "{grant:?}");
+        db.drop().await
+    })
+}
+
+/// How many `Share` grants the root holds.
+async fn shares(client: &mut Client) -> Result<i64, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let row = tx
+        .query_one(
+            "SELECT count(*) FROM aprumo.links WHERE type = 'Share'",
+            &[],
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(row.try_get(0)?)
+}
+
+#[test]
+fn an_agent_never_creates_structural_links_even_where_the_catalog_opens_them() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        // `agents: allow` on a grant does not compile (plan 0.4), so
+        // `callable` refuses `share` and `tidy` before the executor's own
+        // barrier. A catalog written by hand opens both to agents: the
+        // barrier (`structural_allowed`) alone must refuse them.
+        let mut catalog = app::catalog();
+        for op in &mut catalog.operations {
+            if op.name == "folder.share" || op.name == "folder.tidy" {
+                op.agents = aprumo::catalog::Agents::Allow;
+            }
+        }
+        let (executor, mut client, top) = folders_on(&db, "", catalog).await?;
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "owner", AGENT)
+            .await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(ANA),
+                AGENT,
+                &["editing", "tidying"],
+                soon(),
+            )
+            .await?;
+        let for_role = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: AGENT,
+                on_behalf_of: Some(Delegator::Role(aprumo_postgres::roles::role_id("owner"))),
+            },
+            step_up_at: Some(std::time::SystemTime::now()),
+        };
+        // A folder of its own for each agent, shared with Carla by Ana:
+        // each call meets the same state.
+        let mut folders = Vec::new();
+        for _ in 0..2 {
+            let folder = nest(&executor, &mut client, ANA, top).await?;
+            share(&executor, &mut client, ANA, folder, CARLA).await?;
+            folders.push(folder);
+        }
+        let before = shares(&mut client).await?;
+        // Every call is made, then every answer checked: each one, alone,
+        // proves the barrier.
+        let mut answers = Vec::new();
+        let agents = [("role", for_role), ("person", for_person(ANA))];
+        for ((who, agent), a) in agents.into_iter().zip(folders) {
+            let input = app::FolderShareInput { who: Id(BRUNO.id) };
+            let grant = executor
+                .execute::<app::FolderShare>(&mut client, ROOT_A, agent, Some(a), &input)
+                .await;
+            answers.push((who, "share", grant.map(|_| ())));
+            let input = app::FolderTidyInput { who: Id(CARLA.id) };
+            let removed = executor
+                .execute::<app::FolderTidy>(&mut client, ROOT_A, agent, Some(a), &input)
+                .await;
+            answers.push((who, "tidy", removed.map(|_| ())));
+        }
+        let let_through = answers
+            .iter()
+            .filter(|a| !matches!(a.2, Err(ExecError::Denied)))
+            .count();
+        assert_eq!(let_through, 0, "{answers:?}");
+        assert_eq!(shares(&mut client).await?, before, "no effect");
         db.drop().await
     })
 }

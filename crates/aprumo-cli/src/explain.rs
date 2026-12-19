@@ -1297,11 +1297,16 @@ fn explain_owned_list(
 fn agents_line(meta: &OperationMeta, agents: Agents) -> String {
     match agents {
         Agents::Never => "never".to_owned(),
-        Agents::Allow => match meta.writes_access.first() {
-            Some(attr) => format!(
+        // `agents: allow` compiles with an `access` write, its own or a
+        // nested one's, and is refused at run time (plan 0.4, until C4).
+        Agents::Allow => match (meta.writes_access.first().copied(), meta.agent_structural) {
+            (Some(attr), _) | (None, Some(Structural::Access { attr, .. })) => format!(
                 "refused at run time (writes access `{attr}`; agents do not write access in this release)"
             ),
-            None => "allowed".to_owned(),
+            (None, Some(Structural::Nested(op))) => format!(
+                "refused at run time (writes access through `{op}`; agents do not write access in this release)"
+            ),
+            (None, Some(Structural::Link(_)) | None) => "allowed".to_owned(),
         },
         Agents::Confirm => {
             let why = match meta.agent_structural {

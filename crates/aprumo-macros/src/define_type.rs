@@ -485,8 +485,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         // The setter of an `access` attribute exists only for an
         // Operation that declares it in `writes_access` (plan 0.4, RV4-1).
         let bound = if a.access {
-            let attr_marker = format_ident!("{}_{}", name, a.name);
-            quote!(where Op: ::aprumo::run::WritesAccess<access::#attr_marker>)
+            let writes = format_ident!("{}_{}_writes", name, a.name);
+            quote!(where Op: access::#writes)
         } else {
             TokenStream::new()
         };
@@ -505,6 +505,28 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .map(|a| format_ident!("{}_{}", name, a.name))
         .collect();
     let attr_keys: Vec<String> = attrs.iter().map(|a| a.name.to_string()).collect();
+    // One trait per `access` attribute, the bound of its setter: its
+    // `on_unimplemented` names the attribute and the type in words (plan
+    // 0.4, RV4-1).
+    let access_traits = attrs.iter().filter(|a| a.access).map(|a| {
+        let marker = format_ident!("{}_{}", name, a.name);
+        let writes = format_ident!("{}_{}_writes", name, a.name);
+        let attr = a.name.to_string();
+        let message = format!(
+            "operation `{{Self}}` sets `{attr}`, an `access` attribute of `{type_name}`, without declaring it"
+        );
+        let label = format!("`{attr}` is an `access` attribute of `{type_name}`");
+        let note = format!(
+            "add `writes_access: [{attr}]` to the `define_operation!` of `{{Self}}` (`define_operation! {{{{ <name> on {type_name}, ... }}}}`)"
+        );
+        quote! {
+            #[doc = concat!("Operation `Self` declares `writes_access: [", #attr, "]`.")]
+            #[diagnostic::on_unimplemented(message = #message, label = #label, note = #note)]
+            #[allow(non_camel_case_types)]
+            pub trait #writes: ::aprumo::run::WritesAccess<#marker> {}
+            impl<T: ::aprumo::run::WritesAccess<#marker>> #writes for T {}
+        }
+    });
 
     Ok(quote! {
         // The setters live in a module of their own: `apply`, written in the
@@ -535,6 +557,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     #[allow(non_camel_case_types)]
                     pub struct #attr_markers;
                 )*
+                #(#access_traits)*
             }
 
             #(

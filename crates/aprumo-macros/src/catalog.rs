@@ -378,8 +378,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             if let Some(message) = ::aprumo::handler::inbox_unheld(ROLES, HANDLERS) {
                 panic!("{}", message.as_str());
             }
-            // `agents: confirm` needs someone who can confirm (plan 0.4).
-            if let Some(message) = ::aprumo::handler::confirmations_unheld(OPERATIONS, ROLES) {
+            // `agents: confirm`, and a delivery an agent sets off, need
+            // someone who can confirm (plan 0.4).
+            if let Some(message) = ::aprumo::handler::confirmations_unheld(OPERATIONS, ROLES, HANDLERS) {
                 panic!("{}", message.as_str());
             }
             if let Some(name) = ::aprumo::decl::base_name_taken(&DECLARATIONS, ROLES, HANDLERS) {

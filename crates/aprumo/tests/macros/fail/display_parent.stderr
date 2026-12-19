@@ -1,0 +1,8 @@
+error[E0080]: evaluation panicked: operation `order.bump` is `agents: confirm` and shows `Store` (`p`, `reference`) without `read`: the person confirming would see only an id. Mark the attributes that name a `Store` with `display` (e.g. `name: Text display`), or ask `read` on `p`
+  --> tests/macros/fail/display_parent.rs:15:1
+   |
+15 | / define_operation! { bump on Order, group: sales, agents: confirm,
+16 | |     uses: { p: parent => reference },
+17 | |     apply: |order, _input, _p| order.set_total(1),
+18 | | }
+   | |_^ evaluation of `_` failed here

@@ -18,7 +18,6 @@ use syn::{Ident, Token};
 use crate::common::{group, parse_with};
 use proc_macro2::Delimiter;
 use syn::ext::IdentExt;
-use syn::spanned::Spanned;
 
 /// The base's groups a role may name, as written.
 const BASE_GROUPS: [(&str, &str); 2] = [("aprumo", "inbox_own"), ("aprumo", "confirmations_own")];
@@ -37,8 +36,8 @@ fn groups_of(value: &TokenStream) -> syn::Result<Vec<String>> {
                 let second = Ident::parse_any(input)?;
                 let base = BASE_GROUPS.iter().any(|(a, b)| first == a && second == b);
                 if !base {
-                    return Err(syn::Error::new(
-                        dot.span(),
+                    return Err(syn::Error::new_spanned(
+                        quote::quote!(#first #dot #second),
                         format!(
                             "`{first}.{second}` is not a group a role can name: a group is a plain name, and the only groups of the base a role names are `aprumo.inbox_own` and `aprumo.confirmations_own`"
                         ),

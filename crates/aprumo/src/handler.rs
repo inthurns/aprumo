@@ -1589,18 +1589,16 @@ pub const fn inbox_unheld(roles: &[RoleMeta], handlers: &[HandlerMeta]) -> Optio
     )
 }
 
-/// When some Operation is `agents: confirm` and no role includes
-/// [`CONFIRMATIONS_OWN_GROUP`]: the message. Nobody could confirm what an
-/// agent proposes.
-// Refs: plan 0.4; R13.
-pub const fn confirmations_unheld(ops: &[OperationMeta], roles: &[RoleMeta]) -> Option<Message> {
-    let mut o = 0;
-    while o < ops.len() && !matches!(ops[o].agents, crate::catalog::Agents::Confirm) {
-        o += 1;
-    }
-    if o == ops.len() {
-        return None;
-    }
+/// When nobody could confirm what an agent sets off, the message: some
+/// Operation is `agents: confirm`, or some handler (`system` or `causer`)
+/// delivers and an agent can set it off (its delivery waits for a person),
+/// and no role includes [`CONFIRMATIONS_OWN_GROUP`].
+// Refs: plan 0.4 (RV2-7); R13.
+pub const fn confirmations_unheld(
+    ops: &[OperationMeta],
+    roles: &[RoleMeta],
+    handlers: &[HandlerMeta],
+) -> Option<Message> {
     let mut r = 0;
     while r < roles.len() {
         if crate::decl::contains(roles[r].groups, CONFIRMATIONS_OWN_GROUP) {
@@ -1608,50 +1606,76 @@ pub const fn confirmations_unheld(ops: &[OperationMeta], roles: &[RoleMeta]) -> 
         }
         r += 1;
     }
-    Some(
-        Message::new()
-            .push("operation `")
-            .push(ops[o].name)
-            .push("` is `agents: confirm`, and no role includes `")
-            .push(CONFIRMATIONS_OWN_GROUP)
-            .push("`: nobody could confirm what an agent proposes. Add `aprumo.confirmations_own` to the roles of the people who delegate to agents (e.g. `define_role! { teller: [..., aprumo.confirmations_own] }`)"),
-    )
+    let mut o = 0;
+    while o < ops.len() {
+        if matches!(ops[o].agents, crate::catalog::Agents::Confirm) {
+            return Some(
+                Message::new()
+                    .push("operation `")
+                    .push(ops[o].name)
+                    .push("` is `agents: confirm`, and no role includes `")
+                    .push(CONFIRMATIONS_OWN_GROUP)
+                    .push("`: nobody could confirm what an agent proposes. Add `aprumo.confirmations_own` to the roles of the people who delegate to agents (e.g. `define_role! { teller: [..., aprumo.confirmations_own] }`)"),
+            );
+        }
+        o += 1;
+    }
+    let mut h = 0;
+    while h < handlers.len() {
+        if !handlers[h].delivers.is_empty()
+            && let Some(op) = agent_reachable(ops, handlers, h, handlers.len())
+        {
+            return Some(
+                Message::new()
+                    .push("handler `")
+                    .push(handlers[h].name)
+                    .push("` delivers, and `")
+                    .push(ops[op].name)
+                    .push("`, open to agents, sets it off: a delivery an agent sets off waits for a person to confirm it, and no role includes `")
+                    .push(CONFIRMATIONS_OWN_GROUP)
+                    .push("`. Add `aprumo.confirmations_own` to the roles of the people who delegate to agents"),
+            );
+        }
+        h += 1;
+    }
+    None
 }
 
-/// Whether handler `index` can be woken, directly or through a chain of
-/// handlers (up to `depth` links), by an Operation that is not
-/// `agents: never`: an over-approximation (R1). A handler's own calls count
-/// as the Operations it may call (`calls`), whatever their `agents:`.
+/// The Operation, not `agents: never`, that can wake handler `index`,
+/// directly or through a chain of handlers (up to `depth` links): an
+/// over-approximation (R1). A handler's own calls count as the Operations
+/// it may call (`calls`), whatever their `agents:`. The catalog refuses
+/// cycles, so a chain is never longer than the number of handlers.
 const fn agent_reachable(
     ops: &[OperationMeta],
     handlers: &[HandlerMeta],
     index: usize,
     depth: usize,
-) -> bool {
+) -> Option<usize> {
     let mut o = 0;
     while o < ops.len() {
         let open = !matches!(ops[o].agents, crate::catalog::Agents::Never);
         if open && wakes(ops, o, &handlers[index].on) {
-            return true;
+            return Some(o);
         }
         o += 1;
     }
     if depth == 0 {
-        return false;
+        return None;
     }
     // A handler that some agent sets off, and that calls an Operation
     // waking this one, sets it off too.
     let mut h = 0;
     while h < handlers.len() {
-        if h != index
-            && handler_wakes(ops, handlers, h, index)
-            && agent_reachable(ops, handlers, h, depth - 1)
-        {
-            return true;
+        if h != index && handler_wakes(ops, handlers, h, index) {
+            let found = agent_reachable(ops, handlers, h, depth - 1);
+            if found.is_some() {
+                return found;
+            }
         }
         h += 1;
     }
-    false
+    None
 }
 
 /// Whether handler `from` calls an Operation that wakes handler `to`.
@@ -1688,11 +1712,12 @@ pub const fn deliver_unconfirmable(
     let Authority::System { owner, .. } = handlers[index].authority else {
         return None;
     };
-    if handlers[index].delivers.is_empty()
-        || !agent_reachable(ops, handlers, index, MAX_NESTING_DEPTH)
-    {
+    if handlers[index].delivers.is_empty() {
         return None;
     }
+    let Some(op) = agent_reachable(ops, handlers, index, handlers.len()) else {
+        return None;
+    };
     let mut r = 0;
     while r < roles.len() && !same_name(roles[r].name, owner) {
         r += 1;
@@ -1707,9 +1732,11 @@ pub const fn deliver_unconfirmable(
             .push(handlers[index].name)
             .push("` (`system`, owner `")
             .push(owner)
-            .push("`) delivers, and a delivery an agent sets off waits for a member of `")
+            .push("`) delivers, and `")
+            .push(ops[op].name)
+            .push("`, open to agents, sets it off: a delivery an agent sets off waits for a member of `")
             .push(owner)
-            .push("` to confirm it: add `aprumo.confirmations_own` to role `")
+            .push("` to confirm it. Add `aprumo.confirmations_own` to role `")
             .push(owner)
             .push("`"),
     )

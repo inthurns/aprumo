@@ -28,8 +28,10 @@ define_operation! { make on Transfer, group: payments, creates: true,
   within its delegation), `confirm` (an agent's call waits for its person
   to confirm it) or `never`. `agents:` omitted is `agents: never`. Refused
   at compile time: `allow` on an Operation that creates or removes a
-  structural Link (`grant`, `member_of`, a `cedar_attr`); `confirm` on a
-  `sensitive` Operation or with `writes_access`; an Operation open to more
+  structural Link (`grant`, `member_of`, a `cedar_attr`), itself or
+  through an Operation it writes through; `confirm` on a `sensitive`
+  Operation, or with `writes_access` (its own or that of an Operation it
+  writes through); an Operation open to more
   agents than one it writes through (`allow` over `confirm` or `never`,
   `confirm` over `never`); and, under `confirm`, every Object shown without
   `read` whose type has no `display` attribute (principals are shown by id
@@ -37,8 +39,12 @@ define_operation! { make on Transfer, group: payments, creates: true,
   `unique` attribute.
 - **`writes_access: [attr, ...]`** (since 0.4): the `access` attributes of
   its own type it may set. The setter of an `access` attribute
-  (`set_frozen`) compiles only in an Operation that declares it; the
-  executor refuses any other `access` write, for every caller. An agent
+  (`set_frozen`) compiles only in an Operation that declares it; without
+  it the error (E0277) names the attribute and its type ("operation
+  `AccountFreeze` sets `frozen`, an `access` attribute of `Account`,
+  without declaring it"), with the Operation by its generated marker
+  (`<Type><Name>`). The executor refuses any other `access` write, for
+  every caller. An agent
   writes no `access` attribute in 0.4 (`agents: allow` with
   `writes_access` compiles, and agents are refused at run time).
 - **`uses { name: path => modes }`**: every Object the Operation touches,
