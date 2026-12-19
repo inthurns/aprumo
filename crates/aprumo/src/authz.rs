@@ -7,7 +7,8 @@
 //! 2. One `permit` per Operation: its permission group (the only rule).
 //! 3. The base `forbid`s, which no root policy can override: across roots,
 //!    Contacts outside what is linked to them, callers outside `callers`,
-//!    agents outside `agents: allow`, and agents, integrations and the system
+//!    agents outside `agents: allow` (a confirmation opens `agents: confirm`
+//!    too, see [`Entry`]), and agents, integrations and the system
 //!    on `sensitive` Operations.
 //!
 //! Each root adds its own policies, checked by [`Authorizer::root_policies`]:
@@ -27,7 +28,7 @@ use cedar_policy::{
 };
 use serde_json::{Value as Json, json};
 
-use crate::catalog::{AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, LinkEnd};
+use crate::catalog::{Agents, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, LinkEnd};
 use crate::id::RootId;
 use crate::principal::{Principal, PrincipalKind};
 
@@ -59,6 +60,69 @@ const NEVER_SENSITIVE: [PrincipalKind; 3] = [
 pub const VIA: &str = "via";
 /// `context.via` of a request that is not a handler run.
 pub const VIA_DIRECT: &str = "direct";
+/// `context.via` of a handler run.
+const VIA_HANDLER: &str = "handler";
+
+/// The context attribute of a confirmed call: the person who confirmed it.
+/// `context.via` is `"direct"` for a confirmed call too; only `context has
+/// confirmed_by` says a person confirmed it. Only [`Entry::Confirmed`]
+/// writes it, and an Operation cannot declare a context attribute so
+/// named.
+// Refs: plan 0.4, D-0195, D-0211.
+pub const CONFIRMED_BY: &str = "confirmed_by";
+
+/// The door a request came through. It picks the base policy set and
+/// writes `context.via` and `context.confirmed_by`; a request's own
+/// `context` never carries them. Root policies see only those two values:
+/// a confirmed call is `via == "direct"`, and only `context has
+/// confirmed_by` tells a person confirmed it.
+///
+/// `Proposal` and `Confirmed` belong to the executor: only its `propose`
+/// and `confirm` choose them, after their own checks. An app that passes
+/// them to [`Authorizer::authorize_entry`] gets a decision and nothing
+/// else: no confirmation, no step-up check, no record.
+// Refs: plan 0.4, D-0195, D-0196, D-0210.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// `execute` and every call that is neither a handler run nor a
+    /// confirmation: `via = "direct"`; base set of `execute`.
+    Direct,
+    /// A handler run: `via = "handler"`; base set of `execute`.
+    Handler,
+    /// The agent's run that `propose` undoes: `via = "direct"`; the
+    /// confirmation base set (`base:agents` forbids only `agents: never`).
+    Proposal,
+    /// The run of `confirm`, for both sides (the agent and the person
+    /// confirming): `via = "direct"`, `confirmed_by` = the person; the
+    /// confirmation base set. The principal must be a `Person`; any other
+    /// kind is a malformed request (denied).
+    Confirmed(Principal),
+}
+
+impl Entry {
+    /// Whether this entry uses the confirmation base set. Exhaustive: a new
+    /// entry does not compile until it is decided.
+    const fn confirmation(self) -> bool {
+        match self {
+            Entry::Direct | Entry::Handler => false,
+            Entry::Proposal | Entry::Confirmed(_) => true,
+        }
+    }
+
+    /// `context.via` and `context.confirmed_by` of this entry; `None` for a
+    /// `Confirmed` by anyone but a person.
+    fn context(self) -> Option<(&'static str, Option<Principal>)> {
+        match self {
+            Entry::Direct | Entry::Proposal => Some((VIA_DIRECT, None)),
+            Entry::Handler => Some((VIA_HANDLER, None)),
+            Entry::Confirmed(person) if person.kind == PrincipalKind::Person => {
+                Some((VIA_DIRECT, Some(person)))
+            }
+            Entry::Confirmed(_) => None,
+        }
+    }
+}
 
 /// A value of an attribute or of the context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,13 +382,37 @@ pub struct RootPolicies {
     /// For each root policy, in text order: whether it is a permit, and
     /// whether its condition reads a resource or context attribute.
     effects: Vec<(bool, bool)>,
+    /// The same root policies over the confirmation base set
+    /// ([`Entry::Proposal`], [`Entry::Confirmed`]).
+    confirmation_set: PolicySet,
     /// The forbids alone (base and root) over a permit of everything, for
-    /// [`Authorizer::forbidden`]: built once, not per request. `None` when
-    /// it cannot be built (then everything is forbidden).
-    forbids: Option<PolicySet>,
+    /// [`Authorizer::forbidden`]: built once, not per request, for each
+    /// base set (`execute`, confirmation). `None` when it cannot be built
+    /// (then everything is forbidden).
+    forbids: [Option<PolicySet>; 2],
     /// The same without the base owner forbids, for
     /// [`Authorizer::forbidden_for_agent`].
-    agent_forbids: Option<PolicySet>,
+    agent_forbids: [Option<PolicySet>; 2],
+}
+
+impl RootPolicies {
+    /// The full set (base and root) of `entry`.
+    fn set_of(&self, entry: Entry) -> &PolicySet {
+        match entry.confirmation() {
+            false => &self.set,
+            true => &self.confirmation_set,
+        }
+    }
+
+    /// The forbids alone of `entry`.
+    fn forbids_of(&self, entry: Entry) -> Option<&PolicySet> {
+        self.forbids[usize::from(entry.confirmation())].as_ref()
+    }
+
+    /// The forbids alone of `entry`, without the base owner forbids.
+    fn agent_forbids_of(&self, entry: Entry) -> Option<&PolicySet> {
+        self.agent_forbids[usize::from(entry.confirmation())].as_ref()
+    }
 }
 
 /// One caller's forbid checks of one Operation, target after target (see
@@ -332,6 +420,8 @@ pub struct RootPolicies {
 pub struct ForbidChecks<'a> {
     authorizer: &'a Authorizer,
     policies: &'a RootPolicies,
+    /// The forbids of the entry the checks were built for.
+    forbids: Option<&'a PolicySet>,
     entities: Entities,
     principal: EntityUid,
     action: EntityUid,
@@ -396,7 +486,7 @@ impl ForbidChecks<'_> {
 
     fn evaluate(&mut self, target: &Target, json: Json) -> bool {
         self.evaluations += 1;
-        let Some(set) = &self.policies.forbids else {
+        let Some(set) = self.forbids else {
             return true;
         };
         let schema = &self.authorizer.schema;
@@ -492,8 +582,13 @@ pub struct Authorizer {
     warnings: Vec<CatalogWarning>,
     schema: Schema,
     schema_text: String,
+    /// The base set of `execute` ([`Entry::Direct`], [`Entry::Handler`]).
     base_text: String,
     base: PolicySet,
+    /// The confirmation base set ([`Entry::Proposal`], [`Entry::Confirmed`]):
+    /// `base:agents` forbids only `agents: never`.
+    confirmation_text: String,
+    confirmation_base: PolicySet,
 }
 
 impl Authorizer {
@@ -505,27 +600,19 @@ impl Authorizer {
             Schema::from_cedarschema_str(&schema_text).map_err(|e| CatalogError::Schema {
                 message: e.to_string(),
             })?;
-        let base_text = base_text(&catalog);
-        let base = named_policies(&base_text).ok_or_else(|| CatalogError::Schema {
-            message: "base policies do not parse".into(),
-        })?;
-        let validation = Validator::new(schema.clone()).validate(&base, ValidationMode::Strict);
-        if !validation.validation_passed() {
-            return Err(CatalogError::Schema {
-                message: validation
-                    .validation_errors()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            });
-        }
+        let execute_text = base_text(&catalog, false);
+        let base = checked_base(&schema, &execute_text)?;
+        let confirmation_text = base_text(&catalog, true);
+        let confirmation_base = checked_base(&schema, &confirmation_text)?;
         Ok(Self {
             catalog,
             warnings,
             schema,
             schema_text,
-            base_text,
+            base_text: execute_text,
             base,
+            confirmation_text,
+            confirmation_base,
         })
     }
 
@@ -540,9 +627,20 @@ impl Authorizer {
     }
 
     /// The generated base policies: one permit per Operation, then the base
-    /// forbids.
+    /// forbids. The set of `execute`: `base_text_entry(Entry::Direct)`.
     pub fn base_text(&self) -> &str {
         &self.base_text
+    }
+
+    /// The generated base policies of `entry`'s set: `execute`'s for
+    /// [`Entry::Direct`] and [`Entry::Handler`], the confirmation's (whose
+    /// `base:agents` forbids only `agents: never`) for [`Entry::Proposal`]
+    /// and [`Entry::Confirmed`].
+    pub fn base_text_entry(&self, entry: Entry) -> &str {
+        match entry.confirmation() {
+            false => &self.base_text,
+            true => &self.confirmation_text,
+        }
     }
 
     /// Checks a root's policy text and merges it with the base policies.
@@ -565,6 +663,7 @@ impl Authorizer {
 
         let allowed = self.root_readable_attrs();
         let mut set = self.base.clone();
+        let mut confirmation_set = self.confirmation_base.clone();
         let mut unlocks = Vec::new();
         let mut permits = BTreeSet::new();
         let mut effects = Vec::new();
@@ -661,47 +760,78 @@ impl Authorizer {
             unlocks.push((actions, read));
 
             let renamed = policy.new_id(PolicyId::new(format!("root:{index}")));
-            set.add(renamed).map_err(|e| PolicyError::Parse {
-                message: e.to_string(),
-            })?;
+            for target in [&mut set, &mut confirmation_set] {
+                target
+                    .add(renamed.clone())
+                    .map_err(|e| PolicyError::Parse {
+                        message: e.to_string(),
+                    })?;
+            }
         }
 
-        // 5. The Cedar validator, against the schema.
-        let validation = Validator::new(self.schema.clone()).validate(&set, ValidationMode::Strict);
-        if !validation.validation_passed() {
-            return Err(PolicyError::Invalid {
-                messages: validation
-                    .validation_errors()
-                    .map(|e| e.to_string())
-                    .collect(),
-            });
+        // 5. The Cedar validator, against the schema (both base sets).
+        for checked in [&set, &confirmation_set] {
+            let validation =
+                Validator::new(self.schema.clone()).validate(checked, ValidationMode::Strict);
+            if !validation.validation_passed() {
+                return Err(PolicyError::Invalid {
+                    messages: validation
+                        .validation_errors()
+                        .map(|e| e.to_string())
+                        .collect(),
+                });
+            }
         }
-        let forbids = forbids_over_everything(&set, |_| true);
-        let agent_forbids = forbids_over_everything(&set, |id| !id.starts_with(BASE_OWNER_PREFIX));
+        let not_owner = |id: &str| !id.starts_with(BASE_OWNER_PREFIX);
+        let forbids = [
+            forbids_over_everything(&set, |_| true),
+            forbids_over_everything(&confirmation_set, |_| true),
+        ];
+        let agent_forbids = [
+            forbids_over_everything(&set, not_owner),
+            forbids_over_everything(&confirmation_set, not_owner),
+        ];
         Ok(RootPolicies {
             root,
             set,
             unlocks,
             permits,
             effects,
+            confirmation_set,
             forbids,
             agent_forbids,
         })
     }
 
-    /// Decides a request against the base and the target root's policies.
-    /// Anything malformed (unknown Operation, wrong resource type, missing
-    /// context, undeclared attribute, policies of another root) is denied,
+    /// Decides a request against the base and the target root's policies,
+    /// as [`Entry::Direct`]. Anything malformed (unknown Operation, wrong
+    /// resource type, missing context, undeclared attribute, a context that
+    /// carries `via` or `confirmed_by`, policies of another root) is denied,
     /// and so is any request where a policy fails to evaluate.
     pub fn authorize(&self, request: &Request, policies: &RootPolicies) -> Decision {
+        self.authorize_entry(request, policies, Entry::Direct)
+    }
+
+    /// [`Authorizer::authorize`] for a request that came through `entry`:
+    /// the base set and `context.via` (and `context.confirmed_by`) are the
+    /// entry's.
+    pub fn authorize_entry(
+        &self,
+        request: &Request,
+        policies: &RootPolicies,
+        entry: Entry,
+    ) -> Decision {
         if policies.root != request.target.root {
             return Decision::Deny(vec![]);
         }
-        let Some((cedar_request, entities)) = self.cedar_inputs(request) else {
+        let Some((cedar_request, entities)) = self.cedar_inputs(request, entry) else {
             return Decision::Deny(vec![]);
         };
-        let response =
-            cedar_policy::Authorizer::new().is_authorized(&cedar_request, &policies.set, &entities);
+        let response = cedar_policy::Authorizer::new().is_authorized(
+            &cedar_request,
+            policies.set_of(entry),
+            &entities,
+        );
         // Cedar skips a policy whose evaluation errors (e.g. overflow); a
         // skipped forbid would let the request through. Fail closed.
         if response.diagnostics().errors().next().is_some() {
@@ -724,7 +854,17 @@ impl Authorizer {
     /// `<type>.read`'s permits, never its forbids. Anything malformed, or a policy that fails to
     /// evaluate, counts as forbidden.
     pub fn forbidden(&self, request: &Request, policies: &RootPolicies) -> bool {
-        self.forbidden_by(request, policies, policies.forbids.as_ref())
+        self.forbidden_entry(request, policies, Entry::Direct)
+    }
+
+    /// [`Authorizer::forbidden`] for a request that came through `entry`.
+    pub fn forbidden_entry(
+        &self,
+        request: &Request,
+        policies: &RootPolicies,
+        entry: Entry,
+    ) -> bool {
+        self.forbidden_by(request, policies, policies.forbids_of(entry), entry)
     }
 
     /// Like [`Authorizer::forbidden`], leaving out the base owner forbids
@@ -734,10 +874,21 @@ impl Authorizer {
     /// here: use [`Authorizer::forbidden`]. An error counts as forbidden.
     // Refs: D-0037.
     pub fn forbidden_for_agent(&self, request: &Request, policies: &RootPolicies) -> bool {
+        self.forbidden_for_agent_entry(request, policies, Entry::Direct)
+    }
+
+    /// [`Authorizer::forbidden_for_agent`] for a request that came through
+    /// `entry`.
+    pub fn forbidden_for_agent_entry(
+        &self,
+        request: &Request,
+        policies: &RootPolicies,
+        entry: Entry,
+    ) -> bool {
         if request.caller.principal.kind != PrincipalKind::Agent {
             return true;
         }
-        self.forbidden_by(request, policies, policies.agent_forbids.as_ref())
+        self.forbidden_by(request, policies, policies.agent_forbids_of(entry), entry)
     }
 
     /// The forbids of `set` over a permit of everything: denied, or anything
@@ -747,6 +898,7 @@ impl Authorizer {
         request: &Request,
         policies: &RootPolicies,
         set: Option<&PolicySet>,
+        entry: Entry,
     ) -> bool {
         if policies.root != request.target.root {
             return true;
@@ -754,7 +906,7 @@ impl Authorizer {
         let Some(set) = set else {
             return true;
         };
-        let Some((cedar_request, entities)) = self.cedar_inputs(request) else {
+        let Some((cedar_request, entities)) = self.cedar_inputs(request, entry) else {
             return true;
         };
         let response =
@@ -913,8 +1065,18 @@ impl Authorizer {
         Some(Grounds::Base(id.to_owned()))
     }
 
-    /// The Cedar request and entities for a request, if it is well formed.
-    fn cedar_inputs(&self, request: &Request) -> Option<(cedar_policy::Request, Entities)> {
+    /// The Cedar request and entities for a request that came through
+    /// `entry`, if it is well formed. A request's own context never says
+    /// how it came: one with `via` or `confirmed_by` is malformed.
+    fn cedar_inputs(
+        &self,
+        request: &Request,
+        entry: Entry,
+    ) -> Option<(cedar_policy::Request, Entities)> {
+        if request.context.contains_key(VIA) || request.context.contains_key(CONFIRMED_BY) {
+            return None;
+        }
+        let (via, confirmed_by) = entry.context()?;
         let operation = self
             .catalog
             .operations
@@ -934,11 +1096,15 @@ impl Authorizer {
         for (name, value) in &request.context {
             context.insert(name.clone(), value_json(value, request.target.root)?);
         }
-        // Every request says how it came: `direct` unless the executor says
-        // `handler` (a run of a handler, plan 0.3 RV-26).
-        context
-            .entry(VIA.to_owned())
-            .or_insert_with(|| Json::String(VIA_DIRECT.to_owned()));
+        // Every request says how it came, by its entry and by nothing else
+        // (plan 0.3 RV-26, plan 0.4 D-0196): written over anything.
+        context.insert(VIA.to_owned(), Json::String(via.to_owned()));
+        if let Some(person) = confirmed_by {
+            context.insert(
+                CONFIRMED_BY.to_owned(),
+                entity_ref("Person", &entity_id(request.caller.root, person.id)),
+            );
+        }
         let context =
             Context::from_json_value(Json::Object(context), Some((&self.schema, &action))).ok()?;
         let cedar_request =
@@ -1047,6 +1213,19 @@ impl Authorizer {
         operation: &str,
         policies: &'a RootPolicies,
     ) -> Option<ForbidChecks<'a>> {
+        self.forbid_checks_entry(caller, operation, policies, Entry::Direct)
+    }
+
+    /// [`Authorizer::forbid_checks`] for calls that came through `entry`
+    /// (`None` also for a `Confirmed` by anyone but a person).
+    pub fn forbid_checks_entry<'a>(
+        &'a self,
+        caller: &Caller,
+        operation: &str,
+        policies: &'a RootPolicies,
+        entry: Entry,
+    ) -> Option<ForbidChecks<'a>> {
+        let (via, confirmed_by) = entry.context()?;
         let operation = self
             .catalog
             .operations
@@ -1055,11 +1234,18 @@ impl Authorizer {
         let action = uid("Action", operation.name)?;
         let (principal, entities) = self.caller_entities(caller, caller.root, &[])?;
         let entities = Entities::from_json_value(Json::Array(entities), Some(&self.schema)).ok()?;
+        let mut context = serde_json::Map::new();
+        context.insert(VIA.to_owned(), Json::String(via.to_owned()));
+        if let Some(person) = confirmed_by {
+            context.insert(
+                CONFIRMED_BY.to_owned(),
+                entity_ref("Person", &entity_id(caller.root, person.id)),
+            );
+        }
         let context =
-            Context::from_json_value(json!({ VIA: VIA_DIRECT }), Some((&self.schema, &action)))
-                .ok()?;
-        let named_types = policies
-            .forbids
+            Context::from_json_value(Json::Object(context), Some((&self.schema, &action))).ok()?;
+        let forbids = policies.forbids_of(entry);
+        let named_types = forbids
             .iter()
             .flat_map(|set| set.policies())
             .flat_map(|p| p.entity_literals())
@@ -1068,6 +1254,7 @@ impl Authorizer {
         Some(ForbidChecks {
             authorizer: self,
             policies,
+            forbids,
             entities,
             principal,
             action,
@@ -1120,13 +1307,18 @@ fn schema_text(catalog: &Catalog) -> String {
         ));
     }
     let principals: Vec<&str> = CALLER_KINDS.iter().filter_map(|k| cedar_kind(*k)).collect();
+    out.push_str(
+        "  // `context.via` is \"direct\" for a confirmed call too; only `context has confirmed_by` says a person confirmed it.\n",
+    );
     for decl in &catalog.operations {
-        // `via` first: always there, never declared by the Operation.
-        let context: Vec<String> = std::iter::once(format!("{VIA}: String"))
+        // `via` and `confirmed_by` first: the base's, never declared by
+        // the Operation.
+        let context: Vec<String> = [format!("{VIA}: String"), format!("{CONFIRMED_BY}?: Person")]
+            .into_iter()
             .chain(
                 decl.context
                     .iter()
-                    .filter(|a| a.name != VIA)
+                    .filter(|a| a.name != VIA && a.name != CONFIRMED_BY)
                     .map(|a| format!("{}: {}", a.name, attr_type(a.ty))),
             )
             .collect();
@@ -1146,8 +1338,28 @@ fn schema_text(catalog: &Catalog) -> String {
 /// rows the caller owns (`base:owner:<rm>.view_own`).
 pub const BASE_OWNER_PREFIX: &str = "base:owner:";
 
-/// The base policies for a catalog, each with an `@id`.
-fn base_text(catalog: &Catalog) -> String {
+/// Parses a base text and validates it against the schema.
+fn checked_base(schema: &Schema, text: &str) -> Result<PolicySet, CatalogError> {
+    let base = named_policies(text).ok_or_else(|| CatalogError::Schema {
+        message: "base policies do not parse".into(),
+    })?;
+    let validation = Validator::new(schema.clone()).validate(&base, ValidationMode::Strict);
+    if !validation.validation_passed() {
+        return Err(CatalogError::Schema {
+            message: validation
+                .validation_errors()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        });
+    }
+    Ok(base)
+}
+
+/// The base policies for a catalog, each with an `@id`: the set of
+/// `execute`, or the confirmation set (`confirmation`), which differ only
+/// in `base:agents`.
+fn base_text(catalog: &Catalog, confirmation: bool) -> String {
     let action = |name: &str| format!("{NAMESPACE}::Action::\"{name}\"");
     let actions = |names: Vec<&str>| names.into_iter().map(action).collect::<Vec<_>>().join(", ");
     let mut out = String::new();
@@ -1208,11 +1420,16 @@ fn base_text(catalog: &Catalog) -> String {
         ));
     }
 
-    // Agents only on `agents: allow`.
+    // Agents only on `agents: allow`; through a confirmation, also on
+    // `agents: confirm`. Exhaustive: a new `Agents` is decided here.
     let not_for_agents: Vec<&str> = catalog
         .operations
         .iter()
-        .filter(|o| !o.agents)
+        .filter(|o| match o.agents {
+            Agents::Allow => false,
+            Agents::Confirm => !confirmation,
+            Agents::Never => true,
+        })
         .map(|o| o.name)
         .collect();
     if !not_for_agents.is_empty() {

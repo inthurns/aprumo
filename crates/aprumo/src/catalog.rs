@@ -134,6 +134,22 @@ pub struct LinkDecl {
     pub cedar_attr: Option<CedarAttr>,
 }
 
+/// What an agent may do with an Operation (`agents:` of
+/// `define_operation!`; omitted is `never`).
+///
+/// Not `#[non_exhaustive]`: the design closes the set, and a `match` with a
+/// wildcard would be a place to fail open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agents {
+    /// `agents: never`: no agent runs it.
+    Never,
+    /// `agents: allow`: an agent runs it, within its delegation.
+    Allow,
+    /// `agents: confirm`: an agent's call waits for a person to confirm it
+    /// (the executor's `propose`); a plain call by an agent is denied.
+    Confirm,
+}
+
 /// An Operation, as far as authorization is concerned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationDecl {
@@ -143,8 +159,8 @@ pub struct OperationDecl {
     pub on: &'static str,
     /// Principal kinds that may call it (agents are governed by `agents`).
     pub callers: Vec<PrincipalKind>,
-    /// `agents: allow`.
-    pub agents: bool,
+    /// What an agent may do with it.
+    pub agents: Agents,
     /// `sensitive: true`.
     pub sensitive: bool,
     /// Context the caller passes, usable in root policies.
@@ -341,15 +357,16 @@ impl Catalog {
         unique(self.roles.iter().map(|r| r.name))?;
         unique(self.links.iter().map(|l| l.name))?;
         // Every request's context has the base's `via` (`direct` or
-        // `handler`, plan 0.3 RV-26): no Operation declares its own.
+        // `handler`, plan 0.3 RV-26) and, on a confirmed call, its
+        // `confirmed_by` (plan 0.4): no Operation declares its own.
         for operation in &self.operations {
-            if operation
+            let reserved = operation
                 .context
                 .iter()
-                .any(|a| a.name == crate::authz::VIA)
-            {
+                .find(|a| a.name == crate::authz::VIA || a.name == crate::authz::CONFIRMED_BY);
+            if let Some(attr) = reserved {
                 return Err(CatalogError::Reserved {
-                    name: format!("{}: context.{}", operation.name, crate::authz::VIA),
+                    name: format!("{}: context.{}", operation.name, attr.name),
                 });
             }
         }
