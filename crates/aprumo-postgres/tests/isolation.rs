@@ -1214,3 +1214,58 @@ fn begin_root_refuses_a_worker_login_that_can_change_role() -> TestResult {
         db.drop().await
     })
 }
+
+/// The confirmation tables of 0018 (plan 0.4, C2a1) hold the same wall:
+/// from root A nothing of root B is written, closed or counted.
+#[test]
+fn root_a_cannot_write_root_b_confirmations() -> TestResult {
+    run(async {
+        let (db, _, b) = seeded().await?;
+        let mut app = db.connect_as(Role::App).await?;
+        let new_id = uuid(0x998);
+        let confirmation = "INSERT INTO aprumo.confirmations
+               (root, id, kind, op, input, op_hash, target_versions, read_versions, effects,
+                agent, behalf_kind, behalf, delegation, state, created_at, expires_at)
+             VALUES ($1::text::uuid, $2::text::uuid, 'sync', 'account.freeze', '{}',
+                     sha256('x'), '{}', '{}', '{\"v\": 1}', $3::text::uuid, 'person',
+                     $4::text::uuid, $2::text::uuid, 'pending', now(), now() + interval '24 hours')";
+        let view = "INSERT INTO aprumo.confirmation_views
+               (root, confirmation, person, display_hash, shown_at, last_shown_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, sha256('y'), now(), now())";
+        let step_up = "INSERT INTO aprumo.confirmation_step_ups (root, person)
+             VALUES ($1::text::uuid, $2::text::uuid)";
+        let count = "INSERT INTO aprumo.confirmation_counts (root, behalf, window_start, proposals)
+             VALUES ($1::text::uuid, $2::text::uuid,
+                     date_trunc('hour', statement_timestamp(), 'UTC') - interval '1 hour', 1)";
+        let attempts: [(&str, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>); 4] = [
+            (
+                confirmation,
+                vec![&b.root, &new_id, &b.object, &b.other_object],
+            ),
+            (view, vec![&b.root, &b.confirmation, &b.other_object]),
+            (step_up, vec![&b.root, &b.object]),
+            (count, vec![&b.root, &b.object]),
+        ];
+        for (sql, params) in attempts {
+            let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+            let result = tx.execute(sql, &params).await;
+            let error = result.err().ok_or("insert into another root succeeded")?;
+            assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{sql}");
+        }
+        // Closing or counting B's rows from A touches nothing.
+        let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
+        let updates = [
+            "UPDATE aprumo.confirmations SET state = 'cancelled', reason = 'stolen'
+             WHERE root = $1::text::uuid",
+            "UPDATE aprumo.confirmation_views SET last_shown_at = now() WHERE root = $1::text::uuid",
+            "UPDATE aprumo.confirmation_step_ups SET last_step_up = 1 WHERE root = $1::text::uuid",
+            "UPDATE aprumo.confirmation_counts SET proposals = proposals + 1
+             WHERE root = $1::text::uuid",
+        ];
+        for sql in updates {
+            assert_eq!(tx.execute(sql, &[&b.root]).await?, 0, "{sql}");
+        }
+        tx.commit().await?;
+        db.drop().await
+    })
+}

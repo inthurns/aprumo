@@ -192,6 +192,9 @@ pub struct Seed {
     pub object: String,
     pub other_object: String,
     pub link: String,
+    /// A pending confirmation (0018): the agent is `object`, on behalf of
+    /// `other_object`.
+    pub confirmation: String,
 }
 
 /// Seeds one root with two objects, a link between them, an Event with two
@@ -203,6 +206,7 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         object: uuid(base + 1),
         other_object: uuid(base + 2),
         link: uuid(base + 3),
+        confirmation: uuid(base + 4),
     };
     let mut app = db.connect_as(Role::App).await?;
     let tx = aprumo_postgres::begin_root(&mut app, root).await?;
@@ -288,6 +292,40 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         &[&seed.root],
     )
     .await?;
+    tx.execute(
+        "INSERT INTO aprumo.confirmations
+           (root, id, kind, op, input, op_hash, target_versions, read_versions, effects,
+            agent, behalf_kind, behalf, delegation, state, expires_at)
+         VALUES ($1::text::uuid, $2::text::uuid, 'sync', 'account.freeze', '{}', $3, '{}', '{}',
+                 '{\"v\": 1}', $4::text::uuid, 'person', $5::text::uuid, $6::text::uuid,
+                 'pending', now() + interval '24 hours')",
+        &[
+            &seed.root,
+            &seed.confirmation,
+            &vec![0u8; 32],
+            &seed.object,
+            &seed.other_object,
+            &seed.link,
+        ],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.confirmation_views (root, confirmation, person, display_hash, shown_at, last_shown_at)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, now(), now())",
+        &[&seed.root, &seed.confirmation, &seed.other_object, &vec![1u8; 32]],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.confirmation_step_ups (root, person) VALUES ($1::text::uuid, $2::text::uuid)",
+        &[&seed.root, &seed.other_object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.confirmation_counts (root, behalf, window_start, proposals)
+         VALUES ($1::text::uuid, $2::text::uuid, date_trunc('hour', statement_timestamp(), 'UTC'), 1)",
+        &[&seed.root, &seed.other_object],
+    )
+    .await?;
     tx.commit().await?;
 
     let mut shredder = db.connect_as(Role::Shredder).await?;
@@ -301,7 +339,7 @@ pub fn seed_signer() -> SigningKey {
 }
 
 /// Every table that holds root data.
-pub const ROOT_TABLES: [&str; 14] = [
+pub const ROOT_TABLES: [&str; 18] = [
     "roots",
     "objects",
     "links",
@@ -316,6 +354,10 @@ pub const ROOT_TABLES: [&str; 14] = [
     "outbox",
     "work_index",
     "schedules",
+    "confirmations",
+    "confirmation_views",
+    "confirmation_step_ups",
+    "confirmation_counts",
 ];
 
 /// The SQLSTATE of a database error, if it is one.

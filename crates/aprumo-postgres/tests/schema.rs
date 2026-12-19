@@ -408,6 +408,7 @@ fn no_migration_after_0_2_scans_a_table_of_0_2() -> TestResult {
         ("0015", include_str!("../migrations/0015_provenance.sql")),
         ("0016", include_str!("../migrations/0016_messages.sql")),
         ("0017", include_str!("../migrations/0017_outbox_dead.sql")),
+        ("0018", include_str!("../migrations/0018_confirmations.sql")),
     ];
     for (name, sql) in after_0_2 {
         // Comments say what they like.
@@ -443,7 +444,8 @@ fn no_migration_after_0_2_scans_a_table_of_0_2() -> TestResult {
         let rows = admin
             .query(
                 "SELECT c.conname::text, c.convalidated FROM pg_constraint c
-                 WHERE c.conname IN ('objects_attr_meta_check', 'links_provenance_check')
+                 WHERE c.conname IN ('objects_attr_meta_check', 'links_provenance_check',
+                                     'objects_version_check')
                  ORDER BY 1",
                 &[],
             )
@@ -457,10 +459,42 @@ fn no_migration_after_0_2_scans_a_table_of_0_2() -> TestResult {
             [
                 ("links_provenance_check".to_owned(), true),
                 ("objects_attr_meta_check".to_owned(), true),
+                ("objects_version_check".to_owned(), true),
             ]
         );
         db.drop().await
     })
+}
+
+/// The same for the tables of 0.3 (plan 0.4, C2a1): a migration of 0.4
+/// on reaches them only through the catalog, and so never waits on a
+/// table already full in production.
+#[test]
+fn no_migration_after_0_3_scans_a_table_of_0_3() -> TestResult {
+    let tables = "outbox|work_index|schedules";
+    let index = regex::Regex::new(&format!(
+        r"(?is)\bcreate\s+(unique\s+)?index\b[^;]*?\bon\s+aprumo\.({tables})\b"
+    ))?;
+    let check = regex::Regex::new(&format!(
+        r"(?is)\balter\s+table\s+aprumo\.({tables})\b[^;]*\bcheck\b[^;]*;"
+    ))?;
+    let after_0_3 = [("0018", include_str!("../migrations/0018_confirmations.sql"))];
+    for (name, sql) in after_0_3 {
+        let code: String = sql
+            .lines()
+            .map(|line| line.split("--").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!index.is_match(&code), "{name} indexes a table of 0.3");
+        for found in check.find_iter(&code) {
+            let statement = found.as_str().to_lowercase();
+            assert!(
+                statement.contains("not valid"),
+                "{name} checks a table of 0.3 on the spot: {statement}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A build of the inbox's index cut short leaves it invalid (as
@@ -520,7 +554,7 @@ fn migrate_names_the_index_it_could_not_build() -> TestResult {
             .query_one("SELECT max(version) FROM aprumo.migrations", &[])
             .await?
             .try_get(0)?;
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         db.drop().await
     })
 }
