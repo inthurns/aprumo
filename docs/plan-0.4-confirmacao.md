@@ -191,6 +191,8 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - vistas com primeira (`shown_at`) e última (`last_shown_at`) por pessoa; linha inicial de `confirmation_step_ups` por `INSERT ... ON CONFLICT DO NOTHING` antes do `UPDATE`; `shown_at` exposto em `ConfirmationView` (RV4-7);
 - corpo fixo do 503 do confirm e a entrada no OpenAPI (RV3-18);
 - README: rotas, trecho `curl` de ponta a ponta, receita OIDC do step-up (`client_id`, `auth_time`, `acr`), "Known limits" com os tetos, `CONFIRM_TTL`, um step-up por confirmação, a comparação em segundos inteiros sem tolerância de relógio, e os resíduos da RV3-19;
+- nenhuma camada do `aprumo-axum` chama `Authorizer::authorize_entry` (nem as outras `*_entry`) com uma `authz::Entry` vinda de fora: as rotas só chegam à entrada pelos métodos do executor (`execute*`, `propose*`, `confirm*`), que a escolhem (D-0210); teste de que nenhum dado do pedido muda a `Entry`;
+- README: "Known limits" com o rótulo do `iss`, que pode mudar entre o GET e o confirm sem mudar o `display_hash` (é função do `iss`, D-0217); e que emoji composto (ZWJ, VS16) aparece marcado na vista, com os code points (D-0216);
 - desenho: §12.1 (step-up preso à confirmação, clientes de UI), §13 (rotas e status).
 
 **Testes de ataque (antes):**
@@ -368,6 +370,7 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 - **Pendências de desenho (R30, sem mudar o `docs/design.md` neste PR):** C2a: `writes_access` no marcador `access` do §3.1 (só para agentes; o §5 não muda, RV4-1), exceção de Person no `display`, `objects.version` só na ponta `from`, a isenção de `agents: confirm` como da base e por entrada, invisível à raiz, no §4, §7 e §12.1 (D-0195); C2b: `step_up_clients`, `client_claim` e step-up de cliente fora da lista no §12.1; C2c: retrato v2 e os códigos novos no §5; C5: como antes.
 - Possível parada futura (RV4-8): uma migração que precise desligar o AP012 pede entrada sancionada na lint, que é do dono.
 - Da RV4-12: o erro da RV3-10 estendido aos atributos `personal` de tipo vai para a 0.6.
+- Leitura L10 da `docs/c2a-proposta.md` (D-0215): a auditoria e o rate limit de violação de `unique` em `personal` (desenho §3.1) chegam na 0.6 com o `personal` de tipo. Regra escrita para lá: a violação na execução desfeita de uma proposta é auditada numa transação própria, depois do `ROLLBACK`; teste "a auditoria sobrevive ao `ROLLBACK`". Na 0.4 a barreira é a recusa de compilação (a)–(e) do C2a.
 - `allocate`/`sequence(...)` (D-0194, D-0209): quando existir, tem de ser transacional, numa linha de tabela e nunca num `SEQUENCE` do Postgres (que não volta no `ROLLBACK`), para que a proposta desfeita não gaste número; o número entra nos efeitos comparados no confirm.
 - `link_bumps_from` fora do executor (D-0178, D-0209): todo caminho que cria ou remove Link do app sem passar pelo executor (revogação de principal no C5, destruição de dados na 0.6) trava o `from` com `FOR NO KEY UPDATE` em ordem canônica antes, como o executor, para não entrar em deadlock com o gatilho.
 - Known limits (C6, S-M12 da rodada 1 da proposta do C2a): `confirmation_step_ups` é por raiz, então o mesmo `auth_time` pode confirmar uma confirmação em cada raiz onde a pessoa existe; e a lista de pendentes lê no máximo `MAX_CONFIRMATIONS_SCAN` candidatas por página (D-0205).
