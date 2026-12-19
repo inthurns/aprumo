@@ -1,4 +1,4 @@
--- Confirmação humana síncrona (plano 0.4, C2a; D-0176 a D-0217). Migração
+-- Confirmação humana síncrona (plano 0.4, C2a; D-0176 a D-0217, D-0224). Migração
 -- nova (R10): nenhuma anterior muda.
 --
 -- Nenhum comando lê uma tabela de base anterior dentro desta transação
@@ -201,6 +201,8 @@ CREATE TABLE aprumo.confirmation_counts (
     PRIMARY KEY (root, behalf, window_start),
     FOREIGN KEY (root, behalf) REFERENCES aprumo.objects (root, id)
 );
+-- Retenção (sweep_confirmations).
+CREATE INDEX confirmation_counts_window ON aprumo.confirmation_counts (root, window_start);
 
 -- 6. A resposta guardada de uma proposta (202) diz a confirmação (D-0183).
 ALTER TABLE aprumo.idempotency ADD COLUMN confirmation uuid;
@@ -286,10 +288,28 @@ GRANT SELECT, INSERT, UPDATE ON aprumo.confirmation_step_ups TO aprumo_app;
 GRANT SELECT, INSERT, UPDATE ON aprumo.confirmation_counts TO aprumo_app;
 GRANT SELECT, DELETE ON aprumo.confirmation_counts TO aprumo_shredder;
 
+-- CONFIRMATION_RETENTION (o mesmo valor da constante; teste confere): o
+-- instante antes do qual uma confirmação (pela criação) ou uma janela de
+-- contagem (pelo início) pode sair. Uma função só, usada pelo INSERT, pelo
+-- UPDATE e pelo DELETE dos gatilhos abaixo (D-0224).
+CREATE FUNCTION aprumo.confirmation_retained_since() RETURNS timestamptz
+    LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT statement_timestamp() - interval '30 days'
+$$;
+ALTER FUNCTION aprumo.confirmation_retained_since() OWNER TO aprumo_owner;
+
 -- 9. AP012 (RV2-7, RV3-2, RV3-13, RV4-8; D-0180, D-0181). Vale para todo
 -- papel, inclusive o dono; desligá-lo numa migração futura pede entrada
 -- sancionada na lint (do dono). Restore pela B4 traz linhas finais
 -- (resíduo, como no AP010).
+--
+-- Os EXISTS sobre aprumo.objects rodam com o RLS de quem escreve (as
+-- funções não são SECURITY DEFINER): veem só a raiz do app.root, que o
+-- WITH CHECK já obriga a ser a da linha escrita, então só acham um
+-- principal da própria raiz. O superusuário passa pelo RLS e vê todas as
+-- raízes, mas o filtro por o.root = NEW.root vale do mesmo jeito. Na
+-- cascata (vistas que saem com a confirmação) a ação referencial roda como
+-- o dono da tabela, ainda sob FORCE RLS e o app.root do shredder.
 CREATE FUNCTION aprumo.confirmation_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -303,6 +323,28 @@ BEGIN
            OR NEW.event IS NOT NULL OR NEW.reason IS NOT NULL OR NEW.closed_at IS NOT NULL THEN
             RAISE EXCEPTION 'aprumo: a confirmation is born pending' USING ERRCODE = 'AP012';
         END IF;
+        -- Quem propõe é um agente; o representado é do tipo que diz
+        -- behalf_kind (U-5 da revisão do C2a1).
+        IF NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.agent AND o.type = 'aprumo.Principal'
+                 AND o.attrs ->> 'kind' = 'agent') THEN
+            RAISE EXCEPTION 'aprumo: the agent of a confirmation is an agent'
+                USING ERRCODE = 'AP012';
+        END IF;
+        IF NEW.behalf_kind = 'person' AND NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.behalf AND o.type = 'aprumo.Principal'
+                 AND o.attrs ->> 'kind' = 'person') THEN
+            RAISE EXCEPTION 'aprumo: a confirmation for a person is for a person'
+                USING ERRCODE = 'AP012';
+        END IF;
+        IF NEW.behalf_kind = 'role' AND NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.behalf AND o.type = 'aprumo.Role') THEN
+            RAISE EXCEPTION 'aprumo: a confirmation for a role is for a role'
+                USING ERRCODE = 'AP012';
+        END IF;
         RETURN NEW;
     END IF;
     IF TG_OP = 'DELETE' THEN
@@ -310,9 +352,8 @@ BEGIN
             RAISE EXCEPTION 'aprumo: only the shredder deletes a confirmation'
                 USING ERRCODE = 'AP012';
         END IF;
-        -- CONFIRMATION_RETENTION (o mesmo valor da constante; teste confere).
         IF (OLD.state = 'pending' AND OLD.expires_at > now())
-           OR OLD.created_at > now() - interval '30 days' THEN
+           OR OLD.created_at >= aprumo.confirmation_retained_since() THEN
             RAISE EXCEPTION 'aprumo: a confirmation is kept until its retention ends'
                 USING ERRCODE = 'AP012';
         END IF;
@@ -333,7 +374,8 @@ BEGIN
         OLD.target_versions, OLD.read_versions, OLD.recipients, OLD.effects, OLD.agent,
         OLD.behalf_kind, OLD.behalf, OLD.delegation, OLD.owner_role, OLD.authority_snapshot,
         OLD.created_at, OLD.expires_at) THEN
-        RAISE EXCEPTION 'aprumo: what a confirmation asks never changes' USING ERRCODE = 'AP012';
+        RAISE EXCEPTION 'aprumo: what confirmation % asks never changes', OLD.id
+            USING ERRCODE = 'AP012';
     END IF;
     -- Confirmar: só antes de vencer, e só por pessoa (S-M1; D-0207).
     IF NEW.state = 'confirmed' AND OLD.expires_at <= statement_timestamp() THEN
@@ -365,6 +407,12 @@ CREATE FUNCTION aprumo.confirmation_view_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
+        IF NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.person AND o.type = 'aprumo.Principal'
+                 AND o.attrs ->> 'kind' = 'person') THEN
+            RAISE EXCEPTION 'aprumo: a confirmation is shown to a person' USING ERRCODE = 'AP012';
+        END IF;
         NEW.shown_at := statement_timestamp();
         NEW.last_shown_at := NEW.shown_at;
         RETURN NEW;
@@ -409,32 +457,39 @@ BEGIN
 END $$;
 ALTER FUNCTION aprumo.confirmation_step_up_kept() OWNER TO aprumo_owner;
 
--- Contadores dos tetos (S-M2; D-0198, D-0219): nenhuma janela no futuro
--- (hora cheia em UTC pelo relógio do banco), os contadores só sobem, as
--- chaves não mudam, só o shredder apaga e só janela mais velha que
--- CONFIRMATION_RETENTION.
+-- Contadores dos tetos (S-M2; D-0198, D-0224): a janela é a hora cheia em
+-- UTC pelo relógio do banco, nunca no fuso da sessão (S-N4; D-0213). Só a
+-- janela corrente nasce e cresce; uma janela mais velha que a retenção
+-- pode nascer (já apagável, nunca guarda teto). Os contadores só sobem,
+-- as chaves não mudam, só o shredder apaga e só janela mais velha que a
+-- retenção.
 CREATE FUNCTION aprumo.confirmation_count_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        -- Hora cheia em UTC, nunca no fuso da sessão (S-N4; D-0213). Uma
-        -- janela passada não abre teto nenhum (o executor conta na hora
-        -- corrente); uma futura adiaria a contagem (D-0219).
-        IF NEW.window_start > date_trunc('hour', statement_timestamp(), 'UTC') THEN
-            RAISE EXCEPTION 'aprumo: a count never opens a future hour' USING ERRCODE = 'AP012';
+        IF NEW.window_start <> date_trunc('hour', statement_timestamp(), 'UTC')
+           AND NEW.window_start >= aprumo.confirmation_retained_since() THEN
+            RAISE EXCEPTION 'aprumo: a count opens only the current hour' USING ERRCODE = 'AP012';
         END IF;
         RETURN NEW;
     END IF;
     IF TG_OP = 'DELETE' THEN
-        IF current_user <> 'aprumo_shredder'
-           OR OLD.window_start > now() - interval '30 days' THEN
+        IF current_user <> 'aprumo_shredder' THEN
+            RAISE EXCEPTION 'aprumo: only the shredder deletes a count' USING ERRCODE = 'AP012';
+        END IF;
+        IF OLD.window_start >= aprumo.confirmation_retained_since() THEN
             RAISE EXCEPTION 'aprumo: a count is kept until its retention ends'
                 USING ERRCODE = 'AP012';
         END IF;
         RETURN OLD;
     END IF;
-    IF (NEW.root, NEW.behalf, NEW.window_start) IS DISTINCT FROM (OLD.root, OLD.behalf, OLD.window_start)
-       OR NEW.proposals < OLD.proposals OR NEW.created < OLD.created THEN
+    IF (NEW.root, NEW.behalf, NEW.window_start) IS DISTINCT FROM (OLD.root, OLD.behalf, OLD.window_start) THEN
+        RAISE EXCEPTION 'aprumo: the key of a count never changes' USING ERRCODE = 'AP012';
+    END IF;
+    IF OLD.window_start <> date_trunc('hour', statement_timestamp(), 'UTC') THEN
+        RAISE EXCEPTION 'aprumo: only the current hour of a count grows' USING ERRCODE = 'AP012';
+    END IF;
+    IF NEW.proposals < OLD.proposals OR NEW.created < OLD.created THEN
         RAISE EXCEPTION 'aprumo: a count only grows' USING ERRCODE = 'AP012';
     END IF;
     RETURN NEW;

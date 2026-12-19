@@ -20,28 +20,43 @@ use crate::{Error, begin_root, uuid_text};
 pub const CONFIRM_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a confirmation, its views and the hourly counts are kept
-/// after they were created (design §4.1). The same value is the DELETE
-/// rule of AP012 in migration 0018; a test checks they agree.
+/// after they were created (design §4.1). The same value is
+/// `aprumo.confirmation_retained_since()` in migration 0018, which the
+/// AP012 rules and [`sweep_confirmations`] use; a test checks they agree.
 pub const CONFIRMATION_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Most rows [`sweep_confirmations`] deletes per transaction (each one
 /// stays well under the 5 s limit of the app's roles).
 pub const CONFIRMATION_SWEEP_BATCH: usize = 500;
 
-/// Deletes, as the shredder, the confirmations of `root` older than
-/// [`CONFIRMATION_RETENTION`] that are no longer live (their views go with
-/// them) and the hourly count windows as old, in transactions of at most
-/// [`CONFIRMATION_SWEEP_BATCH`] rows each. Returns how many confirmations
-/// and windows it deleted.
+/// What one [`sweep_confirmations`] deleted.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfirmationSweep {
+    /// Confirmations deleted (their views went with them, not counted).
+    pub confirmations: u64,
+    /// Hourly count windows deleted.
+    pub count_windows: u64,
+}
+
+/// Deletes, as the shredder, the confirmations of `root` created before
+/// the retention ([`CONFIRMATION_RETENTION`]) that are no longer live
+/// (their views go with them) and the hourly count windows that began
+/// before it, in transactions of at most [`CONFIRMATION_SWEEP_BATCH`] rows
+/// each. The bound is the database's `aprumo.confirmation_retained_since()`,
+/// the same the AP012 rules use. Says how many of each it deleted.
 ///
 /// # Errors
 /// [`Error`] when the database fails or refuses; what earlier batches
 /// deleted stays deleted.
-pub async fn sweep_confirmations(shredder: &mut Client, root: RootId) -> Result<u64, Error> {
-    let retention = f64::from(u32::try_from(CONFIRMATION_RETENTION.as_secs()).unwrap_or(u32::MAX));
+pub async fn sweep_confirmations(
+    shredder: &mut Client,
+    root: RootId,
+) -> Result<ConfirmationSweep, Error> {
     let batch = i64::try_from(CONFIRMATION_SWEEP_BATCH).unwrap_or(i64::MAX);
+    let full = u64::try_from(CONFIRMATION_SWEEP_BATCH).unwrap_or(u64::MAX);
     let root_text = uuid_text(root.raw());
-    let mut deleted = 0;
+    let mut swept = ConfirmationSweep::default();
     loop {
         let tx = begin_root(shredder, root).await?;
         let gone = tx
@@ -50,16 +65,16 @@ pub async fn sweep_confirmations(shredder: &mut Client, root: RootId) -> Result<
                  WHERE root = $1::text::uuid
                    AND id IN (SELECT id FROM aprumo.confirmations
                               WHERE root = $1::text::uuid
-                                AND created_at < now() - make_interval(secs => $2::float8)
+                                AND created_at < aprumo.confirmation_retained_since()
                                 AND NOT (state = 'pending' AND expires_at > now())
                               ORDER BY created_at
-                              LIMIT $3::int8)",
-                &[&root_text, &retention, &batch],
+                              LIMIT $2::int8)",
+                &[&root_text, &batch],
             )
             .await?;
         tx.commit().await?;
-        deleted += gone;
-        if gone < u64::try_from(batch).unwrap_or(u64::MAX) {
+        swept.confirmations += gone;
+        if gone < full {
             break;
         }
     }
@@ -72,17 +87,17 @@ pub async fn sweep_confirmations(shredder: &mut Client, root: RootId) -> Result<
                    AND (behalf, window_start) IN (
                        SELECT behalf, window_start FROM aprumo.confirmation_counts
                        WHERE root = $1::text::uuid
-                         AND window_start < now() - make_interval(secs => $2::float8)
+                         AND window_start < aprumo.confirmation_retained_since()
                        ORDER BY window_start
-                       LIMIT $3::int8)",
-                &[&root_text, &retention, &batch],
+                       LIMIT $2::int8)",
+                &[&root_text, &batch],
             )
             .await?;
         tx.commit().await?;
-        deleted += gone;
-        if gone < u64::try_from(batch).unwrap_or(u64::MAX) {
+        swept.count_windows += gone;
+        if gone < full {
             break;
         }
     }
-    Ok(deleted)
+    Ok(swept)
 }
