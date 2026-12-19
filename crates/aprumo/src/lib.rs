@@ -34,6 +34,7 @@ pub use aprumo_macros::{
 pub mod authz;
 pub mod catalog;
 pub mod commitment;
+pub mod confirmation;
 pub mod decl;
 pub mod event;
 pub mod handler;

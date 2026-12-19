@@ -293,6 +293,76 @@ pub fn uuid_text(id: u128) -> String {
     )
 }
 
+/// The canonical JSON of an input (plan 0.4, C2a, the `input` a
+/// confirmation keeps and hashes): an object with **every** declared field,
+/// in the form [`decode_input`] reads, an optional field left out as
+/// `null`. `Id` is a lowercase hyphenated UUID; `[Id]` keeps the input's
+/// order; `Int` is a JSON integer; `Money` and `Money+` are `{"currency",
+/// "minor"}` with `minor` in decimal text; `Qty` and `Qty+` are decimal
+/// text.
+///
+/// `decode_input` of it, with the `null`s left out (the wire never carries
+/// a `null`), gives `values` back.
+///
+/// # Errors
+/// [`InputError`] when `values` does not fit `fields`: a field missing, of
+/// another kind or above its maximum, a value [`decode_input`] would refuse
+/// (an `Int` beyond [`MAX_JSON_INT`], a text with NUL, an id twice in a
+/// list), or a value for a field `fields` does not declare.
+pub fn encode_input(
+    values: &InputValues,
+    fields: &[InputField],
+) -> Result<serde_json::Value, InputError> {
+    if let Some(name) = values
+        .keys()
+        .find(|name| !fields.iter().any(|field| field.name == **name))
+    {
+        return Err(InputError::Shape { field: name });
+    }
+    let mut out = serde_json::Map::new();
+    for field in fields {
+        let shape = InputError::Shape { field: field.name };
+        let value = match values.get(field.name) {
+            Some(value) => value,
+            None if field.optional => &InputValue::Absent,
+            None => return Err(shape),
+        };
+        check_field(field, value)?;
+        let json = match value {
+            InputValue::Absent => serde_json::Value::Null,
+            InputValue::Id(id) => serde_json::Value::String(uuid_text(*id)),
+            InputValue::Ids(ids) => {
+                let unique: std::collections::BTreeSet<&u128> = ids.iter().collect();
+                if unique.len() != ids.len() {
+                    return Err(shape);
+                }
+                ids.iter()
+                    .map(|id| serde_json::Value::String(uuid_text(*id)))
+                    .collect()
+            }
+            InputValue::Value(Value::Text(text)) if text.contains('\0') => return Err(shape),
+            InputValue::Value(Value::Text(text)) => serde_json::Value::String(text.clone()),
+            InputValue::Value(Value::Bool(b)) => serde_json::Value::Bool(*b),
+            InputValue::Value(Value::Int(n)) if n.unsigned_abs() <= MAX_JSON_INT.unsigned_abs() => {
+                serde_json::Value::from(*n)
+            }
+            InputValue::Value(Value::Int(_)) => return Err(shape),
+            InputValue::Value(Value::Money(money)) => {
+                let (minor, currency) = money.to_storage();
+                serde_json::json!({ "currency": currency, "minor": minor })
+            }
+            InputValue::Value(Value::Qty(qty)) => serde_json::Value::String(qty.0.to_string()),
+            InputValue::MoneyDelta(delta) => serde_json::json!({
+                "currency": delta.currency().code(),
+                "minor": delta.minor().to_string(),
+            }),
+            InputValue::QtyDelta(delta) => serde_json::Value::String(delta.get().to_string()),
+        };
+        out.insert(field.name.to_owned(), json);
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
