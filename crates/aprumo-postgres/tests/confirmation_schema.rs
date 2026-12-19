@@ -1037,13 +1037,13 @@ fn count_update(window: &str, set: &str) -> String {
 const THIS_HOUR: &str = "date_trunc('hour', statement_timestamp(), 'UTC')";
 /// The hour before (never the current one, never past the retention).
 const LAST_HOUR: &str = "date_trunc('hour', statement_timestamp(), 'UTC') - interval '1 hour'";
-/// The UTC hour that holds the bound of the retention, plus or minus one
-/// hour: the first is always before the bound, the second always after
-/// (and never the current hour).
+/// The two hours that straddle the bound of the retention: the last
+/// window that starts before it and the first that starts at or after it
+/// (never the current hour). A window always starts on the hour, so these
+/// two are the edge.
 const PAST_RETENTION: &str =
-    "date_trunc('hour', aprumo.confirmation_retained_since(), 'UTC') - interval '1 hour'";
-const WITHIN_RETENTION: &str =
-    "date_trunc('hour', aprumo.confirmation_retained_since(), 'UTC') + interval '1 hour'";
+    "date_trunc('hour', aprumo.confirmation_retained_since() - interval '1 microsecond', 'UTC')";
+const WITHIN_RETENTION: &str = "date_trunc('hour', aprumo.confirmation_retained_since() - interval '1 microsecond', 'UTC') + interval '1 hour'";
 
 /// Only the current window is born and grows; a window past the retention
 /// may be born (it is deletable at once and holds no ceiling); counters
@@ -1279,17 +1279,37 @@ fn confirmation_intervals_match_the_constants() -> TestResult {
         )
         .await?;
         assert_eq!(kept.as_deref(), Some(AP012));
-        // `retention + 1 h` (U-3 of the review): deleted.
+        // The last window before the bound is deleted.
         let gone = try_sql(
             &mut shredder,
             &format!(
-                "DELETE FROM aprumo.confirmation_counts
-                 WHERE window_start = {THIS_HOUR} - make_interval(secs => {}) - interval '1 hour'",
-                retention
+                "DELETE FROM aprumo.confirmation_counts WHERE window_start = {PAST_RETENTION}"
             ),
         )
         .await?;
         assert_eq!(gone, None);
+        // `retention + 1 h` (U-3 of the review): born and deleted.
+        let older = format!("{THIS_HOUR} - make_interval(secs => {retention}) - interval '1 hour'");
+        ok(&mut app, &count_insert(&older)).await?;
+        let gone = try_sql(
+            &mut shredder,
+            &format!("DELETE FROM aprumo.confirmation_counts WHERE window_start = {older}"),
+        )
+        .await?;
+        assert_eq!(gone, None);
+        // Only the current window is left: both deletes took their row.
+        let tx = begin_root(&mut app, ROOT_A).await?;
+        let left: Vec<bool> = tx
+            .query(
+                &format!("SELECT window_start = {THIS_HOUR} FROM aprumo.confirmation_counts"),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?;
+        tx.commit().await?;
+        assert_eq!(left, [true]);
         db.drop().await
     })
 }
