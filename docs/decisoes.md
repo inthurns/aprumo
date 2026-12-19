@@ -1876,7 +1876,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 ## D-0221 — `SUSPICIOUS_CHARS` conferida contra as tabelas Unicode do `regex-syntax`, não contra um arquivo do UCD guardado (C2a1, 2026-12-19)
 - **Dúvida:** o §4.6 pede a constante "conferida por teste contra o arquivo do UCD 15.0 guardado no repositório". O host `unicode.org` é recusado pelo proxy deste ambiente (403), então o arquivo não pôde ser baixado; escrevê-lo à mão seria inventar a fonte da verdade.
 - **Opções:** (a) parar; (b) guardar um arquivo do UCD reescrito à mão; (c) conferir cada code point (0 a U+10FFFF) contra `\p{Bidi_Control}` e `\p{Default_Ignorable_Code_Point}` do crate `regex` (já dependência de desenvolvimento do `aprumo-postgres`, sem dependência nova), cujas tabelas são do Unicode 16.0; nessas duas propriedades o 16.0 é igual ao 15.0 (a constante tem as faixas do §4.6).
-- **Escolha:** (c): `tests/suspicious_chars.rs`. A constante segue fixa no código (nunca lida de crate em execução). Pendência: trocar a fonte do teste pelo arquivo do UCD 15.0 quando o host estiver acessível (o dono ou o C2b). A constante ganha duas funções puras públicas, `is_suspicious` e `suspicious_chars` (o C2b e o executor marcam texto com elas).
+- **Escolha:** (c): teste do módulo `aprumo::confirmation` (`regex` como dependência de desenvolvimento do `aprumo`; na revisão do C2a1 saiu de `aprumo-postgres/tests/suspicious_chars.rs`). A constante segue fixa no código (nunca lida de crate em execução). Pendência: trocar a fonte do teste pelo arquivo do UCD 15.0 quando o host estiver acessível (o dono ou o C2b). A constante ganha duas funções puras públicas, `is_suspicious` e `suspicious_chars` (o C2b e o executor marcam texto com elas).
 - **Por quê:** R12 (teste independente da implementação), R24 (sem dependência nova).
 - **Revisores:** conferir com os dois revisores no PR do C2a1.
 - **Muda:** teste; `aprumo::confirmation`; plano 0.4 (Pendências).
@@ -1896,5 +1896,29 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1 (localidade: a montagem mora onde é usada), sem estado intermediário que afrouxe algo.
 - **Revisores:** conferir com os dois revisores no PR do C2a1.
 - **Muda:** `aprumo::confirmation` (testes), plano 0.4 (C2a3: montagem da declaração e seu teste por campo vindo da macro).
+- **Nota (revisão do C2a1, U-2):** o teste de ordem lê um texto com as chaves em ordem inversa e obtém o mesmo hash. Isso prova só que a forma canônica ordena as chaves do texto lido; a garantia de que a mesma declaração dá o mesmo hash entre execuções é do C2a3, que monta a declaração sempre do mesmo jeito (teste lá).
 
-<!-- Próxima: D-0224 -->
+## D-0224 — Janela da contagem: abre só a hora corrente ou uma janela já fora da retenção; só a hora corrente cresce (C2a1, revisão 1, 2026-12-19)
+- **Dúvida:** a D-0219 deixou o gatilho de `confirmation_counts` recusar só a janela futura, para os testes criarem janela velha. Os revisores (S-I1, U-I2) apontaram que assim uma janela passada dentro da retenção pode nascer ou crescer, e que a regra dependia do fuso só pelo CHECK.
+- **Opções:** (a) voltar à D-0198 (só a hora corrente; testes de retenção pedem exceção na lint); (b) INSERT aceita só `window_start = date_trunc('hour', statement_timestamp(), 'UTC')` ou uma janela anterior ao limite da retenção; UPDATE só na janela da hora corrente; o limite sai de uma função só.
+- **Escolha:** (b). A função `aprumo.confirmation_retained_since()` (`statement_timestamp() - interval '30 days'`, igual a `CONFIRMATION_RETENTION`, teste confere) é o limite usado no INSERT e no DELETE de `confirmation_counts`, no DELETE de `confirmations` e na varredura. Uma janela anterior ao limite nasce morta: não cresce (UPDATE só na hora corrente) e o shredder já pode apagá-la; serve só para provar retenção e varredura sem desligar gatilho. Nenhuma janela dentro da retenção nasce ou cresce fora da hora corrente, em qualquer fuso de sessão (hora calculada em UTC no gatilho, não só no CHECK). Índice `(root, window_start)` para a varredura.
+- **Por quê:** R19 (teste real, sem exceção na lint) sem deixar janela passada viva; regra determinística (mutantes de fuso e de janela passada caem sempre).
+- **Revisores:** pedido na rodada 1 da revisão do C2a1.
+- **Muda:** migração 0018 (função, gatilho, índice), `sweep_confirmations`, testes de `confirmation_schema`, proposta §1.2/§1.4, plano 0.4 (C2a1), desenho v41 (B1). Revê a D-0219.
+
+## D-0225 — Na criação, o gatilho confere o tipo de quem a confirmação nomeia (C2a1, revisão 1, 2026-12-19)
+- **Dúvida:** o INSERT de `confirmations` não conferia que `agent` é um agente, que `behalf` é do tipo de `behalf_kind`, nem que a vista é de uma pessoa (U-5).
+- **Opções:** (a) deixar para o executor (C2a3); (b) AP012 no gatilho: `agent` é `aprumo.Principal` de `kind` `agent`; `behalf_kind = 'person'` exige `aprumo.Principal` de `kind` `person`; `behalf_kind = 'role'` exige `aprumo.Role`; `confirmation_views.person` é `aprumo.Principal` de `kind` `person`.
+- **Escolha:** (b). O C2c pode rever `agent` se o worker ou o sistema vierem a propor.
+- **Por quê:** R6 (a garantia mora no banco), mesma forma das checagens de quem confirma e rejeita.
+- **Revisores:** pedido na rodada 1 da revisão do C2a1.
+- **Muda:** migração 0018 (`confirmation_kept`, `confirmation_view_kept`), semente dos testes (agente e pessoa como principais).
+
+## D-0226 — Menores da revisão 1 do C2a1 (C2a1, revisão 1, 2026-12-19)
+- **Dúvida:** como fechar os menores sem mexer em garantia.
+- **Escolha:** `sweep_confirmations` devolve `ConfirmationSweep { confirmations, count_windows }` (os dois números, não a soma). As mensagens AP012 nomeiam o culpado ("the key of a count never changes"; o id em "what confirmation % asks never changes"): o id não é dado de titular, e o `Error` do cliente não carrega a mensagem do banco (só o log do servidor). O teste `objects_version_null_is_compared_with_is_not_distinct_from` sai do C2a1 (não publicado, fora de CODEOWNERS) e volta no C2a3, onde a comparação existe. A doc de `decl_hash` não promete cancelamento: o que decorre de uma declaração diferente é do C2a3.
+- **Por quê:** R1 e R3 (o que se lê diz o que faz).
+- **Revisores:** pedido na rodada 1 da revisão do C2a1.
+- **Muda:** `executor::confirmation`, migração 0018, `confirmation_schema`, `aprumo::confirmation`, plano 0.4 (C2a3).
+
+<!-- Próxima: D-0227 -->

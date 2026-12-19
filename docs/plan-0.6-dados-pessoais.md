@@ -183,6 +183,7 @@ Formato do L5, com um **revisor extra de criptografia**: o terceiro foco, com pr
 - Da 0.3 (D-0100): agenda de handler que saiu do catálogo fica parada em `schedules` (o app não tem `DELETE`); varrê-la pelo papel de shredding ou de manutenção.
 - Da 0.4 (RV2-7, D-0136): `aprumo.confirmations.input` guarda dado de titular (o input da Operation proposta): entra no `SHRED_INVENTORY` e no teste de varredura. Até lá, a retenção é `CONFIRMATION_RETENTION` (30 d).
 - Da 0.4 (RV4-8, RV4-10, RV4-12; D-0169, D-0171): apagar dado de titular de uma confirmação é apagar a linha inteira de `aprumo.confirmations` (o AP012 não deixa editar `input`; vistas e step-ups saem em cascata), pelo papel de limpeza (`confirmation_views` guarda só confirmação, pessoa, `display_hash` e os instantes, nenhum `sub`); o erro de `agents: confirm` com `reveals`/`unique` sobre `personal` se estende aos atributos `personal` de tipo.
+- Da 0.4 (revisão do C2a1, D-0224): o AP012 só deixa o shredder apagar uma confirmação 30 dias depois da criação (`aprumo.confirmation_retained_since()`), e o `input` guarda dado de titular; isso atrasa o apagamento pedido pelo titular em até 30 dias. A 0.6 precisa de caminho próprio (por exemplo, apagar o `input` sem esperar a retenção, deixando o resto da linha), decidido aqui, com os dois revisores; o AP012 não afrouxa antes disso.
 
 ---
 

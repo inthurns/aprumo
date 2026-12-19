@@ -158,6 +158,9 @@ Todo marco tem "Pronto quando" com: a entrega, os testes de ataque (escritos ant
 - `creates: true` com `access` no input sem `writes_access`, e action sobre `access`: não compilam (trybuild, RV4-1).
 - AP012: INSERT já confirmado é recusado; `created_at` no futuro é recusado pelo gatilho; DELETE de `pending` ou recente é recusado, inclusive pelo dono (RV4-8).
 - `objects.version` não muda em tipos `aprumo.*` (RV4-14).
+- Contagens (C2a1, D-0224): INSERT só da hora corrente em UTC (com a sessão em `Asia/Kolkata` também) ou de janela anterior à retenção; a hora passada dentro da retenção, recusada no INSERT e no UPDATE; só a janela corrente cresce; contador que desce, chave trocada, DELETE fora do shredder ou de janela dentro da retenção: AP012; um teste de borda cobre as três regras com o limite de `aprumo.confirmation_retained_since()`; mutantes de fuso da sessão e de janela passada caem sempre.
+- Criação (C2a1, D-0225): `agent` que não é agente, `behalf` de tipo diferente de `behalf_kind`, vista de quem não é pessoa: AP012. Confirmar ou rejeitar como `integration` ou `system`: AP012.
+- Worker de outra partição com o `app.root` de uma raiz semeada nas quatro tabelas: SELECT 0, INSERT recusado, UPDATE 0 linhas (C2a1).
 - `writes_access` (RV4-1, só acréscimo): Operation que escreve `access` sem declarar não compila; Operation que declara é estrutural para agente (trybuild novo). Os trybuild `handler_access_*` não mudam e o handler `system` mantém o critério de hoje.
 - 51ª pendente do agente; 61ª criada na hora pela pessoa (dois agentes dela somando); 201ª do cargo: 429 com o corpo fixo de cada uma.
 - `confirmed_by` no `context:` do app: não compila (trybuild); o executor grava por último.
@@ -379,6 +382,8 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 - RV-9 e `owner` para si em Object criado pela mesma Operation: perguntas ao dono (RV2-15, RV2-21).
 - `SUSPICIOUS_CHARS` (D-0221): o teste confere contra as tabelas Unicode do crate `regex` (16.0, iguais ao 15.0 nas duas propriedades); trocar pela conferência contra o arquivo do UCD 15.0 guardado no repositório quando `unicode.org` estiver acessível.
 - Montagem da declaração do §4.2 da `docs/c2a-proposta.md` a partir das metas (D-0223): no C2a3, com teste de cada campo vindo da macro.
+- O teste `objects_version_null_is_compared_with_is_not_distinct_from` volta no C2a3, onde a comparação de versões existe (D-0226).
+- O AP012 só deixa apagar uma confirmação 30 dias depois da criação, e o `input` guarda dado de titular: isso atrasa o apagamento da 0.6. Pendência no plano 0.6 (caminho próprio, sem afrouxar o AP012 agora).
 
 ---
 

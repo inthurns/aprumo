@@ -251,6 +251,9 @@ CREATE TABLE aprumo.confirmation_counts (
     FOREIGN KEY (root, behalf) REFERENCES aprumo.objects (root, id)
 );
 
+-- Retenção (sweep_confirmations; D-0224).
+CREATE INDEX confirmation_counts_window ON aprumo.confirmation_counts (root, window_start);
+
 -- 6. A resposta guardada de uma proposta (202) diz a confirmação (D-0183).
 ALTER TABLE aprumo.idempotency ADD COLUMN confirmation uuid;
 
@@ -290,10 +293,28 @@ GRANT SELECT, INSERT, UPDATE ON aprumo.confirmation_step_ups TO aprumo_app;
 GRANT SELECT, INSERT, UPDATE ON aprumo.confirmation_counts TO aprumo_app;
 GRANT SELECT, DELETE ON aprumo.confirmation_counts TO aprumo_shredder;
 
+-- CONFIRMATION_RETENTION (o mesmo valor da constante; teste confere): o
+-- instante antes do qual uma confirmação (pela criação) ou uma janela de
+-- contagem (pelo início) pode sair. Uma função só, usada pelos gatilhos
+-- abaixo e por sweep_confirmations (D-0224).
+CREATE FUNCTION aprumo.confirmation_retained_since() RETURNS timestamptz
+    LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT statement_timestamp() - interval '30 days'
+$$;
+ALTER FUNCTION aprumo.confirmation_retained_since() OWNER TO aprumo_owner;
+
 -- 9. AP012 (RV2-7, RV3-2, RV3-13, RV4-8; D-0180, D-0181). Vale para todo
 -- papel, inclusive o dono; desligá-lo numa migração futura pede entrada
 -- sancionada na lint (do dono). Restore pela B4 traz linhas finais
 -- (resíduo, como no AP010).
+--
+-- Os EXISTS sobre aprumo.objects rodam com o RLS de quem escreve (as
+-- funções não são SECURITY DEFINER): veem só a raiz do app.root, que o
+-- WITH CHECK já obriga a ser a da linha escrita, então só acham um
+-- principal da própria raiz. O superusuário passa pelo RLS e vê todas as
+-- raízes, mas o filtro por o.root = NEW.root vale do mesmo jeito. Na
+-- cascata (vistas que saem com a confirmação) a ação referencial roda como
+-- o dono da tabela, ainda sob FORCE RLS e o app.root do shredder.
 CREATE FUNCTION aprumo.confirmation_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -307,6 +328,28 @@ BEGIN
            OR NEW.event IS NOT NULL OR NEW.reason IS NOT NULL OR NEW.closed_at IS NOT NULL THEN
             RAISE EXCEPTION 'aprumo: a confirmation is born pending' USING ERRCODE = 'AP012';
         END IF;
+        -- Quem propõe é um agente; o representado é do tipo que diz
+        -- behalf_kind (U-5 da revisão do C2a1).
+        IF NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.agent AND o.type = 'aprumo.Principal'
+                 AND o.attrs ->> 'kind' = 'agent') THEN
+            RAISE EXCEPTION 'aprumo: the agent of a confirmation is an agent'
+                USING ERRCODE = 'AP012';
+        END IF;
+        IF NEW.behalf_kind = 'person' AND NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.behalf AND o.type = 'aprumo.Principal'
+                 AND o.attrs ->> 'kind' = 'person') THEN
+            RAISE EXCEPTION 'aprumo: a confirmation for a person is for a person'
+                USING ERRCODE = 'AP012';
+        END IF;
+        IF NEW.behalf_kind = 'role' AND NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.behalf AND o.type = 'aprumo.Role') THEN
+            RAISE EXCEPTION 'aprumo: a confirmation for a role is for a role'
+                USING ERRCODE = 'AP012';
+        END IF;
         RETURN NEW;
     END IF;
     IF TG_OP = 'DELETE' THEN
@@ -314,9 +357,8 @@ BEGIN
             RAISE EXCEPTION 'aprumo: only the shredder deletes a confirmation'
                 USING ERRCODE = 'AP012';
         END IF;
-        -- CONFIRMATION_RETENTION (o mesmo valor da constante; teste confere).
         IF (OLD.state = 'pending' AND OLD.expires_at > now())
-           OR OLD.created_at > now() - interval '30 days' THEN
+           OR OLD.created_at >= aprumo.confirmation_retained_since() THEN
             RAISE EXCEPTION 'aprumo: a confirmation is kept until its retention ends'
                 USING ERRCODE = 'AP012';
         END IF;
@@ -337,7 +379,8 @@ BEGIN
         OLD.target_versions, OLD.read_versions, OLD.recipients, OLD.effects, OLD.agent,
         OLD.behalf_kind, OLD.behalf, OLD.delegation, OLD.owner_role, OLD.authority_snapshot,
         OLD.created_at, OLD.expires_at) THEN
-        RAISE EXCEPTION 'aprumo: what a confirmation asks never changes' USING ERRCODE = 'AP012';
+        RAISE EXCEPTION 'aprumo: what confirmation % asks never changes', OLD.id
+            USING ERRCODE = 'AP012';
     END IF;
     -- Confirmar: só antes de vencer, e só por pessoa (S-M1; D-0207).
     IF NEW.state = 'confirmed' AND OLD.expires_at <= statement_timestamp() THEN
@@ -369,6 +412,12 @@ CREATE FUNCTION aprumo.confirmation_view_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
+        IF NOT EXISTS (
+               SELECT 1 FROM aprumo.objects o
+               WHERE o.root = NEW.root AND o.id = NEW.person AND o.type = 'aprumo.Principal'
+                 AND o.attrs ->> 'kind' = 'person') THEN
+            RAISE EXCEPTION 'aprumo: a confirmation is shown to a person' USING ERRCODE = 'AP012';
+        END IF;
         NEW.shown_at := statement_timestamp();
         NEW.last_shown_at := NEW.shown_at;
         RETURN NEW;
@@ -413,29 +462,39 @@ BEGIN
 END $$;
 ALTER FUNCTION aprumo.confirmation_step_up_kept() OWNER TO aprumo_owner;
 
--- Contadores dos tetos (S-M2; D-0198): a janela é a hora corrente do
--- banco, os contadores só sobem, as chaves não mudam, só o shredder apaga
--- e só janela mais velha que CONFIRMATION_RETENTION.
+-- Contadores dos tetos (S-M2; D-0198, D-0224): a janela é a hora cheia em
+-- UTC pelo relógio do banco, nunca no fuso da sessão (S-N4; D-0213). Só a
+-- janela corrente nasce e cresce; uma janela mais velha que a retenção
+-- pode nascer (já apagável, nunca guarda teto). Os contadores só sobem,
+-- as chaves não mudam, só o shredder apaga e só janela mais velha que a
+-- retenção.
 CREATE FUNCTION aprumo.confirmation_count_kept() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        -- Hora cheia em UTC, nunca no fuso da sessão (S-N4; D-0213).
-        IF NEW.window_start <> date_trunc('hour', statement_timestamp(), 'UTC') THEN
+        IF NEW.window_start <> date_trunc('hour', statement_timestamp(), 'UTC')
+           AND NEW.window_start >= aprumo.confirmation_retained_since() THEN
             RAISE EXCEPTION 'aprumo: a count opens only the current hour' USING ERRCODE = 'AP012';
         END IF;
         RETURN NEW;
     END IF;
     IF TG_OP = 'DELETE' THEN
-        IF current_user <> 'aprumo_shredder'
-           OR OLD.window_start > now() - interval '30 days' THEN
+        IF current_user <> 'aprumo_shredder' THEN
+            RAISE EXCEPTION 'aprumo: only the shredder deletes a count' USING ERRCODE = 'AP012';
+        END IF;
+        IF OLD.window_start >= aprumo.confirmation_retained_since() THEN
             RAISE EXCEPTION 'aprumo: a count is kept until its retention ends'
                 USING ERRCODE = 'AP012';
         END IF;
         RETURN OLD;
     END IF;
-    IF (NEW.root, NEW.behalf, NEW.window_start) IS DISTINCT FROM (OLD.root, OLD.behalf, OLD.window_start)
-       OR NEW.proposals < OLD.proposals OR NEW.created < OLD.created THEN
+    IF (NEW.root, NEW.behalf, NEW.window_start) IS DISTINCT FROM (OLD.root, OLD.behalf, OLD.window_start) THEN
+        RAISE EXCEPTION 'aprumo: the key of a count never changes' USING ERRCODE = 'AP012';
+    END IF;
+    IF OLD.window_start <> date_trunc('hour', statement_timestamp(), 'UTC') THEN
+        RAISE EXCEPTION 'aprumo: only the current hour of a count grows' USING ERRCODE = 'AP012';
+    END IF;
+    IF NEW.proposals < OLD.proposals OR NEW.created < OLD.created THEN
         RAISE EXCEPTION 'aprumo: a count only grows' USING ERRCODE = 'AP012';
     END IF;
     RETURN NEW;
@@ -469,8 +528,8 @@ CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation
 
 ### 1.3 O que muda fora do SQL (Rust, mesmo PR)
 
-- `lib.rs`: `MIGRATIONS` com 18 itens; `LATE_CHECKS` ganha `("objects", "objects_version_check")`; `BASE_GRANTS` ganha as dez linhas novas (`APP_ROLE` × `confirmations`/`confirmation_views`/`confirmation_step_ups`/`confirmation_counts` × `SELECT`/`INSERT`/`UPDATE`; `SHREDDER_ROLE` × `confirmations`/`confirmation_counts` × `SELECT`/`DELETE`). `begin_root` recusa login que alcance qualquer outra.
-- `sweep_confirmations(shredder, root) -> Result<u64, Error>` (função livre pública de `aprumo_postgres::executor`, como `sweep_idempotency`; não é método do `Executor`): apaga, em lotes de `CONFIRMATION_SWEEP_BATCH`, as confirmações que o AP012 deixa apagar e as janelas de `confirmation_counts` mais velhas que `CONFIRMATION_RETENTION`. As vistas vão em cascata.
+- `lib.rs`: `MIGRATIONS` com 18 itens; `LATE_CHECKS` ganha `("objects", "objects_version_check")`; `BASE_GRANTS` ganha as dez linhas novas (`APP_ROLE` × `confirmations`/`confirmation_views`/`confirmation_step_ups`/`confirmation_counts` × `SELECT`/`INSERT`/`UPDATE`; `SHREDDER_ROLE` × `confirmations`/`confirmation_counts` × `SELECT`/`DELETE`). `begin_root` recusa login que alcance qualquer outra (confere só o excesso; a falta de um GRANT aparece no uso).
+- `sweep_confirmations(shredder, root) -> Result<ConfirmationSweep, Error>` (função livre pública de `aprumo_postgres::executor`, como `sweep_idempotency`; não é método do `Executor`): apaga, em lotes de `CONFIRMATION_SWEEP_BATCH`, as confirmações que o AP012 deixa apagar e as janelas de `confirmation_counts` mais velhas que `CONFIRMATION_RETENTION` (o limite de `aprumo.confirmation_retained_since()`, o mesmo dos gatilhos), e devolve os dois números (`confirmations`, `count_windows`; D-0226). As vistas vão em cascata.
 - Executor: o `from` de todo Link que a Operation cria ou remove é travado com `Strength::Update` na ordem canônica (o gatilho `link_bumps_from` o atualiza; sem isso, duas execuções que leem o mesmo `from` com `FOR SHARE` e depois criam Links dele subiriam a trava ao mesmo tempo e entrariam em deadlock). D-0178. Caminhos que apagam ou criam Link **fora** do executor (revogação de principal no C5, destruição de dados na 0.6) terão de travar o `from` do mesmo jeito, em ordem canônica: pendência no plano (D-0209).
 
 ### 1.4 Testes de esquema (resumo)
@@ -478,13 +537,13 @@ CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation
 | Teste | Confere |
 |---|---|
 | `schema.rs`: tabelas, colunas, CHECKs, índices, donos, `FORCE RLS`, policies, gatilhos | o SQL acima, item a item |
-| `objects_version_*` | nula na criação e antes da 0.4; +1 por UPDATE; valor do app ignorado (INSERT e UPDATE); tipos `aprumo.*` nunca mudam; Link novo, removido ou com `from_id` trocado incrementa só o `from`; `to` não muda; Links `aprumo.*` não incrementam; comparação `IS NOT DISTINCT FROM` com nula |
-| `ap012_*` (por `aprumo_app`, `aprumo_worker_<n>`, dono) | INSERT só `pending` e sem campos de fechamento; `created_at` no futuro recusado; `expires_at` errado recusado pelo CHECK; colunas imutáveis (todas as 20 listadas) recusadas uma a uma; fechada não muda; voltar a `pending` recusado; `pending → confirmed` com `expires_at` vencido recusado; `confirmed_by` ou `rejected_by` que não é Person (agente, integração, sistema, Object qualquer) recusado; DELETE por app, worker e dono recusado; DELETE pelo shredder de linha viva ou mais nova que a retenção recusado; TRUNCATE recusado; vista: só `last_shown_at` muda, nunca recua, nunca sai sem a confirmação; step-up: nasce vazio, só cresce, nunca sai; contadores: janela que não é a hora corrente recusada no INSERT, contador que desce recusado, chave trocada recusada, DELETE de janela recente (mesmo pelo shredder) e TRUNCATE recusados |
-| `confirmation_intervals_match_the_constants` | `24 hours` e `30 days` do SQL (CHECK, AP012 das confirmações e dos contadores) = `CONFIRM_TTL` e `CONFIRMATION_RETENTION` (insere nas bordas) |
+| `objects_version_*` | nula na criação e antes da 0.4; +1 por UPDATE; valor do app ignorado (INSERT e UPDATE); tipos `aprumo.*` nunca mudam; Link novo, removido ou com `from_id` trocado incrementa só o `from`; `to` não muda; Links `aprumo.*` não incrementam; a comparação `IS NOT DISTINCT FROM` com nula vai para o C2a3, onde a comparação existe (D-0226) |
+| `ap012_*` (por `aprumo_app`, `aprumo_worker_<n>`, dono, `integration`, `system`) | INSERT só `pending` e sem campos de fechamento; `created_at` no futuro recusado; `agent` que não é agente, `behalf` de tipo diferente de `behalf_kind`, vista de quem não é pessoa recusados (D-0225); `expires_at` errado recusado pelo CHECK; colunas imutáveis (todas as 20 listadas) recusadas uma a uma, numa linha `sync` e numa `worker` com `outbox`, `recipients`, `authority_snapshot` e `owner_role`, só AP012 (nunca o CHECK), pendente e no fechamento; fechada não muda; voltar a `pending` recusado; `pending → confirmed` com `expires_at` vencido recusado; `confirmed_by` ou `rejected_by` que não é Person (agente, integração, sistema, Object qualquer) recusado; DELETE por app, worker e dono recusado; DELETE pelo shredder de linha viva ou mais nova que a retenção recusado; TRUNCATE recusado; vista: só `last_shown_at` muda, nunca recua, nunca sai sem a confirmação; step-up: nasce vazio, só cresce, nunca sai; contadores (D-0224): INSERT só da hora corrente em UTC ou de janela anterior à retenção (futura, a hora passada e a janela dentro da retenção recusadas); só a janela corrente cresce (a anterior à retenção não cresce); contador que desce recusado (subir a 2 e tentar 1, só AP012); chave trocada recusada; DELETE só pelo shredder e só de janela anterior à retenção (`retention + 1 h` passa); TRUNCATE recusado; a hora corrente em UTC mesmo com a sessão em `Asia/Kolkata` |
+| `confirmation_intervals_match_the_constants` | `24 hours` do CHECK = `CONFIRM_TTL`; `aprumo.confirmation_retained_since()` = `CONFIRMATION_RETENTION`; a borda das três regras dos contadores (INSERT, crescimento, DELETE) e da confirmação, inserindo dos dois lados |
 | `link_from_lock_*` (determinístico) | duas conexões intercaladas passo a passo, sem `sleep`: (controle) com a trava de hoje no `from` (`FOR SHARE` nas duas, depois cada uma cria um Link dele), uma das duas recebe 40P01; com a guarda (`Strength::Update` na ordem canônica), a segunda espera na trava e as duas terminam. O controle prova que o teste enxerga o deadlock (D-0206) |
-| `isolation.rs` (só acréscimo) | as quatro tabelas novas: outra raiz não lê nem escreve; worker de outra partição não lê nem escreve |
+| `isolation.rs` (só acréscimo) e `confirmation_schema` | as quatro tabelas novas: outra raiz não lê, não escreve e o shredder dela não apaga; worker de outra partição, com o `app.root` da raiz semeada: SELECT 0, INSERT recusado, UPDATE 0 linhas |
 | `no_migration_after_0_2_scans_a_table_of_0_2` (estendido) | a 0018 não indexa nem confere `CHECK` sem `NOT VALID` em tabela de base anterior (0.2 e 0.3) |
-| `perf`: `objects_version_cost` | custo do gatilho por UPDATE e por Link criado (número no CHANGELOG, RV3-5) |
+| `perf`: `objects_version_cost` | custo do gatilho por UPDATE e por Link criado, contra a mesma carga numa base migrada só até a 0017 (número no CHANGELOG, RV3-5) |
 
 ---
 
@@ -1209,7 +1268,7 @@ O C2a junta esquema, macros, executor e exemplos: grande demais para um PR revis
 
 **Entrega:** migração 0018 inteira (seção 1, com o AP012 da S-M1 e o gatilho dos contadores); `LATE_CHECKS`, `BASE_GRANTS`; trava `Update` no `from` de Link criado ou removido; `sweep_confirmations` (função livre); módulo `aprumo::confirmation` (`ConfirmationId`, `DisplayHash`, `jcs` privado, domínios, `decl`/`op`/`display` hash como funções puras, `SUSPICIOUS_CHARS`); `wire::encode_input`; constantes de C2a1; desenho B1 (`objects.version`, AP012) e §4.1 (tabela, retenção).
 
-**Testes de ataque (antes):** os de esquema de 1.4; AP012 por papel (app, worker, dono, shredder), inclusive confirmar vencida e `confirmed_by` agente; contadores (só sobem, janela do banco, só o shredder apaga janela velha; a janela é em UTC mesmo com a sessão em `TimeZone` `Asia/Kolkata`, de meia hora de diferença); `objects.version` (nula, valor do app ignorado, `aprumo.*`, só a ponta `from`); o teste determinístico de deadlock (`link_from_lock_*`: duas conexões intercaladas; sem a guarda dá 40P01, com ela não); JCS (vetores, recusas); hash da declaração muda com cada campo de 4.2 (um caso por campo: Link resolvido, `requires`, `sensitive`, marcas `access`/`display`/`personal`); `SUSPICIOUS_CHARS` = o UCD 15.0 guardado; `decode(encode(x)) == x`.
+**Testes de ataque (antes):** os de esquema de 1.4; AP012 por papel (app, worker, dono, shredder), inclusive confirmar vencida e `confirmed_by` agente; contadores (só sobem; nascem só na hora corrente do banco ou já fora da retenção; só a corrente cresce; só o shredder apaga janela velha; a janela é em UTC mesmo com a sessão em `TimeZone` `Asia/Kolkata`, de meia hora de diferença; D-0224); principais nomeados na criação (D-0225); worker de outra partição; `objects.version` (nula, valor do app ignorado, `aprumo.*`, só a ponta `from`); o teste determinístico de deadlock (`link_from_lock_*`: duas conexões intercaladas; sem a guarda dá 40P01, com ela não); JCS (vetores, recusas); hash da declaração muda com cada campo de 4.2 (um caso por campo: Link resolvido, `requires`, `sensitive`, marcas `access`/`display`/`personal`); `SUSPICIOUS_CHARS` = o UCD 15.0 guardado (D-0221: tabelas do `regex`, teste no módulo); `decode(encode(x)) == x`.
 
 | Pronto quando | Como verificar |
 |---|---|

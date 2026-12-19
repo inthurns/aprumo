@@ -17,15 +17,20 @@ changed and how to move.
     and `confirmation_counts`, under root isolation, worker partition and
     the new SQLSTATE `AP012` (a confirmation is born pending, what it asks
     never changes, it closes once, only a person confirms and only before
-    it expires; only the shredder deletes and only past the retention;
-    counters only grow; no `TRUNCATE`). Its `CHECK` on `objects` is added
-    `NOT VALID` and validated by `migrate()` after the migrations commit.
-    The new tables are in `BASE_GRANTS`: `begin_root` refuses a database
-    that lacks their grants.
+    it expires; the agent, the person or role it is for, and whoever sees
+    it are principals of the right kind; only the shredder deletes and only
+    past the retention; a count opens only in the current hour, in UTC,
+    and only the current hour grows, never down; no `TRUNCATE`). The
+    retention bound is one SQL function, `aprumo.confirmation_retained_since()`.
+    Its `CHECK` on `objects` is added `NOT VALID` and validated by
+    `migrate()` after the migrations commit. The new tables are in
+    `BASE_GRANTS`: `begin_root` refuses a login that reaches any grant
+    beyond them.
   - `aprumo_postgres::executor::{CONFIRM_TTL, CONFIRMATION_RETENTION,
-    CONFIRMATION_SWEEP_BATCH, sweep_confirmations}`: run
+    CONFIRMATION_SWEEP_BATCH, ConfirmationSweep, sweep_confirmations}`: run
     `sweep_confirmations` as the shredder, per root, as you run
-    `sweep_idempotency`.
+    `sweep_idempotency`; it returns how many confirmations and how many
+    count windows it deleted.
   - `aprumo::confirmation`: `ConfirmationId`, `DisplayHash`, the hash
     domains and `decl_hash`, `op_hash`, `display_hash` (SHA-256 over a
     canonical JSON, a subset of RFC 8785: integers up to 2^53 − 1 only),
@@ -39,12 +44,13 @@ changed and how to move.
 - `aprumo-postgres`: every `UPDATE` of an Object of the app now also
   writes its `version`, and every Link of the app created, removed or
   moved writes its `from` (one more row update in the same transaction).
-  Measured on Postgres 17 (`objects_version_cost`, the perf job; means of
-  5 000 statements, three runs): an `UPDATE` of an Object of the app costs
-  the same as one of a base Object, whose trigger leaves at once (207–214
-  µs against 188–230 µs, within the noise); a Link of the app costs about
-  60 µs more than a base Link, which writes nothing else (227–263 µs
-  against 167–199 µs).
+  Measured on Postgres 17 (`objects_version_cost`, the perf job): the same
+  load on a database migrated with 0018 and on one migrated only up to
+  0017, means of 5 000 statements, five runs. An `UPDATE` of an Object of
+  the app: −52 to +41 µs (median +12 µs, within the noise of a 200–280 µs
+  statement). Creating a Link of the app: +39 to +190 µs (median +79 µs),
+  the update of its `from`. Base Objects and Links: within the noise (−62
+  to +111 µs).
 - `aprumo-axum`: a token whose `act` holds another `act` (a chain of actors,
   RFC 8693) is refused with 401, like any invalid token. Before, the inner
   `act` was ignored and the outer agent acted for `sub`.
