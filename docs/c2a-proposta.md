@@ -309,7 +309,7 @@ ALTER FUNCTION aprumo.confirmation_retained_since() OWNER TO aprumo_owner;
 -- (resíduo, como no AP010).
 --
 -- Os EXISTS sobre aprumo.objects rodam com o RLS de quem escreve (as
--- funções não são SECURITY DEFINER): veem só a raiz do app.root, que o
+-- funções rodam com os direitos de quem chama): veem só a raiz do app.root, que o
 -- WITH CHECK já obriga a ser a da linha escrita, então só acham um
 -- principal da própria raiz. O superusuário passa pelo RLS e vê todas as
 -- raízes, mas o filtro por o.root = NEW.root vale do mesmo jeito. Na
