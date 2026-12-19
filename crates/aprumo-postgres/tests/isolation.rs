@@ -1216,7 +1216,7 @@ fn begin_root_refuses_a_worker_login_that_can_change_role() -> TestResult {
 }
 
 /// The confirmation tables of 0018 (plan 0.4, C2a1) hold the same wall:
-/// from root A nothing of root B is written, closed or counted.
+/// from root A nothing of root B is written, closed, counted or deleted.
 #[test]
 fn root_a_cannot_write_root_b_confirmations() -> TestResult {
     run(async {
@@ -1236,21 +1236,25 @@ fn root_a_cannot_write_root_b_confirmations() -> TestResult {
              VALUES ($1::text::uuid, $2::text::uuid)";
         let count = "INSERT INTO aprumo.confirmation_counts (root, behalf, window_start, proposals)
              VALUES ($1::text::uuid, $2::text::uuid,
-                     date_trunc('hour', statement_timestamp(), 'UTC') - interval '1 hour', 1)";
-        let attempts: [(&str, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>); 4] = [
+                     date_trunc('hour', statement_timestamp(), 'UTC'), 1)";
+        // The BEFORE triggers of confirmations and views run before the
+        // WITH CHECK: they look for B's principals under A's RLS, find none
+        // and refuse first (AP012); the other two meet the WITH CHECK.
+        let attempts: [(&str, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>, &str); 4] = [
             (
                 confirmation,
-                vec![&b.root, &new_id, &b.object, &b.other_object],
+                vec![&b.root, &new_id, &b.agent, &b.person],
+                "AP012",
             ),
-            (view, vec![&b.root, &b.confirmation, &b.other_object]),
-            (step_up, vec![&b.root, &b.object]),
-            (count, vec![&b.root, &b.object]),
+            (view, vec![&b.root, &b.confirmation, &b.person], "AP012"),
+            (step_up, vec![&b.root, &b.agent], INSUFFICIENT_PRIVILEGE),
+            (count, vec![&b.root, &b.agent], INSUFFICIENT_PRIVILEGE),
         ];
-        for (sql, params) in attempts {
+        for (sql, params, expected) in attempts {
             let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
             let result = tx.execute(sql, &params).await;
             let error = result.err().ok_or("insert into another root succeeded")?;
-            assert_eq!(sqlstate(&error), Some(INSUFFICIENT_PRIVILEGE), "{sql}");
+            assert_eq!(sqlstate(&error), Some(expected), "{sql}");
         }
         // Closing or counting B's rows from A touches nothing.
         let tx = aprumo_postgres::begin_root(&mut app, ROOT_A).await?;
@@ -1266,6 +1270,37 @@ fn root_a_cannot_write_root_b_confirmations() -> TestResult {
             assert_eq!(tx.execute(sql, &[&b.root]).await?, 0, "{sql}");
         }
         tx.commit().await?;
+        // The shredder bound to A deletes nothing of B.
+        let mut shredder = db.connect_as(Role::Shredder).await?;
+        let tx = aprumo_postgres::begin_root(&mut shredder, ROOT_A).await?;
+        for table in ["confirmations", "confirmation_counts"] {
+            let deleted = tx
+                .execute(
+                    &format!("DELETE FROM aprumo.{table} WHERE root = $1::text::uuid"),
+                    &[&b.root],
+                )
+                .await?;
+            assert_eq!(deleted, 0, "{table}");
+        }
+        tx.commit().await?;
+        // B's rows are as they were.
+        let mut b_view = db.connect_as(Role::App).await?;
+        let tx = aprumo_postgres::begin_root(&mut b_view, ROOT_B).await?;
+        let row = tx
+            .query_one(
+                "SELECT (SELECT count(*) FROM aprumo.confirmations WHERE state = 'pending'),
+                        (SELECT count(*) FROM aprumo.confirmation_views),
+                        (SELECT count(*) FROM aprumo.confirmation_step_ups
+                         WHERE last_step_up IS NULL),
+                        (SELECT sum(proposals) FROM aprumo.confirmation_counts)",
+                &[],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, i64>(0)?, 1);
+        assert_eq!(row.try_get::<_, i64>(1)?, 1);
+        assert_eq!(row.try_get::<_, i64>(2)?, 1);
+        assert_eq!(row.try_get::<_, i64>(3)?, 1);
+        tx.rollback().await?;
         db.drop().await
     })
 }

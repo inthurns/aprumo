@@ -29,6 +29,8 @@ const AGENT: u128 = 0x110;
 const PERSON: u128 = 0x111;
 const SECOND_PERSON: u128 = 0x112;
 const ROLE: u128 = 0x113;
+const INTEGRATION: u128 = 0x114;
+const SYSTEM: u128 = 0x115;
 const DELEGATION: u128 = 0x120;
 const CONFIRMATION: u128 = 0x130;
 
@@ -53,15 +55,19 @@ async fn try_sql(client: &mut Client, sql: &str) -> Result<Outcome, Box<dyn Erro
     Ok(tx.commit().await.err().as_ref().and_then(code))
 }
 
-/// Like [`try_sql`], as a superuser (the owner side: AP012 holds for it
-/// too). A superuser skips RLS, so no `app.root` is needed to reach the
-/// row; only refusals are expected here (the commit would need it).
-async fn try_sql_as_admin(admin: &mut Client, sql: &str) -> Result<Outcome, Box<dyn Error>> {
+/// Runs `sql` as the superuser and always rolls back. In these tests the
+/// owner side is the superuser: it owns every table and skips RLS (no
+/// `app.root` is needed to reach the row), so a rule that holds for it
+/// holds for `aprumo_owner` too. Returns the SQLSTATE of the refusal; a
+/// statement that runs fails the test.
+async fn refused_as_admin(admin: &mut Client, sql: &str) -> Result<String, Box<dyn Error>> {
     let tx = admin.transaction().await?;
-    if let Err(error) = tx.execute(sql, &[]).await {
-        return Ok(code(&error));
+    let outcome = tx.execute(sql, &[]).await;
+    tx.rollback().await?;
+    match outcome {
+        Ok(_) => Err(format!("ran as the superuser: {sql}").into()),
+        Err(error) => Ok(sqlstate(&error).unwrap_or("no sqlstate").to_owned()),
     }
-    Ok(tx.commit().await.err().as_ref().and_then(code))
 }
 
 /// Runs `sql` and expects it to work.
@@ -93,6 +99,8 @@ async fn base(db: &TestDb) -> Result<Client, Box<dyn Error>> {
         (AGENT, "agent"),
         (PERSON, "person"),
         (SECOND_PERSON, "person"),
+        (INTEGRATION, "integration"),
+        (SYSTEM, "system"),
     ] {
         tx.execute(
             "INSERT INTO aprumo.objects (root, id, type, attrs)
@@ -367,38 +375,22 @@ fn objects_version_counts_a_link_at_its_from_only() -> TestResult {
         assert_eq!(version_of(&mut app, THIRD).await?, Some(2));
         assert_eq!(version_of(&mut app, OBJECT).await?, Some(2));
         assert_eq!(version_of(&mut app, OTHER).await?, None);
+        // Its type changes: the `from` counts, the `to` does not.
+        ok(
+            &mut app,
+            &format!("UPDATE aprumo.links SET type = 'Note' WHERE id = '{link}'"),
+        )
+        .await?;
+        assert_eq!(version_of(&mut app, THIRD).await?, Some(3));
+        assert_eq!(version_of(&mut app, OBJECT).await?, Some(2));
         // Removed: the `from` counts.
         ok(
             &mut app,
             &format!("DELETE FROM aprumo.links WHERE id = '{link}'"),
         )
         .await?;
-        assert_eq!(version_of(&mut app, THIRD).await?, Some(3));
+        assert_eq!(version_of(&mut app, THIRD).await?, Some(4));
         assert_eq!(version_of(&mut app, OBJECT).await?, Some(2));
-        db.drop().await
-    })
-}
-
-#[test]
-fn objects_version_null_is_compared_with_is_not_distinct_from() -> TestResult {
-    run(async {
-        let db = TestDb::fresh().await?;
-        let mut app = base(&db).await?;
-        let tx = begin_root(&mut app, ROOT_A).await?;
-        let row = tx
-            .query_one(
-                "SELECT version IS NOT DISTINCT FROM NULL, version = NULL IS NULL,
-                        version IS NOT DISTINCT FROM 1
-                 FROM aprumo.objects WHERE root = $1::text::uuid AND id = $2::text::uuid",
-                &[&root(), &uuid(OBJECT)],
-            )
-            .await?;
-        // Never written since 0.4: matches a recorded null; `=` would not
-        // decide.
-        assert!(row.try_get::<_, bool>(0)?);
-        assert!(row.try_get::<_, bool>(1)?);
-        assert!(!row.try_get::<_, bool>(2)?);
-        tx.commit().await?;
         db.drop().await
     })
 }
@@ -592,6 +584,37 @@ fn ap012_a_confirmation_is_born_pending_and_never_in_the_future() -> TestResult 
         )
         .await?;
         assert_eq!(longer.as_deref(), Some(CHECK_VIOLATION));
+        // The agent is an agent; whom it acts for is what `behalf_kind`
+        // says (U-5 of the review of C2a1).
+        let born = pending(CONFIRMATION, "0 seconds");
+        let (agent, person, role) = (uuid(AGENT), uuid(PERSON), uuid(ROLE));
+        let mismatched = [
+            born.replacen(&format!("'{agent}'"), &format!("'{person}'"), 1),
+            born.replacen(&format!("'{agent}'"), &format!("'{}'", uuid(OBJECT)), 1),
+            born.replacen(
+                &format!("'{person}'"),
+                &format!("'{}'", uuid(INTEGRATION)),
+                1,
+            ),
+            born.replacen(&format!("'{person}'"), &format!("'{role}'"), 1),
+            insert(
+                CONFIRMATION,
+                "0 seconds",
+                &[
+                    ("state", "'pending'"),
+                    ("owner_role", &format!("'{person}'")),
+                ],
+            )
+            .replace("'person', ", "'role', ")
+            .replace(&format!("'{}'", uuid(DELEGATION)), "NULL"),
+        ];
+        for sql in &mismatched {
+            assert_eq!(
+                try_sql(&mut app, sql).await?.as_deref(),
+                Some(AP012),
+                "{sql}"
+            );
+        }
         // Born pending, now or dated back: accepted.
         ok(&mut app, &pending(CONFIRMATION, "0 seconds")).await?;
         ok(&mut app, &pending(CONFIRMATION + 1, "2 hours")).await?;
@@ -599,65 +622,76 @@ fn ap012_a_confirmation_is_born_pending_and_never_in_the_future() -> TestResult 
     })
 }
 
+/// The 20 columns of what a confirmation asks, one at a time, on a `sync`
+/// row and on a `worker` row (with `outbox`, `recipients`,
+/// `authority_snapshot` and `owner_role` filled): AP012 alone, never a
+/// CHECK or a foreign key, while it stays pending and as it closes.
 #[test]
 fn ap012_what_a_confirmation_asks_never_changes() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut app = base(&db).await?;
+        let worker_row = CONFIRMATION + 1;
         ok(&mut app, &pending(CONFIRMATION, "0 seconds")).await?;
-        let other = uuid(OTHER);
+        ok(
+            &mut app,
+            &insert(
+                worker_row,
+                "0 seconds",
+                &[
+                    ("state", "'pending'"),
+                    ("outbox", &format!("'{}'", uuid(0x140))),
+                    ("recipients", "'[]'"),
+                    ("authority_snapshot", "'{\"v\": 2}'"),
+                    ("owner_role", &format!("'{}'", uuid(ROLE))),
+                ],
+            )
+            .replace("'sync'", "'worker'"),
+        )
+        .await?;
+        let fresh = uuid(0x141);
         let changes = [
-            format!("id = '{other}'"),
-            "kind = 'worker', outbox = gen_random_uuid()".to_owned(),
-            format!("outbox = '{other}'"),
+            format!("root = '{fresh}'"),
+            format!("id = '{fresh}'"),
+            "kind = CASE kind WHEN 'sync' THEN 'worker' ELSE 'sync' END".to_owned(),
+            format!("outbox = '{fresh}'"),
             "op = 'doc.other'".to_owned(),
-            format!("self_ref = '{other}'"),
+            format!("self_ref = '{}'", uuid(OTHER)),
             "input = '{\"a\": 1}'".to_owned(),
             format!("op_hash = '\\x{}'", "08".repeat(32)),
             "target_versions = '{\"x\": \"1\"}'".to_owned(),
             "read_versions = '{\"x\": \"1\"}'".to_owned(),
-            "recipients = '[]'".to_owned(),
+            "recipients = '[\"x\"]'".to_owned(),
             "effects = '{\"v\": 1, \"sets\": []}'".to_owned(),
-            format!("agent = '{other}'"),
-            format!("behalf_kind = 'role', owner_role = '{}', behalf = '{}', delegation = NULL", uuid(ROLE), uuid(ROLE)),
+            format!("agent = '{}'", uuid(INTEGRATION)),
+            "behalf_kind = 'role'".to_owned(),
             format!("behalf = '{}'", uuid(SECOND_PERSON)),
-            format!("delegation = '{other}'"),
-            format!("owner_role = '{}'", uuid(ROLE)),
-            "authority_snapshot = '{\"v\": 2}'".to_owned(),
-            "created_at = created_at - interval '1 second', expires_at = expires_at - interval '1 second'".to_owned(),
-            "expires_at = expires_at + interval '1 hour', created_at = created_at + interval '1 hour'".to_owned(),
-            "root = root".to_owned(),
+            format!("delegation = '{fresh}'"),
+            format!("owner_role = '{}'", uuid(SYSTEM)),
+            "authority_snapshot = '{\"v\": 3}'".to_owned(),
+            "created_at = created_at - interval '1 second'".to_owned(),
+            "expires_at = expires_at + interval '1 second'".to_owned(),
         ];
-        for change in &changes {
-            // While it stays pending: "changes only to close".
-            let still = try_sql(&mut app, &update(CONFIRMATION, change)).await?;
-            if change == "root = root" {
-                // Nothing asked changes, and it stays pending: still refused.
-                assert_eq!(still.as_deref(), Some(AP012), "{change}");
+        // Closed as cancelled: no other rule of the trigger looks at it.
+        let close = "state = 'cancelled', reason = 'stale'";
+        for row in [CONFIRMATION, worker_row] {
+            for change in &changes {
+                // While it stays pending ("changes only to close").
+                let still = try_sql(&mut app, &update(row, change)).await?;
+                assert_eq!(still.as_deref(), Some(AP012), "{row:x} pending: {change}");
+                // Closing it with the change.
+                let closing =
+                    try_sql(&mut app, &update(row, &format!("{change}, {close}"))).await?;
+                assert_eq!(closing.as_deref(), Some(AP012), "{row:x} closing: {change}");
             }
-            assert!(
-                matches!(still.as_deref(), Some(AP012) | Some(CHECK_VIOLATION)),
-                "{change}: {still:?}"
-            );
-            // Closing it with the change: still refused.
-            let closing = try_sql(
-                &mut app,
-                &update(
-                    CONFIRMATION,
-                    &format!(
-                        "{change}, state = 'rejected', rejected_by = '{}'",
-                        uuid(PERSON)
-                    ),
-                ),
-            )
-            .await?;
-            if change == "root = root" {
-                assert_eq!(closing, None, "the control: closing alone works");
-                break;
-            }
-            assert!(
-                matches!(closing.as_deref(), Some(AP012) | Some(CHECK_VIOLATION)),
-                "{change}: {closing:?}"
+            // Nothing asked changes, and it stays pending: refused.
+            let still = try_sql(&mut app, &update(row, "root = root")).await?;
+            assert_eq!(still.as_deref(), Some(AP012), "{row:x}: root = root");
+            // The control: closing alone works.
+            assert_eq!(
+                try_sql(&mut app, &update(row, close)).await?,
+                None,
+                "{row:x}"
             );
         }
         db.drop().await
@@ -714,20 +748,15 @@ fn ap012_only_a_person_confirms_and_only_before_it_expires() -> TestResult {
             )
         };
         ok(&mut app, &pending(CONFIRMATION, "0 seconds")).await?;
-        // By the agent, by a non-principal Object, by a role: refused.
-        for by in [AGENT, OBJECT, ROLE] {
+        // By the agent, an integration, the system, a non-principal Object
+        // or a role: refused, to confirm and to reject.
+        for by in [AGENT, INTEGRATION, SYSTEM, OBJECT, ROLE] {
             let outcome = try_sql(&mut app, &update(CONFIRMATION, &confirm(by))).await?;
             assert_eq!(outcome.as_deref(), Some(AP012), "confirmed by {by:x}");
+            let reject = format!("state = 'rejected', rejected_by = '{}'", uuid(by));
+            let outcome = try_sql(&mut app, &update(CONFIRMATION, &reject)).await?;
+            assert_eq!(outcome.as_deref(), Some(AP012), "rejected by {by:x}");
         }
-        let outcome = try_sql(
-            &mut app,
-            &update(
-                CONFIRMATION,
-                &format!("state = 'rejected', rejected_by = '{}'", uuid(AGENT)),
-            ),
-        )
-        .await?;
-        assert_eq!(outcome.as_deref(), Some(AP012), "rejected by the agent");
         // Expired (created 25 hours ago): refused even by a person.
         ok(&mut app, &pending(CONFIRMATION + 1, "25 hours")).await?;
         let outcome = try_sql(&mut app, &update(CONFIRMATION + 1, &confirm(PERSON))).await?;
@@ -777,10 +806,8 @@ fn ap012_only_the_shredder_deletes_and_only_after_the_retention() -> TestResult 
         );
         // The owner side (a superuser): AP012 holds for it too.
         assert_eq!(
-            try_sql_as_admin(&mut admin, &delete(CONFIRMATION + 2))
-                .await?
-                .as_deref(),
-            Some(AP012)
+            refused_as_admin(&mut admin, &delete(CONFIRMATION + 2)).await?,
+            AP012
         );
         // The shredder: not a live one, not a recent one.
         assert_eq!(
@@ -860,6 +887,21 @@ fn ap012_a_view_changes_only_its_last_shown_at_and_never_back() -> TestResult {
             ),
         )
         .await?;
+        // Shown to someone who is not a person: refused.
+        for to in [AGENT, INTEGRATION, OBJECT] {
+            let outcome = try_sql(
+                &mut app,
+                &format!(
+                    "INSERT INTO aprumo.confirmation_views (root, confirmation, person, display_hash, shown_at, last_shown_at)
+                     VALUES ('{}', '{}', '{}', '\\x{hash}', now(), now())",
+                    root(),
+                    uuid(CONFIRMATION),
+                    uuid(to)
+                ),
+            )
+            .await?;
+            assert_eq!(outcome.as_deref(), Some(AP012), "{to:x}");
+        }
         let read = "SELECT shown_at > now() - interval '1 minute', last_shown_at = shown_at
                     FROM aprumo.confirmation_views";
         let tx = begin_root(&mut app, ROOT_A).await?;
@@ -902,10 +944,8 @@ fn ap012_a_view_changes_only_its_last_shown_at_and_never_back() -> TestResult {
             Some(INSUFFICIENT_PRIVILEGE)
         );
         assert_eq!(
-            try_sql_as_admin(&mut admin, "DELETE FROM aprumo.confirmation_views")
-                .await?
-                .as_deref(),
-            Some(AP012)
+            refused_as_admin(&mut admin, "DELETE FROM aprumo.confirmation_views").await?,
+            AP012
         );
         db.drop().await
     })
@@ -960,17 +1000,15 @@ fn ap012_a_step_up_row_is_born_empty_only_grows_and_stays() -> TestResult {
             Some(INSUFFICIENT_PRIVILEGE)
         );
         assert_eq!(
-            try_sql_as_admin(&mut admin, "DELETE FROM aprumo.confirmation_step_ups")
-                .await?
-                .as_deref(),
-            Some(AP012)
+            refused_as_admin(&mut admin, "DELETE FROM aprumo.confirmation_step_ups").await?,
+            AP012
         );
         db.drop().await
     })
 }
 
 // ---------------------------------------------------------------------------
-// aprumo.confirmation_counts (D-0198, D-0213, D-0219)
+// aprumo.confirmation_counts (D-0198, D-0213, D-0224)
 // ---------------------------------------------------------------------------
 
 fn count_insert(window: &str) -> String {
@@ -982,83 +1020,125 @@ fn count_insert(window: &str) -> String {
     )
 }
 
-const THIS_HOUR: &str = "date_trunc('hour', statement_timestamp(), 'UTC')";
+/// The upsert the executor runs: opens the window or counts one more.
+fn count_upsert(window: &str) -> String {
+    format!(
+        "{} ON CONFLICT (root, behalf, window_start)
+         DO UPDATE SET proposals = aprumo.confirmation_counts.proposals + 1",
+        count_insert(window)
+    )
+}
 
+fn count_update(window: &str, set: &str) -> String {
+    format!("UPDATE aprumo.confirmation_counts SET {set} WHERE window_start = {window}")
+}
+
+/// The current window: the UTC hour, by the database's clock.
+const THIS_HOUR: &str = "date_trunc('hour', statement_timestamp(), 'UTC')";
+/// The hour before (never the current one, never past the retention).
+const LAST_HOUR: &str = "date_trunc('hour', statement_timestamp(), 'UTC') - interval '1 hour'";
+/// The UTC hour that holds the bound of the retention, plus or minus one
+/// hour: the first is always before the bound, the second always after
+/// (and never the current hour).
+const PAST_RETENTION: &str =
+    "date_trunc('hour', aprumo.confirmation_retained_since(), 'UTC') - interval '1 hour'";
+const WITHIN_RETENTION: &str =
+    "date_trunc('hour', aprumo.confirmation_retained_since(), 'UTC') + interval '1 hour'";
+
+/// Only the current window is born and grows; a window past the retention
+/// may be born (it is deletable at once and holds no ceiling); counters
+/// only grow; keys never change. AP012 alone, in every case.
 #[test]
 fn ap012_counts_only_grow_and_never_open_a_future_hour() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut app = base(&db).await?;
-        let mut admin = db.connect_as(Role::Admin).await?;
-        let mut shredder = db.connect_as(Role::Shredder).await?;
-        let future = format!("{THIS_HOUR} + interval '1 hour'");
-        assert_eq!(
-            try_sql(&mut app, &count_insert(&future)).await?.as_deref(),
-            Some(AP012)
-        );
-        ok(&mut app, &count_insert(THIS_HOUR)).await?;
-        // The upsert the executor runs: counts up.
-        ok(
-            &mut app,
-            &format!(
-                "{} ON CONFLICT (root, behalf, window_start)
-                 DO UPDATE SET proposals = aprumo.confirmation_counts.proposals + 1",
-                count_insert(THIS_HOUR)
-            ),
-        )
-        .await?;
-        for change in [
-            "proposals = proposals - 1".to_owned(),
-            "created = -1".to_owned(),
-            format!("behalf = '{}'", uuid(SECOND_PERSON)),
-            "window_start = window_start - interval '1 hour'".to_owned(),
+        for window in [
+            format!("{THIS_HOUR} + interval '1 hour'"),
+            LAST_HOUR.to_owned(),
+            WITHIN_RETENTION.to_owned(),
         ] {
-            assert_eq!(
-                try_sql(
-                    &mut app,
-                    &format!("UPDATE aprumo.confirmation_counts SET {change}")
-                )
-                .await?
-                .as_deref()
-                .map(|c| c == AP012 || c == CHECK_VIOLATION),
-                Some(true),
-                "{change}"
-            );
+            let born = try_sql(&mut app, &count_insert(&window)).await?;
+            assert_eq!(born.as_deref(), Some(AP012), "born at {window}");
         }
-        // A window an hour back may be opened (it holds no ceiling), and
-        // stays until the retention.
-        ok(
-            &mut app,
-            &count_insert(&format!("{THIS_HOUR} - interval '1 hour'")),
-        )
-        .await?;
-        ok(
-            &mut app,
-            &count_insert(&format!("{THIS_HOUR} - interval '31 days'")),
-        )
-        .await?;
-        let delete_old = "DELETE FROM aprumo.confirmation_counts WHERE window_start < now() - interval '30 days'";
-        let delete_recent = "DELETE FROM aprumo.confirmation_counts WHERE window_start > now() - interval '2 hours'";
+        ok(&mut app, &count_upsert(THIS_HOUR)).await?;
+        ok(&mut app, &count_upsert(THIS_HOUR)).await?;
+        ok(&mut app, &count_update(THIS_HOUR, "created = 2")).await?;
+        ok(&mut app, &count_insert(PAST_RETENTION)).await?;
+        let changes = [
+            (THIS_HOUR, "proposals = 1".to_owned()),
+            (THIS_HOUR, "created = 1".to_owned()),
+            (THIS_HOUR, format!("behalf = '{}'", uuid(SECOND_PERSON))),
+            (
+                THIS_HOUR,
+                "window_start = window_start - interval '1 hour'".to_owned(),
+            ),
+            (
+                THIS_HOUR,
+                "window_start = window_start + interval '30 minutes'".to_owned(),
+            ),
+            (THIS_HOUR, format!("root = '{}'", uuid(0x141))),
+            // Only the current window grows.
+            (PAST_RETENTION, "proposals = proposals + 1".to_owned()),
+            (PAST_RETENTION, "created = created + 1".to_owned()),
+        ];
+        for (window, change) in &changes {
+            let outcome = try_sql(&mut app, &count_update(window, change)).await?;
+            assert_eq!(outcome.as_deref(), Some(AP012), "{window}: {change}");
+        }
+        let tx = begin_root(&mut app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "SELECT proposals, created FROM aprumo.confirmation_counts
+                     WHERE window_start = {THIS_HOUR}"
+                ),
+                &[],
+            )
+            .await?;
         assert_eq!(
-            try_sql(&mut app, delete_old).await?.as_deref(),
-            Some(INSUFFICIENT_PRIVILEGE)
+            (row.try_get::<_, i32>(0)?, row.try_get::<_, i32>(1)?),
+            (2, 2)
         );
-        assert_eq!(
-            try_sql_as_admin(&mut admin, delete_old).await?.as_deref(),
-            Some(AP012)
-        );
-        assert_eq!(
-            try_sql(&mut shredder, delete_recent).await?.as_deref(),
-            Some(AP012)
-        );
-        assert_eq!(try_sql(&mut shredder, delete_old).await?, None);
+        tx.commit().await?;
         db.drop().await
     })
 }
 
-/// The hour of a count is the UTC hour, whatever the session's time zone
-/// (S-N4, D-0213). Asia/Kolkata is UTC+5:30: its local hour is never a UTC
-/// hour.
+/// Only the shredder deletes a count, and only a window past the
+/// retention: the same bound as the INSERT.
+#[test]
+fn ap012_only_the_shredder_deletes_a_count_past_the_retention() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let mut app = base(&db).await?;
+        let mut admin = db.connect_as(Role::Admin).await?;
+        let mut shredder = db.connect_as(Role::Shredder).await?;
+        ok(&mut app, &count_insert(THIS_HOUR)).await?;
+        ok(&mut app, &count_insert(PAST_RETENTION)).await?;
+        let delete = |window: &str| {
+            format!("DELETE FROM aprumo.confirmation_counts WHERE window_start = {window}")
+        };
+        assert_eq!(
+            try_sql(&mut app, &delete(PAST_RETENTION)).await?.as_deref(),
+            Some(INSUFFICIENT_PRIVILEGE)
+        );
+        assert_eq!(
+            refused_as_admin(&mut admin, &delete(PAST_RETENTION)).await?,
+            AP012
+        );
+        assert_eq!(
+            try_sql(&mut shredder, &delete(THIS_HOUR)).await?.as_deref(),
+            Some(AP012)
+        );
+        assert_eq!(try_sql(&mut shredder, &delete(PAST_RETENTION)).await?, None);
+        db.drop().await
+    })
+}
+
+/// The window is the UTC hour whatever the session's time zone (S-N4,
+/// D-0213). Asia/Kolkata is UTC+5:30, so its local hours start at :30 UTC
+/// and none of them is a UTC hour. Deterministic at any minute.
 #[test]
 fn counts_window_is_the_utc_hour_in_any_session_time_zone() -> TestResult {
     run(async {
@@ -1066,36 +1146,36 @@ fn counts_window_is_the_utc_hour_in_any_session_time_zone() -> TestResult {
         let _ = base(&db).await?;
         let mut app = db.connect_as(Role::App).await?;
         app.batch_execute("SET TimeZone = 'Asia/Kolkata'").await?;
-        // The local hour of the hour before starts at :30 UTC and is in
-        // the past: only the CHECK on the UTC hour refuses it.
+        // The UTC hour: born, and it grows.
+        ok(&mut app, &count_upsert(THIS_HOUR)).await?;
+        ok(&mut app, &count_upsert(THIS_HOUR)).await?;
+        // A local hour (in the session's zone) is never the current window.
         let local = try_sql(
-            &mut app,
-            &count_insert("date_trunc('hour', statement_timestamp() - interval '1 hour')"),
-        )
-        .await?;
-        assert_eq!(local.as_deref(), Some(CHECK_VIOLATION));
-        // The local hour now: refused as well (by the CHECK before the
-        // UTC hour's half, as a future hour after it).
-        let now = try_sql(
             &mut app,
             &count_insert("date_trunc('hour', statement_timestamp())"),
         )
         .await?;
-        assert!(
-            matches!(now.as_deref(), Some(CHECK_VIOLATION) | Some(AP012)),
-            "{now:?}"
-        );
-        ok(&mut app, &count_insert(THIS_HOUR)).await?;
+        assert_eq!(local.as_deref(), Some(AP012));
+        // A local hour past the retention passes the trigger, and only the
+        // CHECK on the UTC hour refuses it.
+        let old_local = try_sql(
+            &mut app,
+            &count_insert(
+                "date_trunc('hour', aprumo.confirmation_retained_since()) - interval '1 day'",
+            ),
+        )
+        .await?;
+        assert_eq!(old_local.as_deref(), Some(CHECK_VIOLATION));
         let tx = begin_root(&mut app, ROOT_A).await?;
-        let minute: f64 = tx
+        let row = tx
             .query_one(
-                "SELECT extract(minute FROM window_start AT TIME ZONE 'UTC')::float8
+                "SELECT proposals, extract(minute FROM window_start AT TIME ZONE 'UTC')::float8
                  FROM aprumo.confirmation_counts",
                 &[],
             )
-            .await?
-            .try_get(0)?;
-        assert_eq!(minute, 0.0);
+            .await?;
+        assert_eq!(row.try_get::<_, i32>(0)?, 2);
+        assert_eq!(row.try_get::<_, f64>(1)?, 0.0);
         tx.commit().await?;
         db.drop().await
     })
@@ -1105,14 +1185,18 @@ fn counts_window_is_the_utc_hour_in_any_session_time_zone() -> TestResult {
 // The constants and the SQL agree; the sweep
 // ---------------------------------------------------------------------------
 
+/// `CONFIRM_TTL` is the CHECK; `CONFIRMATION_RETENTION` is
+/// `aprumo.confirmation_retained_since()`, which the INSERT, the UPDATE and
+/// the DELETE of the counts and the DELETE of the confirmations all use:
+/// one edge test for the three rules of the counts.
 #[test]
 fn confirmation_intervals_match_the_constants() -> TestResult {
     run(async {
         let db = TestDb::fresh().await?;
         let mut app = base(&db).await?;
         let mut shredder = db.connect_as(Role::Shredder).await?;
-        let ttl = CONFIRM_TTL.as_secs();
-        let retention = CONFIRMATION_RETENTION.as_secs();
+        let ttl = i64::try_from(CONFIRM_TTL.as_secs())?;
+        let retention = i64::try_from(CONFIRMATION_RETENTION.as_secs())?;
         assert_eq!(ttl, 24 * 60 * 60);
         assert_eq!(retention, 30 * 24 * 60 * 60);
         // CONFIRM_TTL is the CHECK: one second off either way is refused.
@@ -1127,7 +1211,7 @@ fn confirmation_intervals_match_the_constants() -> TestResult {
             )
             .replace(
                 "+ interval '24 hours'",
-                &format!("+ make_interval(secs => {})", i64::try_from(ttl)? + delta),
+                &format!("+ make_interval(secs => {})", ttl + delta),
             );
             assert_eq!(
                 try_sql(&mut app, &sql).await?.as_deref(),
@@ -1135,18 +1219,27 @@ fn confirmation_intervals_match_the_constants() -> TestResult {
                 "{delta}"
             );
         }
-        // CONFIRMATION_RETENTION is AP012's: a minute short is kept, a
-        // minute past is deleted.
-        let short = retention - 60;
-        let past = retention + 60;
+        // The function is the constant.
+        let tx = begin_root(&mut app, ROOT_A).await?;
+        let seconds: f64 = tx
+            .query_one(
+                "SELECT extract(epoch FROM statement_timestamp() - aprumo.confirmation_retained_since())::float8",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        tx.commit().await?;
+        assert_eq!(seconds, f64::from(u32::try_from(retention)?));
+        // Confirmations: a minute short of the retention is kept, a minute
+        // past it is deleted.
         ok(
             &mut app,
-            &pending(CONFIRMATION, &format!("{short} seconds")),
+            &pending(CONFIRMATION, &format!("{} seconds", retention - 60)),
         )
         .await?;
         ok(
             &mut app,
-            &pending(CONFIRMATION + 1, &format!("{past} seconds")),
+            &pending(CONFIRMATION + 1, &format!("{} seconds", retention + 60)),
         )
         .await?;
         let delete =
@@ -1161,33 +1254,42 @@ fn confirmation_intervals_match_the_constants() -> TestResult {
             try_sql(&mut shredder, &delete(CONFIRMATION + 1)).await?,
             None
         );
-        // The same bound for the counts.
-        ok(
-            &mut app,
-            &count_insert(&format!(
-                "{THIS_HOUR} - make_interval(secs => {})",
-                retention - 3600
-            )),
-        )
-        .await?;
-        ok(
-            &mut app,
-            &count_insert(&format!(
-                "{THIS_HOUR} - make_interval(secs => {})",
-                retention + 3600
-            )),
-        )
-        .await?;
+        // Counts, at the edge: an hour inside the bound is neither born
+        // nor deleted; an hour past it is born, never grows, and is deleted.
+        assert_eq!(
+            try_sql(&mut app, &count_insert(WITHIN_RETENTION))
+                .await?
+                .as_deref(),
+            Some(AP012)
+        );
+        ok(&mut app, &count_insert(PAST_RETENTION)).await?;
+        assert_eq!(
+            try_sql(&mut app, &count_update(PAST_RETENTION, "proposals = 2"))
+                .await?
+                .as_deref(),
+            Some(AP012)
+        );
+        // An hour inside the bound exists only as the current window that
+        // grew old; the current one stands in for it here.
+        ok(&mut app, &count_insert(THIS_HOUR)).await?;
         let kept = try_sql(
+            &mut shredder,
+            "DELETE FROM aprumo.confirmation_counts
+             WHERE window_start >= aprumo.confirmation_retained_since()",
+        )
+        .await?;
+        assert_eq!(kept.as_deref(), Some(AP012));
+        // `retention + 1 h` (U-3 of the review): deleted.
+        let gone = try_sql(
             &mut shredder,
             &format!(
                 "DELETE FROM aprumo.confirmation_counts
-                 WHERE window_start > now() - make_interval(secs => {})",
+                 WHERE window_start = {THIS_HOUR} - make_interval(secs => {}) - interval '1 hour'",
                 retention
             ),
         )
         .await?;
-        assert_eq!(kept.as_deref(), Some(AP012));
+        assert_eq!(gone, None);
         db.drop().await
     })
 }
@@ -1219,19 +1321,12 @@ fn sweep_confirmations_deletes_in_batches_what_the_retention_lets_go() -> TestRe
             &[],
         )
         .await?;
-        tx.execute(
-            &count_insert(&format!("{THIS_HOUR} - interval '31 days'")),
-            &[],
-        )
-        .await?;
+        tx.execute(&count_insert(PAST_RETENTION), &[]).await?;
         tx.execute(&count_insert(THIS_HOUR), &[]).await?;
         tx.commit().await?;
-        let deleted = sweep_confirmations(&mut shredder, ROOT_A).await?;
-        assert_eq!(
-            deleted,
-            u64::try_from(old)? + 1,
-            "confirmations and windows"
-        );
+        let swept = sweep_confirmations(&mut shredder, ROOT_A).await?;
+        assert_eq!(swept.confirmations, u64::try_from(old)?);
+        assert_eq!(swept.count_windows, 1);
         let tx = begin_root(&mut app, ROOT_A).await?;
         let row = tx
             .query_one(
@@ -1246,7 +1341,113 @@ fn sweep_confirmations_deletes_in_batches_what_the_retention_lets_go() -> TestRe
         assert_eq!(row.try_get::<_, i64>(2)?, 1);
         tx.commit().await?;
         // Nothing left to sweep.
-        assert_eq!(sweep_confirmations(&mut shredder, ROOT_A).await?, 0);
+        let again = sweep_confirmations(&mut shredder, ROOT_A).await?;
+        assert_eq!((again.confirmations, again.count_windows), (0, 0));
+        db.drop().await
+    })
+}
+
+// ---------------------------------------------------------------------------
+// A worker of another partition (S-I4)
+// ---------------------------------------------------------------------------
+
+/// A worker of another partition, with the `app.root` of a root it does
+/// not serve, sees none of its confirmation rows, writes none and changes
+/// none.
+#[test]
+fn a_worker_of_another_partition_never_reaches_the_confirmation_tables() -> TestResult {
+    run(async {
+        let db = TestDb::fresh().await?;
+        let seeded = common::seed(&db, ROOT_A, 0x500).await?;
+        let other = (aprumo_postgres::worker::partition_of(ROOT_A) + 1)
+            % aprumo_postgres::worker::PARTITION_COUNT;
+        let mut worker = db.connect_as(Role::Worker(other)).await?;
+        let tx = begin_root(&mut worker, ROOT_A).await?;
+        for table in [
+            "confirmations",
+            "confirmation_views",
+            "confirmation_step_ups",
+            "confirmation_counts",
+        ] {
+            let seen: i64 = tx
+                .query_one(&format!("SELECT count(*) FROM aprumo.{table}"), &[])
+                .await?
+                .try_get(0)?;
+            assert_eq!(seen, 0, "{table}");
+        }
+        let updates = [
+            "UPDATE aprumo.confirmations SET state = 'cancelled', reason = 'stolen'",
+            "UPDATE aprumo.confirmation_views SET last_shown_at = now()",
+            "UPDATE aprumo.confirmation_step_ups SET last_step_up = 1",
+            "UPDATE aprumo.confirmation_counts SET proposals = proposals + 1",
+        ];
+        for sql in updates {
+            assert_eq!(tx.execute(sql, &[]).await?, 0, "{sql}");
+        }
+        tx.commit().await?;
+        // The tables whose trigger reads no principal meet the partition's
+        // WITH CHECK; the other two refuse first (their trigger finds no
+        // principal it may see).
+        let inserts = [
+            (
+                format!(
+                    "INSERT INTO aprumo.confirmation_step_ups (root, person) VALUES ('{}', '{}')",
+                    seeded.root, seeded.agent
+                ),
+                INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                format!(
+                    "INSERT INTO aprumo.confirmation_counts (root, behalf, window_start, proposals)
+                     VALUES ('{}', '{}', {THIS_HOUR}, 1)",
+                    seeded.root, seeded.agent
+                ),
+                INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                format!(
+                    "INSERT INTO aprumo.confirmation_views (root, confirmation, person, display_hash, shown_at, last_shown_at)
+                     VALUES ('{}', '{}', '{}', sha256('y'), now(), now())",
+                    seeded.root, seeded.confirmation, seeded.person
+                ),
+                AP012,
+            ),
+            (
+                format!(
+                    "INSERT INTO aprumo.confirmations
+                       (root, id, kind, op, input, op_hash, target_versions, read_versions, effects,
+                        agent, behalf_kind, behalf, delegation, state, expires_at)
+                     VALUES ('{}', '{}', 'sync', 'account.freeze', '{{}}', sha256('x'), '{{}}', '{{}}',
+                             '{{\"v\": 1}}', '{}', 'person', '{}', '{}', 'pending', now() + interval '24 hours')",
+                    seeded.root,
+                    uuid(0x599),
+                    seeded.agent,
+                    seeded.person,
+                    seeded.link
+                ),
+                AP012,
+            ),
+        ];
+        for (sql, expected) in &inserts {
+            let outcome = try_sql(&mut worker, sql).await?;
+            assert_eq!(outcome.as_deref(), Some(*expected), "{sql}");
+        }
+        // The rows are as they were, seen from the app.
+        let mut app = db.connect_as(Role::App).await?;
+        let tx = begin_root(&mut app, ROOT_A).await?;
+        let row = tx
+            .query_one(
+                "SELECT (SELECT count(*) FROM aprumo.confirmations WHERE state = 'pending'),
+                        (SELECT count(*) FROM aprumo.confirmation_views),
+                        (SELECT count(*) FROM aprumo.confirmation_step_ups WHERE last_step_up IS NULL),
+                        (SELECT sum(proposals) FROM aprumo.confirmation_counts)",
+                &[],
+            )
+            .await?;
+        for column in 0..4 {
+            assert_eq!(row.try_get::<_, i64>(column)?, 1, "{column}");
+        }
+        tx.commit().await?;
         db.drop().await
     })
 }
@@ -1279,69 +1480,102 @@ async fn mean_micros(
     Ok(started.elapsed().as_micros() / PERF_STATEMENTS)
 }
 
-/// What `objects.version` costs: an UPDATE of an app Object (the trigger
-/// counts) beside one of a base Object (the trigger leaves at once), and a
-/// Link of the app (its `from` is written too) beside a base Link (nothing
-/// else written). The numbers go to the PR and the CHANGELOG.
+/// The load measured: an UPDATE of an app Object, one of a base Object, a
+/// Link of the app, a base Link. Returns the four means, in microseconds.
+async fn version_load(db: &TestDb) -> Result<[u128; 4], Box<dyn Error>> {
+    let mut app = base(db).await?;
+    let r = root();
+    let tx = begin_root(&mut app, ROOT_A).await?;
+    tx.batch_execute(&format!(
+        "INSERT INTO aprumo.objects (root, id, type)
+         SELECT '{r}', ('00000000-0000-0000-0001-' || lpad(to_hex(n), 12, '0'))::uuid, 'Doc'
+         FROM generate_series(0, 99) n;
+         INSERT INTO aprumo.objects (root, id, type)
+         SELECT '{r}', ('00000000-0000-0000-0002-' || lpad(to_hex(n), 12, '0'))::uuid, 'aprumo.Role'
+         FROM generate_series(0, 99) n;"
+    ))
+    .await?;
+    tx.commit().await?;
+    let object = |kind: u128, n: u128| format!("00000000-0000-0000-000{kind}-{:012x}", n % 100);
+    let link = |kind: u128, n: u128| format!("00000000-0000-0000-000{kind}-{n:012x}");
+    let app_update = mean_micros(&mut app, |n| {
+        format!(
+            "UPDATE aprumo.objects SET attrs = jsonb_build_object('n', {n}) WHERE root = '{r}' AND id = '{}'",
+            object(1, n)
+        )
+    })
+    .await?;
+    let base_update = mean_micros(&mut app, |n| {
+        format!(
+            "UPDATE aprumo.objects SET attrs = jsonb_build_object('n', {n}) WHERE root = '{r}' AND id = '{}'",
+            object(2, n)
+        )
+    })
+    .await?;
+    let app_link = mean_micros(&mut app, |n| {
+        format!(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id) VALUES ('{r}', '{}', 'Tag', '{}', '{}')",
+            link(3, n),
+            object(1, n),
+            object(2, n / 100)
+        )
+    })
+    .await?;
+    let base_link = mean_micros(&mut app, |n| {
+        format!(
+            "INSERT INTO aprumo.links (root, id, type, from_id, to_id) VALUES ('{r}', '{}', 'aprumo.Note', '{}', '{}')",
+            link(4, n),
+            object(1, n),
+            object(2, n / 100)
+        )
+    })
+    .await?;
+    Ok([app_update, base_update, app_link, base_link])
+}
+
+/// What `objects.version` costs: the same load on a base migrated up to
+/// 0018 and on one migrated only up to 0017 (0018 marked as applied before
+/// `migrate()` runs, so no trigger is ever turned off). The numbers go to
+/// the PR and the CHANGELOG.
 #[test]
 #[ignore = "perf job: the cost of objects.version"]
 fn objects_version_cost() -> TestResult {
     run(async {
-        let db = TestDb::fresh().await?;
-        let mut app = base(&db).await?;
-        let r = root();
-        let tx = begin_root(&mut app, ROOT_A).await?;
-        tx.batch_execute(&format!(
-            "INSERT INTO aprumo.objects (root, id, type)
-             SELECT '{r}', ('00000000-0000-0000-0001-' || lpad(to_hex(n), 12, '0'))::uuid, 'Doc'
-             FROM generate_series(0, 99) n;
-             INSERT INTO aprumo.objects (root, id, type)
-             SELECT '{r}', ('00000000-0000-0000-0002-' || lpad(to_hex(n), 12, '0'))::uuid, 'aprumo.Role'
-             FROM generate_series(0, 99) n;"
-        ))
+        let before = TestDb::fresh_after(
+            "CREATE SCHEMA aprumo;
+             CREATE TABLE aprumo.migrations (version integer PRIMARY KEY);
+             INSERT INTO aprumo.migrations VALUES (18);",
+        )
         .await?;
-        tx.commit().await?;
-        let object = |kind: u128, n: u128| format!("00000000-0000-0000-000{kind}-{:012x}", n % 100);
-        let link = |kind: u128, n: u128| format!("00000000-0000-0000-000{kind}-{n:012x}");
-        let app_update = mean_micros(&mut app, |n| {
-            format!(
-                "UPDATE aprumo.objects SET attrs = jsonb_build_object('n', {n}) WHERE root = '{r}' AND id = '{}'",
-                object(1, n)
+        let admin = before.connect_as(Role::Admin).await?;
+        let has_version: bool = admin
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'aprumo' AND table_name = 'objects'
+                                  AND column_name = 'version')",
+                &[],
             )
-        })
-        .await?;
-        let base_update = mean_micros(&mut app, |n| {
-            format!(
-                "UPDATE aprumo.objects SET attrs = jsonb_build_object('n', {n}) WHERE root = '{r}' AND id = '{}'",
-                object(2, n)
-            )
-        })
-        .await?;
-        let app_link = mean_micros(&mut app, |n| {
-            format!(
-                "INSERT INTO aprumo.links (root, id, type, from_id, to_id) VALUES ('{r}', '{}', 'Tag', '{}', '{}')",
-                link(3, n),
-                object(1, n),
-                object(2, n / 100)
-            )
-        })
-        .await?;
-        let base_link = mean_micros(&mut app, |n| {
-            format!(
-                "INSERT INTO aprumo.links (root, id, type, from_id, to_id) VALUES ('{r}', '{}', 'aprumo.Note', '{}', '{}')",
-                link(4, n),
-                object(1, n),
-                object(2, n / 100)
-            )
-        })
-        .await?;
-        println!(
-            "objects.version: UPDATE of an app Object {app_update} µs (base Object {base_update} µs); \
-             Link of the app {app_link} µs (base Link {base_link} µs); means of {PERF_STATEMENTS}"
-        );
-        for mean in [app_update, base_update, app_link, base_link] {
-            assert!(mean < PERF_CEILING_MICROS, "{mean} µs");
+            .await?
+            .try_get(0)?;
+        assert!(!has_version, "the base line has no objects.version");
+        let without = version_load(&before).await?;
+        before.drop().await?;
+        let after = TestDb::fresh().await?;
+        let with = version_load(&after).await?;
+        after.drop().await?;
+        let names = [
+            "UPDATE of an app Object",
+            "UPDATE of a base Object",
+            "Link of the app",
+            "base Link",
+        ];
+        for ((name, w), wo) in names.iter().zip(with).zip(without) {
+            println!(
+                "objects.version: {name}: {w} µs with 0018, {wo} µs up to 0017 (delta {} µs); means of {PERF_STATEMENTS}",
+                i128::try_from(w)? - i128::try_from(wo)?
+            );
+            assert!(w < PERF_CEILING_MICROS, "{name}: {w} µs");
         }
-        db.drop().await
+        Ok(())
     })
 }

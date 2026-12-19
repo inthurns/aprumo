@@ -192,9 +192,12 @@ pub struct Seed {
     pub object: String,
     pub other_object: String,
     pub link: String,
-    /// A pending confirmation (0018): the agent is `object`, on behalf of
-    /// `other_object`.
+    /// A pending confirmation (0018) of `agent` on behalf of `person`.
     pub confirmation: String,
+    /// An `aprumo.Principal` agent.
+    pub agent: String,
+    /// An `aprumo.Principal` person.
+    pub person: String,
 }
 
 /// Seeds one root with two objects, a link between them, an Event with two
@@ -207,6 +210,8 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         other_object: uuid(base + 2),
         link: uuid(base + 3),
         confirmation: uuid(base + 4),
+        agent: uuid(base + 5),
+        person: uuid(base + 6),
     };
     let mut app = db.connect_as(Role::App).await?;
     let tx = aprumo_postgres::begin_root(&mut app, root).await?;
@@ -219,6 +224,13 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
         "INSERT INTO aprumo.objects (root, id, type) VALUES
            ($1::text::uuid, $2::text::uuid, 'Account'), ($1::text::uuid, $3::text::uuid, 'Account')",
         &[&seed.root, &seed.object, &seed.other_object],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO aprumo.objects (root, id, type, attrs) VALUES
+           ($1::text::uuid, $2::text::uuid, 'aprumo.Principal', '{\"kind\": \"agent\"}'),
+           ($1::text::uuid, $3::text::uuid, 'aprumo.Principal', '{\"kind\": \"person\"}')",
+        &[&seed.root, &seed.agent, &seed.person],
     )
     .await?;
     tx.execute(
@@ -303,8 +315,8 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
             &seed.root,
             &seed.confirmation,
             &vec![0u8; 32],
-            &seed.object,
-            &seed.other_object,
+            &seed.agent,
+            &seed.person,
             &seed.link,
         ],
     )
@@ -312,18 +324,18 @@ pub async fn seed(db: &TestDb, root: RootId, base: u128) -> Result<Seed, Box<dyn
     tx.execute(
         "INSERT INTO aprumo.confirmation_views (root, confirmation, person, display_hash, shown_at, last_shown_at)
          VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, now(), now())",
-        &[&seed.root, &seed.confirmation, &seed.other_object, &vec![1u8; 32]],
+        &[&seed.root, &seed.confirmation, &seed.person, &vec![1u8; 32]],
     )
     .await?;
     tx.execute(
         "INSERT INTO aprumo.confirmation_step_ups (root, person) VALUES ($1::text::uuid, $2::text::uuid)",
-        &[&seed.root, &seed.other_object],
+        &[&seed.root, &seed.person],
     )
     .await?;
     tx.execute(
         "INSERT INTO aprumo.confirmation_counts (root, behalf, window_start, proposals)
          VALUES ($1::text::uuid, $2::text::uuid, date_trunc('hour', statement_timestamp(), 'UTC'), 1)",
-        &[&seed.root, &seed.other_object],
+        &[&seed.root, &seed.person],
     )
     .await?;
     tx.commit().await?;
