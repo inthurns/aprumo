@@ -1481,11 +1481,11 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1 (a mais restritiva), desenho §12.1 ("`act` diferente do registrado = não autenticado"). Não muda formato nem API pública (`Verified` e `Invalid` como antes; só um motivo novo no log do app).
 - **Muda:** `aprumo-axum` (`token.rs`), desenho v40 (§12.1), CHANGELOG.
 
-## D-0175 — A caixa interna e o `renounce` autenticam o agente antes de recusá-lo (C1, rodada 1 da revisão do PR #38, 2026-12-19)
-- **Dúvida:** um agente sem delegação válida, na caixa interna ou no `grant.renounce`, recebia 403 (a recusa de agentes vinha antes da autenticação). Deve ser 401?
-- **Opções:** (a) manter 403; (b) autenticar antes (401 sem delegação válida; 403 com delegação válida, como antes).
-- **Escolha:** (b). O §12.1 diz que sem delegação válida, ou com `act` diferente do registrado, quem chama não está autenticado, em qualquer rota. As duas respostas recusam: nada fica mais permissivo.
-- **Por quê:** desenho §12.1 e §12 (o status só depende do que quem chama já sabe: o 401 é o mesmo de um estranho).
-- **Muda:** `Executor::inbox`, `message`, `read_message`, `archive_message`, `renounce_grant` (status da recusa); CHANGELOG; desenho v40 (§12.1).
+## D-0175 — A caixa interna e o `renounce` autenticam quem chama antes de recusar agentes (C1, rodadas 1 e 2 da revisão do PR #38, 2026-12-19)
+- **Dúvida:** na caixa interna e no `grant.renounce`, quem não está autenticado como agente recebia 403 (a recusa de agentes vinha antes da autenticação). Deve ser 401?
+- **Opções:** (a) manter 403; (b) autenticar antes (401 para quem não está autenticado; 403 para o agente autenticado, como antes).
+- **Escolha:** (b), depois da conferência da raiz. Vale para todo `Caller` que a autorização não autentica: agente sem delegação válida (`act` diferente do registrado), agente com o próprio `sub` sem `act`, agente de cargo que não tem (ou perdeu) o cargo, pessoa com `on_behalf_of`. O agente com delegação válida, ou de cargo que tem, segue com 403. Testes: `whoever_is_not_authenticated_as_an_agent_is_401_in_the_inbox_and_renounce` (`inbox.rs`, as cinco entradas, inclusive o 403 do agente de cargo antes e o 401 depois de perder o cargo) e `an_act_other_than_the_registered_one_is_401` (HTTP: `act` não registrado e agente sem `act` no GET da caixa, da mensagem e no `renounce`, iguais byte a byte ao 401 do estranho; controle: o agente registrado recebe 403 no GET da caixa e da mensagem, no `read`, no `archive` e no `renounce`).
+- **Por quê:** desenho §12.1 e §12 (o status só depende do que quem chama já sabe: o 401 é o mesmo de um estranho). As duas respostas recusam: nada fica mais permissivo.
+- **Muda:** `Executor::inbox`, `message`, `read_message`, `archive_message`, `renounce_grant` (status da recusa); CHANGELOG; desenho v40 (§5.1, §12.1); plano 0.4 (Pendências, D-0096: o 403 é do agente autenticado).
 
 <!-- Próxima: D-0176 -->

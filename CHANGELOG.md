@@ -10,12 +10,14 @@ changed and how to move.
 - `aprumo-axum`: a token whose `act` holds another `act` (a chain of actors,
   RFC 8693) is refused with 401, like any invalid token. Before, the inner
   `act` was ignored and the outer agent acted for `sub`.
-- `aprumo-postgres`: an agent with no valid delegation (an `act` other than
-  the one registered) is not authenticated in the inbox
-  (`Executor::inbox`, `message`, `read_message`, `archive_message`) and in
-  `Executor::renounce_grant` either: `Unauthenticated` (401 over HTTP), as
-  in Operations and reads. Before, these answered `Denied` (403) to any
-  agent before checking its delegation; an agent with a valid delegation is
+- `aprumo-postgres`: in the inbox (`Executor::inbox`, `message`,
+  `read_message`, `archive_message`) and in `Executor::renounce_grant`, a
+  caller that is not authenticated as an agent is now `Unauthenticated`
+  (401 over HTTP), as in Operations and reads: an agent with no valid
+  delegation (an `act` other than the one registered), an agent with its
+  own `sub` and no `act`, an agent for a role it no longer holds, and a
+  person with `on_behalf_of`. Before, these answered `Denied` (403) to any
+  of them before checking who called. An agent with a valid delegation is
   still refused with `Denied`.
 
 ## 0.3.0

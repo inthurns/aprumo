@@ -628,6 +628,122 @@ fn nobody_reads_another_persons_inbox() -> TestResult {
     })
 }
 
+/// What the inbox and `grant.renounce` answer `who` (each of the five
+/// entries), as `Debug` text.
+async fn people_only_answers(office: &mut Office, who: Caller) -> Vec<String> {
+    let (executor, app) = (&office.executor, &mut office.app);
+    let any = 0x7777;
+    vec![
+        format!(
+            "{:?}",
+            executor
+                .inbox(app, ROOT_A, who, ListFrom::Start)
+                .await
+                .map(|_| ())
+        ),
+        format!(
+            "{:?}",
+            executor.message(app, ROOT_A, who, any).await.map(|_| ())
+        ),
+        format!(
+            "{:?}",
+            executor
+                .read_message(app, ROOT_A, who, any)
+                .await
+                .map(|_| ())
+        ),
+        format!(
+            "{:?}",
+            executor
+                .archive_message(app, ROOT_A, who, any)
+                .await
+                .map(|_| ())
+        ),
+        format!(
+            "{:?}",
+            executor
+                .renounce_grant(app, ROOT_A, who, any)
+                .await
+                .map(|_| ())
+        ),
+    ]
+}
+
+#[test]
+fn whoever_is_not_authenticated_as_an_agent_is_401_in_the_inbox_and_renounce() -> TestResult {
+    run(async {
+        // Plan 0.4 C1 (D-0175): who calls is authenticated before agents
+        // are refused (design §12.1).
+        let mut office = office().await?;
+        let (_, agent) = office
+            .executor
+            .add_identity(
+                &mut office.app,
+                ROOT_A,
+                caller(ANA),
+                Identity {
+                    iss: ISSUER,
+                    sub: "agent",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        let as_agent = |on_behalf_of| Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: agent,
+                on_behalf_of,
+            },
+            step_up_at: None,
+        };
+        let reader = Delegator::Role(aprumo_postgres::roles::role_id("reader"));
+        let unauthenticated = vec![format!("{:?}", Err::<(), _>(ExecError::Unauthenticated)); 5];
+        let denied = vec![format!("{:?}", Err::<(), _>(ExecError::Denied)); 5];
+        // The agent for Bruno, who never delegated to it; the agent with no
+        // one behind it; the agent for a role it does not hold; a person
+        // claiming to act for another.
+        let bruno_for_carla = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: BRUNO,
+                on_behalf_of: Some(Delegator::Person(CARLA.id)),
+            },
+            step_up_at: None,
+        };
+        for who in [
+            as_agent(Some(Delegator::Person(BRUNO.id))),
+            as_agent(None),
+            as_agent(Some(reader)),
+            bruno_for_carla,
+        ] {
+            assert_eq!(
+                people_only_answers(&mut office, who).await,
+                unauthenticated,
+                "{who:?}"
+            );
+        }
+        // The agent for a role it holds is authenticated, and refused (403);
+        // once the role is taken from it, it is not authenticated.
+        office
+            .executor
+            .give_role(&mut office.app, ROOT_A, caller(ANA), "reader", agent)
+            .await?;
+        assert_eq!(
+            people_only_answers(&mut office, as_agent(Some(reader))).await,
+            denied
+        );
+        office
+            .executor
+            .take_role(&mut office.app, ROOT_A, caller(ANA), "reader", agent)
+            .await?;
+        assert_eq!(
+            people_only_answers(&mut office, as_agent(Some(reader))).await,
+            unauthenticated
+        );
+        office.db.drop().await
+    })
+}
+
 #[test]
 fn a_message_is_read_and_archived_once() -> TestResult {
     run(async {
