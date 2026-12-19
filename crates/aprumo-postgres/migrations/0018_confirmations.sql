@@ -290,8 +290,8 @@ GRANT SELECT, DELETE ON aprumo.confirmation_counts TO aprumo_shredder;
 
 -- CONFIRMATION_RETENTION (o mesmo valor da constante; teste confere): o
 -- instante antes do qual uma confirmação (pela criação) ou uma janela de
--- contagem (pelo início) pode sair. Uma função só, usada pelo INSERT, pelo
--- UPDATE e pelo DELETE dos gatilhos abaixo (D-0224).
+-- contagem (pelo início) pode sair. Uma função só, usada pelos gatilhos
+-- abaixo e por sweep_confirmations (D-0224).
 CREATE FUNCTION aprumo.confirmation_retained_since() RETURNS timestamptz
     LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT statement_timestamp() - interval '30 days'
