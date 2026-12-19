@@ -577,10 +577,13 @@ impl Executor {
         caller: Caller,
     ) -> Result<Principal, ExecError> {
         let actor = caller.actor;
+        // Who calls is authenticated first: an agent with no valid
+        // delegation is not authenticated (design §12.1), before the
+        // refusal of agents.
+        let authority = self.authority(tx, root, caller).await?;
         if actor.principal.kind != PrincipalKind::Person || actor.on_behalf_of.is_some() {
             return Err(ExecError::Denied);
         }
-        let authority = self.authority(tx, root, caller).await?;
         let holds = authority
             .roles
             .iter()

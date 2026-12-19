@@ -354,7 +354,7 @@ Formato do L5: quatro revisores; versão 0.4.0; parada da tag.
 ## Pendências
 - Etiquetas de leitores e autores, `define_agent!`, `processor: llm`, `classify`, `agent_confirm: off`, e "grant que amplia audiência de algo escrito por agente pede confirmação": 0.9.
 - `deliver` por e-mail e `call` pedem confirmação quando existirem (0.8), pela mesma D2. Os testes do rascunho com `deliver(email)` (RV-1, RV-8) foram reescritos com efeitos que existem na 0.4 (caixa e estrutural); o caso de e-mail é da 0.8.
-- Da 0.3 (D-0096), revista pela RV2-1: a caixa decide o envelope fora do Cedar (dono + `aprumo.inbox_own`). Isso **bloqueia a chegada de agentes à caixa**: na 0.4 o agente continua com 403 na própria caixa e nas rotas da caixa, e `aprumo.message.read`/`archive` não aceitam agentes. Modelar `aprumo.Message` no Cedar antes de liberar (plano 0.9).
+- Da 0.3 (D-0096), revista pela RV2-1: a caixa decide o envelope fora do Cedar (dono + `aprumo.inbox_own`). Isso **bloqueia a chegada de agentes à caixa**: na 0.4 o agente **autenticado** (com delegação válida) continua com 403 na própria caixa e nas rotas da caixa, e `aprumo.message.read`/`archive` não aceitam agentes; agente sem delegação válida recebe 401, antes (D-0175, §12.1). Modelar `aprumo.Message` no Cedar antes de liberar (plano 0.9).
 - Da 0.3 (D-0100): handler de `<Link>.created` que alcance só o Link do seu Event: vai para a 0.5 (E4, Operations sobre Link), com uma linha no plano dela (RV2-28).
 - Da 0.3 (D-0105): resolvida pela RV2-1/RV2-2 (confirmação no lugar de `deliver_by_agent`, C2c).
 - Da 0.3 (D-0108): resolvida pela RV2-16 (erro do `base check`, C2c).

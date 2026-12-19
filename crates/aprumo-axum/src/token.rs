@@ -6,7 +6,8 @@
 //! identifier, `exp` (and `nbf`, if any) within the configured skew, `iat`
 //! not in the future with `exp − iat` within the configured lifetime, `sub`,
 //! the root (a claim or a resource indicator), and optionally `acr` with
-//! `auth_time` (a step-up) and `act` (an agent acting for `sub`, RFC 8693).
+//! `auth_time` (a step-up) and `act` (an agent acting for `sub`, RFC 8693;
+//! one agent, never a chain of actors).
 // Refs: plan M5b.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -181,6 +182,11 @@ pub async fn verify(
             // issuer is refused.
             if text(act, "iss").is_some_and(|act_iss| act_iss != iss) {
                 return Err(Invalid("act"));
+            }
+            // One agent acts for the subject: a chain of actors (an `act`
+            // inside the `act`, RFC 8693 §4.1) is refused, never cut short.
+            if act.get("act").is_some() {
+                return Err(Invalid("act_chain"));
             }
             Some((iss.clone(), act_sub))
         }
