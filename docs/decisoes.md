@@ -1883,7 +1883,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 
 ## D-0222 — `encode_input` e os hashes devolvem erro tipado (C2a1, 2026-12-19)
 - **Dúvida:** a proposta escreve `encode_input(values, fields) -> serde_json::Value` e não diz o que os hashes fazem com número fora do JCS. Um `InputValues` montado à mão pode trazer o que o fio recusaria (`Int` acima de 2^53 − 1, texto com NUL, id repetido, campo não declarado), e o `decode(encode(x)) == x` deixaria de valer.
-- **Opções:** (a) infalível, escrevendo o que vier; (b) `Result<Value, InputError>`, recusando com o erro do campo o que o `decode_input` recusaria; os hashes devolvem `HashError` (`Number`, `NotAnObject`).
+- **Opções:** (a) infalível, escrevendo o que vier; (b) `Result<Value, InputError>`, recusando com o erro do campo o que o `decode_input` recusaria; os hashes devolvem `HashError` (`Number`, `NotJsonObject`).
 - **Escolha:** (b). O `null` do opcional ausente fica no canônico (o §4.3 pede todo campo declarado); o teste de ida e volta tira os `null` antes do `decode_input`, que os recusa no fio (documentado na função).
 - **Por quê:** R12 (nada arredondado em silêncio), regra de código (erros com tipos próprios).
 - **Revisores:** conferir com os dois revisores no PR do C2a1.

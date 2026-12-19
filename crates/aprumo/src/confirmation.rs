@@ -162,7 +162,7 @@ pub enum HashError {
     Number,
     /// A view that is not a JSON object.
     #[error("a confirmation view is a JSON object")]
-    NotAnObject,
+    NotJsonObject,
 }
 
 /// SHA-256 of the declaration of an Operation (what it asks of whom calls
@@ -202,11 +202,11 @@ pub fn op_hash(
 /// `display_hash` and `shown_at`.
 ///
 /// # Errors
-/// [`HashError::NotAnObject`] when `view` is not an object;
+/// [`HashError::NotJsonObject`] when `view` is not an object;
 /// [`HashError::Number`] for a number the canonical form refuses.
 pub fn display_hash(view: &Value) -> Result<DisplayHash, HashError> {
     let Value::Object(map) = view else {
-        return Err(HashError::NotAnObject);
+        return Err(HashError::NotJsonObject);
     };
     let mut shown = map.clone();
     shown.remove("display_hash");
@@ -512,7 +512,7 @@ mod tests {
         let mut nested = view;
         nested["objects"] = json!([{"shown_at": "e"}]);
         assert_ne!(display_hash(&nested)?, base);
-        assert_eq!(display_hash(&json!([])), Err(HashError::NotAnObject));
+        assert_eq!(display_hash(&json!([])), Err(HashError::NotJsonObject));
         Ok(())
     }
 
