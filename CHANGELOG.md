@@ -3,6 +3,21 @@
 Every `0.x` may break the API: pin the exact version. This file says what
 changed and how to move.
 
+## Unreleased
+
+### Changes
+
+- `aprumo-axum`: a token whose `act` holds another `act` (a chain of actors,
+  RFC 8693) is refused with 401, like any invalid token. Before, the inner
+  `act` was ignored and the outer agent acted for `sub`.
+- `aprumo-postgres`: an agent with no valid delegation (an `act` other than
+  the one registered) is not authenticated in the inbox
+  (`Executor::inbox`, `message`, `read_message`, `archive_message`) and in
+  `Executor::renounce_grant` either: `Unauthenticated` (401 over HTTP), as
+  in Operations and reads. Before, these answered `Denied` (403) to any
+  agent before checking its delegation; an agent with a valid delegation is
+  still refused with `Denied`.
+
 ## 0.3.0
 
 Reactions: handlers that run after an Operation (`define_handler!`), with

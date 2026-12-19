@@ -1173,11 +1173,15 @@ impl Executor {
         same_root(root, caller)?;
         let me = caller.actor.principal;
         let human = matches!(me.kind, PrincipalKind::Person | PrincipalKind::Contact);
+        let tx = begin_root(client, root).await?;
+        roles::lock_memberships(&tx, root, false).await?;
+        // Who calls is authenticated first: an agent with no valid
+        // delegation is not authenticated (design §12.1), before the
+        // refusal of agents.
+        self.authority(&tx, root, caller).await?;
         if !human || caller.actor.on_behalf_of.is_some() {
             return Err(ExecError::Denied);
         }
-        let tx = begin_root(client, root).await?;
-        roles::lock_memberships(&tx, root, false).await?;
         let root_text = uuid_text(root.raw());
         let found = tx
             .query_opt(
