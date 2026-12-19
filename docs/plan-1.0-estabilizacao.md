@@ -166,6 +166,7 @@ As regras:
 
 ## Pendências
 - Da 0.3 (D-0051, D-0100): tetos de desempenho em release próprios por teste, mais apertados que os 1,5 s (R22), a partir de uma linha de base do hardware do CI (job `perf`).
+- Da 0.4 (RV2-30, D-0151): renomear as Operations estruturais da 0.1/0.2 (`role.give`, `role.take`, `grant.renounce`, `identity.add`, `identity.remove`, `delegation.give`, `delegation.take`) para `aprumo.*`, com caminho de migração (nomes de Event já gravados seguem lidos).
 
 ---
 
@@ -175,6 +176,7 @@ As regras:
 - Push e SMS no `deliver`.
 - KMS e BlobStore de nuvem como crates oficiais.
 - Transações longas de relatório em réplica, com as garantias de RLS.
+- RAR (RFC 9396) no step-up da confirmação da 0.4 (`authorization_details` com o id da confirmação), opcional; fecha o resíduo do script hostil na própria UI (RV4-7 do plano 0.4).
 
 ---
 

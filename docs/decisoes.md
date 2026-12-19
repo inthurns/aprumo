@@ -1132,4 +1132,332 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R7, R18.
 - **Muda:** `CHANGELOG.md`, `README.md`, `define_read_model.md`, `worker.rs`, `fix.rs`, testes `fix.rs`, rustdoc em `crates/*/src`.
 
-<!-- Próxima: D-0130 -->
+## D-0130 — Caixa interna por agente vira confirmação (RV2-1) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a D2 do plano deixava a caixa interna fora da confirmação; a pendência D-0105 e o §4.1 do desenho pedem a troca da recusa `deliver_by_agent` pelo rascunho, "até para a caixa interna".
+- **Opções:** (a) caixa fora da confirmação (D2 do rascunho); (b) toda entrega posta em marcha por agente vira confirmação; (c) (b), menos quando o único destinatário pedido é a pessoa delegante.
+- **Escolha:** (c) (atribuição corrigida pela D-0172: o dono não escolheu nada nesta revisão; a escolha foi do revisor, e a exceção relaxa o §4.1). Os testes `a_deliver_of_a_system_handler_an_agent_woke_dies` e `a_deliver_an_agent_set_off_as_its_causer_dies` mantêm o nome; a asserção vira "nada entregue e existe uma confirmação para X" (mais forte). Agentes seguem com 403 na própria caixa e nas rotas dela; a D-0096 passa a "bloqueia a chegada de agentes à caixa" (pendência no plano 0.9); `aprumo.message.read`/`archive` sem agentes; a caixa não ganha action de gestor no Cedar.
+- **Por quê:** desenho §4.1 e §5.1 (o desenho vence o plano), R1, parada 5 (renomear teste de ataque).
+- **Muda:** plano 0.4 (D2, C2c, pendências), plano 0.9 (pendência); desenho no C2c (R30).
+- **Revista pela** D-0172 (a exceção da delegante sai; vale a opção (b)).
+
+## D-0131 — Efeitos de handler confirmados no worker, `awaiting_confirmation` (RV2-2) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o 202 síncrono cobria a cadeia `causer`, que só roda no worker; como confirmar o efeito de um handler?
+- **Opções:** (a) 202 para a cadeia `causer` inteira, rodando os handlers na proposta; (b) 202 só para a Operation e as aninhadas, e cada efeito de handler vira confirmação própria no worker.
+- **Escolha:** (b), pelas regras (R1, R8, §4.1; atribuição corrigida pela D-0172). Estado novo `awaiting_confirmation` no outbox, com teto `MAX_AWAITING_CONFIRMATION` contado no balde de quem causou (nunca de quem confirma); no teto, a linha espera com recuo até `CONFIRMATION_WAIT_CEILING` sem gastar tentativa. Confirmada, volta a `pending`; o worker roda o `do` de novo e age só se o conjunto de efeitos for o confirmado (senão `skipped` `confirmation_changed`); vencida, `dead` `confirmation_expired` com Event. Execução confirmada: ator = agente (`on_behalf_of` P), autoridade = retrato ∩ agora ∩ quem confirma, `by_agent` em toda linha. Revogação do agente ou da delegação, ou P sem o grant, cancela; presa ao id do Link de delegação. GRANTs e policy de partição do worker nas tabelas novas.
+- **Por quê:** desenho §4.1 (reexecuta e reautoriza; a autoridade reduzida propaga), §5, R1, R8.
+- **Muda:** plano 0.4 (D2, D3, C2c); formato do outbox (dois revisores no C2c); desenho §4.1 e §5 no C2c.
+
+## D-0132 — Step-up preso à confirmação e clientes de UI humana (RV2-3) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** um step-up recente qualquer, de qualquer cliente, confirmava qualquer confirmação dentro da janela (achado B1 do atacante).
+- **Opções:** (a) só a janela de step-up; (b) `auth_time` posterior à criação e ao GET, um uso por `auth_time`, só clientes de UI listados; (c) (b) com RAR (RFC 9396).
+- **Escolha:** (b). O confirm exige `auth_time` > `created_at` e > `shown_at` do GET que gerou o `display_hash` (`aprumo.confirmation_views`); cada `(principal, auth_time)` confirma uma só (`aprumo.confirmation_step_ups`, exige maior que o último). `HttpSettings` ganha a lista explícita de clientes de UI humana (`azp`/`client_id`), sem `Default`, validada na partida: só eles usam as rotas de quem confirma. GET sem step-up. RAR fica pendência.
+- **Por quê:** desenho §12.1 (step-up só interativo do humano), R1, R13, R18. Completa o desenho (mais restritivo).
+- **Muda:** API pública (`HttpSettings`), formato (duas tabelas), desenho §12.1 no C2b.
+
+## D-0133 — A proposta roda a Operation inteira numa transação desfeita (RV2-4) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** até onde a chamada do agente vai antes do 202?
+- **Opções:** (a) só até o Cedar e a leitura dos alvos; (b) a Operation inteira com a autoridade do agente, desfeita no fim, ignorando só a recusa estrutural do que a confirmação cobre.
+- **Escolha:** (b): 403/404/409/422/429 saem iguais aos de sempre, nunca 202; versões lidas na proposta são conferidas de novo ao gravar a confirmação.
+- **Por quê:** R1, R2 ("nunca 202 para o proibido").
+- **Muda:** plano 0.4 (D3, C2a).
+
+## D-0134 — Versão do Object e hashes da confirmação (RV2-5, RV2-11) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que é a "versão" de um alvo e como calcular `op_hash`/`display_hash`.
+- **Opções:** (a) `seq` do último Event do Object (pede ler Events); (b) coluna `objects.version` por gatilho; (c) hash dos atributos.
+- **Escolha:** (b): `objects.version` incrementada por gatilho em todo UPDATE, nula até a primeira escrita, sem backfill (D-0107); criar ou remover Link incrementa as duas pontas; `target_versions`, `read_versions` e `display_hash` a usam. `op_hash` = SHA-256 de `aprumo/confirmation/v1` ‖ JCS de `{op, self, input, decl}`, com `decl` o hash da declaração (Operation, aninhadas, handler): catálogo mudado cancela. `display_hash` em `aprumo/confirmation/display/v1`, sobre tudo o que o GET mostrou, com o input canônico inteiro. JCS mínimo próprio (só inteiros), sem dependência nova. O C2a confere que AP005/AP010 não olham `version`.
+- **Por quê:** desenho §4.1, B1, R10, R12, R24, R27.
+- **Muda:** formato persistido (dois revisores no C2a), desenho §4.1 e B1 no C2a.
+- **Revista pela** D-0156 (versão só na ponta `from`, recálculo dos efeitos).
+
+## D-0135 — Recusa estrutural no executor; `confirmed_by` reservado (RV2-6) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a RV-3 do rascunho punha a recusa "agente não faz estrutural" num `forbid` Cedar lendo `context.confirmed_by`.
+- **Opções:** (a) `forbid` Cedar com `context.confirmed_by`; (b) recusa no executor, com entrada própria `propose`/`confirm`.
+- **Escolha:** (b). `execute` continua recusando o agente com o mesmo erro (testes antigos intactos, inclusive `an_agent_never_creates_structural_links`); `confirmed_by` é reservado como `via` (o `context:` do app não o declara; executor grava por último; trybuild).
+- **Por quê:** R1, R13, parada 5 (testes de ataque antigos), desenho §12.1.
+- **Muda:** plano 0.4 (RV-3 revista, D3, C2a); desenho §12.1 no C2a.
+
+## D-0136 — Confirmações em tabela, imutáveis, com retenção e lista da base (RV2-7) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** onde e como guardar as confirmações, e quem as lista.
+- **Opções:** (a) Objects da base; (b) tabela própria (precedente D-0096).
+- **Escolha:** (b), com as colunas da D3 do plano. Gatilho AP012 (padrão AP010): colunas de identidade e autoridade imutáveis, estado só de `pending` para um final, para todo papel menos o dono do banco (testes envelhecem por ele, R27). `SELECT ... FOR UPDATE` e troca de estado na transação da Operation; chave de idempotência do efeito derivada do id. Retenção `CONFIRMATION_RETENTION` (30 d); `input` no `SHRED_INVENTORY` (linha no plano 0.6). Lista: read model `aprumo.confirmations_pending`, decidido pela base; grupo `aprumo.confirmations_own` explícito num `define_role!` (exigido pelo `catalog!`); por cargo, membros atuais conferidos na hora; agentes 403; lista e GET concordam (proptest).
+- **Por quê:** R11, R13, R21, regra do roteiro (`SHRED_INVENTORY`), desenho §4.1.
+- **Muda:** formato (dois revisores no C2a), planos 0.4 e 0.6, desenho §5.1 (segundo nome `aprumo.*` num cargo) e B1 no C2a.
+- **Revista pela** D-0153 (AP012 para todo papel; vencimento por inserção) e D-0169 (ciclo de vida, gatilho do INSERT, DELETE).
+
+## D-0137 — O que quem confirma vê e precisa ler (RV2-8, RV2-9) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** destinatários mostrados: os pedidos ou os filtrados? E o que quem confirma precisa ler?
+- **Opções:** (a) filtrados; (b) pedidos, com o filtro na entrega. Leitura: (a) só alvos e destinatários; (b) tudo o que a computação leu.
+- **Escolha:** destinatários pedidos (b), travados no hash; quem confirma lê todo Object que a computação leu (`uses` com `read`, aninhadas, caminhos), alvos e destinatários, senão 404 idêntico (inclusive campo de input que aponta para Object ilegível).
+- **Por quê:** R7 e D-0093 (os filtrados reabririam o oráculo de quem lê o quê), desenho §4.1 (conteúdo inteiro), R2.
+- **Muda:** plano 0.4 (D4).
+
+## D-0138 — Event da Operation confirmada e `granted_by` (RV2-10) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** como o Event e o `granted_by` registram agente e quem confirma.
+- **Opções:** (a) só o agente; (b) campos `aprumo.confirmation` e `aprumo.confirmed_by` no Event, `granted_by` = quem confirma, agente nos autores e no Event.
+- **Escolha:** (b), sem mudar o formato da cadeia.
+- **Por quê:** R6, R10, desenho §3.2 e §4.1.
+- **Muda:** plano 0.4 (D3).
+
+## D-0139 — `agents: confirm` explícito (RV2-12) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a Operation que pede confirmação declara isso, ou basta `agents: allow`?
+- **Opções:** (a) `agents: allow` e a base infere; (b) `agents: confirm` obrigatório quando a cadeia síncrona pede confirmação (e para marcar qualquer Operation).
+- **Escolha:** (b); `confirm: human` vira essa chave. Erro do `catalog!` com culpado e conserto, trybuild, CHANGELOG antes/depois (bank `open`, `appoint`, `dismiss`; `freeze` no C4).
+- **Por quê:** R13, R16, regra do roteiro.
+- **Muda:** API das macros (0.x, caminho no CHANGELOG), plano 0.4.
+
+## D-0140 — API Rust e HTTP das confirmações (RV2-13) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** assinaturas, rotas, corpos, status e Events não estavam fixados.
+- **Opções:** (a) deixar para o marco; (b) fixar no plano.
+- **Escolha:** (b): `Outcome` vira enum `#[non_exhaustive]` com `Done`/`Pending`; `ExecError` `#[non_exhaustive]`; `Executor::propose/confirm/reject/confirmation/pending_confirmations/confirmation_state`; tabela de rotas com ordem dos status (401 de step-up recente antes de olhar o id); rota de estado só para o agente que propôs (`pending|closed` e o `seq` quando confirmada); estado `failed` para 403/409/422 da reexecução; 409 `confirmation_stale`; corpos fixos dos 429; Events `requested/confirmed/rejected/cancelled/expired`; expiração calculada na consulta; OpenAPI com 202 só em `agents: confirm`.
+- **Por quê:** R2, R12, R13, R16, R17, desenho §12 e §13.
+- **Muda:** API pública (dois revisores no C2a e no C2b), plano 0.4.
+- **Revista pela** D-0154 (`Proposal`) e D-0171 (`confirm` devolve `Outcome`).
+
+## D-0141 — Tetos da confirmação (RV2-14) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** quais tetos, onde contam e se o app muda o TTL.
+- **Opções:** (a) só o teto por hora; (b) tetos de pendentes, por hora, por cargo e de espera no worker, todos nomeados.
+- **Escolha:** (b): `MAX_PENDING_CONFIRMATIONS` 50, `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` 60 (criadas, por pessoa representada, agentes somam nela), `MAX_PENDING_CONFIRMATIONS_PER_ROLE` 200, `MAX_AWAITING_CONFIRMATION` 50, `CONFIRM_TTL` 24 h (o app não baixa na 0.4), `CONFIRMATION_RETENTION` 30 d, `CONFIRMATION_WAIT_CEILING` 1 h. Bucket `write`: 0.7. Valores no README e no OpenAPI.
+- **Por quê:** R14, desenho §0 e §4.1.
+- **Muda:** plano 0.4, plano 0.7 (pendência).
+- **Revista pela** D-0157 (`CONFIRMATION_WAIT_CEILING` passou a 24 h de espera total).
+
+## D-0142 — RV-9 e `owner` para si viram perguntas ao dono (RV2-15, RV2-21) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** a RV-9 (handler `system` com estrutural em `ops`) e dispensar a confirmação do `owner` para si em Object criado pela mesma Operation, por agente.
+- **Opções:** (a) fazer na 0.4; (b) não fazer, perguntar ao dono, seguir pela opção mais restritiva.
+- **Escolha:** (b). A RV-9 relaxa o §5 e remove casos de trybuild sob CODEOWNERS; dispensar a confirmação relaxa o §12.1. Na 0.4: `system` sem estrutural nem `sensitive`; `owner` para si por agente pede confirmação a cada pedido (o `base explain` avisa).
+- **Por quê:** parada 5, R1.
+- **Muda:** plano 0.4, diário ("Para o dono").
+
+## D-0143 — `HandlerRun` escrito à mão: erro do `base check` (RV2-16, pendência D-0108) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** selar `HandlerRun` ou conferir no `base check`?
+- **Opções:** (a) selar (quebra testes de ataque que montam `HandlerRun` à mão); (b) erro do `base check` (R16b); (c) aviso.
+- **Escolha:** (b), no C2c.
+- **Por quê:** R16b, parada 5 (não mexer em teste de ataque), R1.
+- **Muda:** plano 0.4 (C2c), CLI.
+
+## D-0144 — `Tainted` por `by_agent` e o PR da R1 (RV2-17, RV2-18) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que chega `Tainted` e como fica a exceção da R1.
+- **Opções:** (a) só `origin = by_agent`; (b) `by_agent`, ou algum autor `Agent`, ou autores `many`/desconhecidos.
+- **Escolha:** (b) (falhar fechado); alvo por `unique(lookup)` sobre atributo de agente chega `Tainted` e a confirmação mostra a proveniência. Forma da API no C3 com os dois revisores. O C3 abre um PR separado que substitui a exceção da R1 pelo texto da D5; parada 5, aberto para o dono; não feito agora.
+- **Por quê:** R1, desenho §5, parada 5.
+- **Muda:** plano 0.4 (D5, C3).
+
+## D-0145 — Revogação de principal (RV2-19) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** forma, rotas, restaurar e o que a revogação cancela.
+- **Opções:** restaurar: (a) devolve tudo; (b) só tira o estado `revoked` e devolve só a quem já tinha identidade; (c) só tira o estado, nada volta, e a identidade seguinte pede outro humano.
+- **Escolha:** (c), a mais restritiva. Biblioteca (`revocation_effects`, não CLI); 409 para dar algo a revogado; destinatário revogado não recebe (como quem não lê) e a confirmação com destinatário revogado responde 409 e é cancelada; worker confere na hora (`principal_revoked`), sem varrer o outbox; lotes de `MAX_REVOKE_LINKS` (500); estado `revoked` com dois revisores; equipes na 0.5; rota futura com prefixo novo.
+- **Por quê:** R1, R6, R8, R14, R18, B1, desenho §7 e §12.1.
+- **Muda:** plano 0.4 (D7, C5), plano 0.5 (pendência); desenho §7 e §12.1 no C5.
+
+## D-0146 — Linhas `deliver_by_agent` da 0.3 ficam finais (RV2-20) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que fazer com as linhas `dead` `deliver_by_agent` gravadas pela 0.3.
+- **Opções:** (a) migração que as marca (lê o outbox dentro da transação, contra a D-0107); (b) o código as trata como finais (`retry_handler` recusa, como as `BORN_DEAD`).
+- **Escolha:** (b), e o CHANGELOG traz a consulta para o operador listá-las antes de atualizar.
+- **Por quê:** R1 (uma linha velha geraria confirmação de algo antigo), B1.
+- **Muda:** plano 0.4 (C2c, C6).
+
+## D-0147 — `confirm-access` no CI e com a feature desligada (RV2-22) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o que vale com a feature desligada e como o CI a exercita.
+- **Opções:** (a) recusa em execução, como hoje; (b) erro de compilação do `catalog!`; (c) erro do `base check`.
+- **Escolha:** (b), com culpado e conserto; `explain` e OpenAPI descritos nos dois estados; passo novo no `ci.yml` com `--features confirm-access` (só acrescenta). `examples/bank` `freeze` passa a `agents: never`.
+- **Por quê:** R16b, R13, parada 5 (D6 atrás de feature).
+- **Muda:** plano 0.4 (D6, C4), `ci.yml` no C4.
+
+## D-0148 — `display` com efeito (RV2-23) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** o marcador `display` é aceito e ignorado hoje; a confirmação de alvo `reference` mostra o quê?
+- **Opções:** (a) nada além do id; (b) os atributos `display`, e erro quando o tipo não tem nenhum.
+- **Escolha:** (b): erro do `catalog!` para Operation `agents: confirm` com alvo `reference` de tipo sem `display`; principal pelo id (a UI resolve; a doc diz).
+- **Por quê:** RV-4, R13, R16.
+- **Muda:** plano 0.4 (D4, C2a); desenho §3.1 no C2a.
+
+## D-0149 — Agente por cargo só pela biblioteca; Unicode; rejeitar (RV2-24, RV2-25) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** agente por cargo pela HTTP, texto enganoso na visão e quem rejeita.
+- **Opções:** (a) agente por cargo também pela HTTP, visão sem marca, qualquer pessoa da lista rejeita; (b) só biblioteca, marca de caracteres invisíveis, rejeitar só quem poderia confirmar
+- **Escolha:** agente por cargo só pela biblioteca na 0.4 (token HTTP na 0.9/0.10); a visão marca `Text` com caracteres bidi ou de largura zero (teste); `reject` só por quem poderia confirmar, com `rejected_by` gravado.
+- **Por quê:** R1, R6, R29.
+- **Muda:** plano 0.4, plano 0.9 (pendência).
+
+## D-0150 — Marcos: C1 de testes, "Pronto quando", exemplos, CHANGELOG (RV2-26, RV2-27) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** como os marcos provam que terminaram.
+- **Opções:** (a) marcos como no rascunho (C2 único, sem "Pronto quando"); (b) "Pronto quando" em todos, C2 dividido, exemplos de ponta a ponta
+- **Escolha:** C1 vira testes (proptest R21) e registro (a interseção já está na `main`); tabela "Pronto quando" em todos; C2 dividido em C2a (biblioteca), C2b (HTTP) e C2c (worker e caixa); roteiro de ponta a ponta no `examples/bank` (`tests/execution.rs`, `tests/http.rs`) e `curl` no README; testes com `deliver(email)` reescritos com efeitos da 0.4 (e-mail na 0.8); lista obrigatória do CHANGELOG no C6.
+- **Por quê:** `docs/autonomia.md` (ciclo, dividir marco grande), R19, R21, R29, parada 6.
+- **Muda:** plano 0.4, plano 0.8 (pendência).
+
+## D-0151 — Itens da D-0100, menores e nomes da base (RV2-28 a RV2-30) (revisão do plano 0.4, rodada 1, 2026-12-18)
+- **Dúvida:** os itens da D-0100 sem marco, os menores da revisão e a inconsistência de nomes `aprumo.*`.
+- **Opções:** aviso do calendário: (a) no C6; (b) para a 0.5. Nomes: (a) renomear as estruturais antigas na 0.4; (b) só as novas com `aprumo.*`, renome na 1.0.
+- **Escolha:** `HOLIDAY_WARN_DAYS` = 90 no C6 (aviso, não brecha); `<Link>.created` só com o seu Link vai para a 0.5 (E4). Nomes (b). Menores: "duas na mesma requisição" fixa 404; `confirm` fora de `ops`/`op!` e recusado com `via == "handler"`; vencida e de outra raiz dão 404; retry nunca executa efeito direto; renovação com os mesmos grupos não cancela; objetivo sem "cliente MCP"; `explain` separa os dois momentos; 202 da idempotência relê `expires_at`; resíduo do `requested` no `seq` como no B1; visão mostra a proveniência dos alvos lidos.
+- **Por quê:** R14, R16b, R29, R10, parada 6, regra de decisão 3.4.
+- **Muda:** planos 0.4, 0.5 e 1.0 (pendências).
+
+## D-0152 — `writes_access` explícito (RV3-1) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** qual Operation é estrutural por `access`: toda Operation sobre um tipo com atributo `access`, ou só a que o escreve?
+- **Opções:** (a) toda Operation sobre o tipo (bank `deposit` viraria estrutural); (b) declaração explícita `writes_access: [campo, ...]`; (c) inferir do `apply`.
+- **Escolha:** (b). Só a Operation que declara ganha o setter do campo `access` e só ela é estrutural por `access`, conferido na compilação; `access_writes` em execução fica como segunda barreira; handlers `system` usam o mesmo critério. Trybuild dos dois casos. Bank: `deposit` segue `agents: allow`; `freeze` declara `writes_access: [frozen]`. CHANGELOG com passo de upgrade.
+- **Por quê:** R13, R16, R1, desenho §3.1 e §5 (completa; pendência de desenho do C2a).
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D2, D6, C2a, C4, C6); API das macros.
+- **Revista pela** D-0162 (`writes_access` só para agentes; `system` com o critério de hoje).
+
+## D-0153 — Vencimento testado sem envelhecer pelo dono (RV3-2) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** o teste de confirmação vencida pedia envelhecer pelo papel dono do banco (R27), o que a lint não aceita sem o dono (D-0066) e o AP012 impede.
+- **Opções:** (a) exceção nomeada na lint (parada, D-0024); (b) inserir pelo papel do app, em `begin_root`, com `created_at` no passado, e CHECKs que impedem estender a validade.
+- **Escolha:** (b), precedente D-0056/D-0066. CHECK `expires_at = created_at + CONFIRM_TTL` e CHECK `created_at <= now()`. O AP012 passa a valer para todo papel (revê a ressalva da D-0136). Junta-se ao item R27 aberto em "Para o dono"; sem exceção nova na lint.
+- **Por quê:** R27 (pendente com o dono), D-0024, R1.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D3, C2a, RV2-7), diário; formato da tabela.
+- **Revista pela** D-0169 (`created_at <= now()` passou de CHECK para o gatilho do INSERT).
+
+## D-0154 — `Proposal` em vez de mudar `Outcome` (RV3-3) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** transformar `Outcome` em enum quebra todo chamador de `execute`.
+- **Opções:** (a) `Outcome` enum (RV2-13); (b) `Outcome` como hoje e `enum Proposal { Done(Outcome), Pending { .. } }` para `propose`/`confirm`.
+- **Escolha:** (b), `#[non_exhaustive]`.
+- **Por quê:** regra de decisão (muda menos o publicado), parada 6, R13.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2a, C6, RV2-13); API pública.
+- **Revista pela** D-0171 (`confirm` devolve `Outcome`).
+
+## D-0155 — Retrato v2 do outbox (RV3-4) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** o retrato da 0.3 não sabe o agente de origem nem a delegação, de que dependem a exceção da delegante e o cancelamento.
+- **Opções:** (a) inferir da linha que escreveu; (b) retrato v2 com agente de origem, `on_behalf_of`, id do Link de delegação e grupos reduzidos; linhas v1 `by_agent` mortas.
+- **Escolha:** (b). Linha v1 com `by_agent = true`: `dead` `snapshot_outdated`, com Event, não retentável com o retrato v1; o CHANGELOG manda drenar o outbox. Autoridade da confirmação de handler `system` = `owner` ∩ delegação de origem ∩ quem confirma.
+- **Por quê:** R1, R10, desenho §4.1.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2c, C6); formato do outbox.
+- **Revista pela** D-0172 (o retrato v2 não alimenta mais exceção da delegante).
+
+## D-0156 — `objects.version` só na ponta `from` e recálculo dos efeitos (RV3-5) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** incrementar as duas pontas de um Link disputava linhas populares (Principal, Message) e virava oráculo; e a versão não pegava filho novo que muda os efeitos.
+- **Opções:** (a) as duas pontas (RV2-5); (b) só `from`, sem Links e linhas da base, e recalcular os efeitos no confirm.
+- **Escolha:** (b). Gatilho `NEW.version := coalesce(OLD.version, 0) + 1` (ignora a do app), `IS NOT DISTINCT FROM`, testes de versão nula. No confirm, compara só os efeitos que pediram confirmação e seus argumentos; outro `op!` comum não vira `confirmation_changed`. Medido no `perf`, número no CHANGELOG.
+- **Por quê:** R1, R7, R10, R22, desenho §4.1.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D3, C2a, C2c); formato.
+
+## D-0157 — Teto de espera total e limites contando só o que vale (RV3-6) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** a linha do worker podia esperar vaga para sempre, e `awaiting_confirmation` enchia `MAX_PENDING_PER_ROOT`.
+- **Opções:** (a) esperar sem fim; (b) teto total, `dead` retentável, limite por raiz próprio.
+- **Escolha:** (b): `CONFIRMATION_WAIT_CEILING` = 24 h total, depois `dead` `confirmation_wait_exceeded` com Event, retentável; recuo sem gastar tentativa (até 1 h por passo); `awaiting_confirmation` fora de `MAX_PENDING_PER_ROOT`, com `MAX_AWAITING_CONFIRMATION_PER_ROOT` = 500; limites contam só `pending AND expires_at > now()`; cargo cheio: espera até o teto.
+- **Por quê:** R14, R1, B1.
+- **Muda:** plano 0.4 (D3, C2c).
+
+## D-0158 — Proposta: step-up de `access` para quem confirma; sem sonda grátis (RV3-7, RV3-10) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** o que a proposta desfeita ignora, e como ela não vira oráculo gratuito.
+- **Opções:** (a) ignorar só a recusa estrutural; (b) ignorar também o step-up de `access` que libera `sensitive` (vale para quem confirma); contra a sonda: erro de compilação com `reveals`/`unique` sobre campo pessoal, taxa por proposta, `allocate` desfeito.
+- **Escolha:** (b) e as três medidas contra a sonda.
+- **Por quê:** decisão do dono do §3.1 (D6), R7, R1.
+- **Muda:** plano 0.4 (D3, C2a).
+
+## D-0159 — Proposta que ninguém confirma: 403 (RV3-8) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** um agente podia propor algo que nenhum humano com `aprumo.confirmations_own` pode confirmar.
+- **Opções:** (a) a delegante confirma sem o grupo (menos restritiva); (b) `catalog!` exige o grupo no `owner` de handler `system` que gera confirmação, e `propose` dá 403 quando P não tem o grupo.
+- **Escolha:** (b); a recusa não depende de Object (R2). CHANGELOG cita a exigência.
+- **Por quê:** R1, R2, R13.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D3, C2a, C6); API das macros.
+
+## D-0160 — Step-up: primeira vista, segundos inteiros, consumo atômico, `client_id` (RV3-9) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** detalhes do step-up preso à confirmação (RV2-3) deixavam corridas e brechas.
+- **Opções:** (a) a RV2-3 como estava (última vista, comparação livre, `azp` ou `client_id`); (b) as regras abaixo
+- **Escolha:** vista `INSERT ... ON CONFLICT (confirmação, pessoa, display_hash) DO NOTHING` (só o primeiro `shown_at`); `auth_time > floor(shown_at)` sem tolerância; consumo atômico `UPDATE ... WHERE last_step_up IS NULL OR last_step_up < auth_time RETURNING` (nada = 401), gatilho monotônico, teste de 10 concorrentes; vale só para a última confirmação vista antes de `auth_time`; claim só `client_id` (RFC 9068), ausente = fora da lista, confirm sem ela 403; step-up de cliente fora da lista = `step_up_at = None` para toda `sensitive`; "GET, step-up, GET, confirm" passa; receita OIDC no README; Known limits: um step-up por confirmação.
+- **Por quê:** desenho §12.1, R1, R2, R7, R13.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D3, C2b, C6); `HttpSettings`, formato.
+- **Revista pela** D-0165 (`client_claim` por `Issuer`) e D-0168 (primeira e última vista).
+
+## D-0161 — Menores da rodada 2 (RV3-11 a RV3-19) (revisão do plano 0.4, rodada 2, 2026-12-18)
+- **Dúvida:** estado para o agente, `display` de Person, AP012, identidades na vista, proveniência da mensagem, fixture `share`, `BORN_DEAD`, exemplo sales, 503 e resíduos.
+- **Opções:** as indicadas pelos revisores, cada uma a mais restritiva ou a mais explícita
+- **Escolha:** estado do agente `pending | confirmed | rejected | closed` (vencida → `closed`; confirmada com efeito `skipped` → `confirmed`; confirmações de worker não aparecem para ele; 404 idêntico só para quem não é o agente); exceção escrita do `display` para Person, com trybuild; AP012 também em `delegation`, `owner_role`, `recipients`, efeitos e `read_versions`, views append-only, step-ups só crescem; vista com identidades `(iss, sub)`; proveniência da mensagem na caixa; `share` do fixture como `agents: confirm` com as asserções de `an_agent_never_creates_structural_links` intactas; `BORN_DEAD` como `&'static [&'static str]`; sales `place` como `agents: confirm`; corpo do 503 do confirm no OpenAPI; Known limits com "dois principais = dois humanos" e "LLM com o token da UI = a pessoa".
+- **Por quê:** R1, R7, R13, R16, parada 5, parada 6.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2a, C2b, C2c, C6).
+
+## D-0162 — `writes_access` só para agentes; barreiras em execução (RV4-1) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** a D-0152 aplicava `writes_access` a handlers `system`, o que muda o §5 e trybuild sob CODEOWNERS (parada 5).
+- **Opções:** (a) só para agentes, `system` com o critério de hoje, mais barreiras; (b) para todos (D-0152).
+- **Escolha:** (a). Em execução, `access_writes` sem `writes_access` que cubra o campo recusa qualquer ator (num handler, `dead` `call_structural`; teste com `HandlerRun` à mão e mutação); `creates: true` com `access` no input exige `writes_access` (trybuild); action sobre `access` não compila; o `init` segue do app. Revê a D-0152.
+- **Por quê:** parada 5, R1, R13, R16, R20.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D2, C2a, C6).
+
+## D-0163 — Confirm síncrono compara o conjunto inteiro de efeitos (RV4-2) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** a D-0156 comparava só os efeitos que pediram confirmação também no confirm síncrono.
+- **Opções:** (a) só os que pediram confirmação; (b) o conjunto inteiro resolvido no síncrono, o relaxamento só no worker.
+- **Escolha:** (b): escritas, Links, aninhadas, ids de destino e argumentos. Teste do filho novo de `T` depois do GET (409) e controle.
+- **Por quê:** desenho §4.1, R1.
+- **Muda:** plano 0.4 (D3, C2a).
+
+## D-0164 — Taxa de toda proposta antes da execução (RV4-3) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** propostas recusadas não contavam em nenhum teto: sonda grátis.
+- **Opções:** (a) só as criadas; (b) `MAX_PROPOSALS_PER_PERSON_PER_HOUR` contando toda proposta, antes da execução desfeita.
+- **Escolha:** (b), 120 por pessoa (agentes somados), transação curta separada, 429 `too_many_proposals` antes dos erros da Operation; tabela da RV2-13 corrigida; OpenAPI e Known limits.
+- **Por quê:** R7, R14, R2, regra do roteiro.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (D3, C2a, C2b, C6); API HTTP.
+
+## D-0165 — `step_up_clients` e `client_claim` por `Issuer` (RV4-4) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** a D-0160 fixava só `client_id`; há IdPs que só emitem `azp`.
+- **Opções:** (a) só `client_id`; (b) `client_claim: ClientId | Azp` por `Issuer`, explícito, sem `Default`.
+- **Escolha:** (b), com `HttpSettings::step_up_clients`; claim ausente = fora; passo numerado no CHANGELOG; `sensitive` com cliente fora da lista dá 401. Revê a D-0160 nesse ponto.
+- **Por quê:** R13, R18, R1, desenho §12.1.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2b, C6); `HttpSettings`.
+
+## D-0166 — Retrato v1 e v2; workers 0.3 parados (RV4-5) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** como tratar linhas v1 e processos misturados.
+- **Opções:** (a) matar toda v1 `by_agent`; (b) aceitar v1 e v2, matar só a v1 posta em marcha por agente (`by_agent` ou ator agente), sem misturar processos.
+- **Escolha:** (b): `dead` `snapshot_outdated` só para v1 de agente; v1 de pessoa ou `System` normal; `after` antigo vale; parar todos os workers 0.3 antes da migração; consulta no CHANGELOG; o teste `a_row_that_does_not_say_by_agent_still_knows_its_agent` mantém o nome, sobre linha v2.
+- **Por quê:** R1, R10, parada 5, parada 6.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2c, C6); formato do outbox.
+
+## D-0167 — `no_confirmer` (RV4-6) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** confirmação de worker sem ninguém que possa confirmar.
+- **Opções:** (a) esperar o teto; (b) `dead` `no_confirmer` na hora, retentável.
+- **Escolha:** (b); README avisa do 403 para pessoa só com grant.
+- **Por quê:** R1, R13.
+- **Muda:** plano 0.4 (C2c, C6).
+
+## D-0168 — Primeira e última vista (RV4-7) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** "vista por último" e a primeira linha de step-up tinham corridas e casos falsos.
+- **Opções:** (a) uma coluna; (b) `shown_at` (piso) e `last_shown_at` (ordem) por pessoa, e INSERT inicial antes do UPDATE.
+- **Escolha:** (b); testes C1/C2/C1 (passa) e A/B/A (401), 10 concorrentes na primeira vez; `shown_at` em `ConfirmationView`; README e Known limits (script hostil na UI, relógio do IdP, sem tolerância).
+- **Por quê:** desenho §12.1, R1, R7, R13.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2b, C6); formato e API.
+
+## D-0169 — AP012 para todo papel e ciclo de vida da linha (RV4-8) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** imutabilidade, INSERT, DELETE e retenção das confirmações.
+- **Opções:** (a) AP012 com exceção do dono e CHECKs; (b) para todo papel, regras no gatilho, DELETE por papel de limpeza
+- **Escolha:** AP012 vale para todo papel, inclusive o dono (migração que o desligue pede entrada sancionada na lint, do dono: possível parada futura); INSERT pelos papéis do app e do worker só `pending` e sem `confirmed_*`/`rejected_by`; `created_at <= now()` no gatilho; DELETE só pelo papel de limpeza, nunca de `pending` ou mais nova que a retenção; vistas e step-ups em cascata; na 0.6, apagar dado de titular = apagar a linha (plano 0.6); restore B4 traz linhas finais (resíduo, como AP010).
+- **Por quê:** R9, R11, D-0024, desenho B4.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2a, C6), plano 0.6.
+
+## D-0170 — Fila do worker com `awaiting` em `work_index` (RV4-9) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** como o worker acha as linhas em espera sem varrer, e o confirm de worker com fila cheia.
+- **Opções:** (a) varrer o outbox; (b) contador e prazo em `work_index`
+- **Escolha:** `work_index.awaiting` e `next_due` = menor `expires_at` em espera (D-0107); confirm de tipo `worker` com fila cheia: 429 `too_many_pending`, confirmação `pending`; Known limits do grupo pequeno que enche o teto.
+- **Por quê:** B1, R7, R14.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2c, C6); formato.
+
+## D-0171 — Menores finais (RV4-10 a RV4-16) (revisão do plano 0.4, rodada 3 final, 2026-12-18)
+- **Dúvida:** identidades na vista, retorno do `confirm`, erro da RV3-10, escopo do 403, `objects.version`, CHANGELOG e PR do marco.
+- **Opções:** as indicadas pelos revisores, cada uma a mais restritiva ou a mais explícita
+- **Escolha:** `sub` de terceiros só com `role_admin` (senão `iss` e rótulo do app; se aparecer, a vista entra no `SHRED_INVENTORY`); `confirm` devolve `Outcome` (no tipo `worker`, o `seq` do `confirmed`, `created = None`); erro da RV3-10 com porquê e conserto, no `personal` do input já na 0.4, atributos de tipo na 0.6; o 403 da RV3-8 só em `agents: confirm`; `objects.version` ignora tipos `aprumo.*` e o `revoked` do C5 não a muda; CHANGELOG com "Upgrading from 0.3, in order" (sete passos); o PR de cada marco lista os fixtures e `.stderr` sob CODEOWNERS editados, com o motivo.
+- **Por quê:** R1, R5, R13, R16, R29, parada 5, parada 6.
+- **Revisores:** conferir com os dois revisores no PR do marco (API pública ou formato).
+- **Muda:** plano 0.4 (C2a, C2b, C5, C6), plano 0.6; `confirm` (API).
+
+## D-0172 — Caixa interna sem exceção para a delegante; atribuições corrigidas (revisão de coerência do PR #37, 2026-12-18)
+- **Dúvida:** a D-0130 escolheu a exceção "a entrega posta em marcha por agente entra sem confirmação quando o único destinatário é a pessoa delegante" e a atribuiu ao dono, assim como a D-0131. O dono não escreveu nada sobre a 0.4 nesta revisão, e a exceção contraria a letra do §4.1 ("`deliver` sempre pede confirmação" para agente externo).
+- **Opções:** (b) toda entrega posta em marcha por agente vira confirmação, inclusive para a própria delegante; (c) a exceção da D-0130 (relaxa o §4.1: parada 5).
+- **Escolha:** (b). A exceção sai da D2, da RV2-1, da RV2-2, do C2c (entrega e teste) e do retrato v2, que continua pelo cancelamento por delegação e pela autoridade. A pergunta vai para "Para o dono" no diário e na tabela de paradas do roteiro; até a resposta, vale (b). No plano 0.8, e-mail para si é decisão da 0.8, sem relaxar o §4.1. As atribuições "escolhida pelo dono" da D-0130 e da D-0131 estão corrigidas no texto delas; a escolha (b) da D-0131 segue, por R1, R8 e o §4.1.
+- **Por quê:** parada 5 (relaxar o desenho), R1, `docs/autonomia.md` (só conta como do dono o que ele escreve na sessão).
+- **Revisa:** D-0130 (escolha) e a atribuição de D-0130 e D-0131.
+- **Muda:** plano 0.4 (D2, C2a, C2c, RV2-1, RV2-2, RV3-4, Para o dono), plano 0.8 (pendência), diário, roteiro.
+
+<!-- Próxima: D-0173 -->

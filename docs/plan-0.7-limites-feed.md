@@ -144,6 +144,7 @@ Formato do L5. Depois:
 - Da 0.3 (D-0100): medir a disputa da trava de `work_index` (`FOR UPDATE` a cada arrendamento, D-0068) com Operations concorrentes na mesma raiz, num teste de carga; travar só quando a candidata é `waits = true` se pesar. Não medida no R5.
 - Da 0.3 (D-0100): guardar no banco a identidade do conjunto de `Tick`s para pular a revisita das raízes a cada reinício do worker (D-0067).
 - Da 0.3 (D-0100): filtro (lidas/não lidas) e contagem na lista da caixa de entrada.
+- Da 0.4 (RV2-14, D-0141): cada proposta de confirmação conta também no bucket `write` (hoje só nos tetos próprios da 0.4).
 - Da 0.3 (D-0124, RV-35): o read model da base das linhas `dead` do outbox (a RV-35 o chamava `aprumo.dead_handlers`, no grupo `aprumo.ops_view`) e a rota HTTP de `dead_handler_rows`/`retry_handler`. Hoje a leitura é só `Executor::dead_handler_rows(_after)`, com o portão de `role_admin` com step-up (D-0060, D-0099). Decidir no feed quem vê o quê, sem expor o `code` a quem não é admin (oráculo de existência).
 
 ---
