@@ -40,7 +40,8 @@ mod app {
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
 
-    define_operation! { nest on Folder, group: editing, creates: true,
+    // Agents may nest (the `act` test, plan 0.4 C1).
+    define_operation! { nest on Folder, group: editing, creates: true, agents: allow,
         input: { name: Text max 50, parent: Id },
         uses: { parent: input.parent => create },
     }
@@ -133,6 +134,8 @@ struct Server {
     db: TestDb,
     top: u128,
     bruno: Principal,
+    /// The agent signing in as `agent` (no delegation yet).
+    agent: Principal,
     /// What the API reported (`Api::report_to`), as `Debug` text.
     reported: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -175,7 +178,7 @@ async fn server() -> Result<Server, Box<dyn Error>> {
             IdentityOf::New(PrincipalKind::Person),
         )
         .await?;
-    executor
+    let (_, agent) = executor
         .add_identity(
             &mut client,
             ROOT_A,
@@ -228,6 +231,7 @@ async fn server() -> Result<Server, Box<dyn Error>> {
         db,
         top,
         bruno,
+        agent,
         reported,
     })
 }
@@ -438,6 +442,78 @@ fn tokens_and_identities_are_checked_before_anything() -> TestResult {
             s.router.clone().oneshot(request).await?.status(),
             StatusCode::OK
         );
+        s.db.drop().await
+    })
+}
+
+#[test]
+fn an_act_other_than_the_registered_one_is_401() -> TestResult {
+    run(async {
+        let s = server().await?;
+        let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
+        let mut client = s.db.connect_as(Role::App).await?;
+        let ana = Caller {
+            root: ROOT_A,
+            actor: Actor {
+                principal: ANA,
+                on_behalf_of: None,
+            },
+            step_up_at: Some(SystemTime::now()),
+        };
+        // Another agent that signs in, with no delegation from anyone.
+        executor
+            .add_identity(
+                &mut client,
+                ROOT_A,
+                ana,
+                Identity {
+                    iss: ISS,
+                    sub: "other-agent",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        // Ana delegates `editing` to `agent`: that is the registered `act`.
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        executor
+            .delegate(&mut client, ROOT_A, ana, s.agent, &["editing"], soon)
+            .await?;
+        let path = root_path("/folder/nest");
+        let body = json!({ "name": "f", "parent": uuid_text(s.top) }).to_string();
+        let as_token = async |sub: &str, act: Value| {
+            let token = token(sub, ROOT_A.raw(), act);
+            post(&s.router, &path, Some(&token), Some(&fresh_key()), &body).await
+        };
+        // The positive control: Ana's agent, as registered, nests.
+        let registered = as_token("ana", json!({ "act": { "sub": "agent" } })).await?;
+        assert_eq!(registered.status, StatusCode::OK, "{registered:?}");
+        // What a stranger gets: the 401 every other case must equal, byte
+        // for byte.
+        let stranger = as_token("carla", json!({})).await?;
+        assert_eq!(stranger.status, StatusCode::UNAUTHORIZED, "{stranger:?}");
+        let cases = [
+            // An agent that signs in, but Ana never delegated to it.
+            ("ana", json!({ "act": { "sub": "other-agent" } })),
+            // The registered agent, for someone who never delegated to it.
+            ("bruno", json!({ "act": { "sub": "agent" } })),
+            // An `act` naming a person (Bruno), not an agent.
+            ("ana", json!({ "act": { "sub": "bruno" } })),
+            // An `act` no identity is linked to.
+            ("ana", json!({ "act": { "sub": "nobody" } })),
+            // The registered agent as the subject, acting for Ana.
+            ("agent", json!({ "act": { "sub": "ana" } })),
+        ];
+        for (sub, act) in cases {
+            let answer = as_token(sub, act.clone()).await?;
+            assert_eq!(answer, stranger, "{sub} with {act}");
+        }
+        // Once Ana takes the delegation back, the registered `act` is no
+        // longer: the same 401.
+        executor
+            .revoke_delegation(&mut client, ROOT_A, ana, s.agent)
+            .await?;
+        let revoked = as_token("ana", json!({ "act": { "sub": "agent" } })).await?;
+        assert_eq!(revoked, stranger);
         s.db.drop().await
     })
 }
