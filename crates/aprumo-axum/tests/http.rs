@@ -546,6 +546,33 @@ fn an_act_other_than_the_registered_one_is_401() -> TestResult {
         let renounce = root_path(&format!("/grants/{}/renounce", uuid_text(s.top)));
         let renounced = post(&s.router, &renounce, Some(&forged), None, "").await?;
         assert_eq!(renounced, stranger);
+        // The agent with its own `sub` and no `act`: not authenticated
+        // either, there too.
+        let bare_agent = token("agent", ROOT_A.raw(), json!({}));
+        assert_eq!(
+            get(&s.router, &inbox, Some(&bare_agent)).await?,
+            stranger_get
+        );
+        let renounced = post(&s.router, &renounce, Some(&bare_agent), None, "").await?;
+        assert_eq!(renounced, stranger);
+        // The control: the registered agent is authenticated, and the
+        // inbox and `renounce` refuse it (403: they are for people).
+        let registered = token("ana", ROOT_A.raw(), json!({ "act": { "sub": "agent" } }));
+        let forbidden = get(&s.router, &inbox, Some(&registered)).await?;
+        assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
+        let forbidden = get(&s.router, &message, Some(&registered)).await?;
+        assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
+        for mark in ["read", "archive"] {
+            let path = root_path(&format!("/messages/{}/{mark}", uuid_text(s.top)));
+            let forbidden = post(&s.router, &path, Some(&registered), None, "").await?;
+            assert_eq!(
+                forbidden.status,
+                StatusCode::FORBIDDEN,
+                "{mark}: {forbidden:?}"
+            );
+        }
+        let forbidden = post(&s.router, &renounce, Some(&registered), None, "").await?;
+        assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
         // An agent with an identity and a delegation in ROOT_B only, in a
         // token for ROOT_A.
         executor
