@@ -139,10 +139,10 @@ fn caller_in(root: RootId, principal: Principal) -> Caller {
     }
 }
 
-/// Cases of the equivalence in the `test` job (100, not 200 as in the list
-/// equivalences: each case here runs some 60 calls); the `perf` job runs
-/// 2000.
-const CASES: u32 = 100;
+/// Random cases of the equivalence in the `test` job (80, not 200 as in the
+/// list equivalences: each case here builds a root and checks about 47
+/// calls, some 1.2 s in a debug build); the `perf` job runs 2000.
+const CASES: u32 = 80;
 const FULL_CASES: u32 = 2_000;
 /// The cases' roots take the raw ids just above this one, one each.
 const FIRST_ROOT: u128 = 0x20_000;
@@ -215,56 +215,71 @@ fn case() -> impl proptest::strategy::Strategy<Value = Case> {
         ),
         1..=3,
     );
-    let grants = prop::collection::vec((any::<Index>(), 0..3usize), 0..5);
+    let grants = prop::collection::vec((any::<Index>(), 0..3usize), 0..6);
+    // Drawn towards what allows (roles held, groups delegated, few forbids,
+    // few losses): an agent's `relay` is allowed only when three groups,
+    // two Docs and five policies line up, which uniform draws rarely give.
+    let mostly = || prop::array::uniform3(prop::bool::weighted(0.8));
+    let seldom = || prop::array::uniform3(prop::bool::weighted(0.2));
+    let policies = (
+        any::<[bool; 2]>(),
+        prop::array::uniform6(prop::bool::weighted(0.3)),
+    );
     (
         docs,
-        any::<[bool; 3]>(),
+        mostly(),
         grants,
-        any::<[bool; 8]>(),
-        any::<[bool; 3]>(),
+        policies,
+        mostly(),
         prop::collection::vec(any::<Index>(), 0..3),
-        any::<[bool; 3]>(),
+        seldom(),
     )
-        .prop_map(|(raw, roles, grants, p, wanted, lost_grants, lost_roles)| {
-            let n = raw.len();
-            let docs = raw
-                .iter()
-                .enumerate()
-                .map(|(i, (parent, open, locked, _, _))| {
-                    let k = parent.index(i + 1);
-                    ((k > 0).then(|| k - 1), *open, *locked)
-                })
-                .collect();
-            let sources = raw.iter().map(|(_, _, _, s, _)| s.index(n)).collect();
-            let relays = raw.iter().map(|(_, _, _, _, r)| r.index(n)).collect();
-            let grants: BTreeSet<(usize, usize)> =
-                grants.into_iter().map(|(d, g)| (d.index(n), g)).collect();
-            let lost_grants = if grants.is_empty() {
-                BTreeSet::new()
-            } else {
-                lost_grants.iter().map(|i| i.index(grants.len())).collect()
-            };
-            Case {
-                docs,
-                sources,
-                relays,
-                roles,
-                grants,
-                policies: Policies {
-                    permit_read_open: p[0],
-                    permit_edit_open: p[1],
-                    forbid_read_locked: p[2],
-                    forbid_agent_read_locked: p[3],
-                    forbid_agent_edit_locked: p[4],
-                    forbid_agent_copy_locked: p[5],
-                    forbid_agent_touch_locked: p[6],
-                    forbid_bruno: p[7],
-                },
-                wanted,
-                lost_grants,
-                lost_roles,
-            }
-        })
+        .prop_map(
+            |(raw, roles, grants, (permits, forbids), wanted, lost_grants, lost_roles)| {
+                let p = [
+                    permits[0], permits[1], forbids[0], forbids[1], forbids[2], forbids[3],
+                    forbids[4], forbids[5],
+                ];
+                let n = raw.len();
+                let docs = raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (parent, open, locked, _, _))| {
+                        let k = parent.index(i + 1);
+                        ((k > 0).then(|| k - 1), *open, *locked)
+                    })
+                    .collect();
+                let sources = raw.iter().map(|(_, _, _, s, _)| s.index(n)).collect();
+                let relays = raw.iter().map(|(_, _, _, _, r)| r.index(n)).collect();
+                let grants: BTreeSet<(usize, usize)> =
+                    grants.into_iter().map(|(d, g)| (d.index(n), g)).collect();
+                let lost_grants = if grants.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    lost_grants.iter().map(|i| i.index(grants.len())).collect()
+                };
+                Case {
+                    docs,
+                    sources,
+                    relays,
+                    roles,
+                    grants,
+                    policies: Policies {
+                        permit_read_open: p[0],
+                        permit_edit_open: p[1],
+                        forbid_read_locked: p[2],
+                        forbid_agent_read_locked: p[3],
+                        forbid_agent_edit_locked: p[4],
+                        forbid_agent_copy_locked: p[5],
+                        forbid_agent_touch_locked: p[6],
+                        forbid_bruno: p[7],
+                    },
+                    wanted,
+                    lost_grants,
+                    lost_roles,
+                }
+            },
+        )
 }
 
 /// Bruno as he is in one round: his roles and grants now.
@@ -294,6 +309,15 @@ impl Status {
             Err(ExecError::NotFound) => Some(Self::NotFound),
             Err(ExecError::Conflict) => Some(Self::Conflict),
             Err(_) => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Ok => 0,
+            Self::Denied => 1,
+            Self::NotFound => 2,
+            Self::Conflict => 3,
         }
     }
 
@@ -465,6 +489,49 @@ impl Case {
             Status::Conflict,
         )
     }
+}
+
+/// Two cases run before the random ones. Everything allowed: Bruno holds
+/// every group by a role and delegates them all, no policy. And every
+/// refusal: two top Docs, Bruno holds `editing` by a grant on d0 only and
+/// delegates just it, then loses the grant. The agent reads nothing (404),
+/// edits d0 but not d1 (404), copies and relays from d0 into d1 only
+/// through a target it cannot read (409), and after the loss calls nothing
+/// of `editing` (403).
+fn fixed_cases() -> [Case; 2] {
+    let none = Policies {
+        permit_read_open: false,
+        permit_edit_open: false,
+        forbid_read_locked: false,
+        forbid_agent_read_locked: false,
+        forbid_agent_edit_locked: false,
+        forbid_agent_copy_locked: false,
+        forbid_agent_touch_locked: false,
+        forbid_bruno: false,
+    };
+    let allowed = Case {
+        docs: vec![(None, false, false)],
+        sources: vec![0],
+        relays: vec![0],
+        roles: [true; 3],
+        grants: BTreeSet::new(),
+        policies: none,
+        wanted: [true; 3],
+        lost_grants: BTreeSet::new(),
+        lost_roles: [false; 3],
+    };
+    let refused = Case {
+        docs: vec![(None, false, false), (None, false, false)],
+        sources: vec![1, 0],
+        relays: vec![1, 0],
+        roles: [false; 3],
+        grants: BTreeSet::from([(0, EDITING)]),
+        policies: none,
+        wanted: [true, false, false],
+        lost_grants: BTreeSet::from([0]),
+        lost_roles: [false; 3],
+    };
+    [allowed, refused]
 }
 
 /// What every check of a case shares.
@@ -651,24 +718,59 @@ async fn take_back(
     Ok(())
 }
 
-/// How many of the agent's calls the model allowed and refused, per kind
-/// (read, edit, copy, relay): the run must see both of each, or it proves
-/// nothing.
+/// The statuses each kind of call (read, edit, copy, relay) can answer, in
+/// the order of [`Status::index`]: a read is never 403 nor 409, an edit
+/// never 409.
+const POSSIBLE: [[bool; 4]; 4] = [
+    [true, false, true, false],
+    [true, true, true, false],
+    [true, true, true, true],
+    [true, true, true, true],
+];
+
+/// How many of the agent's calls the model gave each status, per kind of
+/// call, and how many calls each case made: the run must see every status
+/// a kind can answer, or it proves nothing.
 #[derive(Default)]
-struct Tally(std::cell::Cell<[[u32; 2]; 4]>);
+struct Tally {
+    seen: std::cell::Cell<[[u32; 4]; 4]>,
+    calls: std::cell::Cell<u32>,
+    cases: std::cell::Cell<u32>,
+}
 
 impl Tally {
-    fn count(&self, kind: usize, allowed: bool) {
-        let mut seen = self.0.get();
-        seen[kind][usize::from(allowed)] += 1;
-        self.0.set(seen);
+    fn count(&self, kind: usize, status: Status) {
+        let mut seen = self.seen.get();
+        seen[kind][status.index()] += 1;
+        self.seen.set(seen);
     }
 
-    fn both_seen(&self) -> Result<(), Box<dyn Error>> {
-        let seen = self.0.get();
-        if seen.iter().flatten().any(|n| *n == 0) {
-            return Err(format!("the agent's calls (refused, allowed) per kind: {seen:?}").into());
+    fn call(&self) {
+        self.calls.set(self.calls.get() + 1);
+    }
+
+    fn case(&self) {
+        self.cases.set(self.cases.get() + 1);
+    }
+
+    fn all_seen(&self) -> Result<(), Box<dyn Error>> {
+        let seen = self.seen.get();
+        let missing = seen
+            .iter()
+            .zip(POSSIBLE)
+            .any(|(counts, possible)| counts.iter().zip(possible).any(|(n, p)| p && *n == 0));
+        if missing {
+            return Err(format!(
+                "the agent's calls per kind (read, edit, copy, relay) and status (ok, 403, 404, 409): {seen:?}"
+            )
+            .into());
         }
+        println!(
+            "delegation: {} cases, {} checked calls ({} per case), the agent's per kind and status: {seen:?}",
+            self.cases.get(),
+            self.calls.get(),
+            self.calls.get() / self.cases.get().max(1),
+        );
         Ok(())
     }
 }
@@ -758,9 +860,10 @@ async fn check_round(
                 Call::Relay => (case.relay(h, who, i), ctx.ids[case.relays[i]]),
             };
             if who.agent {
-                ctx.tally.count(kind, expected == Status::Ok);
+                ctx.tally.count(kind, expected);
             }
             let label = format!("{round}, {name}, call {kind} on d{i}");
+            ctx.tally.call();
             let got = call(executor, client, root, caller, what, *id, other).await;
             agrees(&label, &got, expected)?;
             if expected == Status::Ok {
@@ -777,6 +880,7 @@ async fn check_round(
             } else {
                 (missing, other)
             };
+            ctx.tally.call();
             let got = call(executor, client, root, caller, what, this, other).await;
             agrees(&format!("{label}, on a missing Object"), &got, expected)?;
         }
@@ -804,6 +908,7 @@ async fn check_case(
     case: &Case,
     tally: &Tally,
 ) -> Result<(), Box<dyn Error>> {
+    tally.case();
     let (ids, agent) = build(executor, client, root, case).await?;
     let before = case.before();
     // The delegation Bruno asks for: refused whole if he lacks a group
@@ -895,7 +1000,24 @@ fn equivalence(cases: u32) -> TestResult {
     let executor = Executor::new(app::DECLARATIONS, app::catalog())?;
     let next_root = std::cell::Cell::new(FIRST_ROOT);
     let tally = Tally::default();
-    let mut runner = TestRunner::new(Config::with_cases(cases));
+    // Two fixed cases first: every status of every kind of call is seen,
+    // whatever the random ones draw.
+    for case in fixed_cases() {
+        next_root.set(next_root.get() + 1);
+        let root = RootId::from_raw(next_root.get());
+        runtime.block_on(async {
+            let mut client = db.connect_as(Role::App).await?;
+            check_case(&executor, &mut client, root, &case, &tally).await
+        })?;
+    }
+    // Nothing is persisted (no source file is known here): a failure
+    // prints its minimal case, which a fixed case can then replay.
+    let config = Config {
+        cases,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let mut runner = TestRunner::new(config);
     let outcome = runner.run(&case(), |case| {
         next_root.set(next_root.get() + 1);
         let root = RootId::from_raw(next_root.get());
@@ -907,5 +1029,5 @@ fn equivalence(cases: u32) -> TestResult {
     });
     runtime.block_on(db.drop())?;
     outcome.map_err(|error| error.to_string())?;
-    tally.both_seen()
+    tally.all_seen()
 }
