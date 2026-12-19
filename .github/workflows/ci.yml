@@ -92,7 +92,7 @@ jobs:
       # so the 2000-case equivalences guard what they guarded in dev (D-0051).
       # Among them, the longest: `delegation::an_agent_does_exactly_the_intersection_in_2000_cases`
       # (an agent's Operations and reads against the model of design §12.1,
-      # plan 0.4 C1; about 47 checked calls per case, over two rounds).
+      # plan 0.4 C1; about 45 checked calls per case, over two rounds).
       - run: cargo nextest run -p aprumo-postgres --run-ignored only --release --locked --no-capture --test-threads 1
         env:
           CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"

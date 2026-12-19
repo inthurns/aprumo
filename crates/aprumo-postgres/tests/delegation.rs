@@ -140,8 +140,8 @@ fn caller_in(root: RootId, principal: Principal) -> Caller {
 }
 
 /// Random cases of the equivalence in the `test` job (80, not 200 as in the
-/// list equivalences: each case here builds a root and checks about 47
-/// calls, some 1.2 s in a debug build); the `perf` job runs 2000.
+/// list equivalences: each case here builds a root and checks about 45
+/// calls, about 1 s in a debug build); the `perf` job runs 2000.
 const CASES: u32 = 80;
 const FULL_CASES: u32 = 2_000;
 /// The cases' roots take the raw ids just above this one, one each.
