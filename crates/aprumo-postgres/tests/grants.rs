@@ -21,7 +21,7 @@ mod app {
         attrs: { name: Text, body: Text init "" },
         parent: Folder,
         permissions: { read: editing, reference: editing, create: editing },
-        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace, stamp, mark, sweep, tag],
+        ops: [nest, write, share, unshare, peek, delegate, invite, look, enroll, tidy, ping, trace, stamp, mark, sweep, tag, hint, dust],
     }}
     define_link! { Share: Folder -> Person, grant(editing) }
     define_link! { Peek: Folder -> Person, grant(editing), reshare: false }
@@ -106,6 +106,10 @@ mod app {
         uses: { other: input.other => reference + link(Tag) },
         apply: |_folder, _input, other| other.link_tag(),
     }
+    // Plain Operations of `sharing` and `tidying` an agent may call (C1:
+    // which groups a delegation holds).
+    define_operation! { hint on Folder, group: sharing, agents: allow }
+    define_operation! { dust on Folder, group: tidying, agents: allow }
     define_role! { owner: [editing, admin, sharing, viewing, teams, tidying, watching] }
     // Calls `trace` anywhere; reads no Folder.
     define_role! { watcher: [watching] }
@@ -132,6 +136,8 @@ mod app {
             folder.mark,
             folder.sweep,
             folder.tag,
+            folder.hint,
+            folder.dust,
         ],
         roles: [owner, helper, tidier, watcher],
         role_admin: admin,
@@ -1520,7 +1526,7 @@ fn an_agent_without_a_group_its_person_holds_by_grant_is_refused() -> TestResult
         let hidden = agent_reads(&executor, &mut client, BRUNO, a).await;
         let missing = agent_reads(&executor, &mut client, BRUNO, a ^ 0xffff).await;
         assert!(matches!(hidden, Err(ExecError::NotFound)), "{hidden:?}");
-        assert_eq!(format!("{hidden:?}"), format!("{missing:?}"));
+        assert!(matches!(missing, Err(ExecError::NotFound)), "{missing:?}");
         // The positive control: with `editing` delegated, the same agent
         // works in A, by the same grant.
         executor
@@ -1573,7 +1579,7 @@ fn an_agent_loses_a_grant_its_person_loses_at_the_next_call_reads_included() -> 
         let nested = agent_nests(&executor, &mut client, BRUNO, a).await;
         let missing = agent_nests(&executor, &mut client, BRUNO, a ^ 0xffff).await;
         assert!(matches!(nested, Err(ExecError::Conflict)), "{nested:?}");
-        assert_eq!(format!("{nested:?}"), format!("{missing:?}"));
+        assert!(matches!(missing, Err(ExecError::Conflict)), "{missing:?}");
         agent_nests(&executor, &mut client, BRUNO, b).await?;
         agent_reads(&executor, &mut client, BRUNO, b).await?;
         // And B: Bruno holds `editing` nowhere, the agent neither.
@@ -1594,12 +1600,65 @@ fn an_agent_loses_a_grant_its_person_loses_at_the_next_call_reads_included() -> 
 fn a_delegation_with_a_group_its_person_lacks_is_refused_whole() -> TestResult {
     run(async {
         // Reinforces `an_agent_acts_with_the_delegated_part_of_its_persons_authority`
-        // (a group held nowhere): one group lacking among held ones, a group
-        // held only by a grant, a group lost since, and an agent delegating.
+        // (a group held nowhere): one group lacking among held ones, refused
+        // whole and writing nothing; a group held only by a grant; a group
+        // lost since; an agent delegating.
         let db = TestDb::fresh().await?;
         let (executor, mut client, top) = folders(&db).await?;
         let a = nest(&executor, &mut client, ANA, top).await?;
+        // Bruno holds `editing` by a grant on A and `tidying` by a role; he
+        // delegates `tidying` first.
         share(&executor, &mut client, ANA, a, BRUNO).await?;
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "tidier", BRUNO)
+            .await?;
+        executor
+            .delegate(
+                &mut client,
+                ROOT_A,
+                caller(BRUNO),
+                AGENT,
+                &["tidying"],
+                soon(),
+            )
+            .await?;
+        // A declared group he lacks (`sharing`, `watching`) beside groups he
+        // holds: refused whole.
+        for groups in [
+            &["editing", "sharing"][..],
+            &["sharing", "editing", "tidying"][..],
+            &["watching", "editing"][..],
+        ] {
+            let escalating = executor
+                .delegate(&mut client, ROOT_A, caller(BRUNO), AGENT, groups, soon())
+                .await;
+            assert!(
+                matches!(escalating, Err(ExecError::Denied)),
+                "{groups:?}: {escalating:?}"
+            );
+        }
+        // Nothing was written: the stored delegation is exactly the earlier one.
+        assert_eq!(
+            delegated_groups(&mut client, BRUNO).await?,
+            Some(vec!["tidying".to_owned()])
+        );
+        // Bruno now gets `sharing` by a role: his agent still does not use it
+        // (nothing of the refused delegation was kept), and still tidies.
+        executor
+            .give_role(&mut client, ROOT_A, caller(ANA), "helper", BRUNO)
+            .await?;
+        let refused = hint(&executor, &mut client, for_person(BRUNO), a).await;
+        assert!(matches!(refused, Err(ExecError::Denied)), "{refused:?}");
+        hint(&executor, &mut client, caller(BRUNO), a).await?;
+        executor
+            .execute::<app::FolderDust>(
+                &mut client,
+                ROOT_A,
+                for_person(BRUNO),
+                Some(a),
+                &app::FolderDustInput {},
+            )
+            .await?;
         // A group held only by a grant (on A) may be delegated.
         executor
             .delegate(
@@ -1611,30 +1670,7 @@ fn a_delegation_with_a_group_its_person_lacks_is_refused_whole() -> TestResult {
                 soon(),
             )
             .await?;
-        // One group he lacks (`sharing`), beside one he holds: refused
-        // whole, and the earlier delegation stays as it was.
-        for groups in [&["editing", "sharing"][..], &["sharing", "editing"][..]] {
-            let escalating = executor
-                .delegate(&mut client, ROOT_A, caller(BRUNO), AGENT, groups, soon())
-                .await;
-            assert!(
-                matches!(escalating, Err(ExecError::Denied)),
-                "{groups:?}: {escalating:?}"
-            );
-        }
         agent_nests(&executor, &mut client, BRUNO, a).await?;
-        // A group of the app nobody holds (no role names it): refused.
-        let unknown = executor
-            .delegate(
-                &mut client,
-                ROOT_A,
-                caller(BRUNO),
-                AGENT,
-                &["nobody"],
-                soon(),
-            )
-            .await;
-        assert!(matches!(unknown, Err(ExecError::Denied)), "{unknown:?}");
         // Carla holds nothing: refused, and no delegation exists after it
         // (her agent does not sign in).
         let carla = executor
@@ -1648,6 +1684,7 @@ fn a_delegation_with_a_group_its_person_lacks_is_refused_whole() -> TestResult {
             )
             .await;
         assert!(matches!(carla, Err(ExecError::Denied)), "{carla:?}");
+        assert_eq!(delegated_groups(&mut client, CARLA).await?, None);
         let none = agent_nests(&executor, &mut client, CARLA, a).await;
         assert!(matches!(none, Err(ExecError::Unauthenticated)), "{none:?}");
         // The agent never delegates on, not even what its person holds.
@@ -1670,13 +1707,41 @@ fn a_delegation_with_a_group_its_person_lacks_is_refused_whole() -> TestResult {
                 ROOT_A,
                 caller(BRUNO),
                 AGENT,
-                &["editing"],
+                &["editing", "tidying"],
                 soon(),
             )
             .await;
         assert!(matches!(lost, Err(ExecError::Denied)), "{lost:?}");
+        assert_eq!(
+            delegated_groups(&mut client, BRUNO).await?,
+            Some(vec!["editing".to_owned()])
+        );
         db.drop().await
     })
+}
+
+/// `who` runs `hint` (group `sharing`) on `folder`.
+async fn hint(
+    executor: &Executor,
+    client: &mut Client,
+    who: Caller,
+    folder: u128,
+) -> Result<(), ExecError> {
+    executor
+        .execute::<app::FolderHint>(client, ROOT_A, who, Some(folder), &app::FolderHintInput {})
+        .await
+        .map(|_| ())
+}
+
+/// The groups `person` delegated to [`AGENT`], as stored.
+async fn delegated_groups(
+    client: &mut Client,
+    person: Principal,
+) -> Result<Option<Vec<String>>, Box<dyn Error>> {
+    let tx = begin_root(client, ROOT_A).await?;
+    let stored = aprumo_postgres::roles::delegation(&tx, ROOT_A, person, AGENT).await?;
+    tx.commit().await?;
+    Ok(stored.map(|d| d.groups.into_iter().collect()))
 }
 
 #[test]

@@ -507,6 +507,95 @@ fn an_act_other_than_the_registered_one_is_401() -> TestResult {
             let answer = as_token(sub, act.clone()).await?;
             assert_eq!(answer, stranger, "{sub} with {act}");
         }
+        // The same 401 before the body is looked at: a parent that does
+        // not exist.
+        let missing_parent =
+            json!({ "name": "f", "parent": uuid_text(s.top ^ 0xffff) }).to_string();
+        let forged = token(
+            "ana",
+            ROOT_A.raw(),
+            json!({ "act": { "sub": "other-agent" } }),
+        );
+        let answer = post(
+            &s.router,
+            &path,
+            Some(&forged),
+            Some(&fresh_key()),
+            &missing_parent,
+        )
+        .await?;
+        assert_eq!(answer, stranger);
+        // A GET: the same 401 as a stranger's GET.
+        let inbox = root_path("/views/aprumo.inbox");
+        let stranger_get = get(
+            &s.router,
+            &inbox,
+            Some(&token("carla", ROOT_A.raw(), json!({}))),
+        )
+        .await?;
+        assert_eq!(
+            stranger_get.status,
+            StatusCode::UNAUTHORIZED,
+            "{stranger_get:?}"
+        );
+        assert_eq!(get(&s.router, &inbox, Some(&forged)).await?, stranger_get);
+        // The base's other routes for people: a message, and renouncing a
+        // grant (the POST 401 of the stranger).
+        let message = root_path(&format!("/messages/{}", uuid_text(s.top)));
+        assert_eq!(get(&s.router, &message, Some(&forged)).await?, stranger_get);
+        let renounce = root_path(&format!("/grants/{}/renounce", uuid_text(s.top)));
+        let renounced = post(&s.router, &renounce, Some(&forged), None, "").await?;
+        assert_eq!(renounced, stranger);
+        // An agent with an identity and a delegation in ROOT_B only, in a
+        // token for ROOT_A.
+        executor
+            .create_root(
+                &mut client,
+                ROOT_B,
+                "",
+                ANA,
+                "owner",
+                Identity {
+                    iss: ISS,
+                    sub: "ana",
+                },
+            )
+            .await?;
+        let ana_b = Caller {
+            root: ROOT_B,
+            ..ana
+        };
+        let (_, agent_b) = executor
+            .add_identity(
+                &mut client,
+                ROOT_B,
+                ana_b,
+                Identity {
+                    iss: ISS,
+                    sub: "agent-of-b",
+                },
+                IdentityOf::New(PrincipalKind::Agent),
+            )
+            .await?;
+        executor
+            .delegate(&mut client, ROOT_B, ana_b, agent_b, &["editing"], soon)
+            .await?;
+        let other_root = as_token("ana", json!({ "act": { "sub": "agent-of-b" } })).await?;
+        assert_eq!(other_root, stranger);
+        // An `act` of another issuer, and an `act` with an `act` inside (an
+        // RFC 8693 chain): the token is refused.
+        let other_issuer = as_token(
+            "ana",
+            json!({ "act": { "sub": "agent", "iss": "https://other.example" } }),
+        )
+        .await?;
+        assert_eq!(other_issuer, stranger);
+        let chain = as_token(
+            "ana",
+            json!({ "act": { "sub": "agent", "act": { "sub": "other-agent" } } }),
+        )
+        .await?;
+        assert_eq!(chain, stranger);
         // Once Ana takes the delegation back, the registered `act` is no
         // longer: the same 401.
         executor

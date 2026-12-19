@@ -208,6 +208,15 @@ async fn tokens_are_refused_for_each_broken_rule() -> Result<(), Box<dyn std::er
             ),
         ),
         (
+            // A chain of actors (RFC 8693): only one agent acts for `sub`.
+            "act with an act inside",
+            token(
+                &header(),
+                &with("act", json!({ "sub": "bot", "act": { "sub": "other" } })),
+                &key,
+            ),
+        ),
+        (
             "NUL in sub",
             token(&header(), &with("sub", json!("a\u{0}b")), &key),
         ),
