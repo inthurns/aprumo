@@ -4,9 +4,9 @@
 
 **Base:** branch `c2a-confirmacao`, empilhado sobre `c1-delegacao` (8009d2b). Nada daqui entra na `main` antes da tag `v0.3.0` (parada 1).
 
-**Precedência usada:** desenho → decisões do dono → plano 0.4 (RV4 > RV3 > RV2) → regras de decisão. Cada escolha que o plano deixou aberta tem uma decisão em `docs/decisoes.md` (**D-0176 a D-0194**), todas marcadas "conferir com os dois revisores".
+**Precedência usada:** desenho → decisões do dono → plano 0.4 (RV4 > RV3 > RV2) → regras de decisão. Cada escolha que o plano deixou aberta tem uma decisão em `docs/decisoes.md` (**D-0176 a D-0194**), todas marcadas "conferir com os dois revisores". A rodada 1 dos dois revisores (segurança S, correção e DX U) foi aplicada nas **D-0195 a D-0209**; cada decisão revista ganhou a linha "Revista pela D-...".
 
-**Paradas:** nenhuma. Nenhuma escolha abaixo relaxa garantia do desenho. As leituras de trechos contraditórios do plano estão na seção 0 e cada uma ficou com a opção mais restritiva.
+**Paradas:** nenhuma. Nenhuma escolha abaixo relaxa garantia do desenho. As leituras de trechos contraditórios do plano estão na seção 0 e cada uma ficou com a opção mais restritiva. O bloqueador da rodada 1 (S-B1: o valor `via = "confirmation"` deixaria de aplicar um `forbid` da raiz escrito com `via == "direct"`) foi resolvido sem relaxar nada: o valor não existe mais (L8, D-0195).
 
 ---
 
@@ -17,11 +17,12 @@
 | L1 | RV4-8: "o gatilho recusa DELETE de linha `pending`" | A confirmação síncrona vencida **nunca** sai de `pending` (D3: expiração calculada na consulta, sem estado). Lida ao pé da letra, nunca seria apagada: cresce sem teto e guarda dado de titular para sempre. | "Pendente", na limpeza, é a **viva**: `state = 'pending' AND expires_at > now()`, a mesma definição que a D3 usa para os tetos. O gatilho recusa as duas condições literalmente (viva, ou mais nova que `CONFIRMATION_RETENTION`); como `CONFIRMATION_RETENTION` (30 d) > `CONFIRM_TTL` (24 h), toda linha apagável já venceu há 29 dias. | D-0180 |
 | L2 | RV3-13 ("`confirmation_views` só aceita INSERT") × RV4-7 (`last_shown_at`) | `last_shown_at` muda a cada vista. | RV4 vence: a vista aceita INSERT e UPDATE **só** de `last_shown_at`, monotônico e escrito pelo banco; o resto é imutável. | D-0181 |
 | L3 | RV4-8: "vistas e step-ups em cascata" | `confirmation_step_ups` é por pessoa (RV3-9: "cada `(principal, auth_time)` confirma uma só"), não por confirmação: não há de onde cascatear. | Cascata só nas vistas (FK para a confirmação). Step-ups: uma linha por pessoa, limitada pelo número de pessoas, nunca apagada (pessoas não são apagadas, AP006). | D-0181 |
-| L4 | C2a, teste "`propose` de Operation que escreve `access` liberando `sensitive` ... passa à confirmação" (RV3-7) × D6 (agente escrevendo `access` só atrás de `confirm-access`, C4, parada 5) | No C2a a feature não existe. Aceitar a proposta de `access` sem a feature implementaria uma mudança de decisão do dono sem a trava. | No C2a, `agents: confirm` com `writes_access` (dela ou de aninhada) **não compila** (é o estado "feature desligada" da D6); a recusa em execução continua como segunda barreira. O teste da RV3-7 muda para o C4, com a feature ligada. `agents: allow` com `writes_access` segue compilando até o C4, como o plano diz (recusado em execução). | D-0190 |
+| L4 | C2a, teste "`propose` de Operation que escreve `access` liberando `sensitive` ... passa à confirmação" (RV3-7) × D6 (agente escrevendo `access` só atrás de `confirm-access`, C4, parada 5) | No C2a a feature não existe. Aceitar a proposta de `access` sem a feature implementaria uma mudança de decisão do dono sem a trava. | No C2a, `agents: confirm` com `writes_access` (dela ou de aninhada) **não compila** (é o estado "feature desligada" da D6); a recusa em execução continua como segunda barreira. O teste da RV3-7 muda para o C4, com a feature ligada (contradição D6 × C2a registrada; o plano já traz o teste na lista do C4, D-0209). `agents: allow` com `writes_access` segue compilando até o C4, como o plano diz (recusado em execução). | D-0190 |
 | L5 | `display_hash` como coluna de `aprumo.confirmations` (D3) | O hash depende de quem vê (RV4-10: `sub` de terceiros só com `role_admin`), então não existe um único antes da confirmação. | O hash vive em `confirmation_views` (por pessoa e conteúdo). A coluna da confirmação guarda o hash **confirmado**, gravado no confirm (nula antes). | D-0179 |
-| L6 | "`allocate` na proposta não gasta número" (C2a, RV3-10) | `allocate`/`sequence` ainda não existem no código (nada em `aprumo`, `aprumo-macros` nem `aprumo-postgres`). | O teste vira pendência do marco que trouxer `sequence(...)`, com a mesma regra: a proposta roda numa transação desfeita, então a numeração volta junto, e o número faz parte dos efeitos comparados no confirm. | D-0194 |
+| L6 | "`allocate` na proposta não gasta número" (C2a, RV3-10) | `allocate`/`sequence` ainda não existem no código (nada em `aprumo`, `aprumo-macros` nem `aprumo-postgres`). | O teste vira pendência do marco que trouxer `sequence(...)`, com a mesma regra e a exigência de que `allocate` seja transacional, numa linha de tabela e nunca num `SEQUENCE` do Postgres (que não volta no `ROLLBACK`; D-0209): a proposta roda numa transação desfeita, então a numeração volta junto, e o número faz parte dos efeitos comparados no confirm. | D-0194 |
 | L7 | C2b: "vistas com primeira e última; linha inicial de `confirmation_step_ups`; `shown_at` em `ConfirmationView`" × D3: "Confirmar: só pessoa, com step-up preso a esta confirmação" (C2a) | Se o C2a entregar o `confirm` da biblioteca sem a amarra, haveria um intervalo (C2a → C2b) em que qualquer step-up recente confirma qualquer coisa. | A amarra é lógica do executor (compara `Caller.step_up_at` com as vistas), então entra já no C2a (mais restritiva, R1). O C2b acrescenta só o que é HTTP (lista de clientes de UI, `client_claim`, rotas, README). | D-0192 |
-| L8 | D1: "Operation em `agents: allow \| confirm`" × §7 "Base como `forbid`: agentes fora de `agents: allow`" | Com o `forbid` da base inteiro, a proposta e a reexecução do agente seriam negadas pelo próprio Cedar. | O `forbid` passa a ter duas partes: `agents: never` (como hoje) e `agents: confirm` **a menos que** `context.via == "confirmation"`, que só o executor põe, só em `propose` e `confirm`. Para `execute`, o conjunto negado é exatamente o de hoje. Pedido explícito aos revisores (seção 7, P1). | D-0189 |
+| L8 | D1: "Operation em `agents: allow \| confirm`" × §7 "Base como `forbid`: agentes fora de `agents: allow`" | Com o `forbid` da base inteiro, a proposta e a reexecução do agente seriam negadas pelo próprio Cedar. A primeira versão (um valor novo `via = "confirmation"`) quebrava toda policy da raiz escrita com `when { context.via == "direct" }`, que deixaria de valer na chamada confirmada (S-B1). | A isenção é **da base, por entrada**, e a raiz não a vê: o `Authorizer` compila **dois** conjuntos de policies da base e o executor escolhe um pela entrada tipada (`authz::Entry`): `Direct` e `Handler` usam o de hoje (`base:agents` nega agentes fora de `agents: allow`); `Proposal` e `Confirmed` usam o da confirmação (`base:agents` nega só `agents: never`). O resto da base e **todas** as policies da raiz são as mesmas nos dois. A chamada confirmada segue com `context.via == "direct"`; o que a distingue para a raiz é só `context has confirmed_by`. Os dois textos aparecem no snapshot das policies da base. | D-0195, D-0196 (revisam D-0189) |
+| L9 | D4 e RV4-10: "`iss` e rótulo do app" na vista, entregue e testado no C2a | O rótulo vem da configuração dos emissores (`HttpSettings`, `aprumo-axum`), que a biblioteca não lê (R18). | O rótulo é **função pura do `iss`**, e o `iss` já está no corpo que entra no `display_hash`: acrescentá-lo na camada HTTP não muda o que foi confirmado. A biblioteca entrega `iss` e `sub`; o rótulo, sua entrega e seu teste vão para o C2b (plano ajustado). | D-0203 |
 
 ---
 
@@ -45,7 +46,7 @@ O teste `no_migration_after_0_2_scans_a_table_of_0_2` passa a ler também a 0018
 ### 1.2 SQL completo
 
 ```sql
--- Confirmação humana síncrona (plano 0.4, C2a; D-0176 a D-0194). Migração
+-- Confirmação humana síncrona (plano 0.4, C2a; D-0176 a D-0209). Migração
 -- nova (R10): nenhuma anterior muda.
 --
 -- Nenhum comando lê uma tabela de base anterior dentro desta transação
@@ -171,6 +172,9 @@ CREATE TABLE aprumo.confirmations (
     CHECK ((kind = 'worker') = (outbox IS NOT NULL)),
     CHECK (kind = 'worker' OR (recipients IS NULL AND authority_snapshot IS NULL)),
     CHECK (kind = 'worker' OR (behalf_kind = 'person') = (owner_role IS NULL)),
+    -- Agente por cargo (sync): quem confirma são os membros do próprio cargo
+    -- representado; os tetos contam pelo id do cargo (D-0198).
+    CHECK (kind = 'worker' OR behalf_kind = 'person' OR owner_role = behalf),
     CHECK ((behalf_kind = 'person') = (delegation IS NOT NULL)),
     CHECK (state <> 'expired' OR kind = 'worker'),
     CHECK ((state = 'pending') = (closed_at IS NULL)),
@@ -228,20 +232,22 @@ CREATE TABLE aprumo.confirmation_step_ups (
     FOREIGN KEY (root, person) REFERENCES aprumo.objects (root, id)
 );
 
--- 5. aprumo.confirmation_counts (RV2-14, RV4-3; D-0182).
+-- 5. aprumo.confirmation_counts (RV2-14, RV4-3; D-0182, D-0198).
 --
--- Por pessoa representada e hora cheia: propostas que passaram do 403 de
--- `aprumo.confirmations_own` (MAX_PROPOSALS_PER_PERSON_PER_HOUR, contadas
--- numa transação curta antes da execução desfeita) e confirmações criadas
--- (MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR, na transação que grava).
+-- Por representado (`behalf`: a pessoa, ou o cargo de um agente por
+-- cargo, contado pelo id do cargo) e hora cheia: propostas que passaram
+-- do 403 de `aprumo.confirmations_own` (MAX_PROPOSALS_PER_PERSON_PER_HOUR,
+-- contadas numa transação curta antes da execução desfeita) e
+-- confirmações criadas (MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR, na
+-- transação que grava). Contador só sobe; a janela é a hora do banco.
 CREATE TABLE aprumo.confirmation_counts (
     root uuid NOT NULL REFERENCES aprumo.roots (id),
-    person uuid NOT NULL,
+    behalf uuid NOT NULL,
     window_start timestamptz NOT NULL CHECK (window_start = date_trunc('hour', window_start)),
     proposals integer NOT NULL DEFAULT 0 CHECK (proposals >= 0),
     created integer NOT NULL DEFAULT 0 CHECK (created >= 0),
-    PRIMARY KEY (root, person, window_start),
-    FOREIGN KEY (root, person) REFERENCES aprumo.objects (root, id)
+    PRIMARY KEY (root, behalf, window_start),
+    FOREIGN KEY (root, behalf) REFERENCES aprumo.objects (root, id)
 );
 
 -- 6. A resposta guardada de uma proposta (202) diz a confirmação (D-0183).
@@ -332,6 +338,23 @@ BEGIN
         OLD.created_at, OLD.expires_at) THEN
         RAISE EXCEPTION 'aprumo: what a confirmation asks never changes' USING ERRCODE = 'AP012';
     END IF;
+    -- Confirmar: só antes de vencer, e só por pessoa (S-M1; D-0207).
+    IF NEW.state = 'confirmed' AND OLD.expires_at <= statement_timestamp() THEN
+        RAISE EXCEPTION 'aprumo: an expired confirmation is never confirmed'
+            USING ERRCODE = 'AP012';
+    END IF;
+    IF NEW.state = 'confirmed' AND NOT EXISTS (
+           SELECT 1 FROM aprumo.objects o
+           WHERE o.root = NEW.root AND o.id = NEW.confirmed_by AND o.type = 'aprumo.Principal'
+             AND o.attrs ->> 'kind' = 'person') THEN
+        RAISE EXCEPTION 'aprumo: only a person confirms' USING ERRCODE = 'AP012';
+    END IF;
+    IF NEW.state = 'rejected' AND NOT EXISTS (
+           SELECT 1 FROM aprumo.objects o
+           WHERE o.root = NEW.root AND o.id = NEW.rejected_by AND o.type = 'aprumo.Principal'
+             AND o.attrs ->> 'kind' = 'person') THEN
+        RAISE EXCEPTION 'aprumo: only a person rejects' USING ERRCODE = 'AP012';
+    END IF;
     -- Os instantes do fechamento são do banco.
     NEW.closed_at := statement_timestamp();
     IF NEW.state = 'confirmed' THEN
@@ -389,6 +412,34 @@ BEGIN
 END $$;
 ALTER FUNCTION aprumo.confirmation_step_up_kept() OWNER TO aprumo_owner;
 
+-- Contadores dos tetos (S-M2; D-0198): a janela é a hora corrente do
+-- banco, os contadores só sobem, as chaves não mudam, só o shredder apaga
+-- e só janela mais velha que CONFIRMATION_RETENTION.
+CREATE FUNCTION aprumo.confirmation_count_kept() RETURNS trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.window_start <> date_trunc('hour', statement_timestamp()) THEN
+            RAISE EXCEPTION 'aprumo: a count opens only the current hour' USING ERRCODE = 'AP012';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        IF current_user <> 'aprumo_shredder'
+           OR OLD.window_start > now() - interval '30 days' THEN
+            RAISE EXCEPTION 'aprumo: a count is kept until its retention ends'
+                USING ERRCODE = 'AP012';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF (NEW.root, NEW.behalf, NEW.window_start) IS DISTINCT FROM (OLD.root, OLD.behalf, OLD.window_start)
+       OR NEW.proposals < OLD.proposals OR NEW.created < OLD.created THEN
+        RAISE EXCEPTION 'aprumo: a count only grows' USING ERRCODE = 'AP012';
+    END IF;
+    RETURN NEW;
+END $$;
+ALTER FUNCTION aprumo.confirmation_count_kept() OWNER TO aprumo_owner;
+
 CREATE FUNCTION aprumo.confirmation_truncate_refused() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -408,13 +459,17 @@ CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation
     FOR EACH STATEMENT EXECUTE FUNCTION aprumo.confirmation_truncate_refused();
 CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation_step_ups
     FOR EACH STATEMENT EXECUTE FUNCTION aprumo.confirmation_truncate_refused();
+CREATE TRIGGER confirmation_count_kept BEFORE INSERT OR UPDATE OR DELETE ON aprumo.confirmation_counts
+    FOR EACH ROW EXECUTE FUNCTION aprumo.confirmation_count_kept();
+CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation_counts
+    FOR EACH STATEMENT EXECUTE FUNCTION aprumo.confirmation_truncate_refused();
 ```
 
 ### 1.3 O que muda fora do SQL (Rust, mesmo PR)
 
 - `lib.rs`: `MIGRATIONS` com 18 itens; `LATE_CHECKS` ganha `("objects", "objects_version_check")`; `BASE_GRANTS` ganha as dez linhas novas (`APP_ROLE` × `confirmations`/`confirmation_views`/`confirmation_step_ups`/`confirmation_counts` × `SELECT`/`INSERT`/`UPDATE`; `SHREDDER_ROLE` × `confirmations`/`confirmation_counts` × `SELECT`/`DELETE`). `begin_root` recusa login que alcance qualquer outra.
-- `sweep_confirmations(shredder, root) -> Result<u64, Error>` (pública, como `sweep_idempotency`): apaga, em lotes de `CONFIRMATION_SWEEP_BATCH`, as confirmações que o AP012 deixa apagar e as janelas de `confirmation_counts` mais velhas que `CONFIRMATION_RETENTION`. As vistas vão em cascata.
-- Executor: o `from` de todo Link que a Operation cria ou remove é travado com `Strength::Update` na ordem canônica (o gatilho `link_bumps_from` o atualiza; sem isso, duas execuções que leem o mesmo `from` com `FOR SHARE` e depois criam Links dele subiriam a trava ao mesmo tempo e entrariam em deadlock). D-0178.
+- `sweep_confirmations(shredder, root) -> Result<u64, Error>` (função livre pública de `aprumo_postgres::executor`, como `sweep_idempotency`; não é método do `Executor`): apaga, em lotes de `CONFIRMATION_SWEEP_BATCH`, as confirmações que o AP012 deixa apagar e as janelas de `confirmation_counts` mais velhas que `CONFIRMATION_RETENTION`. As vistas vão em cascata.
+- Executor: o `from` de todo Link que a Operation cria ou remove é travado com `Strength::Update` na ordem canônica (o gatilho `link_bumps_from` o atualiza; sem isso, duas execuções que leem o mesmo `from` com `FOR SHARE` e depois criam Links dele subiriam a trava ao mesmo tempo e entrariam em deadlock). D-0178. Caminhos que apagam ou criam Link **fora** do executor (revogação de principal no C5, destruição de dados na 0.6) terão de travar o `from` do mesmo jeito, em ordem canônica: pendência no plano (D-0209).
 
 ### 1.4 Testes de esquema (resumo)
 
@@ -422,8 +477,9 @@ CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation
 |---|---|
 | `schema.rs`: tabelas, colunas, CHECKs, índices, donos, `FORCE RLS`, policies, gatilhos | o SQL acima, item a item |
 | `objects_version_*` | nula na criação e antes da 0.4; +1 por UPDATE; valor do app ignorado (INSERT e UPDATE); tipos `aprumo.*` nunca mudam; Link novo, removido ou com `from_id` trocado incrementa só o `from`; `to` não muda; Links `aprumo.*` não incrementam; comparação `IS NOT DISTINCT FROM` com nula |
-| `ap012_*` (por `aprumo_app`, `aprumo_worker_<n>`, dono) | INSERT só `pending` e sem campos de fechamento; `created_at` no futuro recusado; `expires_at` errado recusado pelo CHECK; colunas imutáveis (todas as 20 listadas) recusadas uma a uma; fechada não muda; voltar a `pending` recusado; DELETE por app, worker e dono recusado; DELETE pelo shredder de linha viva ou mais nova que a retenção recusado; TRUNCATE recusado; vista: só `last_shown_at` muda, nunca recua, nunca sai sem a confirmação; step-up: nasce vazio, só cresce, nunca sai |
-| `confirmation_intervals_match_the_constants` | `24 hours` e `30 days` do SQL = `CONFIRM_TTL` e `CONFIRMATION_RETENTION` (insere nas bordas) |
+| `ap012_*` (por `aprumo_app`, `aprumo_worker_<n>`, dono) | INSERT só `pending` e sem campos de fechamento; `created_at` no futuro recusado; `expires_at` errado recusado pelo CHECK; colunas imutáveis (todas as 20 listadas) recusadas uma a uma; fechada não muda; voltar a `pending` recusado; `pending → confirmed` com `expires_at` vencido recusado; `confirmed_by` ou `rejected_by` que não é Person (agente, integração, sistema, Object qualquer) recusado; DELETE por app, worker e dono recusado; DELETE pelo shredder de linha viva ou mais nova que a retenção recusado; TRUNCATE recusado; vista: só `last_shown_at` muda, nunca recua, nunca sai sem a confirmação; step-up: nasce vazio, só cresce, nunca sai; contadores: janela que não é a hora corrente recusada no INSERT, contador que desce recusado, chave trocada recusada, DELETE de janela recente (mesmo pelo shredder) e TRUNCATE recusados |
+| `confirmation_intervals_match_the_constants` | `24 hours` e `30 days` do SQL (CHECK, AP012 das confirmações e dos contadores) = `CONFIRM_TTL` e `CONFIRMATION_RETENTION` (insere nas bordas) |
+| `link_from_lock_*` (determinístico) | duas conexões intercaladas passo a passo, sem `sleep`: (controle) com a trava de hoje no `from` (`FOR SHARE` nas duas, depois cada uma cria um Link dele), uma das duas recebe 40P01; com a guarda (`Strength::Update` na ordem canônica), a segunda espera na trava e as duas terminam. O controle prova que o teste enxerga o deadlock (D-0206) |
 | `isolation.rs` (só acréscimo) | as quatro tabelas novas: outra raiz não lê nem escreve; worker de outra partição não lê nem escreve |
 | `no_migration_after_0_2_scans_a_table_of_0_2` (estendido) | a 0018 não indexa nem confere `CHECK` sem `NOT VALID` em tabela de base anterior (0.2 e 0.3) |
 | `perf`: `objects_version_cost` | custo do gatilho por UPDATE e por Link criado (número no CHANGELOG, RV3-5) |
@@ -434,7 +490,7 @@ CREATE TRIGGER confirmation_kept_truncate BEFORE TRUNCATE ON aprumo.confirmation
 
 ### 2.1 Onde mora cada tipo
 
-- **`aprumo::confirmation`** (módulo novo, só tipos e funções puras, sem banco): `ConfirmationId`, `DisplayHash`, `jcs`, os domínios e as funções de hash. Usado pelo executor e, no C2b, pelo `aprumo-axum`.
+- **`aprumo::confirmation`** (módulo novo, só tipos e funções puras, sem banco): `ConfirmationId`, `DisplayHash`, os domínios e as funções de hash (públicas). O `jcs` é **privado** do módulo (`fn jcs`, testado por dentro): ninguém de fora precisa dele, e tirá-lo da API evita prometer um JCS geral. Usado pelo executor e, no C2b, pelo `aprumo-axum`.
 - **`aprumo_postgres::executor`** (submódulo novo `executor/confirmation.rs`, para a localidade): os métodos do `Executor`, `Proposal`, `ConfirmationView` e o resto da vista, `ConfirmationState`, `ConfirmationRow`, `ConfirmationPage`, `ConfirmationLimit`, as constantes.
 
 ### 2.2 Métodos do `Executor`
@@ -446,7 +502,8 @@ impl Executor {
     /// Runs `O` for `caller`, or asks a person to confirm it.
     ///
     /// - A caller that is not an agent, or an agent on an Operation with
-    ///   `agents: allow`: runs it now, like `execute` → `Proposal::Done`.
+    ///   `agents: allow`: this is `execute`, plain (same checks, same
+    ///   order, same Event) → `Proposal::Done`.
     /// - An agent on an Operation with `agents: confirm`: runs it whole
     ///   with the agent's authority in a transaction that is undone, and
     ///   records a confirmation → `Proposal::Pending`. Whatever the run
@@ -460,7 +517,11 @@ impl Executor {
 
     /// Like `propose`, at most once per `once.key`: a repeated call with
     /// the same body gets the first answer (a `Pending` reads its
-    /// `expires_at` again from the confirmation).
+    /// `expires_at` again from the confirmation). Within
+    /// `IDEMPOTENCY_WINDOW` (24 h) the confirmation always exists (it is
+    /// kept `CONFIRMATION_RETENTION`, 30 d); a key whose confirmation is
+    /// gone counts as expired, like any key past the window, and the call
+    /// runs as new.
     pub async fn propose_once<O: Operation>(
         &self, client: &mut Client, root: RootId, caller: Caller,
         this: Option<u128>, input: &O::Input, once: Once<'_>,
@@ -499,14 +560,22 @@ impl Executor {
 
     /// What a confirmation asks, whole, for whoever could confirm it, with
     /// its `display_hash`. Records the view (first and last) in a short
-    /// transaction of its own.
+    /// transaction of its own. The caller must hold now, on every Object
+    /// the view shows, the mode it is shown in (root forbids included);
+    /// else `NotFound`, the same as for an id that does not exist. If the
+    /// catalog changed since the proposal (`op_hash`), the confirmation is
+    /// cancelled (`catalog_changed`, with its Event) and the answer is
+    /// `NotFound`.
     pub async fn confirmation(
         &self, client: &mut Client, root: RootId, caller: Caller, id: ConfirmationId,
     ) -> Result<ConfirmationView, ExecError>;
 
     /// One page of `aprumo.confirmations_pending`: the live confirmations
     /// the caller could confirm (exactly those `confirmation` answers),
-    /// newest first. Read-only.
+    /// newest first. Read-only. Reads at most `MAX_CONFIRMATIONS_SCAN`
+    /// candidates, keeps those the caller may confirm and reads whole,
+    /// and returns at most `MAX_CONFIRMATIONS_PAGE`; `next` is always the
+    /// id of a row returned, never of one filtered out.
     pub async fn pending_confirmations(
         &self, client: &mut Client, root: RootId, caller: Caller, from: ListFrom,
     ) -> Result<ConfirmationPage, ExecError>;
@@ -517,32 +586,34 @@ impl Executor {
         &self, client: &mut Client, root: RootId, caller: Caller, id: ConfirmationId,
     ) -> Result<ConfirmationState, ExecError>;
 
-    /// Deletes what CONFIRMATION_RETENTION lets go (see §1.3).
-    pub async fn sweep_confirmations(shredder: &mut Client, root: RootId) -> Result<u64, Error>;
 }
-```
 
-`sweep_confirmations` é função livre do módulo (como `sweep_idempotency`), não método; está no bloco só para a lista ficar num lugar.
+/// Deletes what CONFIRMATION_RETENTION lets go (see §1.3). Runs as
+/// `aprumo_shredder`. A free function, like `sweep_idempotency`.
+pub async fn sweep_confirmations(shredder: &mut Client, root: RootId) -> Result<u64, Error>;
+```
 
 **Ordem das recusas** (a mesma da tabela da RV2-13, já na biblioteca; R2):
 
 | Método | Ordem |
 |---|---|
-| `propose` | raiz (`Denied`) → autenticação (`Unauthenticated`) → `agents: never` ou fora de `callers` (`Denied`) → sem `aprumo.confirmations_own` na pessoa (ou no cargo dono), só em `agents: confirm` (`Denied`, antes de ler Object; RV3-8, RV4-13) → contador de propostas (`TooManyConfirmations(Proposals)`, transação curta própria; RV4-3) → a Operation inteira, desfeita (os erros dela) → gravação: versões relidas (`Conflict`), tetos de pendentes e de criadas (`TooManyConfirmations(..)`) |
-| `confirm` | raiz → quem chama não é pessoa agindo por si (`Denied`) → sem `aprumo.confirmations_own` por cargo (`Denied`) → step-up ausente ou fora de `STEP_UP_WINDOW` (`StepUpRequired`, antes de olhar o id) → confirmação inexistente, de outra raiz, fechada, vencida, delegação ou identidade que não vale mais, ou quem chama não pode confirmá-la ou não lê tudo o que a computação leu (`NotFound`, um só) → step-up não preso a esta confirmação (`StepUpRequired`) → catálogo (`op_hash`), versões ou conjunto travado mudaram (`Conflict`, cancela) → `display_hash` divergente (`ConfirmationStale`, cancela) → reexecução: efeitos diferentes (`Conflict`, cancela); 403/409/422 da reexecução (o mesmo erro, `failed`); 429 do outbox ou falha transitória (o mesmo erro, segue `pending`) |
-| `reject` | raiz → não é pessoa por si (`Denied`) → sem o grupo (`Denied`) → como no `confirm` (`NotFound`) |
-| `confirmation` | raiz → não é pessoa por si (`Denied`) → sem o grupo (`Denied`) → `NotFound` como no `confirm` |
-| `pending_confirmations` | raiz → não é pessoa por si (`Denied`) → sem o grupo (`Denied`) → cursor (`BadCursor`) |
+| `propose` | raiz (`Denied`) → autenticação (`Unauthenticated`) → `agents: never` ou fora de `callers` (`Denied`) → sem `aprumo.confirmations_own` na pessoa (ou no cargo dono), só em `agents: confirm` (`Denied`, antes de ler Object; RV3-8, RV4-13) → contador de propostas (`TooManyConfirmations(Proposals)`, transação curta própria; RV4-3) → a Operation inteira, desfeita (os erros dela) → gravação: delegação que já não existe (`Unauthenticated`, como o agente sem delegação válida, D-0175) ou com outros grupos (`Conflict`), versões relidas (`Conflict`), tetos de pendentes e de criadas (`TooManyConfirmations(..)`) |
+| `confirm` | raiz → autenticação (`Unauthenticated`) → quem chama não é pessoa agindo por si (`Denied`) → sem `aprumo.confirmations_own` por cargo (`Denied`) → step-up ausente ou fora de `STEP_UP_WINDOW` (`StepUpRequired`, antes de olhar o id) → confirmação inexistente, de outra raiz, fechada, vencida, delegação ou identidade que não vale mais, ou quem chama não pode confirmá-la, não tem **agora** o modo mostrado em cada Object da vista, não lê tudo o que a computação leu ou não lê um campo do input (critério em "Quem pode confirmar", abaixo) (`NotFound`, um só) → step-up não preso a esta confirmação (`StepUpRequired`) → catálogo (`op_hash`), versões ou conjunto travado mudaram (`Conflict`, cancela) → `display_hash` divergente (`ConfirmationStale`, cancela) → reexecução: efeitos diferentes (`Conflict`, cancela); 403/409/422 da reexecução (o mesmo erro, `failed`); 429 do outbox ou falha transitória (o mesmo erro, segue `pending`) |
+| `reject` | raiz → autenticação (`Unauthenticated`) → não é pessoa por si (`Denied`) → sem o grupo (`Denied`) → como no `confirm` (`NotFound`) |
+| `confirmation` | raiz → autenticação (`Unauthenticated`) → não é pessoa por si (`Denied`) → sem o grupo (`Denied`) → `NotFound` como no `confirm` → catálogo mudou (`NotFound`, cancela com Event) |
+| `pending_confirmations` | raiz → autenticação (`Unauthenticated`) → não é pessoa por si (`Denied`) → sem o grupo (`Denied`) → cursor (`BadCursor`) |
 | `confirmation_state` | raiz → autenticação (`Unauthenticated`) → não é o agente que propôs, pela mesma pessoa ou cargo, ou confirmação `worker` (`NotFound`) |
 
 "Pessoa agindo por si" = `caller.actor.principal.kind == Person` e `on_behalf_of == None`. Um agente que chama `confirm`, `reject`, `confirmation` ou `pending_confirmations` recebe `Denied` (403, plano C2a).
 
 **Transações do `propose` (agente, `agents: confirm`):**
-1. curta: autentica, confere `aprumo.confirmations_own`, incrementa `confirmation_counts.proposals` (`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`) e faz commit, mesmo que a contagem passe do teto (o teto vale para a própria proposta: N+1 dá 429);
-2. a execução inteira com `context.via = "confirmation"`, recolhendo efeitos e versões, e `ROLLBACK` (nada gravado, nenhum Event);
-3. nova: trava em ordem canônica as linhas `aprumo.Principal` do agente, da pessoa e do cargo dono (`FOR NO KEY UPDATE`, serializa os tetos), relê a delegação (o mesmo Link e os mesmos grupos), relê as versões (`FOR SHARE`, `IS NOT DISTINCT FROM`; mudou = `Conflict`), confere os tetos, grava a confirmação, o Event `aprumo.confirmation.requested`, a linha de idempotência e faz commit.
+1. curta: autentica, confere `aprumo.confirmations_own`, incrementa `confirmation_counts.proposals` do representado (`behalf`: a pessoa, ou o cargo pelo id) na janela `date_trunc('hour', statement_timestamp())` (`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`) e faz commit, mesmo que a contagem passe do teto (o teto vale para a própria proposta: N+1 dá 429);
+2. a execução inteira pela entrada `authz::Entry::Proposal` (`context.via == "direct"`, sem `confirmed_by`; conjunto da base da confirmação, D-0195), recolhendo efeitos e versões (as de `target_versions` lidas na trava, **antes** de qualquer escrita da própria Operation, D-0207), e `ROLLBACK` (nada gravado, nenhum Event). Se essa execução esbarrar em violação de `unique` sobre valor `personal` (segunda barreira da recusa de compilação, D-0197), a auditoria e o rate limit do §3.1 do desenho são gravados **depois** do `ROLLBACK`, numa transação curta própria, para não sumirem com ele;
+3. nova: trava em ordem canônica as linhas do agente, do representado (`behalf`: a pessoa, ou o cargo) e do cargo dono (`FOR NO KEY UPDATE`, serializa os tetos), relê a delegação (o mesmo Link e os mesmos grupos: sumiu = `Unauthenticated`, outros grupos = `Conflict`), relê as versões (`FOR SHARE`, `IS NOT DISTINCT FROM`; mudou = `Conflict`), confere os tetos, grava a confirmação, o Event `aprumo.confirmation.requested`, a linha de idempotência e faz commit.
 
-**`confirm`:** uma transação (`SELECT ... FOR UPDATE` da confirmação). A reexecução roda dentro de um `SAVEPOINT`; em 403/409/422 volta ao savepoint, fecha `failed` (Event `aprumo.confirmation.failed`) e faz commit, devolvendo o mesmo erro. Cancelamento (catálogo, versões, efeitos, stale): fecha `cancelled` com Event e faz commit antes de devolver o erro. Autoridade da reexecução: o agente agora (D1, com `via = "confirmation"` e `context.confirmed_by` = quem confirma) ∩ quem confirma; "si mesmo", "não escalar" e `granted_by` são de quem confirma (RV2-10). O `self` criado tem o id gravado na proposta. A linha de idempotência do efeito usa a chave `aprumo/confirmation/v1:<id>`, do agente por P.
+**`confirm`:** uma transação (`SELECT ... FOR UPDATE` da confirmação). A reexecução roda dentro de um `SAVEPOINT`; em 403/409/422 volta ao savepoint, fecha `failed` (Event `aprumo.confirmation.failed`) e faz commit, devolvendo o mesmo erro. Cancelamento (catálogo, versões, efeitos, stale): fecha `cancelled` com Event e faz commit antes de devolver o erro. Autoridade da reexecução: o agente agora (D1, pela entrada `authz::Entry::Confirmed(quem confirma)`: `context.via == "direct"`, `context.confirmed_by` = quem confirma, conjunto da base da confirmação) ∩ quem confirma (pela entrada `Direct`, com as policies da raiz de sempre); "si mesmo", "não escalar" e `granted_by` são de quem confirma (RV2-10). O `self` criado tem o id gravado na proposta. A linha de idempotência do efeito usa a chave `aprumo/confirmation/v1:<id>`, do agente por P.
+
+**Quem pode confirmar (o critério do `NotFound`):** pessoa por si, com `aprumo.confirmations_own` (por cargo), que é o representado (`behalf_kind = 'person'`) ou membro do cargo dono; que passa **agora**, em cada Object da vista, a mesma autorização que o executor faz para um alvo do modo em que ele é mostrado (`Read`: ler; `Reference`: referenciar), com as policies da raiz (inclusive `forbid`); e que lê cada campo do input. "Não lê um campo do input" = o campo é `Id` ou `[Id]` e algum id nomeia Object que ela não passa no modo que a Operation declara para o caminho que começa nele (os outros campos são valores que o agente mandou pela pessoa e aparecem sempre). Tudo isso é refeito a cada `confirmation`, `confirm` e `reject`: perder o grant entre a proposta e o GET dá `NotFound` idêntico (D-0199).
 
 **Cancelamento com Event fora do confirm (C2a):** `revoke_delegation` e `delegate` com grupos diferentes cancelam as pendentes daquela delegação (índice `confirmations_delegation`); `remove_identity` que deixa P sem identidade cancela as de P; `take_role` que tira o cargo de um agente por cargo cancela as dele. Renovação com os mesmos grupos não cancela.
 
@@ -620,12 +691,14 @@ pub struct ConfirmationView {
     /// The input, canonical and whole (every declared field; an absent
     /// optional is `null`).
     pub input: serde_json::Value,
-    /// Input fields with a bidi or zero-width character.
+    /// Input fields whose text has a character of `SUSPICIOUS_CHARS`.
     pub input_suspicious_chars: Vec<&'static str>,
     /// Everything it would do, resolved (D-0185).
     pub effects: Vec<ShownEffect>,
-    /// Every Object the computation touched (targets, read, crossed by a
-    /// path), with what the person may see of each by the declared mode.
+    /// Every Object the computation touched (`self`, targets, read,
+    /// crossed by a path), with what the person may see of each by the
+    /// declared mode. `self` is shown as `Reference` (its `display`
+    /// attributes) unless the Operation declares `self => read`.
     pub objects: Vec<ShownObject>,
     /// Every principal it names (targets that are principals, the agent,
     /// on whose behalf; recipients from C2c).
@@ -636,7 +709,9 @@ pub struct ConfirmationView {
     pub on_behalf_of: Delegator,
     pub expires_at: SystemTime,
     /// The first time this person saw this content (the floor of the
-    /// step-up's `auth_time`). Not part of the hash.
+    /// step-up's `auth_time`). Not part of the hash. In a test, a step-up
+    /// at `shown_at + 1 s` (whole seconds) is the first that may confirm
+    /// it; one at `shown_at` itself may not.
     pub shown_at: SystemTime,
     /// What `confirm` must send back. Not part of the hash.
     pub display_hash: DisplayHash,
@@ -655,11 +730,11 @@ pub struct ShownObject {
     pub type_name: &'static str,
     /// `Read`: every attribute; `Reference`: only the `display` ones.
     pub mode: ShownMode,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: BTreeMap<&'static str, Value>,
     /// As any read shows it (`origin`, author count; design §4).
-    pub provenance: BTreeMap<String, Provenance>,
-    /// Attributes whose text has a bidi or zero-width character.
-    pub suspicious_chars: Vec<String>,
+    pub provenance: BTreeMap<&'static str, Provenance>,
+    /// Attributes whose text has a character of `SUSPICIOUS_CHARS`.
+    pub suspicious_chars: Vec<&'static str>,
 }
 
 #[non_exhaustive]
@@ -675,8 +750,11 @@ pub struct ShownPrincipal {
 }
 
 /// An identity as shown: `sub` only to whoever has `role_admin`, or of the
-/// viewer itself (RV4-10). The app's label for `iss` is added by the HTTP
-/// layer (C2b), which holds the issuers.
+/// viewer itself (RV4-10). The app's label for `iss` is a pure function of
+/// `iss` (the issuer's configured name), so it adds nothing the hash does
+/// not already cover: the HTTP layer adds it (C2b), where the issuers are.
+/// Names, where they are the catalog's, are `&'static str`; `iss` and `sub`
+/// are data, so `String`.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownIdentity {
@@ -690,8 +768,9 @@ pub struct ShownIdentity {
 pub enum ShownEffect {
     /// A new Object (its id is fixed at the proposal).
     Create { id: u128, type_name: &'static str, parent: Option<u128> },
-    /// An attribute set (a setter; the value as written).
-    Set { object: u128, attr: &'static str, value: Value },
+    /// An attribute set (a setter; the value as written). `suspicious`:
+    /// the value is text with a character of `SUSPICIOUS_CHARS`.
+    Set { object: u128, attr: &'static str, value: Value, suspicious: bool },
     /// An action (the delta, never the resulting value).
     Action { object: u128, action: &'static str, delta: Value },
     /// An Operation written through (its own effects are listed too).
@@ -725,14 +804,18 @@ pub struct ConfirmationPage {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmationLimit {
-    /// MAX_PENDING_CONFIRMATIONS, of the agent or of its person
-    /// (one answer for both): `too_many_pending_confirmations`.
+    /// MAX_PENDING_CONFIRMATIONS, of the agent or of whom it acts for
+    /// (a person, or a role counted by its id; one answer for both):
+    /// `too_many_pending_confirmations`.
     Pending,
-    /// MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR: `too_many_confirmations`.
+    /// MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR, per person or role acted
+    /// for: `too_many_confirmations`.
     Created,
-    /// MAX_PENDING_CONFIRMATIONS_PER_ROLE: `too_many_role_confirmations`.
+    /// MAX_PENDING_CONFIRMATIONS_PER_ROLE, of the role whose members
+    /// confirm: `too_many_role_confirmations`.
     Role,
-    /// MAX_PROPOSALS_PER_PERSON_PER_HOUR: `too_many_proposals`.
+    /// MAX_PROPOSALS_PER_PERSON_PER_HOUR, per person or role acted for:
+    /// `too_many_proposals`.
     Proposals,
 }
 impl ConfirmationLimit {
@@ -752,10 +835,10 @@ pub enum ExecError {
     // ... todas as variantes de hoje, sem mudança ...
     /// The `display_hash` sent is not what the confirmation shows the
     /// caller now: it is cancelled. A 409 `confirmation_stale`.
-    #[error("confirmation stale")]
+    #[error("the confirmation changed since it was shown and is cancelled: the agent must propose again")]
     ConfirmationStale,
     /// A ceiling of proposals or confirmations: a fixed 429.
-    #[error("too many confirmations ({})", .0.code())]
+    #[error("too many confirmations ({}): wait for pending ones to close or for the next hour", .0.code())]
     TooManyConfirmations(ConfirmationLimit),
 }
 ```
@@ -773,12 +856,46 @@ Constantes com valor na seção 5. Nomes:
 | `CONFIRM_OPERATION`, `REJECT_OPERATION` | `"aprumo.confirmation.confirm"`, `"aprumo.confirmation.reject"` |
 | `REQUESTED_EVENT`, `REJECTED_EVENT`, `CANCELLED_EVENT`, `FAILED_EVENT`, `CONFIRMED_EVENT`, `EXPIRED_EVENT` | `"aprumo.confirmation.requested"` etc. (`CONFIRMED_EVENT` e `EXPIRED_EVENT` só no `worker`, C2c) |
 | `CONFIRMATION_FIELD`, `CONFIRMED_BY_FIELD` (ao lado de `HANDLER_FIELD`) | `"aprumo.confirmation"`, `"aprumo.confirmed_by"` |
-| `aprumo::authz::VIA_CONFIRMATION` | `"confirmation"` |
-| `aprumo::authz::CONFIRMED_BY` | `"confirmed_by"` (contexto reservado) |
+| `aprumo::authz::CONFIRMED_BY` | `"confirmed_by"` (contexto reservado, como `VIA`) |
+| `aprumo::authz::Entry` (enum, `#[non_exhaustive]`) | `Direct`, `Handler`, `Proposal`, `Confirmed(Principal)`: a porta por onde o pedido entrou (D-0195, D-0196) |
+| `Authorizer::authorize_at(&self, &Request, &RootPolicies, Entry) -> Decision` | o `authorize` de hoje passa a ser `authorize_at(.., Entry::Direct)` |
+| `Authorizer::base_text_at(&self, Entry) -> &str` | o texto do conjunto da base daquela entrada; `base_text()` segue = o de `Direct` |
+
+**Não existe** `VIA_CONFIRMATION`: `context.via` continua só `"direct"` ou `"handler"` (D-0195).
+
+```rust
+// aprumo::authz
+
+/// The door a request came through. It picks the base policy set and
+/// writes `context.via` and `context.confirmed_by`; a request's own
+/// `context` never carries them. Root policies see only those two values:
+/// a confirmed call is `via == "direct"`, and only `context has
+/// confirmed_by` tells a person confirmed it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// `execute` and every call that is neither a handler run nor a
+    /// confirmation: `via = "direct"`; base set of `execute`.
+    Direct,
+    /// A handler run: `via = "handler"`; base set of `execute`.
+    Handler,
+    /// The agent's run that `propose` undoes: `via = "direct"`; the
+    /// confirmation base set (`base:agents` forbids only `agents: never`).
+    Proposal,
+    /// The run of `confirm`: `via = "direct"`, `confirmed_by` = the
+    /// person; the confirmation base set.
+    Confirmed(Principal),
+}
+```
+
+- `cedar_inputs` **escreve** `via` (e `confirmed_by`, só em `Confirmed`) a partir da `Entry`, por cima de qualquer coisa (`insert`, nunca `or_insert`). Um `Request.context` que já traga `via` ou `confirmed_by` é pedido malformado: `Decision::Deny(vec![])` (falha fechada).
+- O executor nunca põe `confirmed_by` no `context` que monta (`cedar_context` só lê o `context:` declarado, que não pode ter esse nome), e em toda entrada que não é `Confirmed` o valor simplesmente não existe.
+- `Catalog::check` (chamado por `Authorizer::new`) recusa `OperationDecl.context` com `via` (já hoje) **ou** `confirmed_by` (`CatalogError::Reserved`), para `Runnable` escrito à mão que pule a macro.
+- **Para os revisores de código (PR do C2a2):** o `via` tipado entra pela `Entry`, num método novo, porque pôr um campo tipado em `authz::Request` (struct pública, sem `#[non_exhaustive]`) quebraria quem o monta. A mudança de comportamento do `authorize` público (contexto com `via`/`confirmed_by` passa a negar) está na tabela de quebras de 2.6 e é ponto a conferir.
 
 ### 2.6 `#[non_exhaustive]` e o que quebra em relação à 0.3.0
 
-**Ficam `#[non_exhaustive]`:** `ExecError`; `Proposal` e a variante `Proposal::Pending`; `ConfirmationState`; `ConfirmationKind`; `ConfirmationLimit`; `ShownEffect`; `ShownMode`; os structs de saída `ConfirmationView`, `ShownObject`, `ShownPrincipal`, `ShownIdentity`, `ConfirmationRow`, `ConfirmationPage`. **Não ficam:** `Outcome` (sem mudança), `Agents` (conjunto fechado pelo desenho; um `match` com curinga no executor seria um lugar para falhar aberto), `ConfirmationId`, `DisplayHash` (campos privados).
+**Ficam `#[non_exhaustive]`:** `ExecError`; `authz::Entry`; `Proposal` e a variante `Proposal::Pending`; `ConfirmationState`; `ConfirmationKind`; `ConfirmationLimit`; `ShownEffect`; `ShownMode`; os structs de saída `ConfirmationView`, `ShownObject`, `ShownPrincipal`, `ShownIdentity`, `ConfirmationRow`, `ConfirmationPage`. **Não ficam:** `Outcome` (sem mudança), `Agents` (conjunto fechado pelo desenho; um `match` com curinga no executor seria um lugar para falhar aberto), `ConfirmationId`, `DisplayHash` (campos privados).
 
 **Quebra (caminho no CHANGELOG do C6, parada 6):**
 
@@ -786,12 +903,17 @@ Constantes com valor na seção 5. Nomes:
 |---|---|---|
 | `ExecError` `#[non_exhaustive]` e variantes novas | `match` exaustivo no app | acrescentar `_ =>` |
 | `OperationDecl.agents: bool` → `Agents`; `OperationMeta` ganha `agents`, `writes_access`, `agent_structural`; `AttrMeta` ganha `display` | quem lê ou monta essas structs à mão (raro: são da macro) | ler `agents == Agents::Allow`; usar as macros |
-| `agents: allow` em Operation estrutural por Link (ela ou aninhada) não compila | `examples/bank` `open`, `appoint`, `dismiss`; `sales` `place`; o `share` do fixture | `agents: confirm` (ou `never`) |
+| `agents: allow` em Operation estrutural por Link (ela ou aninhada) não compila | `examples/bank` `open`, `appoint`, `dismiss`; o `share` do fixture | `agents: confirm` (ou `never`) |
+| (não quebra) `sales` `place` | hoje sem `agents:` (= `never`) | passa a `agents: confirm` por escolha (RV3-18), não por quebra |
+| `agents: allow` que escreve através de Operation `confirm`/`never`, ou `confirm` que escreve através de `never` | quem aninha assim | igualar o `agents:` (3.1) |
 | Escrever atributo `access` sem `writes_access`; `creates: true` com `access` no input; action sobre `access` | quem tem `access` (bank `freeze`) | `writes_access: [campo]` |
 | `agents: confirm` exige `aprumo.confirmations_own` em algum cargo; dono de handler `system` com `deliver` também | apps com agentes | acrescentar o grupo no `define_role!` |
 | `display` passa a valer | `agents: confirm` com alvo `reference` de tipo sem `display` | marcar `display` |
-| `confirmed_by` no `context:` | quem usava o nome | renomear |
-| `context.via` ganha o valor `"confirmation"`; `context.confirmed_by?` no esquema Cedar | policy da raiz que exigia `via == "direct"` deixa de liberar a reexecução confirmada (falha fechada) | revisar a policy |
+| `confirmed_by` no `context:` (macro e `Catalog::check`) | quem usava o nome | renomear |
+| `context.confirmed_by?` no esquema Cedar de toda action | nada da raiz quebra (`via` não ganha valor novo); policy que queira exigir pessoa confirmando usa `context has confirmed_by` | — |
+| `authz::Authorizer::authorize` com `Request.context` que traga `via` ou `confirmed_by` passa a negar | quem montava `via = "handler"` à mão (só o executor, que passa a `authorize_at(.., Entry::Handler)`) | `authorize_at` com a `Entry` |
+| snapshot das policies da base | `base:agents` agora lista `never` **e** `confirm` no conjunto de `execute`, e só `never` no da confirmação; o snapshot traz os dois textos | atualizar o snapshot (RV4-16, listado no PR) |
+| mensagem de `callers` do `define_operation!` | `.stderr` que a cite | `(agents: allow governs agents)` vira ``(`agents:` governs agents)`` |
 | Migração 0018 e `BASE_GRANTS` | todo banco | `migrate()` |
 
 ---
@@ -809,7 +931,7 @@ define_operation! { appoint on Transfer, group: payments,
 }
 ```
 
-- `agents: never` passa a ser aceito por escrito (R13); omitido continua `never` (sem quebra).
+- `agents: never` passa a ser aceito por escrito (R13); omitido continua `never` (sem quebra). A doc pública do `define_operation!` diz numa linha: "`agents:` omitted is `agents: never`".
 - Gera `OperationMeta.agents: Agents` e `OperationDecl.agents: Agents`:
   ```rust
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -822,9 +944,15 @@ define_operation! { appoint on Transfer, group: payments,
 
 | Caso | Mensagem (culpado e conserto) |
 |---|---|
-| `agents: allow` com `agent_structural` por Link | ``operation `transfer.appoint` creates `Approver`, a structural Link (`cedar_attr`): an agent may not run it unless a person confirms. Write `agents: confirm` (the agent's call waits for its person) or `agents: never` `` |
-| idem, por aninhada | ``operation `order.close_all` writes through `order.reassign`, which creates `Seller`, a structural Link: an agent may not run it unless a person confirms. Write `agents: confirm` or `agents: never` `` |
-| `agents: confirm` com `writes_access` (dela ou de aninhada), C2a | ``operation `account.freeze` writes `frozen`, an `access` attribute, and says `agents: confirm`: an agent never writes `access` in this release (the `confirm-access` feature, 0.4, is off). Write `agents: never` `` |
+| `agents: allow` com `agent_structural` por Link | ``operation `transfer.appoint` creates `Approver`, a structural Link (`cedar_attr: role`): an agent may not run it unless a person confirms. Write `agents: confirm` (the agent's call waits for its person) or `agents: never` `` — o verbo é o real (`creates` ou `removes`) e o tipo é o real (`grant`, `member_of` ou `cedar_attr: <attr>`) |
+| idem, por aninhada | ``operation `order.close_all` writes through `order.reassign`, which removes `Seller`, a structural Link (`cedar_attr: owner`): an agent may not run it unless a person confirms. Write `agents: confirm` or `agents: never` `` |
+| `agents: confirm` com `writes_access` (dela ou de aninhada), C2a | ``operation `account.freeze` writes `frozen`, an `access` attribute, and says `agents: confirm`: an agent does not write `access` attributes in this release. Write `agents: never` `` |
+| `agents: confirm` em Operation `sensitive` | ``operation `account.close` is `sensitive` and says `agents: confirm`: agents never run `sensitive` Operations, confirmed or not. Write `agents: never` `` |
+| `agents: allow` que escreve através de Operation `agents: confirm` (transitividade, no `catalog!`) | ``operation `order.close_all` is `agents: allow` and writes through `order.reassign`, which is `agents: confirm`: an agent would skip the confirmation `order.reassign` asks. Write `agents: confirm` on `order.close_all`, or `agents: never` `` |
+| `agents: allow` que escreve através de `agents: never` | ``operation `order.close_all` is `agents: allow` and writes through `order.purge`, which is `agents: never`: an agent would run what is closed to agents. Write `agents: never` on `order.close_all`, or open `order.purge` to agents `` |
+| `agents: confirm` que escreve através de `agents: never` | ``operation `order.close_all` is `agents: confirm` and writes through `order.purge`, which is `agents: never`: a confirmation would let an agent run what is closed to agents. Write `agents: never` on `order.close_all`, or open `order.purge` with `agents: confirm` `` |
+
+A transitividade é do `catalog!` (só ele vê a árvore inteira de aninhadas); cada linha tem seu trybuild. Em execução, as aninhadas passam pela mesma `Entry` da Operation de fora, então o `base:agents` de cada uma também vale (segunda barreira).
 
 `agents: allow` com `writes_access` **compila** no C2a (recusa em execução para agentes); passa a não compilar no C4 (plano).
 
@@ -838,7 +966,7 @@ define_operation! { freeze on Account, group: accounts, callers: [Person, System
 ```
 
 - Lista atributos `access` do **tipo da própria Operation**, sem repetir. Gera `OperationMeta.writes_access: &'static [&'static str]`.
-- O setter de um atributo `access` (`set_frozen`) exige o trait selado `WritesAccess<Attr>` no handle de `self`, que só o `define_operation!` que declara o campo implementa (marcador por Operation). Sem ele, o erro vem do `#[diagnostic::on_unimplemented]`.
+- O setter de um atributo `access` (`set_frozen`) leva o bound **no `where` do próprio método** (`where Op: WritesAccess<access::Account_frozen>`, com `Op` o marcador da Operation que o handle de `self` carrega), de modo que o erro é o E0277 apontando a chamada `account.set_frozen(..)`, com o texto do `#[diagnostic::on_unimplemented]`. O trait é selado e só o `define_operation!` que declara o campo o implementa. Os marcadores têm nome legível no erro (`access::Account_frozen` para o campo, `op::account_freeze` para a Operation). O `.stderr` real entra no PR do C2a2; o texto da tabela abaixo é o alvo, e o PR mostra a diferença, se houver.
 - Em execução: `access_writes` não vazio sem `writes_access` que cubra cada campo recusa **qualquer** ator (`Denied`; num handler, a linha morre `call_structural`). Vale para `Runnable` escrito à mão (segunda barreira, RV4-1).
 - Para agentes, declarar `writes_access` torna a Operation estrutural (`agent_structural`); o handler `system` mantém o critério de hoje e os trybuild `handler_access_*` não mudam.
 
@@ -854,41 +982,44 @@ define_operation! { freeze on Account, group: accounts, callers: [Person, System
 
 ```rust
 define_type! { Store {
-    attrs: { name: Text max 50 display },
+    attrs: { name: Text display },
     ...
 }}
 ```
 
 - `AttrMeta.display: bool` (hoje aceito e ignorado).
 - Na vista da confirmação, um alvo de modo `reference` (sem `read`) mostra só os atributos `display`; um de modo `read`, todos (RV-4).
-- **Recusa do `catalog!`:** numa Operation `agents: confirm` (ela e as aninhadas), todo alvo de tipo de Object em modo `reference` sem `read` precisa de algum atributo `display`:
-  ``operation `order.place` is `agents: confirm` and references `Store` (`store`) without `read`: the person confirming would see only an id. Mark the attributes that name a `Store` with `display` (e.g. `name: Text max 50 display`), or ask `read` on `store` ``.
+- **Recusa do `catalog!`:** numa Operation `agents: confirm` (ela e as aninhadas), todo Object mostrado sem `read` precisa de algum atributo `display` no tipo. Conta como "sem `read`" todo modo que não inclui `read`: `reference`, `create` (criar por baixo de um alvo mostra o alvo pelo `display`), `link(..)`, `unlink(..)` e as actions. Vale também para o **`self`** da Operation (mostrado como `Reference`, salvo `self => read`). Texto, com o modo declarado de verdade:
+  ``operation `order.place` is `agents: confirm` and shows `Store` (`store`, `create`) without `read`: the person confirming would see only an id. Mark the attributes that name a `Store` with `display` (e.g. `name: Text display`), or ask `read` on `store` ``; para o `self`: ``operation `account.rename` is `agents: confirm` and its `self` is an `Account` with no `display` attribute: the person confirming would see only an id. Mark the attributes that name an `Account` with `display`, or declare `self => read` ``.
+- O Object **criado** (`creates: true`) não entra nessa regra: aparece no efeito `Create` e nos `Set` que o preenchem, com os valores inteiros.
 - **Exceção escrita (RV3-12):** alvo que é principal (Person: `actor`, `input.x` que resolve um principal, `links(L).to` de um Link para Person) compila sem `display`; a vista o mostra pelo id e pelas identidades (`ShownPrincipal`). Trybuild dos dois casos.
 
 ### 3.4 `confirmed_by` reservado
 
-`context: { confirmed_by: Text }` não compila: ``` `confirmed_by` is the base's context attribute (who confirmed a confirmed call): name this one otherwise ```. O esquema Cedar de toda action passa a `{ via: String, confirmed_by?: Person, <contexto do app> }`; o executor põe `confirmed_by` só na reexecução do confirm, por último (RV2-6).
+`context: { confirmed_by: Text }` não compila: ``` `confirmed_by` is the base's context attribute (who confirmed a confirmed call): name this one otherwise ```; `Catalog::check` recusa o mesmo nome em `Runnable` escrito à mão. O esquema Cedar de toda action passa a `{ via: String, confirmed_by?: Person, <contexto do app> }`; só a entrada `Confirmed` o escreve (2.5). A doc do esquema (no `schema_text` gerado e na doc pública de `CONFIRMED_BY`) diz: "`context.via` is `\"direct\"` for a confirmed call too; only `context has confirmed_by` says a person confirmed it".
 
 ### 3.5 Recusas do `catalog!` (além das de 3.1 a 3.3)
 
 | Caso | Mensagem |
 |---|---|
 | `agents: confirm` e nenhum cargo com `aprumo.confirmations_own` | ``operation `transfer.appoint` is `agents: confirm`, and no role includes `aprumo.confirmations_own`: nobody could confirm what an agent proposes. Add `aprumo.confirmations_own` to the roles of the people who delegate to agents (e.g. `define_role! { teller: [..., aprumo.confirmations_own] }`)`` |
-| handler `system` com `deliver` cujo `owner` não tem o grupo, quando alguma Operation listada não é `agents: never` (aproximação por cima, R1) | ``handler `notify_large` (`system`, owner `manager`) delivers, and a delivery an agent sets off waits for a member of `manager` to confirm it: add `aprumo.confirmations_own` to role `manager` `` |
-| `agents: confirm` com alvo achado por campo `personal` do input (`root.T[attr == input.f]`, `f` personal) | ``operation `customer.merge` is `agents: confirm` and finds `other` by `input.tax_id`, a `personal` field: a proposal would reveal, try by try, whether that value exists. Write `agents: never`, or take the lookup off the path (find the target by `Id`)`` |
-| `agents: confirm` com `creates: true` cujo campo `personal` do input preenche atributo `unique(lookup)` ou de `constraints: [unique(..)]` | ``operation `customer.register` is `agents: confirm` and creates a `Customer` whose `tax_id` (unique) comes from `input.tax_id`, a `personal` field: a proposal would reveal, try by try, whether that value is taken. Write `agents: never`, or take `unique` off `tax_id` `` |
+| handler `system` com `deliver` cujo `owner` não tem o grupo, **só** quando o handler é alcançável a partir de uma Operation que não é `agents: never` (o Event do `on` sai de uma Operation `allow`/`confirm`, direto ou por uma cadeia de handlers; aproximação por cima dentro desse conjunto, R1) | ``handler `notify_large` (`system`, owner `manager`) delivers, and a delivery an agent sets off waits for a member of `manager` to confirm it: add `aprumo.confirmations_own` to role `manager` `` |
+| `agents: confirm` com **qualquer caminho** de um campo `personal` do input até `unique` (D-0197): (a) alvo achado por `root.T[attr == input.f]`; (b) Operation com campo `personal` cujo tipo de `self`, tipo criado ou tipo de aninhada tem atributo `unique(lookup)` ou em `constraints: [unique(..)]` que um setter pode gravar (a macro não segue o valor dentro do `apply`: basta o setter existir, aproximação por cima); (c) `creates: true` que grava o campo em atributo `unique`; (d) Link criado com `constraints: [unique]` quando a Operation tem campo `personal`; (e) `reveals` sobre o campo ou sobre o atributo `unique` que ele alcança | um texto por caso, com o culpado; o de (a): ``operation `customer.merge` is `agents: confirm` and finds `other` by `input.tax_id`, a `personal` field: a proposal would reveal, try by try, whether that value exists. Write `agents: never`. If the target can be found otherwise, find it by `Id` and drop the lookup`` |
+| idem, (c) | ``operation `customer.register` is `agents: confirm` and creates a `Customer` whose `tax_id` (unique) comes from `input.tax_id`, a `personal` field: a proposal would reveal, try by try, whether that value is taken. Write `agents: never`. Only if `tax_id` need not be unique, take `unique` off it`` |
+
+Um trybuild por caso, (a) a (e). `agents: never` vem sempre primeiro na mensagem; tirar o `unique` só aparece com a ressalva "só se não precisa ser único". Segunda barreira em execução: se a execução desfeita da proposta esbarrar em violação de `unique` sobre valor `personal`, o erro é o de sempre e a auditoria e o rate limit (desenho §3.1) são gravados numa transação própria depois do `ROLLBACK` (2.2).
 
 - `define_role!` passa a aceitar dois nomes da base: `aprumo.inbox_own` e `aprumo.confirmations_own` (a mensagem de hoje cita os dois).
 - `aprumo.confirmation.confirm`/`reject` num `ops` de handler ou num `op!`: já não compila (nome `aprumo*` não é Operation listada); o C2a acrescenta o caso trybuild. Em execução, `via == "handler"` também a recusa (RV2-29).
-- `base explain <op>`: `agents: confirm — 202 on the call (creates structural Link `Approver`)`; `agents: allow` em Operation com `writes_access`: `agents: refused at run time (writes access `frozen`; confirm-access off)`.
+- `base explain <op>`: `agents: confirm — 202 on the call (creates structural Link `Approver`)`; `agents: allow` em Operation com `writes_access`: `agents: refused at run time (writes access `frozen`; agents do not write access in this release)`.
 
 ---
 
 ## 4. Hashes e formatos
 
-### 4.1 JCS mínimo (`aprumo::confirmation::jcs`)
+### 4.1 JCS mínimo (privado de `aprumo::confirmation`)
 
-`pub fn jcs(value: &serde_json::Value) -> Result<Vec<u8>, JcsError>`, subconjunto do RFC 8785 sem dependência nova (R24):
+`fn jcs(value: &serde_json::Value) -> Result<Vec<u8>, JcsError>` (privada; `JcsError` também), subconjunto do RFC 8785 sem dependência nova (R24):
 
 - `null`, `true`, `false`;
 - inteiros com |n| ≤ 2^53 − 1, escritos em decimal sem sinal `+` nem zeros à esquerda; qualquer número com fração, expoente ou fora da faixa: `JcsError::Number` (R12: o que é grande vai como string);
@@ -919,11 +1050,21 @@ Montado em execução pelo `Executor::new` a partir das metas (estável entre ve
  "nested": [<a mesma estrutura de cada Operation escrita através, em ordem de nome>],
  "on": "bank::Transfer",
  "op": "transfer.appoint",
+ "requires": [],
  "sensitive": false,
  "triggers": [],
  "uses": [{"modes": ["reference", "link(bank::Approver)"], "name": "who", "path": "input.approver"}],
- "writes_access": []}
+ "writes_access": [],
+ "links": [{"cedar_attr": "role", "constraints": [], "from": "bank::Transfer",
+            "kind": "ref", "name": "bank::Approver", "to": "Person"}],
+ "types": [{"attrs": [{"access": false, "display": true, "lookup": false, "name": "memo",
+                       "personal": false, "type": "Text", "unique": false}],
+            "name": "bank::Transfer"}]}
 ```
+
+- `requires` e `sensitive`: o que a Operation exige de quem chama (step-up, grupos), como declarado.
+- `links`: a declaração **resolvida** de cada Link que a Operation (ou aninhada) cria, remove ou atravessa por caminho: nome, pontas, kind (`ref`, `parent`, `grant`, `member_of`), `cedar_attr` e `constraints`, em ordem de nome. Trocar um Link de `ref` para `cedar_attr` cancela as pendentes.
+- `types`: para cada tipo tocado (o de `self`, os de alvos, o criado, os de aninhadas), os atributos que a execução lê, escreve ou mostra, com as marcas `access`, `display`, `personal`, `lookup` e `unique`, em ordem de nome. Marcar ou desmarcar `display`, `personal` ou `access` muda o que a vista mostra ou o que a Operation pode, e cancela as pendentes (D-0200).
 
 - `input` na ordem declarada; `kind` como no fio (`Id`, `Ids`, `Text`, `Bool`, `Int`, `Money(BRL)`, `Money`, `Money(BRL)+`, `Money+`, `Qty`, `Qty+`); `max` dos limitados.
 - `uses` na ordem declarada; `path` e `modes` no texto canônico que o `base explain` já usa; Links e tipos pelo caminho (`module::Nome`).
@@ -940,6 +1081,7 @@ Montado em execução pelo `Executor::new` a partir das metas (estável entre ve
 ```
 
 - Chave: id do Object (UUID texto minúsculo). Valor: `objects.version` como string decimal (R12), ou `null` (nunca escrito desde a 0.4).
+- As versões são lidas **no momento da trava**, antes de qualquer escrita da própria Operation (que as incrementaria na transação desfeita), para que o confirm compare com o banco como estava (D-0207).
 - `target_versions`: `self` e todo Object que a Operation (e as aninhadas) escreve, cria por baixo (`create`) ou é ponta de Link criado ou removido. `read_versions`: todo outro Object que a execução travou (alvos só lidos ou referenciados, Objects atravessados por caminhos). Disjuntos.
 - No confirm: (a) as versões de cada id comparadas com `IS NOT DISTINCT FROM`; (b) o **conjunto** de ids que a reexecução travou tem de ser igual ao das duas chaves somadas. Diferente em (a) ou (b) = `Conflict`, cancelada. (b) cobre o filho novo que muda o que a computação leu sem mexer na versão do pai (RV4-2), junto com a comparação dos efeitos.
 
@@ -955,9 +1097,9 @@ Montado em execução pelo `Executor::new` a partir das metas (estável entre ve
 ```
 
 - Valores na forma de armazenamento (`Value::to_json`: inteiros e quantias como string; R12).
-- Cada array ordenado pelo JCS do item; ids de Link nunca entram (são gerados de novo); o id do Object criado entra e é **reusado** pela reexecução (fixado na proposta).
+- Cada array ordenado pelos bytes do JCS de cada item (ordem total, sem empate entre itens diferentes); ids de Link nunca entram (são gerados de novo); o id do Object criado entra e é **reusado** pela reexecução (fixado na proposta).
 - No confirm síncrono a comparação é do objeto inteiro (escritas, Links, aninhadas, ids de destino, argumentos; RV4-2). O relaxamento da E-M6 (só os efeitos que pediram confirmação) vale só no worker (C2c).
-- `ShownEffect` é a mesma lista, tipada.
+- `ShownEffect` é a mesma lista, tipada; na vista, cada `Set` ganha `suspicious` (só na vista, não no formato guardado).
 
 ### 4.6 Corpo da vista (`ConfirmationView::to_json`)
 
@@ -981,9 +1123,9 @@ Montado em execução pelo `Executor::new` a partir das metas (estável entre ve
 ```
 
 - Datas em RFC 3339, UTC, com microssegundos (a precisão do banco); o hash usa exatamente este texto.
-- Arrays em ordem de id; `suspicious_chars` presente sempre (vazio quando não há).
+- `objects` em ordem de id; `effects` e `principals` em ordem dos bytes do JCS de cada item (como no formato guardado; D-0207); `suspicious_chars` presente sempre (vazio quando não há).
 - `sub` só aparece para quem tem `role_admin` ou na identidade do próprio leitor (RV4-10). Se aparecer, a vista entra no `SHRED_INVENTORY` (linha no plano 0.6).
-- **Caracteres suspeitos** (`SUSPICIOUS_CHARS`, lista escrita): U+061C, U+200B, U+200C, U+200D, U+200E, U+200F, U+202A–U+202E, U+2060, U+2066–U+2069, U+FEFF.
+- **Caracteres suspeitos** (`SUSPICIOUS_CHARS`): a união das propriedades `Bidi_Control` e `Default_Ignorable_Code_Point` do **Unicode 15.0**, escrita na constante como lista fixa de faixas (gerada uma vez a partir do UCD 15.0 e conferida por teste contra o arquivo do UCD guardado no repositório; nunca lida do sistema nem de crate em tempo de execução). Inclui os da primeira versão (U+061C, U+200B–U+200F, U+202A–U+202E, U+2060, U+2066–U+2069, U+FEFF) e o resto dos ignoráveis (U+00AD, U+034F, U+115F–U+1160, U+17B4–U+17B5, U+180B–U+180F, U+2061–U+2064, U+206A–U+206F, U+3164, U+FE00–U+FE0F, U+FFA0, U+FFF0–U+FFF8, U+1BCA0–U+1BCA3, U+1D173–U+1D17A, U+E0000–U+E0FFF). Marca o input, cada atributo de Object mostrado e cada `ShownEffect::Set` (D-0204).
 
 ### 4.7 Events
 
@@ -992,8 +1134,8 @@ Montado em execução pelo `Executor::new` a partir das metas (estável entre ve
 | `aprumo.confirmation.requested` | o agente (por P) | `confirmation`, `op`, `self` (se houver); nunca o input |
 | a Operation confirmada (`<tipo>.<op>`) | o agente (por P) | os de sempre + `aprumo.confirmation` e `aprumo.confirmed_by` |
 | `aprumo.confirmation.rejected` | quem rejeitou | `confirmation` |
-| `aprumo.confirmation.cancelled` | quem fez o ato (o confirmador, o delegante, o admin) | `confirmation`, `reason` (`target_changed`, `read_changed`, `catalog_changed`, `effects_changed`, `stale`, `delegation_removed`, `delegation_changed`, `identity_removed`, `role_taken`) |
-| `aprumo.confirmation.failed` | quem confirmou | `confirmation`, `status` (`403`, `409`, `422`) |
+| `aprumo.confirmation.cancelled` | quem fez o ato (o confirmador, quem abriu o GET quando o catálogo mudou, o delegante, o admin) | `confirmation`, `reason` (`target_changed`, `read_changed`, `catalog_changed`, `effects_changed`, `stale`, `delegation_removed`, `delegation_changed`, `identity_removed`, `role_taken`) |
+| `aprumo.confirmation.failed` | quem confirmou | `confirmation`, `reason`: código do motivo, nunca status HTTP (`denied`, `conflict`, `check_failed`), o mesmo que vai na coluna `reason` |
 | `aprumo.confirmation.confirmed`, `.expired` | C2c (só `worker`) | — |
 
 No `sync`, o confirm grava **só** o Event da Operation (com os dois campos); `Outcome.event` é o `seq` dele (RV4-11).
@@ -1007,13 +1149,14 @@ No `sync`, o confirm grava **só** o Event da Operation (com os dois campos); `O
 | `CONFIRM_TTL` | 24 h | `executor::confirmation` e CHECK da 0018 | C2a1 |
 | `CONFIRMATION_RETENTION` | 30 d | idem e AP012 | C2a1 |
 | `CONFIRMATION_SWEEP_BATCH` | 500 linhas por transação | `sweep_confirmations` | C2a1 |
-| `MAX_PENDING_CONFIRMATIONS` | 50, por agente e por pessoa representada (vivas) | executor | C2a3 |
-| `MAX_PROPOSALS_PER_PERSON_PER_HOUR` | 120 (hora cheia, por pessoa, agentes somados) | executor | C2a3 |
-| `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` | 60 (criadas, hora cheia) | executor | C2a3 |
-| `MAX_PENDING_CONFIRMATIONS_PER_ROLE` | 200 (vivas que um cargo confirma) | executor | C2a3 |
-| `CONFIRMATIONS_MAX_PAGE` | 50 linhas por página de `aprumo.confirmations_pending` | executor | C2a3 |
+| `MAX_PENDING_CONFIRMATIONS` | 50, por agente e por representado (vivas): a pessoa, ou o cargo de um agente por cargo, contado pelo id do cargo (`behalf`) | executor | C2a3 |
+| `MAX_PROPOSALS_PER_PERSON_PER_HOUR` | 120 (hora cheia, por representado: pessoa, ou cargo pelo id; agentes somados) | executor | C2a3 |
+| `MAX_CONFIRMATIONS_PER_PERSON_PER_HOUR` | 60 (criadas, hora cheia, por representado como acima) | executor | C2a3 |
+| `MAX_PENDING_CONFIRMATIONS_PER_ROLE` | 200 (vivas que um cargo confirma: `owner_role`, que no agente por cargo é o próprio cargo representado) | executor | C2a3 |
+| `MAX_CONFIRMATIONS_PAGE` | 50 linhas por página de `aprumo.confirmations_pending` | executor | C2a3 |
+| `MAX_CONFIRMATIONS_SCAN` | 1 000 candidatas vivas lidas por página, antes do filtro "pode confirmar e lê tudo" (D-0205) | executor | C2a3 |
 | `STEP_UP_WINDOW` (existe) | 5 min, também no confirm | executor | — |
-| `SUSPICIOUS_CHARS` | a lista de 4.6 | `aprumo::confirmation` | C2a1 |
+| `SUSPICIOUS_CHARS` | `Bidi_Control` ∪ `Default_Ignorable_Code_Point` do Unicode 15.0, faixas fixas (4.6) | `aprumo::confirmation` | C2a1 |
 | `MAX_JCS_INT` | 2^53 − 1 (= `wire::MAX_JSON_INT`) | `aprumo::confirmation` | C2a1 |
 | `OP_HASH_DOMAIN`, `DECL_HASH_DOMAIN`, `DISPLAY_HASH_DOMAIN` | 4.1 | `aprumo::confirmation` | C2a1 |
 | `CONFIRMATION_KEY_PREFIX` | `"aprumo/confirmation/v1:"` (chave de idempotência do efeito) | executor | C2a3 |
@@ -1024,6 +1167,8 @@ No `sync`, o confirm grava **só** o Event da Operation (com os dois campos); `O
 
 Teto da vista: a vista mostra no máximo o que a execução travou, já limitado por `MAX_READS` (1 000) e `MAX_WRITES` (500); nenhum teto novo.
 
+Teto da lista (D-0205): cada página lê no máximo `MAX_CONFIRMATIONS_SCAN` candidatas (vivas, do representado ou de um cargo de quem chama, em ordem de id decrescente), aplica a cada uma o filtro do `NotFound` (pode confirmar **e** lê tudo, 2.2) **antes** de contar, e devolve até `MAX_CONFIRMATIONS_PAGE` das que passam; `next` é o id da última linha devolvida, nunca de uma filtrada (o cursor não revela ids que quem chama não vê). Resíduo, documentado (Known limits, C2b): se as `MAX_CONFIRMATIONS_SCAN` candidatas lidas não renderem nenhuma visível, a página vem vazia com `next` nulo, e pendentes mais antigas não aparecem na lista; o GET por id segue valendo para elas. Com os tetos de hoje (50 por representado, 200 por cargo), isso pede uma pessoa com mais de quatro cargos cheios de pendentes que ela não lê.
+
 ---
 
 ## 6. Divisão do marco
@@ -1032,47 +1177,62 @@ O C2a junta esquema, macros, executor e exemplos: grande demais para um PR revis
 
 ### C2a1 — Esquema, versão e hashes
 
-**Entrega:** migração 0018 inteira (seção 1); `LATE_CHECKS`, `BASE_GRANTS`; trava `Update` no `from` de Link criado ou removido; `sweep_confirmations`; módulo `aprumo::confirmation` (`ConfirmationId`, `DisplayHash`, `jcs`, domínios, `decl`/`op`/`display` hash como funções puras); `wire::encode_input`; constantes de C2a1; desenho B1 (`objects.version`, AP012) e §4.1 (tabela, retenção).
+**Entrega:** migração 0018 inteira (seção 1, com o AP012 da S-M1 e o gatilho dos contadores); `LATE_CHECKS`, `BASE_GRANTS`; trava `Update` no `from` de Link criado ou removido; `sweep_confirmations` (função livre); módulo `aprumo::confirmation` (`ConfirmationId`, `DisplayHash`, `jcs` privado, domínios, `decl`/`op`/`display` hash como funções puras, `SUSPICIOUS_CHARS`); `wire::encode_input`; constantes de C2a1; desenho B1 (`objects.version`, AP012) e §4.1 (tabela, retenção).
 
-**Testes de ataque (antes):** os de esquema de 1.4; AP012 por papel (app, worker, dono, shredder); `objects.version` (nula, valor do app ignorado, `aprumo.*`, só a ponta `from`); dois `link` concorrentes sobre o mesmo `from` sem deadlock; JCS (vetores, recusas); `decode(encode(x)) == x`.
+**Testes de ataque (antes):** os de esquema de 1.4; AP012 por papel (app, worker, dono, shredder), inclusive confirmar vencida e `confirmed_by` agente; contadores (só sobem, janela do banco, só o shredder apaga janela velha); `objects.version` (nula, valor do app ignorado, `aprumo.*`, só a ponta `from`); o teste determinístico de deadlock (`link_from_lock_*`: duas conexões intercaladas; sem a guarda dá 40P01, com ela não); JCS (vetores, recusas); hash da declaração muda com cada campo de 4.2 (um caso por campo: Link resolvido, `requires`, `sensitive`, marcas `access`/`display`/`personal`); `SUSPICIOUS_CHARS` = o UCD 15.0 guardado; `decode(encode(x)) == x`.
 
 | Pronto quando | Como verificar |
 |---|---|
 | 0018, AP012, GRANTs, RLS, partição | `schema.rs`, `isolation.rs` (só acréscimo), `no_migration_after_0_2_scans_a_table_of_0_2` estendido |
 | `objects.version` medida | job `perf`, número no PR (vai ao CHANGELOG) |
 | JCS e hashes | testes de unidade com vetores fixos |
-| prova por mutação | sem cada regra do AP012, sem o filtro `aprumo.*`, sem a trava `Update`: um teste cai (lista no PR) |
+| prova por mutação | sem cada regra do AP012 (inclusive S-M1 e contadores), sem o filtro `aprumo.*`, sem a trava `Update` (o `link_from_lock_*` cai): um teste cai (lista no PR) |
+| fixtures e `.stderr` sob CODEOWNERS editados (`schema.rs`, `isolation.rs`, o teste de varredura) | listados no PR, um a um, com o motivo (RV4-16) |
+| desenho | B1 e §4.1 (tabela, retenção) no mesmo PR (R30) |
+| doc pública | `aprumo::confirmation`, `encode_input`, `sweep_confirmations`, constantes: `cargo doc` sem aviso, cada item com doc |
 | verificação padrão | duas vezes seguidas |
 | exemplos | sem mudança de comportamento |
 
-### C2a2 — Macros e catálogo
+### C2a2 — Macros, catálogo e as duas bases
 
-**Entrega:** `agents: allow | confirm | never` e `Agents`; `agent_structural`; `writes_access` (setter selado, recusa em execução para qualquer ator, `call_structural` no handler); `display` com efeito; `confirmed_by` reservado; recusas do `catalog!` (3.1 a 3.5); `aprumo.confirmations_own` no `define_role!`; `forbid` da base em duas partes e `via = "confirmation"`/`confirmed_by?` no esquema Cedar (ainda sem quem os use); `base explain`; fixtures e exemplos (`share` → `agents: confirm`, bank `open`/`appoint`/`dismiss` → `agents: confirm`, `freeze` com `writes_access: [frozen]` e `agents: allow`, sales `place` → `agents: confirm` e `Store.name` com `display`, `aprumo.confirmations_own` nos cargos); desenho §3.1 (`display`, `writes_access` no marcador `access`), §4 (`agents:`), §7 (`forbid` em duas partes).
+**Entrega:** `agents: allow | confirm | never` e `Agents`; `agent_structural`; transitividade de `agents:` nas aninhadas; `confirm` + `sensitive` recusado; `writes_access` (setter com bound no `where`, marcadores legíveis, recusa em execução para qualquer ator, `call_structural` no handler); `display` com efeito (inclusive `self` e modo `create`); `confirmed_by` reservado (macro e `Catalog::check`); recusas do `catalog!` (3.1 a 3.5, `personal` → `unique` inteiro); `aprumo.confirmations_own` no `define_role!`; **`authz::Entry`, `authorize_at`, `base_text_at` e os dois conjuntos de policies da base** (`execute` e confirmação), `via` escrito pela entrada por cima de tudo, contexto com `via`/`confirmed_by` negado, `confirmed_by?` no esquema Cedar (ainda sem quem use a entrada da confirmação); `base explain`; fixtures e exemplos (`share` → `agents: confirm`, bank `open`/`appoint`/`dismiss` → `agents: confirm`, `freeze` com `writes_access: [frozen]` e `agents: allow`, sales `place` → `agents: confirm` (voluntário) e `Store.name` com `display`, `aprumo.confirmations_own` nos cargos); desenho §3.1 (`display`, `writes_access` no marcador `access`), §4 (`agents:`, omitido = `never`), §7 e §12.1 (a isenção de `agents: confirm` é **da base, por entrada**, invisível à raiz; a chamada confirmada é `via == "direct"` com `confirmed_by`).
 
-**Testes de ataque (antes):** trybuild de cada recusa (3.1 a 3.5) com `.stderr` revisado; `execute` de agente em `agents: confirm` = `Denied` de hoje e `an_agent_never_creates_structural_links` com as asserções intactas (RV3-16); `Runnable` à mão que escreve `access` sem `writes_access`: `Denied` para pessoa, agente e `System`; `HandlerRun` à mão: `dead` `call_structural`; política da raiz com `via == "confirmation"` não abre nada por `execute`; os trybuild `handler_access_*` sem mudança.
+**Testes de ataque (antes):**
+- trybuild de cada recusa (3.1 a 3.5, um por linha e um por caso (a)–(e) de `personal` → `unique`, os três de transitividade, `confirm` + `sensitive`, `self` sem `display`, alvo `create` sem `display`) com o `.stderr` real;
+- **S-B1:** policy da raiz `forbid (principal, action, resource) when { context.via == "direct" };` numa Operation `agents: confirm`: a entrada `Confirmed` é negada (e a `Proposal` também), pelo mesmo `RootPolicy`; teste de unidade no `authz` com o catálogo do fixture;
+- **U-I6 (prova por mutação no C2a2):** teste de unidade do `authz` com os dois conjuntos: agente em `agents: confirm` → `Deny(base:agents)` em `Direct` e `Handler`, `Allow` em `Proposal` e `Confirmed`; agente em `agents: never` → `Deny` nas quatro; pessoa → igual nas quatro. Trocar o conjunto escolhido para `Direct` faz o teste cair;
+- `Request.context` com `via = "handler"` ou com `confirmed_by` passado a `authorize`/`authorize_at`: `Deny(vec![])`; `Runnable` à mão com `context` declarando `confirmed_by`: `Authorizer::new` recusa (`Reserved`);
+- `execute` de agente em `agents: confirm` = `Denied` de hoje e `an_agent_never_creates_structural_links` com as asserções intactas (RV3-16);
+- `Runnable` à mão que escreve `access` sem `writes_access`: `Denied` para pessoa, agente e `System`; **S-M6:** `Runnable` à mão com `agents: Confirm` e `writes_access` não vazio (o que a macro recusa): `Denied` para o agente em toda entrada;
+- `HandlerRun` à mão: `dead` `call_structural`; os trybuild `handler_access_*` sem mudança.
 
 | Pronto quando | Como verificar |
 |---|---|
-| sintaxe e recusas | trybuild, um caso por linha das tabelas 3.1 a 3.5 |
+| sintaxe e recusas | trybuild, um caso por linha das tabelas 3.1 a 3.5, com `.stderr` real no PR |
 | `.stderr` e fixtures sob CODEOWNERS editados | listados no PR, um a um, com o motivo (RV4-16) |
-| `forbid` da base | snapshot das policies da base; teste de `execute` intacto |
+| as duas bases | snapshot das policies da base com os **dois** textos; teste de `execute` intacto; teste S-B1 |
 | `explain` | snapshot do bank |
-| prova por mutação | sem a recusa de `agents: allow` estrutural, sem a barreira de `access_writes`, sem o `unless` do `forbid`: um teste cai |
+| prova por mutação | sem a recusa de `agents: allow` estrutural, sem a transitividade, sem a barreira de `access_writes`, com o conjunto da confirmação em `Direct`, com `or_insert` no lugar do `insert` do `via`: um teste cai |
+| desenho | §3.1, §4, §7 e §12.1 no mesmo PR (R30) |
+| doc pública | `Agents`, `Entry`, `authorize_at`, `base_text_at`, `CONFIRMED_BY` (com a frase "only `context has confirmed_by` says a person confirmed it"), `define_operation!` (`agents:` omitido = `never`, `writes_access`) |
 | verificação padrão e exemplos | duas vezes; bank e sales compilam e passam o `base check` |
 
 ### C2a3 — Executor
 
-**Entrega:** os métodos de 2.2 e os tipos de 2.3; `ExecError` (2.4); tetos; cancelamentos (delegação, identidade, cargo); a vista com `display`, Person, identidades (RV4-10) e caracteres suspeitos; amarra do step-up na biblioteca (D-0192); Events (4.7); `examples/bank/tests/execution.rs` (agente chama `appoint` → `Pending` sem mudança; `confirmation` mostra o conteúdo e o `display_hash`; a pessoa confirma; rejeitar; alvo mudado); desenho §4.1 (proposta, versões, hashes, autoridade, Events) e §12.1 (recusa no executor, entrada própria, step-up preso).
+**Entrega:** os métodos de 2.2 e os tipos de 2.3; `ExecError` (2.4); tetos (por representado, cargo pelo id); cancelamentos (delegação, identidade, cargo, catálogo no GET); a vista com `display`, `self`, Person, identidades (`iss` e `sub`, RV4-10) e caracteres suspeitos; acesso atual exigido no GET, no confirm e no reject; lista com `MAX_CONFIRMATIONS_SCAN`; amarra do step-up na biblioteca (D-0192); Events (4.7); `examples/bank/tests/execution.rs` (agente chama `appoint` → `Pending` sem mudança; `confirmation` mostra o conteúdo e o `display_hash`; a pessoa confirma; rejeitar; alvo mudado); desenho §4.1 (proposta, versões, hashes, autoridade, Events) e §12.1 (recusa no executor, entrada própria, step-up preso).
 
-**Testes de ataque (antes):** a lista do C2a do plano, menos o da RV3-7 (vai ao C4, D-0190) e o de `allocate` (pendência, D-0194), mais: "vê A, vê B, step-up, confirma A" = `StepUpRequired`; "GET, step-up, GET, confirm" passa; dez `confirm` concorrentes com o mesmo `auth_time`, um passa; conjunto travado diferente no confirm = `Conflict`; lista × GET (proptest, R21).
+**Testes de ataque (antes):** a lista do C2a do plano, menos o da RV3-7 (vai ao C4, D-0190, D-0209), o de `allocate` (pendência, D-0194) e o do rótulo do `iss` (vai ao C2b, D-0203), mais: "vê A, vê B, step-up, confirma A" = `StepUpRequired`; "GET, step-up, GET, confirm" passa; dez `confirm` concorrentes com o mesmo `auth_time`, um passa; conjunto travado diferente no confirm = `Conflict`; **S-I3:** a pessoa perde o grant (ou uma policy da raiz passa a negar) num Object da vista entre a proposta e o GET: `NotFound` idêntico em bytes ao de id inexistente, e o mesmo no confirm e no reject; **catálogo mudado no GET:** `NotFound` e a confirmação `cancelled` (`catalog_changed`) com Event; **cargo:** dois agentes do mesmo cargo somam no teto do cargo representado (51ª pendente, 121ª proposta, 61ª criada pelo id do cargo); a Operation confirmada com `forbid` da raiz por `via == "direct"` é negada no confirm (`failed`, `denied`); violação de `unique` sobre `personal` na execução desfeita (por `Runnable` à mão): a auditoria sobrevive ao `ROLLBACK`; `propose_once` repetido devolve o mesmo `Pending`; lista: candidatas invisíveis na frente não aparecem nem no `next`; lista × GET (proptest, R21).
 
 | Pronto quando | Como verificar |
 |---|---|
 | API de 2.2 a 2.4 | doc pública, testes acima, dois revisores |
-| ordem das recusas | um teste por linha da tabela de 2.2, com o caso anterior e o seguinte |
-| tetos com o corpo fixo | 51ª pendente, 61ª criada (dois agentes da pessoa), 201ª do cargo, proposta N+1 depois de N `Conflict` |
+| ordem das recusas | um teste por linha da tabela de 2.2 (com `Unauthenticated` em todos os métodos), com o caso anterior e o seguinte |
+| tetos com o corpo fixo | 51ª pendente, 61ª criada (dois agentes da pessoa), 201ª do cargo, proposta N+1 depois de N `Conflict`, os mesmos por cargo representado |
 | lista × GET | proptest |
-| prova por mutação | uma por guarda nova (lista no PR) |
+| prova por mutação | uma por guarda nova (lista no PR), inclusive sem o acesso atual no GET e sem a recomparação do `op_hash` no GET |
+| `.stderr` e fixtures sob CODEOWNERS editados | listados no PR, um a um, com o motivo (RV4-16) |
+| desenho | §4.1 e §12.1 no mesmo PR (R30) |
+| doc pública | cada método e tipo de 2.2 a 2.5; a doc de `ConfirmationView::shown_at` traz o padrão de teste do step-up (`shown_at + 1 s`) |
 | verificação padrão | duas vezes seguidas |
 | exemplo | `examples/bank/tests/execution.rs` com o roteiro acima |
 
@@ -1080,11 +1240,11 @@ O C2a junta esquema, macros, executor e exemplos: grande demais para um PR revis
 
 ## 7. Perguntas diretas aos revisores
 
-- **P1 (segurança, D-0189):** o `forbid` da base que hoje nega agentes "fora de `agents: allow`" vira dois: `never` (igual) e `confirm` com `unless { context.via == "confirmation" }`. Para `execute` e para o worker o conjunto negado é o mesmo de hoje; só `propose` e `confirm` põem `via = "confirmation"`. Isto completa o §7 (o plano já fixou "Operation em `agents: allow | confirm`", D1) ou relaxa um `forbid` da base (parada 5)? Se for relaxamento, a alternativa é manter o `forbid` inteiro e avaliar o lado do agente, na proposta e no confirm, sem ele — o que seria o mesmo relaxamento por outro caminho; a proposta acima o deixa visível no texto das policies.
+- **P1 (segurança, D-0195; respondida na rodada 1):** a primeira versão (`via = "confirmation"` num `unless` do `forbid`) foi recusada (S-B1): uma policy da raiz com `when { context.via == "direct" }` deixaria de valer na chamada confirmada. Agora a isenção é da base, por entrada (`authz::Entry`), em dois conjuntos compilados; a raiz vê a mesma coisa nas duas portas (`via == "direct"`, mais `confirmed_by` na confirmada). Para `execute` e handlers, o conjunto é o de hoje. Conferir no PR do C2a2 o texto dos dois conjuntos no snapshot.
 - **P2 (formato, D-0177/D-0178):** `objects.version` nula na criação (não 0 nem 1); `UPDATE OF from_id` também incrementa; o executor sobe a trava do `from` para `Update`. Custo aceitável?
 - **P3 (formato, D-0180):** "pendente" = viva na regra de DELETE (L1).
 - **P4 (API, D-0186/D-0187):** `propose` devolve `Done` para quem não é agente e para `agents: allow` (um ponto de entrada para o transporte); `Proposal::Pending` também `#[non_exhaustive]`.
 - **P5 (segurança, D-0192):** a regra exata da "última vista antes de `auth_time`" (abaixo), já no C2a.
 - **P6 (formato, D-0184/D-0185):** a declaração entra no hash pelas metas, não pelo texto do `apply`; o confirm compara também o **conjunto** de Objects travados.
 
-**Regra do step-up preso (D-0192), em segundos inteiros, `T = auth_time`:** existe a vista `v = (C, pessoa, display_hash enviado)` com `floor(v.shown_at) < T`; e, com `c = v.last_shown_at` se `floor(v.last_shown_at) < T`, senão `c = v.shown_at`, não existe vista da mesma pessoa de **outra** confirmação `D` com `floor(D.last_shown_at) < T` e `D.last_shown_at > c`; e `T > floor(C.created_at)`; e o consumo `UPDATE confirmation_step_ups ... WHERE last_step_up IS NULL OR last_step_up < T RETURNING` devolve a linha (antes, `INSERT ... ON CONFLICT DO NOTHING`). Resíduo (Known limits, RV4-7): uma vista posterior a `T` sobrescreve `last_shown_at`, então um script hostil na própria UI que reabre as duas depois do step-up escapa da regra; fecha só com RAR.
+**Regra do step-up preso (D-0192), em segundos inteiros, `T = auth_time`:** existe a vista `v = (C, pessoa, display_hash enviado)` com `floor(v.shown_at) < T`; e, com `c = v.last_shown_at` se `floor(v.last_shown_at) < T`, senão `c = v.shown_at`, não existe vista da mesma pessoa de **outra** confirmação `D` com `floor(D.last_shown_at) < T` e `D.last_shown_at > c`; e `T > floor(C.created_at)`; e o consumo `UPDATE confirmation_step_ups ... WHERE last_step_up IS NULL OR last_step_up < T RETURNING` devolve a linha (antes, `INSERT ... ON CONFLICT DO NOTHING`). Resíduo (Known limits, RV4-7): uma vista posterior a `T` sobrescreve `last_shown_at`, então um script hostil na própria UI que reabre as duas depois do step-up escapa da regra; fecha só com RAR. Também para o Known limits (S-M12): `confirmation_step_ups` é por raiz (a pessoa é um principal da raiz), então o mesmo `auth_time` do IdP pode confirmar uma confirmação **em cada raiz** onde a pessoa existe.

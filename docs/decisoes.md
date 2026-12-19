@@ -1512,6 +1512,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** desenho §4 ("travas de toda a árvore em ordem canônica"), R22, R1 (nada que dependa de sorte).
 - **Revisores:** conferir com os dois revisores no PR do C2a1.
 - **Muda:** executor (`lock_order` dos `from`); nenhum formato.
+- **Revista pela D-0206:** a prova da guarda é o teste determinístico `link_from_lock_*` (duas conexões intercaladas; o controle sem a guarda dá 40P01). Caminhos fora do executor (C5, 0.6) ficam como pendência (D-0209).
 
 ## D-0179 — Colunas e CHECKs de `aprumo.confirmations` (C2a, passo 3, 2026-12-19)
 - **Dúvida:** a D3/RV2-7 lista as colunas, mas não tipos, nulidade, a quem cabe o `display_hash` (que depende de quem vê, RV4-10) nem o que guardar para fechar (`event`, motivo, instante).
@@ -1528,6 +1529,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R9, R11, R27 (tempo do banco), D-0024, desenho §11 (limpeza por papel próprio) e B4 (resíduo do restore). (1b) não relaxa o desenho: ele não fala de retenção, e a linha apagável venceu há 29 dias.
 - **Revisores:** conferir com os dois revisores no PR do C2a1.
 - **Muda:** formato (0018), `BASE_GRANTS`, plano 0.4 (leitura L1 da proposta).
+- **Revista pela D-0207:** o AP012 também recusa `pending → confirmed` com `expires_at` vencido e `confirmed_by` (ou `rejected_by`) que não é Person.
 
 ## D-0181 — `confirmation_views` e `confirmation_step_ups` (C2a, passo 3, 2026-12-19)
 - **Dúvida:** a RV3-13 diz que as vistas só aceitam INSERT; a RV4-7 acrescenta `last_shown_at`, que muda. A RV4-8 manda "vistas e step-ups em cascata", mas o step-up é por pessoa.
@@ -1544,6 +1546,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R14, R2 (429 antes do que depende de Object), regra do roteiro (contador em transação separada), R1 (sem passar do teto em corrida).
 - **Revisores:** conferir com os dois revisores no PR do C2a1.
 - **Muda:** formato (0018).
+- **Revista pela D-0198:** os contadores são por representado (`behalf`: a pessoa, ou o cargo pelo id); a coluna `person` de `confirmation_counts` virou `behalf`; a tabela ganhou gatilho AP012 (só sobe, janela do banco, só o shredder apaga janela velha, sem TRUNCATE).
 
 ## D-0183 — Idempotência da proposta e do efeito confirmado (C2a, passo 3, 2026-12-19)
 - **Dúvida:** a `Idempotency-Key` do agente deve devolver o mesmo 202, mas `aprumo.idempotency` só guarda `event` e `created`; e a chave do efeito "deriva do id da confirmação".
@@ -1560,6 +1563,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R24, R27, R12, RV2-11; (b) cancelaria pendentes a cada troca de compilador sem ganho de segurança.
 - **Revisores:** conferir com os dois revisores no PR do C2a1.
 - **Muda:** formato (hashes persistidos); `aprumo::confirmation` (API).
+- **Revista pela D-0200:** o hash da declaração inclui a declaração resolvida de cada Link tocado, `requires`, `sensitive` e as marcas `access`/`display`/`personal`/`lookup`/`unique` dos atributos tocados. **Revista pela D-0208:** o `jcs` é privado do módulo.
 
 ## D-0185 — Formatos de `input`, versões e efeitos; o conjunto travado e o id criado (C2a, passo 3, 2026-12-19)
 - **Dúvida:** o formato de `target_versions`, `read_versions`, `effects` e do input canônico, e como comparar no confirm o que a computação leu quando um filho novo muda o que se lê sem mudar versão (RV4-2).
@@ -1568,6 +1572,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R12, RV3-5, RV4-2, desenho §4.1 (reexecuta e reautoriza; mostra o conteúdo inteiro).
 - **Revisores:** conferir com os dois revisores no PR do C2a1 (formatos) e do C2a3 (comparação).
 - **Muda:** formato (0018), API (`encode_input`).
+- **Revista pela D-0207:** `effects` e `principals` em ordem dos bytes do JCS de cada item; `target_versions` lidas na trava, antes das escritas da própria Operation.
 
 ## D-0186 — Métodos do `Executor` para a confirmação (C2a, passo 3, 2026-12-19)
 - **Dúvida:** a RV2-13 dá as seis assinaturas, sem a variante com `Idempotency-Key` nem o que `propose` faz para quem não é agente.
@@ -1576,6 +1581,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R15 (o mesmo padrão do que existe), regra 3.3 (um ponto de entrada para o transporte), R2.
 - **Revisores:** conferir com os dois revisores no PR do C2a3.
 - **Muda:** API pública (aditiva).
+- **Revista pela D-0199** (o GET exige acesso atual e recompara o `op_hash`), **pela D-0205** (teto de varredura da lista) **e pela D-0208** (`Done` é o `execute` puro, `Unauthenticated` em todos os métodos, `sweep_confirmations` fora do `impl`, `propose_once` depois da limpeza, erro da delegação mudada).
 
 ## D-0187 — `Proposal`, `ConfirmationView` e os tipos da vista (C2a, passo 3, 2026-12-19)
 - **Dúvida:** os campos e o que fica `#[non_exhaustive]`.
@@ -1584,6 +1590,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R13 (tipos explícitos), regra 3.4 (muda menos o publicado: `Outcome` intacto), RV3-3, RV4-7, RV4-11.
 - **Revisores:** conferir com os dois revisores no PR do C2a3.
 - **Muda:** API pública.
+- **Revista pela D-0203** (doc do `ShownIdentity`), **pela D-0204** (`ShownEffect::Set` marcado) **e pela D-0208** (nomes do catálogo como `&'static str`, dados como `String`).
 
 ## D-0188 — `ExecError` `#[non_exhaustive]` e as variantes novas (C2a, passo 3, 2026-12-19)
 - **Dúvida:** quais variantes e como dizer qual teto foi atingido sem vazar o que quem chama não sabe.
@@ -1592,6 +1599,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R2, R7, RV2-13, RV3-3.
 - **Revisores:** conferir com os dois revisores no PR do C2a3.
 - **Muda:** API pública (quebra: `match` exaustivo; caminho no CHANGELOG).
+- **Revista pela D-0208:** as mensagens de `ConfirmationStale` e `TooManyConfirmations` dizem o que fazer.
 
 ## D-0189 — `agents: allow | confirm | never` e o `forbid` da base em duas partes (C2a, passo 3, 2026-12-19)
 - **Dúvida:** a D1 do plano fixa "Operation em `agents: allow | confirm`", mas o `forbid` da base nega agentes "fora de `agents: allow`" (§7): com ele inteiro, a proposta e a reexecução seriam negadas pelo Cedar.
@@ -1600,6 +1608,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R4, R13, desenho §7, §12.1 ("gera rascunho, e um humano confirma"), plano D1 e RV2-6. Não é tratada como parada: o plano revisado já fixou `allow | confirm`, e esta é só a forma; mesmo assim vai como pergunta P1 aos revisores.
 - **Revisores:** conferir com os dois revisores no PR do C2a2 (segurança: se um deles ler como relaxamento de `forbid`, é parada 5).
 - **Muda:** API pública (`OperationDecl.agents`, `OperationMeta`), policies da base, esquema Cedar, desenho §4 e §7 (no PR do C2a2).
+- **Revista pela D-0195 e pela D-0196:** o valor `via = "confirmation"` foi retirado (S-B1, bloqueador da rodada 1): a isenção de `agents: confirm` é da base, por entrada tipada (`authz::Entry`), em dois conjuntos compilados; a raiz vê `via == "direct"` também na chamada confirmada. **Revista pela D-0201:** transitividade de `agents:` nas aninhadas e `confirm` + `sensitive` recusados.
 
 ## D-0190 — `writes_access`: mecânica e recusas; `agents: confirm` com `writes_access` recusado no C2a (C2a, passo 3, 2026-12-19)
 - **Dúvida:** como só a Operation que declara ganha o setter do campo `access`, e o que fazer com o teste da RV3-7 ("a proposta que escreve `access` passa à confirmação") quando a D6 diz que agente escrevendo `access` só existe atrás de `confirm-access` (C4).
@@ -1608,6 +1617,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** D6 (decisão do dono atrás de feature: (b) a implementaria sem a trava, parada 5), RV4-1, R1, R13, R16.
 - **Revisores:** conferir com os dois revisores no PR do C2a2.
 - **Muda:** API pública (macro, `OperationMeta.writes_access`), plano 0.4 (teste da RV3-7 no C4), desenho §3.1 (no PR do C2a2).
+- **Revista pela D-0206** (bound no `where` do setter, E0277, marcadores legíveis; teste do `Runnable` à mão com `Confirm` + `writes_access`) **e pela D-0209** (contradição D6 × C2a registrada; o teste da RV3-7 já está na lista do C4 do plano; a mensagem não cita a feature do C4).
 
 ## D-0191 — `display` com efeito e as recusas do `catalog!` (C2a, passo 3, 2026-12-19)
 - **Dúvida:** o alcance das recusas da RV2-23, RV3-8, RV3-10 e RV4-12, e o texto delas.
@@ -1616,6 +1626,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, R7, R13, R16, RV-4, RV3-12 (exceção de Person), RV4-12, desenho §3.1 (`unique` em `personal`).
 - **Revisores:** conferir com os dois revisores no PR do C2a2.
 - **Muda:** API pública (`AttrMeta.display`, recusas novas), desenho §3.1.
+- **Revista pela D-0197** (todo caminho de `personal` a `unique`, um trybuild por caso, `agents: never` primeiro na mensagem) **e pela D-0202** (`self` e o modo `create` contam como "sem `read`"; sintaxe `name: Text display`).
 
 ## D-0192 — Step-up preso já na biblioteca (C2a); regra da última vista; identidades na vista (C2a, passo 3, 2026-12-19)
 - **Dúvida:** o plano põe a amarra do step-up (vistas, consumo) no C2b, mas o `confirm` da biblioteca existe no C2a; e a regra exata da "última vista antes de `auth_time`" com `last_shown_at`. E onde mora o "rótulo do app" do `iss` (RV4-10), que a biblioteca não tem.
@@ -1624,6 +1635,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R1, desenho §12.1 (step-up só interativo), RV3-9, RV4-7, RV4-10, R18 (a base não lê configuração de emissores).
 - **Revisores:** conferir com os dois revisores no PR do C2a3.
 - **Muda:** plano 0.4 (itens do C2b que passam ao C2a), API (`ShownIdentity`).
+- **Revista pela D-0203:** o rótulo do `iss` é função pura do `iss` (já no hash), e sua entrega e teste vão para o C2b (leitura L9).
 
 ## D-0193 — Events da confirmação e marcação de caracteres suspeitos (C2a, passo 3, 2026-12-19)
 - **Dúvida:** que Events o `sync` grava (a RV4-11 diz que o `event` do confirm síncrono é o da Operation), como registrar o estado `failed`, e o formato de `suspicious_chars`.
@@ -1632,6 +1644,7 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R6 (Events não mentem nem calam quem fez), R13, RV2-10, RV2-25, RV4-11; (c) mudaria o tipo dos valores.
 - **Revisores:** conferir com os dois revisores no PR do C2a3.
 - **Muda:** API pública (nomes de Event, corpo da vista), desenho §4.1.
+- **Revista pela D-0204:** `SUSPICIOUS_CHARS` = `Bidi_Control` ∪ `Default_Ignorable_Code_Point` do Unicode 15.0, em faixas fixas; o `failed` grava código de motivo (`denied`, `conflict`, `check_failed`), nunca status HTTP.
 
 ## D-0194 — `allocate` não existe no código: o teste do C2a vira pendência (C2a, passo 3, 2026-12-19)
 - **Dúvida:** o C2a pede "`allocate` na proposta não gasta número" (RV3-10), mas `sequence(...)`/`allocate` ainda não foram implementados.
@@ -1640,5 +1653,126 @@ Registro das decisões que o Claude Code toma sozinho, pelo formato de `docs/aut
 - **Por quê:** R29 (o que não está no plano vira pendência), R1 (a regra mais restritiva fica escrita).
 - **Revisores:** conferir com os dois revisores no PR do C2a3.
 - **Muda:** plano 0.4 (Pendências, no PR do C2a3).
+- **Revista pela D-0209:** a pendência exige `allocate` transacional, numa linha de tabela, sem `SEQUENCE` do Postgres.
 
-<!-- Próxima: D-0195 -->
+## D-0195 — A isenção de `agents: confirm` é da base, por entrada: dois conjuntos compilados (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** a D-0189 abria a proposta e a reexecução com um valor novo `context.via = "confirmation"`. Ataque (S-B1, bloqueador): uma policy da raiz `forbid ... when { context.via == "direct" }` deixaria de valer numa Operation `agents: confirm` confirmada. Como isentar só o `forbid` da base sem que a raiz perceba?
+- **Opções:** (a) dois `PolicySet` da base compilados pelo `Authorizer` (o de `execute`, igual ao de hoje, e o da confirmação, em que `base:agents` nega só `agents: never`), escolhidos pelo executor por uma entrada tipada `authz::Entry { Direct, Handler, Proposal, Confirmed(Principal) }`; as policies da raiz são as mesmas nos dois; `via` segue `"direct"` na chamada confirmada; (b) manter `via = "confirmation"` e reescrever as policies da raiz (mexe no que o app escreveu); (c) avaliar o agente sem o `forbid` no código (isenção escondida).
+- **Escolha:** (a), a opção (a) do revisor. Os dois textos aparecem no snapshot das policies da base (`base_text_at(Entry)`); `base_text()` segue o de `Direct`. Teste de ataque: `forbid ... when { context.via == "direct" }` da raiz numa Operation `agents: confirm` → a entrada `Confirmed` é negada. O desenho a atualizar (no PR do C2a2, R30): §4 (`agents:`), §7 (o `forbid` da base é por entrada), §12.1 (a entrada própria) e a D-0189: a isenção é da base, por entrada, invisível à raiz.
+- **Por quê:** R1 (nenhum `forbid` da raiz deixa de valer), R4, R13 (a entrada é um tipo, não uma string no contexto), desenho §7 e §12.1, plano D1 e RV2-6. Não relaxa nada: para `execute` e handlers o conjunto é o de hoje, e a raiz vê o mesmo nas duas portas.
+- **Revisores:** conferir com os dois revisores no PR do C2a2.
+- **Muda:** API pública (`authz::Entry`, `Authorizer::authorize_at`, `base_text_at`), policies da base (dois conjuntos), snapshot, desenho §4, §7 e §12.1 (no PR do C2a2). Revê a D-0189.
+
+## D-0196 — `via` e `confirmed_by` só pela entrada (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** hoje `cedar_inputs` põe `via` com `or_insert_with` (um contexto que já traga `via` vence) e nada impede um `confirmed_by` vindo de fora (S-I4).
+- **Opções:** (a) `cedar_inputs` escreve `via` (e `confirmed_by`, só em `Entry::Confirmed`) por cima (`insert`); `Request.context` com `via` ou `confirmed_by` = pedido malformado, `Deny(vec![])`; o executor nunca põe `confirmed_by` fora da reexecução do confirm; `Catalog::check` (em `Authorizer::new`) recusa `context` declarado com `via` ou `confirmed_by`; `via` tipado pela `Entry`, num método novo, sem mexer em `authz::Request`; (b) campo tipado `via` em `authz::Request` (quebra quem monta a struct pública, sem `#[non_exhaustive]`); (c) só `insert`, sem recusar o contexto.
+- **Escolha:** (a). Marcado para os revisores de código do C2a2: a mudança de comportamento do `authorize` público (contexto com esses nomes passa a negar) está na tabela de quebras da proposta.
+- **Por quê:** R1 (falha fechada), R13, regra 3.4 (muda menos o publicado), plano 0.3 RV-26.
+- **Revisores:** conferir com os dois revisores no PR do C2a2 (e com os de código, pelo ponto acima).
+- **Muda:** `aprumo::authz` (comportamento do `authorize`, método novo), `Catalog::check`.
+
+## D-0197 — `agents: confirm` recusado em todo caminho de `personal` até `unique` (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** a D-0191 recusava só o `lookup` e o `creates` que grava `unique`; a RV3-10 fala de todo `unique` sobre campo `personal` (S-I1, U-I5). E a auditoria da violação, no §3.1 do desenho, sumiria com o `ROLLBACK` da proposta.
+- **Opções:** (a) recusar no `catalog!` cada caminho: `lookup`, setter possível de atributo `unique` (aproximação por cima: basta o setter existir no tipo de `self`, criado ou de aninhada), `creates`, Link com `constraints: [unique]`, `reveals` sobre o campo ou o atributo; auditoria e rate limit da violação gravados depois do `ROLLBACK`, numa transação própria; mensagem com `agents: never` primeiro e "tirar o `unique`" só com a ressalva; (b) seguir o valor dentro do `apply` (a macro não vê).
+- **Escolha:** (a), um trybuild por caso.
+- **Por quê:** R1, R7, R16, R29, desenho §3.1 (auditoria de `unique` em `personal`), RV3-10, RV4-12.
+- **Revisores:** conferir com os dois revisores no PR do C2a2 (recusas) e do C2a3 (auditoria).
+- **Muda:** recusas do `catalog!`, executor (auditoria fora da transação desfeita). Revê a D-0191.
+
+## D-0198 — Tetos do agente por cargo contados pelo id do cargo; contadores com gatilho (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** os tetos "por pessoa" não diziam o que contar quando o agente age por um cargo (S-I2, U-I4); `confirmation_counts` não tinha gatilho (S-M2).
+- **Opções:** (a) contar por representado (`behalf`): a pessoa, ou o id do cargo; `confirmation_counts.person` vira `behalf`; CHECK `owner_role = behalf` no agente por cargo síncrono; gatilho AP012 nos contadores (janela = hora corrente do banco no INSERT, contadores só sobem, chaves imutáveis, DELETE só pelo shredder e só de janela mais velha que `CONFIRMATION_RETENTION`, sem TRUNCATE); (b) contar por cada membro do cargo (um membro novo aumentaria o teto).
+- **Escolha:** (a), com as constantes escritas na seção 5 da proposta e testes (dois agentes do mesmo cargo somam: 51ª pendente, 121ª proposta, 61ª criada).
+- **Por quê:** R1, R14, R27 (a janela é do banco), D3 (tetos por pessoa representada).
+- **Revisores:** conferir com os dois revisores no PR do C2a1 (formato) e do C2a3 (contagem).
+- **Muda:** formato (0018). Revê a D-0182.
+
+## D-0199 — O GET exige o acesso atual e recompara o catálogo (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** a vista mostrava o que a computação leu na proposta; quem perdeu o grant (ou ganhou um `forbid` da raiz) depois continuaria vendo (S-I3). E um catálogo mudado só era notado no confirm (U).
+- **Opções:** (a) `confirmation`, `confirm` e `reject` refazem, para quem chama, a autorização de cada Object da vista no modo mostrado (`Read` ou `Reference`), com as policies da raiz; faltou uma = `NotFound` idêntico; o GET recalcula o `op_hash` e, se mudou, cancela (`catalog_changed`, Event com quem abriu o GET como ator) e responde `NotFound`; (b) só no confirm.
+- **Escolha:** (a). Teste: perder o grant entre a proposta e o GET dá `NotFound` idêntico em bytes.
+- **Por quê:** R1, R2, R7 (não revelar o que não se lê agora), desenho §4.1 (reautoriza), §7.
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** comportamento do `Executor::confirmation` (escreve um cancelamento quando o catálogo mudou). Revê a D-0186.
+
+## D-0200 — O que mais entra no hash da declaração (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** a declaração da D-0184 não cobria a declaração dos Links (trocar `ref` por `cedar_attr` não cancelava), nem `requires`/`sensitive`, nem as marcas dos atributos tocados (S-I5).
+- **Opções:** (a) acrescentar `links` (declaração resolvida: nome, pontas, kind, `cedar_attr`, `constraints`), `requires`, `sensitive` e `types` (atributos lidos, escritos ou mostrados, com `access`, `display`, `personal`, `lookup`, `unique`); (b) hash do catálogo inteiro (cancela tudo a cada mudança alheia).
+- **Escolha:** (a), um teste por campo.
+- **Por quê:** R1, desenho §4.1 (cancela se o catálogo muda), RV2-11.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (hash). Revê a D-0184.
+
+## D-0201 — Transitividade de `agents:` e `confirm` + `sensitive` (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** uma Operation `agents: allow` que escreve através de uma `confirm` (ou `never`), ou uma `confirm` através de uma `never`, deixaria o agente pular a regra da aninhada (U-I1, S-M5); `agents: confirm` numa Operation `sensitive` é contraditório (o `forbid` da base nega agentes em `sensitive`).
+- **Opções:** (a) recusas do `catalog!` (só ele vê a árvore), com culpado e conserto e um trybuild por caso; `confirm` + `sensitive` não compila; em execução, as aninhadas passam pela mesma `Entry` (segunda barreira); (b) só a barreira em execução.
+- **Escolha:** (a).
+- **Por quê:** R1, R16, desenho §7.
+- **Revisores:** conferir com os dois revisores no PR do C2a2.
+- **Muda:** recusas novas do `catalog!` e do `define_operation!`. Revê a D-0189.
+
+## D-0202 — `self` e o modo `create` na vista; sintaxe do `display` (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** como o `self` aparece na vista, se `create` conta como `reference` para exigir `display` (U-I2), e a sintaxe do exemplo (`Text max 50 display` não compila, U-I8).
+- **Opções:** (a) `self` aparece como `Reference` com os atributos `display`, ou `Read` se a Operation declara `self => read`; todo modo sem `read` (`reference`, `create`, `link`, `unlink`, actions) exige `display` no tipo, inclusive o do `self`; a mensagem diz o modo real; o Object criado aparece pelos efeitos, sem exigir `display`; exemplo `name: Text display`; (b) só `reference`.
+- **Escolha:** (a).
+- **Por quê:** R1 (quem confirma vê o que é), R7 (sem `read`, só `display`), R16, desenho §3.1 e §4.1.
+- **Revisores:** conferir com os dois revisores no PR do C2a2.
+- **Muda:** recusa do `catalog!`, vista. Revê a D-0191.
+
+## D-0203 — O rótulo do `iss` é função pura do `iss`; entrega e teste no C2b (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** o plano põe "`iss` e rótulo do app" na vista do C2a, mas o rótulo vem da configuração dos emissores, que a biblioteca não lê (U-I3).
+- **Opções:** (a) leitura L9: o rótulo é função pura do `iss`, e o `iss` está no corpo do `display_hash`, então acrescentá-lo na camada HTTP não muda o que foi confirmado; a biblioteca entrega `iss` e `sub` (com a regra do `role_admin`), e o rótulo, sua entrega e seu teste vão para o C2b; doc do `ShownIdentity` corrigida; (b) a biblioteca recebe um mapa de rótulos (configuração dentro da base).
+- **Escolha:** (a); o plano foi ajustado (C2a e C2b).
+- **Por quê:** R18 (a base não lê configuração de emissores), R1 (o hash cobre o que decide o rótulo), RV4-10.
+- **Revisores:** conferir com os dois revisores no PR do C2a3 e do C2b.
+- **Muda:** plano 0.4 (item e teste do rótulo no C2b). Revê a D-0192.
+
+## D-0204 — `SUSPICIOUS_CHARS` fixado no Unicode 15.0; `failed` com código de motivo (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** a lista escrita da D-0193 deixava de fora outros ignoráveis (U-I10), não marcava os valores dos `Set`, e o `failed` gravava status HTTP (detalhe de transporte na biblioteca).
+- **Opções:** (a) `Bidi_Control` ∪ `Default_Ignorable_Code_Point` do Unicode 15.0, em faixas fixas na constante, conferidas por teste contra o UCD 15.0 guardado no repositório; marcar também `ShownEffect::Set`; `failed` com `reason` = `denied`, `conflict` ou `check_failed`; (b) ler as propriedades de um crate em tempo de execução (muda com a versão do crate).
+- **Escolha:** (a).
+- **Por quê:** R13, R14 (nada escondido em dependência), R18, R6.
+- **Revisores:** conferir com os dois revisores no PR do C2a1 (constante) e do C2a3 (Events).
+- **Muda:** constante, corpo da vista, Event `failed`. Revê a D-0193.
+
+## D-0205 — Teto de varredura da lista de pendentes (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** a lista filtrava "pode confirmar e lê tudo" depois do limite da página, o que deixava páginas incompletas e um cursor que podia apontar para linha filtrada; e não tinha teto de leitura escrito (U-I11, S-M3).
+- **Opções:** (a) `MAX_CONFIRMATIONS_SCAN` (1 000) candidatas lidas por página, filtro antes de contar, até `MAX_CONFIRMATIONS_PAGE` (50) devolvidas, `next` só de linha devolvida; resíduo documentado (sem visível nas 1 000 lidas, a página vem vazia e as mais antigas só pelo GET); (b) sem teto (varredura ilimitada); (c) `next` da última lida (revela id filtrado).
+- **Escolha:** (a).
+- **Por quê:** R7 (o cursor não revela), R14, precedente do `max_scan` dos read models.
+- **Revisores:** conferir com os dois revisores no PR do C2a3.
+- **Muda:** API (constantes `MAX_CONFIRMATIONS_PAGE`, `MAX_CONFIRMATIONS_SCAN`). Revê a D-0186.
+
+## D-0206 — Provas: deadlock determinístico, mutação das duas bases no C2a2, diagnóstico do `writes_access` (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** o teste de deadlock da D-0178 dependia de sorte (U-I7); a prova por mutação da isenção só aparecia no C2a3 (U-I6); o erro do setter de `access` podia sair num lugar ilegível (U-I9); faltava o `Runnable` à mão com `Confirm` + `writes_access` (S-M6).
+- **Opções:** (a) teste com duas conexões intercaladas passo a passo, com controle sem a guarda que dá 40P01; teste de unidade do `authz` com os dois conjuntos no C2a2 (trocar o conjunto faz cair); bound no `where` do método `set_<campo>` (E0277 na chamada), marcadores com nome legível, `.stderr` real no PR; teste do `Runnable` à mão → `Denied`; (b) testes por repetição.
+- **Escolha:** (a).
+- **Por quê:** R1 (nada que dependa de sorte), R16, R19 (prova por mutação no PR que traz a guarda).
+- **Revisores:** conferir com os dois revisores no PR do C2a1 (deadlock) e do C2a2 (o resto).
+- **Muda:** testes; a forma do setter (macro). Revê a D-0178 e a D-0190.
+
+## D-0207 — Menores de formato: AP012 no confirm, ordem dos arrays, versões antes das escritas (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** S-M1 (o AP012 deixava confirmar vencida ou com `confirmed_by` agente), S-M4 (ordem de `effects` e `principals`), S-M9 (de quando são as `target_versions`).
+- **Opções:** (a) o AP012 recusa `pending → confirmed` com `expires_at <= statement_timestamp()` e `confirmed_by`/`rejected_by` que não é `aprumo.Principal` de `kind = 'person'`; `effects` e `principals` em ordem dos bytes do JCS de cada item; `target_versions` lidas na trava, antes das escritas da própria Operation; (b) deixar no executor só.
+- **Escolha:** (a).
+- **Por quê:** R1, R11 (o banco guarda a regra), R12, D3.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** formato (0018, ordem, versões). Revê a D-0180 e a D-0185.
+
+## D-0208 — Menores de API e DX (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** os menores aceitos da rodada 1 sobre API e mensagens.
+- **Opções:** (a) aceitar todos: `Done` do `propose` é o `execute` puro (S-M10); `propose_once` cuja confirmação sumiu conta como chave vencida (S-M11; dentro da janela de 24 h ela sempre existe); `Unauthenticated` na ordem de todos os métodos; delegação que sumiu entre a proposta e a gravação = `Unauthenticated`, com outros grupos = `Conflict`; critério escrito de "campo do input que quem confirma não lê" (`Id`/`[Id]` de Object que ela não passa no modo declarado); `jcs` privado; `sweep_confirmations` fora do `impl`; `MAX_CONFIRMATIONS_PAGE`; mensagens de `ConfirmationStale` e `TooManyConfirmations` que dizem o que fazer; nomes do catálogo como `&'static str` e dados como `String`; mensagens do §3.1 com o verbo (`creates`/`removes`) e o tipo reais e "not in this release" no lugar da feature do C4; exigência do grupo para `deliver` só em handler alcançável por Operation com agentes; doc do esquema Cedar ("só `context has confirmed_by` diz que uma pessoa confirmou"); linha "`agents:` omitido = `never`"; tabela de quebras com `sales` `place` voluntário, snapshot de `base:agents` e mensagem de `callers`; "Pronto quando" com RV4-16, desenho e doc pública em cada parte; padrão de teste do step-up (`shown_at + 1 s`) na doc; (b) deixar para os PRs.
+- **Escolha:** (a).
+- **Por quê:** R2, R13, R15, R16, R19, regra 3.4.
+- **Revisores:** conferir com os dois revisores no PR de cada parte.
+- **Muda:** API pública (nomes, mensagens, visibilidade). Revê a D-0186, a D-0187 e a D-0188.
+
+## D-0209 — Ajustes no plano 0.4: contradição D6 × C2a, rótulo no C2b, pendências (C2a, rodada 1 da revisão da proposta, 2026-12-19)
+- **Dúvida:** o plano ainda trazia o teste da RV3-7 no C2a (contradição com a D6, leitura L4), o rótulo do `iss` no C2a (L9) e não tinha as pendências apontadas na rodada 1 (S-M7, U-L4, S-M8, S-M12).
+- **Opções:** (a) registrar a contradição e mover o teste da RV3-7 para a lista do C4; mover entrega e teste do rótulo para o C2b; pendências: `allocate` transacional, numa linha de tabela, sem `SEQUENCE`; `link_bumps_from` com trava do `from` em ordem canônica nos caminhos fora do executor (revogação no C5, destruição na 0.6); Known limits: `auth_time` vale uma vez **por raiz**; (b) deixar o plano e só anotar na proposta.
+- **Escolha:** (a), no `docs/plan-0.4-confirmacao.md`.
+- **Por quê:** D6 (decisão do dono atrás de feature), R18, R29, R30.
+- **Revisores:** conferir com os dois revisores no PR do C2a1.
+- **Muda:** plano 0.4. Revê a D-0190 e a D-0194.
+
+<!-- Próxima: D-0210 -->
