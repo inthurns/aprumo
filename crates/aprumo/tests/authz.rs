@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aprumo::authz::{
-    Authorizer, Caller, Decision, Escalation, Gift, Grounds, Held, PolicyError, Request, Target,
-    Value, Via,
+    Authorizer, Caller, Decision, Entry, Escalation, Gift, Grounds, Held, PolicyError, Request,
+    Target, Value, Via,
 };
 use aprumo::catalog::{
-    Attr, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, GroupDecl, LinkDecl, LinkEnd,
-    LinkKind, OperationDecl, OwnedViewDecl, RoleDecl, TypeDecl,
+    Agents, Attr, AttrType, Catalog, CatalogError, CatalogWarning, CedarAttr, GroupDecl, LinkDecl,
+    LinkEnd, LinkKind, OperationDecl, OwnedViewDecl, RoleDecl, TypeDecl,
 };
 use aprumo::id::RootId;
 use aprumo::principal::{Principal, PrincipalKind};
@@ -33,7 +33,7 @@ fn op(
         name,
         on,
         callers: callers.to_vec(),
-        agents,
+        agents: if agents { Agents::Allow } else { Agents::Never },
         sensitive,
         context: Vec::new(),
     }
@@ -241,18 +241,20 @@ fn a_request_says_how_it_came_and_says_direct_unless_told() -> Result<(), Box<dy
     )?;
     let teller = || caller(PrincipalKind::Person, ROOT_A, &["teller"]);
     // Nothing said: `direct`, and the forbid does not hold.
-    let direct = authz.authorize(
+    let direct = authz.authorize_entry(
         &request(teller(), "transfer.make", target("Transfer", ROOT_A)),
         &policies,
+        Entry::Direct,
     );
     assert!(matches!(direct, Decision::Allow(_)), "{direct:?}");
-    // A handler's run: the forbid holds.
-    let mut by_handler = request(teller(), "transfer.make", target("Transfer", ROOT_A));
-    by_handler
-        .context
-        .insert("via".to_string(), Value::Text("handler".to_string()));
-    let decision = authz.authorize(&by_handler, &policies);
-    assert!(matches!(decision, Decision::Deny(_)), "{decision:?}");
+    // A handler's run, said by its entry (never by the context): the
+    // forbid holds.
+    let decision = authz.authorize_entry(
+        &request(teller(), "transfer.make", target("Transfer", ROOT_A)),
+        &policies,
+        Entry::Handler,
+    );
+    assert_eq!(decision, Decision::Deny(vec![Grounds::RootPolicy(0)]));
     Ok(())
 }
 
@@ -659,7 +661,7 @@ proptest! {
         }
 
         let base_violated = !same_root
-            || (kind == PrincipalKind::Agent && !decl.agents)
+            || (kind == PrincipalKind::Agent && decl.agents != Agents::Allow)
             || (decl.sensitive && matches!(kind, PrincipalKind::Agent | PrincipalKind::Integration | PrincipalKind::System))
             || (kind != PrincipalKind::Agent && !decl.callers.contains(&kind))
             || (kind == PrincipalKind::Contact && !linked);
