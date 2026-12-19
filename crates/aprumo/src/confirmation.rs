@@ -167,8 +167,9 @@ pub enum HashError {
 
 /// SHA-256 of the declaration of an Operation (what it asks of whom calls
 /// it, the Links and attribute marks it reaches), under
-/// [`DECL_HASH_DOMAIN`]. A pending confirmation whose Operation's
-/// declaration hashes otherwise is cancelled.
+/// [`DECL_HASH_DOMAIN`]. A confirmation keeps it, so that a later
+/// declaration can be told apart from the one the person saw; what follows
+/// from a difference is not decided here.
 ///
 /// # Errors
 /// [`HashError::Number`] for a number the canonical form refuses.
@@ -488,11 +489,41 @@ mod tests {
             let hash = decl_hash(&changed)?;
             assert!(seen.insert(hash), "{name} does not move the hash");
         }
-        // Key order carries no meaning.
-        let reordered: Value = serde_json::from_str(
-            &serde_json::to_string(&declaration()).map_err(|_| HashError::Number)?,
-        )
-        .map_err(|_| HashError::Number)?;
+        Ok(())
+    }
+
+    /// JSON text of `value` with the keys of every object in reverse
+    /// order, written by hand so that no serializer sorts them first.
+    fn reversed_keys(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let fields: Vec<String> = map
+                    .iter()
+                    .rev()
+                    .map(|(key, field)| {
+                        format!("{}:{}", Value::from(key.as_str()), reversed_keys(field))
+                    })
+                    .collect();
+                format!("{{{}}}", fields.join(","))
+            }
+            Value::Array(items) => {
+                let items: Vec<String> = items.iter().map(reversed_keys).collect();
+                format!("[{}]", items.join(","))
+            }
+            scalar => scalar.to_string(),
+        }
+    }
+
+    /// The same declaration read from text whose keys come in reverse
+    /// order hashes the same. This covers the text only: the canonical
+    /// form sorts keys, and C2a3 builds the declaration itself the same
+    /// way every time (D-0223).
+    #[test]
+    fn key_order_of_the_declaration_text_carries_no_meaning() -> Result<(), HashError> {
+        let base = decl_hash(&declaration())?;
+        let text = reversed_keys(&declaration());
+        assert!(text.starts_with("{\"types\":[{\"name\""), "{text}");
+        let reordered: Value = serde_json::from_str(&text).map_err(|_| HashError::Number)?;
         assert_eq!(decl_hash(&reordered)?, base);
         Ok(())
     }
@@ -557,6 +588,26 @@ mod tests {
         for pair in SUSPICIOUS_CHARS.windows(2) {
             assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:?}");
         }
+    }
+
+    /// [`SUSPICIOUS_CHARS`] against an independent table (D-0221): the
+    /// Unicode tables of `regex-syntax`, read through `\p{Bidi_Control}`
+    /// and `\p{Default_Ignorable_Code_Point}`, code point by code point.
+    /// The constant is fixed in the source; this only checks it, never
+    /// feeds it.
+    #[test]
+    fn suspicious_chars_are_bidi_control_and_default_ignorable() -> Result<(), regex::Error> {
+        let property = regex::Regex::new(r"^[\p{Bidi_Control}\p{Default_Ignorable_Code_Point}]$")?;
+        let mut buffer = [0u8; 4];
+        let mut differ = Vec::new();
+        for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            let expected = property.is_match(c.encode_utf8(&mut buffer));
+            if expected != is_suspicious(c) {
+                differ.push(format!("U+{:04X}", u32::from(c)));
+            }
+        }
+        assert!(differ.is_empty(), "differ at {differ:?}");
+        Ok(())
     }
 
     #[test]
